@@ -282,6 +282,9 @@ async def test_budget_scaling_mutual_exclusion_and_reserved_keys(
     explicit_completion = _default_provider_factory(
         _entry(parameters={"max_completion_tokens": 5000}), m1m, "k"
     )
+    assert isinstance(explicit_out, OpenAIResponsesProvider)
+    assert isinstance(explicit_legacy, OpenAIResponsesProvider)
+    assert isinstance(explicit_completion, OpenAIResponsesProvider)
     assert explicit_out.default_parameters == {"max_output_tokens": 8192}
     assert explicit_legacy.default_parameters == {"max_output_tokens": 6000}
     assert explicit_completion.default_parameters == {"max_output_tokens": 5000}
@@ -767,7 +770,7 @@ async def test_real_sse_preview_tool_pairing_and_proxy_frames() -> None:
     assert previews[4]["arguments_delta"] == '"Paris"}'
     assert bodies[0]["stream"] is True
 
-    # Proxy gateway omits output_item.added; done + completed must not duplicate.
+    # Proxy omits output_item.added; done + completed must not duplicate.
     proxy_events: list[tuple[str, dict[str, Any]]] = [
         (
             "response.function_call_arguments.delta",
@@ -816,7 +819,7 @@ async def test_real_sse_preview_tool_pairing_and_proxy_frames() -> None:
         ("max_output_tokens", FinishReason.LENGTH),
         ("content_filter", FinishReason.CONTENT_FILTER),
     ):
-        inc = [
+        inc: list[tuple[str, dict[str, Any]]] = [
             ("response.output_text.delta", {"delta": "partial"}),
             (
                 "response.incomplete",
@@ -941,7 +944,7 @@ async def test_vision_responses_multimodal_payload_and_parsing(
         transport=httpx.MockTransport(handler)
     ) as client:
         backend._http = client
-        backend._inner._clients._external = client  # type: ignore[attr-defined]
+        backend._inner._clients._external = client
         router = RoutingModelProvider(
             models={"vis": model},
             backends={"vis": backend},
@@ -1093,9 +1096,7 @@ async def test_vision_responses_text_only_delegates_to_streaming_inner() -> (
     await asyncio.sleep(0)
 
 
-def test_vision_responses_failed_status_raises_and_incomplete_call_dropped() -> (
-    None
-):
+def test_vision_responses_failed_status_and_incomplete_call() -> None:
     with pytest.raises(ProviderError, match="vision failed"):
         _parse_vision_response(
             "openai-responses",
@@ -1260,3 +1261,651 @@ def test_responses_vision_failed_server_error_is_retryable() -> None:
             }
         )
     assert exc2.value.retryable is False
+
+
+_ROUTE_UNSUPPORTED_ERROR: dict[str, Any] = {
+    "error": {
+        "code": "model_unavailable",
+        "message": (
+            "model unavailable: model gpt-6.3-astra "
+            "does not support route chat_completions"
+        ),
+    }
+}
+
+
+def _attach_owned_client(
+    backend: object, client: httpx.AsyncClient
+) -> None:
+    target = (
+        backend._inner
+        if isinstance(backend, VisionModelProvider)
+        else backend
+    )
+    assert isinstance(
+        target, (OpenAIProvider, OpenAIResponsesProvider, AnthropicProvider)
+    )
+    target._clients._owned = client
+    if isinstance(backend, VisionModelProvider):
+        backend._http = client
+
+
+async def _drain_asyncgens() -> None:
+    gc.collect()
+    await asyncio.sleep(0.05)
+    gc.collect()
+    await asyncio.sleep(0)
+
+
+def _route_chat_router(
+    *,
+    fallback: str = "",
+    vision: bool = False,
+    extra_params: dict[str, Any] | None = None,
+) -> RoutingModelProvider:
+    params: dict[str, Any] = {
+        "max_completion_tokens": 4096,
+        "reasoning_effort": "low",
+        "stream_options": {"include_usage": True},
+    }
+    if extra_params is not None:
+        params.update(extra_params)
+    entry = _entry("openai", name="gw", parameters=params)
+    model = ModelEntry(
+        alias="astra",
+        provider="gw",
+        model_id="gpt-6.3-astra",
+        fallback=fallback,
+        vision=vision,
+    )
+    backend = _build_backend(entry, model, "gw-key", _default_provider_factory)
+    models: dict[str, ModelEntry] = {"astra": model}
+    backends: dict[str, Any] = {"astra": backend}
+    if fallback:
+        backup = ModelEntry(
+            alias=fallback, provider="gw", model_id="gpt-backup"
+        )
+        models[fallback] = backup
+        backends[fallback] = _default_provider_factory(entry, backup, "gw-key")
+    return RoutingModelProvider(
+        models=models,
+        backends=backends,
+        providers={"gw": entry},
+        env={"TEST_KEY": "gw-key"},
+        model_alias="astra",
+    )
+
+
+def _tool_request() -> CandidateRequest:
+    return CandidateRequest(
+        session_id="s_route",
+        turn=1,
+        step=1,
+        messages=(Message(role="user", content="Weather in Paris?"),),
+        tools=(
+            ToolSpec(
+                "get_weather",
+                "Get weather",
+                {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                },
+            ),
+        ),
+    )
+
+
+def _tool_call_events() -> list[tuple[str, dict[str, Any]]]:
+    item: dict[str, Any] = {
+        "id": "fc_1",
+        "type": "function_call",
+        "call_id": "call_weather",
+        "name": "get_weather",
+        "arguments": '{"city":"Paris"}',
+    }
+    return [
+        ("response.output_item.done", {"output_index": 0, "item": item}),
+        (
+            "response.completed",
+            {
+                "response": {
+                    "id": "resp_route",
+                    "status": "completed",
+                    "output": [item],
+                    "usage": {"input_tokens": 42, "output_tokens": 11},
+                }
+            },
+        ),
+    ]
+
+
+async def test_chat_route_unsupported_falls_back_to_responses_and_caches() -> (
+    None
+):
+    paths: list[str] = []
+    bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        bodies.append(json.loads(req.content))
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_responses_sse(_tool_call_events()),
+        )
+
+    router = _route_chat_router()
+    shared = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    _attach_owned_client(router._backends["astra"], shared)
+    try:
+        res = await router.complete(
+            _tool_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert res.tool_calls == (
+            ToolCall("call_weather", "get_weather", '{"city":"Paris"}'),
+        )
+        assert paths == ["/v1/chat/completions", "/v1/responses"]
+        assert bodies[0]["model"] == "gpt-6.3-astra"
+        _assert_responses_budget_body(bodies[1], 4096)
+        assert bodies[1]["reasoning"] == {"effort": "low"}
+        assert bodies[1]["tools"][0]["type"] == "function"
+        assert bodies[1]["tools"][0]["name"] == "get_weather"
+
+        # Learned route is shared across specialist views and param overlays.
+        view = router.for_specialist("coder", "astra").with_parameters(
+            {"max_tokens": 2048}
+        )
+        res2 = await view.complete(
+            _tool_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert res2.tool_calls == res.tool_calls
+        assert paths == [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/responses",
+        ]
+        _assert_responses_budget_body(bodies[2], 2048)
+        await view.close_overlays()
+        assert not shared.is_closed
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+    assert shared.is_closed
+
+
+async def test_chat_route_unsupported_streams_preview_via_responses() -> None:
+    paths: list[str] = []
+    chunks: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_responses_sse(_completed_events("streamed ok")),
+        )
+
+    router = _route_chat_router()
+    shared = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    _attach_owned_client(router._backends["astra"], shared)
+    try:
+        res = await router.complete_with_preview(
+            _text_request(),
+            attempt=1,
+            cancel=asyncio.Event(),
+            emit=lambda c: chunks.append(dict(c)),
+        )
+        assert res.content == "streamed ok"
+        text = "".join(
+            str(c.get("delta", ""))
+            for c in chunks
+            if c.get("channel") == "content"
+        )
+        assert text == "streamed ok"
+        assert paths == ["/v1/chat/completions", "/v1/responses"]
+
+        chunks.clear()
+        res2 = await router.complete_with_preview(
+            _text_request(),
+            attempt=1,
+            cancel=asyncio.Event(),
+            emit=lambda c: chunks.append(dict(c)),
+        )
+        assert res2.content == "streamed ok"
+        assert paths == [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/responses",
+        ]
+        text2 = "".join(
+            str(c.get("delta", ""))
+            for c in chunks
+            if c.get("channel") == "content"
+        )
+        assert text2 == "streamed ok"
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+async def test_chat_route_unsupported_upgrades_vision_wrapper(
+    tmp_path: Path,
+) -> None:
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    paths: list[str] = []
+    bodies: list[dict[str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        body = json.loads(req.content)
+        bodies.append(body)
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        if body.get("stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_responses_sse(_completed_events("vision via resp")),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": "vision via resp"}
+                        ],
+                    }
+                ],
+                "usage": {"input_tokens": 12, "output_tokens": 4},
+            },
+        )
+
+    router = _route_chat_router(vision=True)
+    assert isinstance(router._backends["astra"], VisionModelProvider)
+    shared = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    _attach_owned_client(router._backends["astra"], shared)
+    try:
+        res = await router.complete(
+            _image_request(img), attempt=1, cancel=asyncio.Event()
+        )
+        assert res.content == "vision via resp"
+        assert paths == ["/v1/chat/completions", "/v1/responses"]
+        _assert_responses_budget_body(bodies[1], 4096)
+        content = bodies[1]["input"][-1]["content"]
+        assert any(p["type"] == "input_image" for p in content)
+
+        # Text-only second call delegates through the upgraded vision wrapper.
+        res2 = await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert res2.content == "vision via resp"
+        assert paths == [
+            "/v1/chat/completions",
+            "/v1/responses",
+            "/v1/responses",
+        ]
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+    assert shared.is_closed
+
+
+@pytest.mark.parametrize(
+    ("status", "payload"),
+    [
+        (503, {"error": {"message": "model unavailable: overloaded"}}),
+        (503, {"error": {"message": "upstream connection error"}}),
+        (401, {"error": {"code": "invalid_api_key", "message": "bad key"}}),
+        (429, {"error": {"message": "rate limit exceeded"}}),
+        (
+            400,
+            {
+                "error": {
+                    "message": (
+                        "Unsupported parameter 'temperature' "
+                        "for route chat_completions"
+                    )
+                }
+            },
+        ),
+    ],
+)
+async def test_non_route_errors_do_not_switch_to_responses(
+    status: int, payload: dict[str, Any]
+) -> None:
+    paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(status, json=payload)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_responses_sse(_completed_events()),
+        )
+
+    router = _route_chat_router()
+    _attach_owned_client(
+        router._backends["astra"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        with pytest.raises(ProviderError) as exc:
+            await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+        assert exc.value.code == str(status)
+        assert paths == ["/v1/chat/completions"]
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+async def test_route_fallback_skipped_when_cancelled() -> None:
+    paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+
+    router = _route_chat_router()
+    _attach_owned_client(
+        router._backends["astra"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    cancel = asyncio.Event()
+    cancel.set()
+    try:
+        with pytest.raises(ProviderError, match="does not support route"):
+            await router.complete(
+                _text_request(), attempt=1, cancel=cancel
+            )
+        assert paths == ["/v1/chat/completions"]
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+@pytest.mark.parametrize(
+    ("resp_status", "resp_payload"),
+    [
+        (404, {"error": {"message": "Not Found"}}),
+        (501, {"error": {"message": "Responses API not implemented"}}),
+        (
+            403,
+            {
+                "error": {
+                    "code": "codex_harness_needed",
+                    "message": "native codex clients only",
+                }
+            },
+        ),
+    ],
+)
+async def test_responses_unusable_not_cached_and_falls_back(
+    resp_status: int, resp_payload: dict[str, Any]
+) -> None:
+    requests: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        model = str(json.loads(req.content).get("model", ""))
+        requests.append((req.url.path, model))
+        if req.url.path.endswith("/responses"):
+            return httpx.Response(resp_status, json=resp_payload)
+        if model == "gpt-6.3-astra":
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_chat_sse("backup ok"),
+        )
+
+    router = _route_chat_router(fallback="backup")
+    for backend in router._backends.values():
+        _attach_owned_client(
+            backend,
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+    try:
+        res = await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert res.content == "backup ok"
+        assert requests == [
+            ("/v1/chat/completions", "gpt-6.3-astra"),
+            ("/v1/responses", "gpt-6.3-astra"),
+            ("/v1/chat/completions", "gpt-backup"),
+        ]
+        # Unusable /responses must not be pinned: next call retries chat first.
+        await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert requests[3] == ("/v1/chat/completions", "gpt-6.3-astra")
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+async def test_responses_codex_only_without_fallback_raises_clearly() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/responses"):
+            return httpx.Response(
+                403,
+                json={
+                    "error": {
+                        "code": "codex_harness_needed",
+                        "message": "native codex clients only",
+                    }
+                },
+            )
+        return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+
+    router = _route_chat_router()
+    _attach_owned_client(
+        router._backends["astra"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        with pytest.raises(ProviderError) as exc:
+            await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+        msg = str(exc.value)
+        assert "Responses fallback failed" in msg
+        assert "codex_harness_needed" in msg
+        assert exc.value.retryable is True
+        assert exc.value.code == "403"
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+async def test_responses_overload_keeps_route_cache_and_falls_back() -> None:
+    requests: list[tuple[str, str]] = []
+    resp_calls: list[int] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        model = str(json.loads(req.content).get("model", ""))
+        requests.append((req.url.path, model))
+        if req.url.path.endswith("/responses"):
+            resp_calls.append(1)
+            if len(resp_calls) == 1:
+                return httpx.Response(
+                    429, json={"error": {"message": "rate limited"}}
+                )
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_responses_sse(_completed_events("astra ok")),
+            )
+        if model == "gpt-6.3-astra":
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_chat_sse("backup ok"),
+        )
+
+    router = _route_chat_router(fallback="backup")
+    for backend in router._backends.values():
+        _attach_owned_client(
+            backend,
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+    try:
+        first = await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert first.content == "backup ok"
+        second = await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert second.content == "astra ok"
+        assert requests[3] == ("/v1/responses", "gpt-6.3-astra")
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+@pytest.mark.parametrize("protocol", ["openai-responses", "anthropic"])
+async def test_explicit_non_chat_protocols_do_not_switch(
+    protocol: str,
+) -> None:
+    paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+
+    base_url = (
+        "https://gw.example.com"
+        if protocol == "anthropic"
+        else "https://gw.example.com/v1"
+    )
+    entry = _entry(protocol, name="explicit", base_url=base_url)
+    model = ModelEntry(alias="m", provider="explicit", model_id="m")
+    backend = _default_provider_factory(entry, model, "k")
+    _attach_owned_client(
+        backend,
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    router = RoutingModelProvider(
+        models={"m": model},
+        backends={"m": backend},
+        providers={"explicit": entry},
+        model_alias="m",
+    )
+    try:
+        with pytest.raises(ProviderError, match="does not support route"):
+            await router.complete(
+                _text_request(), attempt=1, cancel=asyncio.Event()
+            )
+        expected = "/v1/responses" if protocol == "openai-responses" else (
+            "/v1/messages"
+        )
+        assert paths == [expected]
+        assert not router._graph.upgraded_backends
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+async def test_upgraded_responses_400_budget_clamps_and_learns() -> None:
+    requests: list[tuple[str, int | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        cap = body.get("max_output_tokens")
+        requests.append((req.url.path, cap))
+        if cap == 4096:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "max_output_tokens must be at most 2048"
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_responses_sse(_completed_events("clamped ok")),
+        )
+
+    router = _route_chat_router()
+    _attach_owned_client(
+        router._backends["astra"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        res = await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert res.content == "clamped ok"
+        assert requests == [
+            ("/v1/responses", 4096),
+            ("/v1/responses", 2048),
+        ]
+        await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert requests[-1] == ("/v1/responses", 2048)
+    finally:
+        await router.close()
+    await _drain_asyncgens()
+
+
+async def test_upsert_model_rebuilds_upgraded_backend() -> None:
+    paths: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        paths.append(req.url.path)
+        if req.url.path.endswith("/chat/completions"):
+            return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_responses_sse(_completed_events("ok")),
+        )
+
+    router = _route_chat_router()
+    _attach_owned_client(
+        router._backends["astra"],
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    try:
+        await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        first_upgraded = router._graph.upgraded_backends.get("astra")
+        assert first_upgraded is not None
+
+        await router.upsert_model(
+            "astra", model_id="gpt-6.3-astra", provider="gw"
+        )
+        _attach_owned_client(
+            router._backends["astra"],
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        )
+        assert "astra" not in router._graph.upgraded_backends
+
+        # Learned route still applies to the same (gateway, model) pair.
+        await router.complete(
+            _text_request(), attempt=1, cancel=asyncio.Event()
+        )
+        assert paths[-1] == "/v1/responses"
+        assert router._graph.upgraded_backends["astra"] is not first_upgraded
+    finally:
+        await router.close()
+    await _drain_asyncgens()

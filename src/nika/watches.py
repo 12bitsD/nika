@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import os
@@ -26,7 +25,15 @@ from nextloop import (
     utc_now,
 )
 
-from .contracts import OutputEventKind, ReplyKind, ReplyTarget
+from .contracts import (
+    TASK_EXECUTABLE_STATUSES,
+    IngressEnvelope,
+    IngressSource,
+    OutputEventKind,
+    ReplyKind,
+    ReplyTarget,
+    TaskStatus,
+)
 from .db import NikaLedger, WatchEventRecord, WatchRecord
 from .events import OutputEventBus
 from .ledger_records import TaskRecord
@@ -40,6 +47,18 @@ from .watch_fsm import (
     WatchSnapshot,
     step_watch,
 )
+from .watch_github import (
+    CI_DEFAULT_MAX_WAKES,
+    CI_FAILURE_MATCH,
+    CI_FAILURES,
+    CI_SUCCESS_UNTIL,
+    REPO_RE,
+    iso_utc,
+    parse_iso_utc,
+    poll_github_watch,
+    poller_bookmarks,
+)
+from .watch_github import GITHUB_OVERLAP_SECONDS as _GITHUB_OVERLAP_SECONDS
 from .watch_guard import invalidate_watch_cache, make_watch_guard
 
 if TYPE_CHECKING:
@@ -48,25 +67,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CHECK_MAX_SECONDS = 15.0
 _CHECK_MAX_BYTES = 65_536
 _EVENT_TEXT_MAX = 800
-_GITHUB_MAX_PAGES = 3
-_GITHUB_OVERLAP_SECONDS = 120
 
 
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-
-
-def _parse_iso(raw: str) -> datetime:
-    parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    return (
-        parsed.replace(tzinfo=UTC)
-        if parsed.tzinfo is None
-        else parsed.astimezone(UTC)
-    )
+_iso = iso_utc
+_parse_iso = parse_iso_utc
 
 
 def next_watch_check(
@@ -266,15 +273,7 @@ def _event_matches(watch: WatchRecord, ev: WatchEventRecord) -> bool:
     return bool(evaluate(watch.match_expr, facts))
 
 
-def _poller_bookmarks(watch: WatchRecord) -> dict[str, Any]:
-    raw = watch.cursor.get("_poller")
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    return {
-        k: watch.cursor[k]
-        for k in ("event_rowid", "internal_seq", "gh_etag", "gh_since")
-        if k in watch.cursor
-    }
+_poller_bookmarks = poller_bookmarks
 
 
 def watch_thread_key(watch: WatchRecord) -> str:
@@ -423,8 +422,49 @@ class WatchRunner:
                     )
             return None
         self._last_event_wake[watch_id] = asyncio.get_running_loop().time()
+        if reason.startswith("event:") and watch.owner_thread_key:
+            await self._notify_owner(watch, events)
         await self._sched.launch_watch_task(task)
         return task
+
+    async def _notify_owner(
+        self, watch: WatchRecord, events: Sequence[WatchEventRecord]
+    ) -> None:
+        owner = watch.owner_thread_key
+        if not owner or owner.startswith(("watch:", "cron:")):
+            return
+        failures = [
+            ev.payload.get("data", {})
+            for ev in events
+            if ev.kind == "github.check_run"
+            and str(ev.payload.get("data", {}).get("conclusion") or "")
+            in CI_FAILURES
+        ]
+        lines = [f"[Watch 通知 | {watch.name}]"]
+        if failures:
+            lines.append("GitHub CI Check 失败，请安排修复：")
+            for item in failures[:5]:
+                name = item.get("name") or "check"
+                concl = item.get("conclusion") or "failure"
+                url = item.get("html_url") or ""
+                lines.append(f"- {name} ({concl}) · {url}")
+                summary = str(item.get("summary") or "").strip()
+                if summary:
+                    lines.append(f"  {summary[:400]}")
+        else:
+            lines.append(f"Watch 触发（{', '.join(watch.wake_reasons[-3:])}）。")
+        envelope = IngressEnvelope(
+            event_id=f"watch_notify:{watch.watch_id}:{watch.wake_count}",
+            source=IngressSource.WEB,
+            thread_key=owner,
+            prompt="\n".join(lines),
+            reply_target=(
+                await self._ledger.get_thread_reply_target(owner)
+                or ReplyTarget(ReplyKind.WEB_ONLY)
+            ),
+            send_mode="queue",
+        )
+        await self._sched.ingest(envelope)
 
     async def reconcile_watches(self, *, now: datetime | None = None) -> None:
         """Sync watch state from SQLite task truth; settle finished wakes."""
@@ -438,7 +478,7 @@ class WatchRunner:
                 if watch.lease_task_id
                 else None
             )
-            if task is not None and task.status.value in ("queued", "running"):
+            if task is not None and task.status in TASK_EXECUTABLE_STATUSES:
                 if watch.state == "active" and watch.lease_until:
                     exp = _parse_iso(watch.lease_until)
                     if (exp - ref).total_seconds() < 300:
@@ -472,9 +512,10 @@ class WatchRunner:
                     lease_until=lease_exp,
                 )
                 continue
-            if task is not None and task.status.value in (
-                "need_decision",
-                "blocked",
+            # Product policy: a blocked/need_decision wake suspends the Watch.
+            if task is not None and task.status in (
+                TaskStatus.NEED_DECISION,
+                TaskStatus.BLOCKED,
             ):
                 if watch.state != "need_decision":
                     tr = step_watch(
@@ -548,7 +589,9 @@ class WatchRunner:
         ):
             nxt = watch.next_check_at
         current = await self._ledger.get_watch(watch.watch_id)
-        live_tokens = current.tokens_used if current is not None else watch.tokens_used
+        live_tokens = (
+            current.tokens_used if current is not None else watch.tokens_used
+        )
         receipt = {
             "wake": watch.wake_count,
             "trigger_reasons": watch.wake_reasons,
@@ -687,6 +730,8 @@ class WatchRunner:
                 last_receipt={"cancelled": True, "at": utc_now()},
             )
             return await self._ledger.get_watch(watch_id)
+        if action == "pause":
+            await self._sched.stop(watch_thread_key(watch))
         tr = step_watch(snap, event)
         nxt = (
             next_watch_check(watch.wake_spec, datetime.now(UTC))
@@ -770,136 +815,61 @@ class WatchRunner:
         await self._poll_internal_all([watch])
 
     async def _poll_github(self, watch: WatchRecord) -> None:
-        spec = watch.wake_spec.get("github")
-        if not isinstance(spec, Mapping):
-            return
-        repo = str(spec.get("repo") or "").strip()
-        if not _REPO_RE.fullmatch(repo):
-            return
-        kinds = [str(k) for k in (spec.get("kinds") or ("issues", "pulls"))]
-        kinds = [k for k in kinds if k in ("issues", "pulls")]
-        bookmarks = _poller_bookmarks(watch)
-        etags = dict(bookmarks.get("gh_etag") or {})
-        sinces = dict(bookmarks.get("gh_since") or {})
-        orig_etags = dict(etags)
-        orig_sinces = dict(sinces)
-        inserted_any = False
-        env = self._env if self._env is not None else os.environ
-        token = str(
-            env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or ""
-        ).strip()
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "User-Agent": "nika-watch",
-        }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        owns_client = self._http is None
-        client = self._http or httpx.AsyncClient(timeout=10.0)
-        try:
-            for kind in kinds:
-                cursor_key = f"{repo}:{kind}"
-                inserted = await self._poll_github_kind(
-                    watch,
-                    client,
-                    headers,
-                    repo,
-                    kind,
-                    cursor_key,
-                    etags,
-                    sinces,
-                )
-                inserted_any = inserted_any or inserted
-            if (
-                inserted_any
-                or etags != orig_etags
-                or sinces != orig_sinces
-            ):
-                bookmarks["gh_etag"] = etags
-                bookmarks["gh_since"] = sinces
-                await self._ledger.merge_watch_cursor(
-                    watch.watch_id,
-                    {"_poller": bookmarks},
-                    allow_poller=True,
-                )
-        except httpx.HTTPError as exc:
-            logger.warning(
-                "Watch %s GitHub poll failed: %s", watch.watch_id, exc
-            )
-        finally:
-            if owns_client:
-                await client.aclose()
+        await poll_github_watch(
+            self._ledger, watch, http_client=self._http, env=self._env
+        )
 
-    async def _poll_github_kind(
-        self,
-        watch: WatchRecord,
-        client: httpx.AsyncClient,
-        headers: dict[str, str],
-        repo: str,
-        kind: str,
-        cursor_key: str,
-        etags: dict[str, Any],
-        sinces: dict[str, Any],
-    ) -> bool:
-        etag = str(etags.get(cursor_key) or "")
-        since = str(sinces.get(cursor_key) or "")
-        newest = since
-        inserted_any = False
-        for page in range(1, _GITHUB_MAX_PAGES + 1):
-            params: dict[str, Any] = {
-                "state": "all",
-                "sort": "updated",
-                "direction": "desc",
-                "per_page": 50,
-                "page": page,
-            }
-            if since and kind == "issues":
-                since_dt = _parse_iso(since) - timedelta(
-                    seconds=_GITHUB_OVERLAP_SECONDS
-                )
-                params["since"] = _iso(since_dt)
-            req_headers = dict(headers)
-            if etag and page == 1:
-                req_headers["If-None-Match"] = etag
-            resp = await client.get(
-                f"https://api.github.com/repos/{repo}/{kind}",
-                params=params,
-                headers=req_headers,
+    async def _settle_if_until_satisfied(self, watch: WatchRecord) -> bool:
+        """Finish an idle watch once until_expr holds on polled state."""
+        if watch.state not in ("sleeping", "waiting_event"):
+            return False
+        expr = watch.until_expr.strip()
+        if not expr or expr.lower() == "false":
+            return False
+        facts = await collect_watch_facts(watch, env=self._env)
+        try:
+            satisfied = bool(evaluate(expr, facts))
+        except ValueError:
+            return False
+        if not satisfied:
+            return False
+        receipt = {
+            "wake": watch.wake_count,
+            "trigger_reasons": ["until_satisfied"],
+            "until_satisfied": True,
+            "next_check_at": None,
+            "wake_count": watch.wake_count,
+            "tokens_used": watch.tokens_used,
+            "exit_code": facts.get("exit_code", 0),
+            "count": facts.get("count", 0),
+            "status": "until_satisfied",
+        }
+        updated = await self._ledger.update_watch_state(
+            watch.watch_id,
+            "done",
+            next_check_at=None,
+            release_lease=True,
+            dirty=False,
+            last_receipt=receipt,
+        )
+        if updated is not None and not updated.schedule_id:
+            await self._emit(
+                updated,
+                "final",
+                {
+                    "content": (
+                        f"✅ Watch「{updated.name}」终止条件已满足"
+                        f"（第 {updated.wake_count} 次唤醒后完成）。"
+                    ),
+                    "watch_receipt": receipt,
+                },
             )
-            if resp.status_code == 304:
-                break
-            if resp.status_code != 200:
-                break
-            if page == 1 and resp.headers.get("etag"):
-                etags[cursor_key] = resp.headers["etag"]
-            items = resp.json()
-            if not isinstance(items, list) or not items:
-                break
-            for item in items:
-                if not isinstance(item, Mapping) or "id" not in item:
-                    continue
-                updated = str(item.get("updated_at") or "")
-                if updated > newest:
-                    newest = updated
-                digest = hashlib.sha256(
-                    f"gh:{repo}:{kind}:{item['id']}:{updated}".encode()
-                ).hexdigest()
-                inserted = await self._ledger.insert_watch_event(
-                    source="github",
-                    kind=f"github.{kind}",
-                    payload={"repo": repo, "data": dict(item)},
-                    dedup_key=digest,
-                    watch_id=watch.watch_id,
-                )
-                inserted_any = inserted_any or inserted
-            if len(items) < 50:
-                break
-        if newest:
-            sinces[cursor_key] = newest
-        return inserted_any
+        return updated is not None
 
     async def _match_watch_events(self, watch: WatchRecord) -> None:
         if watch.state in TERMINAL_WATCH_STATES:
+            return
+        if await self._settle_if_until_satisfied(watch):
             return
         bookmarks = _poller_bookmarks(watch)
         after_row = int(bookmarks.get("event_rowid") or 0)
@@ -1057,6 +1027,7 @@ WATCH_CTL_ACTION_SCHEMA = ActionSchema(
                 "until": {"type": "string"},
                 "check_argv": {"type": "array", "items": {"type": "string"}},
                 "github_repo": {"type": "string"},
+                "github_checks": {"type": "string"},
                 "autonomy": {
                     "type": "string",
                     "enum": ["read_only", "pr_only", "full"],
@@ -1147,6 +1118,7 @@ WATCH_CTL_SPEC = ToolSpec(
             "until": {"type": "string"},
             "check_argv": {"type": "array", "items": {"type": "string"}},
             "github_repo": {"type": "string"},
+            "github_checks": {"type": "string"},
             "autonomy": {"type": "string"},
             "plan_first": {"type": "boolean"},
             "max_wakes": {"type": "integer"},
@@ -1164,6 +1136,14 @@ WATCH_CTL_SPEC = ToolSpec(
     mode=ToolExecutionMode.EXCLUSIVE,
     effect=ToolEffect.NON_IDEMPOTENT,
 )
+
+
+def _watch_progress_denied(watch: WatchRecord | None) -> str:
+    if watch is None:
+        return "Watch not found."
+    if watch.state in TERMINAL_WATCH_STATES:
+        return f"Watch is {watch.state}; late progress update rejected."
+    return ""
 
 
 async def _current_watch_id(
@@ -1205,14 +1185,34 @@ def register_watch_tools(
             wake_spec["interval_sec"] = max(5, int(args["interval_sec"]))
         if args.get("cron"):
             wake_spec["cron"] = str(args["cron"]).strip()
+        ci_checks = args.get("github_checks")
+        default_match, default_until, default_wakes = "true", "false", 0
         if args.get("github_repo"):
             repo = str(args["github_repo"]).strip()
-            if not _REPO_RE.fullmatch(repo):
+            if not REPO_RE.fullmatch(repo):
                 return Completed(
                     "Invalid github_repo (expected owner/name)",
                     is_error=True,
                 )
             wake_spec["github"] = {"repo": repo, "kinds": ["issues", "pulls"]}
+        if ci_checks is not None:
+            repo = str(args.get("github_repo") or "").strip()
+            if not REPO_RE.fullmatch(repo):
+                return Completed(
+                    "github_checks requires a valid github_repo",
+                    is_error=True,
+                )
+            gh_spec: dict[str, Any] = {
+                "repo": repo,
+                "kinds": ["issues", "pulls", "checks"],
+            }
+            ref = str(ci_checks).strip()
+            if ref and ref.lower() != "true":
+                gh_spec["ref"] = ref
+            wake_spec["github"] = gh_spec
+            default_match = CI_FAILURE_MATCH
+            default_until = CI_SUCCESS_UNTIL
+            default_wakes = CI_DEFAULT_MAX_WAKES
         check_argv = [str(a) for a in (args.get("check_argv") or [])]
         if any("\x00" in a for a in check_argv):
             return Completed("check_argv contains NUL byte", is_error=True)
@@ -1231,13 +1231,13 @@ def register_watch_tools(
                 goal=str(args["goal"]),
                 step_prompt=str(args.get("step_prompt") or ""),
                 wake_spec=wake_spec,
-                match_expr=str(args.get("match") or "true"),
-                until_expr=str(args.get("until") or "false"),
+                match_expr=str(args.get("match") or default_match),
+                until_expr=str(args.get("until") or default_until),
                 check_spec=check_spec,
                 autonomy=autonomy,
                 state="planning" if plan_first else "sleeping",
                 next_check_at=next_at,
-                max_wakes=int(args.get("max_wakes") or 0),
+                max_wakes=int(args.get("max_wakes") or default_wakes),
                 token_budget=int(args.get("token_budget") or 0),
                 target_source=str(args.get("target_source") or "web"),
             )
@@ -1285,6 +1285,9 @@ def register_watch_tools(
                 return Completed(
                     "watch_id is required outside a watch turn", is_error=True
                 )
+            denied = _watch_progress_denied(await ledger.get_watch(wid))
+            if denied:
+                return Completed(denied, is_error=True)
             cursor = args.get("cursor")
             patch = (
                 {k: v for k, v in cursor.items() if not str(k).startswith("_")}
@@ -1303,6 +1306,9 @@ def register_watch_tools(
                 return Completed(
                     "watch_id is required outside a watch turn", is_error=True
                 )
+            denied = _watch_progress_denied(await ledger.get_watch(wid))
+            if denied:
+                return Completed(denied, is_error=True)
             meta = dict(args.get("meta") or {})
             if args.get("status"):
                 meta["status"] = str(args["status"])

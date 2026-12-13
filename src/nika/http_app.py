@@ -76,6 +76,8 @@ class HttpDaemonDeps:
     skill_admin: Any | None = None
     workspace_roots: tuple[Path, ...] = ()
     plugin_market: Any | None = None
+    worktree_root: Path | None = None
+    scratch_root: Path | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 

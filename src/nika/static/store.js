@@ -18,7 +18,6 @@ export const IDS = {
   decisionPrompt: 'decisionPrompt',
   decisionBrief: 'decisionBrief',
   decisionNote: 'decisionNote',
-  queueBar: 'queueBar',
   sideSearch: 'sideSearch',
   mSearch: 'mSearch',
   threadList: 'threadList',
@@ -72,8 +71,6 @@ export const SOURCES = [
   { id: '', label: '全部' },
   { id: 'web', label: 'Web' },
   { id: 'feishu', label: '飞书' },
-  { id: 'cron', label: '定时' },
-  { id: 'pocket', label: 'Pocket' },
 ];
 
 const SOURCE_LABELS = {
@@ -82,35 +79,6 @@ const SOURCE_LABELS = {
   feishu_comment: '文档评论',
   cron: '定时',
 };
-
-export const STARTERS = [
-  {
-    tag: 'main',
-    label: '巡检 WorkWiki 与今日待办',
-    prompt: '帮我巡检一下 WorkWiki 和今天的日程待办，挑最重要的 3 件事给我。',
-  },
-  {
-    tag: 'main',
-    label: '汇总 nika 最新 Issue 与进展',
-    prompt: '看下 nika 仓库最新的 GitHub Issue 和最近提交，给我一个简明进展摘要。',
-  },
-  {
-    tag: 'coder',
-    label: '检查当前仓库改动并跑测试',
-    prompt: '检查当前工作区的未提交改动，跑一遍相关测试并指出潜在回归风险。',
-    ws: 'nika-bot',
-  },
-  {
-    tag: 'doc_research',
-    label: '整理飞书文档与会议纪要',
-    prompt: '帮我查找今天相关的飞书文档或会议纪要，整理关键结论与待跟进项。',
-  },
-  {
-    tag: 'top_talent',
-    label: '挑战并审查我的技术方案',
-    prompt: '请从反例、边界条件和长期维护成本角度挑战我的方案假设：\n\n方案草案：',
-  },
-];
 
 export function threadActivity(row) {
   if (!row) {
@@ -330,7 +298,46 @@ export function promptTitle(prompt) {
   return truncateTitle(String(prompt || '').split('\n', 1)[0]);
 }
 
-export function formatTime(iso) {
+let _timeFormatter = null;
+const _timeMemo = new Map();
+const TIME_MEMO_MAX = 2048;
+let _dayBucket = '';
+let _dayBucketAt = -Infinity;
+let _dayBucketEnd = -Infinity;
+
+function getTimeFormatter() {
+  if (!_timeFormatter) {
+    _timeFormatter =
+      typeof Intl !== 'undefined' && typeof Intl.DateTimeFormat === 'function'
+        ? new Intl.DateTimeFormat('zh-CN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          })
+        : null;
+  }
+  return _timeFormatter;
+}
+
+function dayKeyOf(d) {
+  return String(d.getFullYear()) + '-' + String(d.getMonth()) + '-' + String(d.getDate());
+}
+
+function currentDayBucket(nowMs) {
+  if (!_dayBucket || nowMs < _dayBucketAt || nowMs >= _dayBucketEnd) {
+    const now = new Date(nowMs);
+    _dayBucket = dayKeyOf(now);
+    _dayBucketAt = nowMs;
+    _dayBucketEnd = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() + 1,
+    ).getTime();
+  }
+  return _dayBucket;
+}
+
+export function formatDayLabel(iso) {
   if (!iso) {
     return '';
   }
@@ -338,12 +345,38 @@ export function formatTime(iso) {
   if (Number.isNaN(d.getTime())) {
     return '';
   }
-  if (new Date().toDateString() === d.toDateString()) {
-    return d.toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    });
+  return String(d.getFullYear()) + '/' + String(d.getMonth() + 1) + '/' + String(d.getDate());
+}
+
+export function formatTime(iso) {
+  if (!iso) {
+    return '';
   }
-  return String(d.getMonth() + 1) + '/' + String(d.getDate());
+  const bucket = currentDayBucket(Date.now());
+  const key = String(iso) + '|' + bucket;
+  const cached = _timeMemo.get(key);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const d = new Date(iso);
+  let out = '';
+  if (!Number.isNaN(d.getTime())) {
+    if (dayKeyOf(d) === bucket) {
+      const fmt = getTimeFormatter();
+      out = fmt
+        ? fmt.format(d)
+        : d.toLocaleTimeString('zh-CN', {
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: false,
+          });
+    } else {
+      out = String(d.getMonth() + 1) + '/' + String(d.getDate());
+    }
+  }
+  if (_timeMemo.size >= TIME_MEMO_MAX) {
+    _timeMemo.clear();
+  }
+  _timeMemo.set(key, out);
+  return out;
 }

@@ -285,19 +285,133 @@ function pendingCodeLang(tok) {
   return norm !== 'plaintext' && !isLanguageLoaded(raw) ? norm : '';
 }
 
-function sliceMeta(slice, linkSig, deferCode) {
-  const pendingLangs = [];
-  let usesBrackets = false;
-  for (const tok of slice) {
-    if (tok.raw && tok.raw.includes('[')) {
-      usesBrackets = true;
-    }
+function collectPendingCodeLangs(tokens, out = []) {
+  for (const tok of tokens || []) {
     const lang = pendingCodeLang(tok);
     if (lang) {
-      pendingLangs.push(lang);
+      out.push(lang);
+    } else if (tok.type === 'blockquote') {
+      collectPendingCodeLangs(tok.tokens || [], out);
+    } else if (tok.type === 'list') {
+      for (const item of tok.items || []) {
+        collectPendingCodeLangs(item?.tokens || [], out);
+      }
     }
   }
-  const suffix = (usesBrackets ? linkSig : '') +
+  return out;
+}
+
+function normalizeRefLabel(label) {
+  return String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+// Link reference labels cannot contain unescaped '[' or ']'; skip escaped
+// openers so '\[notref\]' never swallows a later real '[ref]'.
+const FULL_REF_RE = /(?<!\\)\[((?:\\.|[^\]\\[])*)\]\[((?:\\.|[^\]\\[])*)\]/g;
+const SHORT_REF_RE = /(?<!\\)\[((?:\\.|[^\]\\[])+)\]/g;
+
+function collectTextRefs(raw, out) {
+  if (!raw || !raw.includes('[')) {
+    return;
+  }
+  const rest = raw.replace(FULL_REF_RE, (_m, text, label) => {
+    out.add(normalizeRefLabel(label || text));
+    return ' ';
+  });
+  for (const m of rest.matchAll(SHORT_REF_RE)) {
+    out.add(normalizeRefLabel(m[1]));
+  }
+}
+
+function maskInlineRaw(raw, tokens) {
+  if (!tokens?.length || !raw.includes('[')) {
+    return raw;
+  }
+  let masked = raw;
+  for (const sub of tokens) {
+    if (
+      sub.raw &&
+      sub.raw.includes('[') &&
+      (sub.type === 'codespan' || sub.type === 'html')
+    ) {
+      masked = masked.replace(sub.raw, ' '.repeat(sub.raw.length));
+    }
+  }
+  return masked;
+}
+
+function collectSliceRefs(slice, out = new Set()) {
+  for (const tok of slice) {
+    if (
+      !tok.raw ||
+      !tok.raw.includes('[') ||
+      tok.type === 'code' ||
+      tok.type === 'codespan' ||
+      tok.type === 'escape' ||
+      tok.type === 'html' ||
+      tok.type === 'def'
+    ) {
+      continue;
+    }
+    if (tok.type === 'link' || tok.type === 'image') {
+      if (
+        !tok.raw.startsWith('<') &&
+        !/^!?\[[\s\S]*\]\(/.test(tok.raw)
+      ) {
+        const full = /^!?\[[\s\S]*\]\[([\s\S]*)\]$/.exec(tok.raw);
+        out.add(normalizeRefLabel(full ? full[1] || tok.text : tok.text));
+      }
+      continue;
+    }
+    if (tok.type === 'list') {
+      for (const item of tok.items || []) {
+        collectSliceRefs(item?.tokens || [], out);
+      }
+    } else if (tok.type === 'table') {
+      for (const cell of tok.header || []) {
+        collectSliceRefs(cell?.tokens || [], out);
+      }
+      for (const row of tok.rows || []) {
+        for (const cell of row || []) {
+          collectSliceRefs(cell?.tokens || [], out);
+        }
+      }
+    } else if (tok.type === 'blockquote') {
+      collectSliceRefs(tok.tokens || [], out);
+    } else {
+      // Scan the block's raw text once: unresolved shortcut/collapsed refs
+      // with inline formatting or escapes (e.g. [**b**][], [`x`], [a\*b])
+      // are split across sibling inline tokens by marked's lexer.
+      collectTextRefs(maskInlineRaw(tok.raw, tok.tokens), out);
+    }
+  }
+  return out;
+}
+
+function sliceLinkSig(refs, links) {
+  if (!refs.size || !links) {
+    return '';
+  }
+  let sig = '';
+  for (const ref of refs) {
+    if (Object.hasOwn(links, ref)) {
+      const def = links[ref];
+      sig +=
+        '|' +
+        ref +
+        '=' +
+        String(def?.href ?? '') +
+        '\u0000' +
+        String(def?.title ?? '');
+    }
+  }
+  return sig;
+}
+
+function sliceMeta(slice, links, deferCode) {
+  const pendingLangs = collectPendingCodeLangs(slice);
+  const refs = collectSliceRefs(slice);
+  const suffix = sliceLinkSig(refs, links) +
     (pendingLangs.length && !deferCode ? ':pending-hl' : '') +
     (deferCode ? ':defer-hl' : '');
   return {
@@ -319,24 +433,64 @@ function mergeLinksFirstWins(...maps) {
   return out;
 }
 
+function completeTailLinks(tokens, text, streaming) {
+  const all = tokens.links || NO_LINKS;
+  if (!streaming || text.endsWith('\n') || !Object.keys(all).length) {
+    return all;
+  }
+  const last = tokens[tokens.length - 1];
+  if (last?.type !== 'def' || !last.raw || last.raw.endsWith('\n')) {
+    return all;
+  }
+  const out = Object.create(null);
+  for (const tok of tokens) {
+    if (tok.type === 'def' && tok !== last && !(tok.tag in out)) {
+      out[tok.tag] = { href: tok.href, title: tok.title };
+    }
+  }
+  return out;
+}
+
 class IncrementalBlockStream {
   constructor(cache) {
     this.cache = cache;
     this.frontier = 0;
     this.settledRaw = '';
-    this.settledBlocks = [];
-    this.settledLinks = Object.create(null);
-    this.renderedLinksSig = '';
+    this.settledEntries = [];
+    this.pendingSettled = 0;
+    this.resolvedLinks = Object.create(null);
     this.lastText = '';
   }
 
   reset() {
     this.frontier = 0;
     this.settledRaw = '';
-    this.settledBlocks = [];
-    this.settledLinks = Object.create(null);
-    this.renderedLinksSig = '';
+    this.settledEntries = [];
+    this.pendingSettled = 0;
+    this.resolvedLinks = Object.create(null);
     this.lastText = '';
+  }
+
+  // Settled blocks parsed before a lazy highlight grammar finished loading
+  // keep ':pending-hl' in their cached key/HTML. Re-parse them once the
+  // grammar arrives so a later deferred sync (e.g. after Selection release)
+  // does not write the stale unhighlighted block back and disarm listeners.
+  refreshLoadedLangs() {
+    if (!this.pendingSettled) {
+      return;
+    }
+    for (let i = 0; i < this.settledEntries.length; i += 1) {
+      const entry = this.settledEntries[i];
+      const pending = entry.block.pendingLangs;
+      if (!pending?.length || !pending.some((lang) => isLanguageLoaded(lang))) {
+        continue;
+      }
+      const nextBlock = this.cache.parseSlice(entry.slice, this.resolvedLinks);
+      this.settledEntries[i] = { ...entry, block: nextBlock };
+      if (!nextBlock.pendingLangs?.length) {
+        this.pendingSettled = Math.max(0, this.pendingSettled - 1);
+      }
+    }
   }
 
   pickNewLinks(allLinks, known) {
@@ -351,25 +505,61 @@ class IncrementalBlockStream {
     return { fresh, added };
   }
 
+  rebindSettled(fresh) {
+    const freshSet = new Set(Object.keys(fresh));
+    if (!freshSet.size || !this.settledEntries.length) {
+      return;
+    }
+    this.refreshLoadedLangs();
+    for (let i = 0; i < this.settledEntries.length; i += 1) {
+      const entry = this.settledEntries[i];
+      let hit = false;
+      for (const ref of entry.refs) {
+        if (freshSet.has(ref)) {
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        continue;
+      }
+      const raw = entry.slice.map((t) => t.raw).join('');
+      const tokens = this.cache.lex(raw, this.resolvedLinks);
+      const rebound = groupBlockTokens(tokens).map((group) => {
+        const block = this.cache.parseSlice(group, this.resolvedLinks);
+        if (block.pendingLangs?.length) {
+          this.pendingSettled += 1;
+        }
+        return { slice: group, refs: collectSliceRefs(group), block };
+      });
+      this.settledEntries.splice(i, 1, ...rebound);
+      i += rebound.length - 1;
+    }
+  }
+
   advanceFrontier(text) {
     let next = findSafeFrontier(text, this.frontier);
     while (next !== -1) {
       const slice = text.slice(this.frontier, next);
-      const tokens = this.cache.lex(slice, this.settledLinks);
+      const tokens = this.cache.lex(slice, this.resolvedLinks);
       const { fresh, added } = this.pickNewLinks(
         tokens.links,
-        this.settledLinks,
+        this.resolvedLinks,
       );
       if (added > 0) {
-        Object.assign(this.settledLinks, fresh);
-        this.renderedLinksSig = '__stale__';
+        Object.assign(this.resolvedLinks, fresh);
+        this.rebindSettled(fresh);
       }
-      const sig = JSON.stringify(tokens.links || {});
-      const groups = groupBlockTokens(tokens);
-      for (const group of groups) {
-        this.settledBlocks.push(
-          this.cache.parseSlice(group, tokens.links, sig),
-        );
+      for (const group of groupBlockTokens(tokens)) {
+        const block = this.cache.parseSlice(group, this.resolvedLinks);
+        if (block.pendingLangs?.length) {
+          this.pendingSettled += 1;
+        }
+        this.settledEntries.push({
+          slice: group,
+          refs: collectSliceRefs(group),
+          block,
+        });
       }
       this.frontier = next;
       next = findSafeFrontier(text, this.frontier);
@@ -377,26 +567,25 @@ class IncrementalBlockStream {
     this.settledRaw = text.slice(0, this.frontier);
   }
 
-  resolveLinks(tailTokens) {
-    const tailLinks = tailTokens.links || NO_LINKS;
+  resolveLinks(tailLinks, commit = false) {
     if (
-      Object.keys(this.settledLinks).length === 0 &&
+      Object.keys(this.resolvedLinks).length === 0 &&
       Object.keys(tailLinks).length === 0
     ) {
-      this.renderedLinksSig = '';
-      return { links: NO_LINKS, sig: '' };
+      return { links: NO_LINKS };
     }
-    const links = mergeLinksFirstWins(this.settledLinks, tailLinks);
-    const sig = JSON.stringify(links);
-    if (sig === this.renderedLinksSig) {
-      return { links, sig };
+    const links = mergeLinksFirstWins(this.resolvedLinks, tailLinks);
+    // Unsettled tail definitions may still grow (partial URLs, nested
+    // blockquote/list defs, or multi-line titles); only commit once the
+    // block crosses the safe frontier or the stream finishes.
+    if (commit) {
+      const { fresh, added } = this.pickNewLinks(links, this.resolvedLinks);
+      if (added > 0) {
+        Object.assign(this.resolvedLinks, fresh);
+        this.rebindSettled(fresh);
+      }
     }
-    const prefixTokens = this.cache.lex(this.settledRaw, links);
-    this.settledBlocks = groupBlockTokens(prefixTokens).map((slice) => {
-      return this.cache.parseSlice(slice, links, sig);
-    });
-    this.renderedLinksSig = sig;
-    return { links, sig };
+    return { links };
   }
 
   update(rawText, prepareTail = (s) => s, streaming = false) {
@@ -409,20 +598,22 @@ class IncrementalBlockStream {
       return [];
     }
     this.advanceFrontier(text);
+    this.refreshLoadedLangs();
     const rawTail = text.slice(this.frontier);
     const tail = prepareTail(rawTail);
     const autoClosed = tail !== rawTail;
-    const tailTokens = this.cache.lex(tail, this.settledLinks);
-    const resolved = this.resolveLinks(tailTokens);
+    const tailTokens = this.cache.lex(tail, this.resolvedLinks);
+    const tailLinks = completeTailLinks(tailTokens, tail, streaming);
+    const resolved = this.resolveLinks(tailLinks, !streaming);
     const groups = groupBlockTokens(tailTokens);
     const tailBlocks = groups.map((slice, idx) => {
       const isOpenCode =
         autoClosed && idx === groups.length - 1 && slice[0]?.type === 'code';
-      return this.cache.parseSlice(slice, resolved.links, resolved.sig, {
+      return this.cache.parseSlice(slice, resolved.links, {
         deferCode: isOpenCode,
       });
     });
-    return [...this.settledBlocks, ...tailBlocks];
+    return [...this.settledEntries.map((e) => e.block), ...tailBlocks];
   }
 }
 
@@ -446,8 +637,8 @@ class BlockRenderCache {
     return lexer.lex(source);
   }
 
-  parseSlice(slice, links, linkSig, { deferCode = false } = {}) {
-    const meta = sliceMeta(slice, linkSig, deferCode);
+  parseSlice(slice, links, { deferCode = false } = {}) {
+    const meta = sliceMeta(slice, links, deferCode);
     const key = meta.keyBase + meta.suffix;
     if (this.cache.has(key)) {
       const hit = this.cache.get(key);
@@ -486,9 +677,8 @@ class BlockRenderCache {
     }
     const tokens = this.lex(source);
     const links = tokens.links || {};
-    const linkSig = Object.keys(links).length ? JSON.stringify(links) : '';
     return groupBlockTokens(tokens).map((slice) => {
-      return this.parseSlice(slice, links, linkSig);
+      return this.parseSlice(slice, links);
     });
   }
 

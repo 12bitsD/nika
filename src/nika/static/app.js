@@ -19,6 +19,7 @@ import { hydrateIcons, setIconText } from './icons.js';
 import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
 import { NotificationController } from './notifications.js';
 import { PluginSettingsController } from './plugin_settings.js';
+import { threadStore } from './thread_store.js';
 import { UnreadController } from './unread.js';
 import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
@@ -35,16 +36,13 @@ import { ThreadSession } from './session.js';
 import {
   SidebarView,
   ThreadListModel,
-  buildStarterButton,
   renderAgentOptions,
   renderSourceTabs,
-  renderStarterLists,
   renderThemeControls,
   syncThemeControls,
 } from './sidebar.js';
 import {
   IDS,
-  STARTERS,
   STORAGE_KEYS,
   THEMES,
   applyThemeName,
@@ -83,7 +81,6 @@ class NikaApp {
       eventSourceFactory: (url) => new EventSource(url),
     });
     this.feed = new FeedView(doc, byId(doc, 'feed'), {
-      bootStarters: () => this.bootStarters(),
       onUserPrompt: (text) => {
         this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
@@ -110,7 +107,7 @@ class NikaApp {
         this.nav.refresh();
         this.wsDrawer?.onTurnActivity();
       },
-      onTurnSettled: () => this.wsDrawer?.onTurnSettled?.(),
+      onTurnSettled: (taskId) => this.wsDrawer?.onTurnSettled?.(taskId),
       onStepTools: (payload, meta) => this.wsDrawer?.onStepTools?.(payload, meta),
       onToolActivity: () => this.wsDrawer?.onTurnActivity(),
       codeActions: {
@@ -164,9 +161,17 @@ class NikaApp {
       onOpenSearch: () => this.openFiles(),
       onFocusWorkspace: () => this.focusWorkspace(),
     });
+    this.wsDrawer.onTurnArtifacts = (taskId, paths) => {
+      const view = this.feed?.turns?.get?.(taskId);
+      view?.renderArtifacts?.(paths, {
+        onPreview: (p) => this.wsDrawer.openPreviewPath(p),
+        onPopout: (p) => this.wsDrawer.preview.openPopoutPath(p),
+      });
+    };
     this.wsApi.setThread(threadFromHash());
     bindWorkspacePathLinks(byId(doc, 'feed'), {
       onOpenPath: (path, opt) => this.wsDrawer.openFile(path, opt),
+      onPreviewPath: (path, opt) => this.wsDrawer.openPreviewPath(path, opt),
     });
     this.queueBar = new QueueBar(doc, {
       api: (url, opt) => this.api(url, opt),
@@ -279,7 +284,15 @@ class NikaApp {
         this.executionMode = mode;
         this.syncModeChip();
       },
-      onThreadChanged: (tk) => this.wsDrawer?.setThread(tk),
+      onThreadChanged: (tk) => {
+        const row = this.model?.byKey?.get?.(tk);
+        const bound = typeof row?.workspace === 'string' ? row.workspace : '';
+        if (this.composer?.workspace !== bound) {
+          this.composer?.setWorkspace?.(bound, { notify: false });
+        }
+        this.composer?.setFollowedWorkspace?.('');
+        this.wsDrawer?.setThread(tk);
+      },
       onHistory: (data) => this.queueBar?.applyHistory(data),
       onEvent: (ev) => this.queueBar?.onEvent(ev),
       onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
@@ -295,6 +308,21 @@ class NikaApp {
       win: this.win,
       getCurrentThread: () => this.nav?.curThread || '',
       onOpenThread: (tk) => this.nav?.navigate(tk),
+      onGlobalSnapshot: (snap) => {
+        const { epochChanged } = threadStore.applyGlobalSnapshot(snap);
+        if (epochChanged) {
+          void this.nav?.refresh();
+          void this.nav?.reloadCurrent?.();
+        }
+      },
+      onGlobalEvent: (ev) => {
+        const tk = ev?.thread_key || '';
+        if (tk) {
+          threadStore.applySseEvent(tk, ev, {
+            row: this.model?.byKey?.get?.(tk),
+          });
+        }
+      },
     });
     this.unread = new UnreadController({
       doc: this.doc,
@@ -480,8 +508,6 @@ class NikaApp {
     renderAgentOptions(this.doc);
     renderSourceTabs(this.doc);
     renderThemeControls(this.doc, (id) => this.applyTheme(id));
-    const onStarter = (s) => this.composer.applyStarter(s);
-    renderStarterLists(this.doc, STARTERS, onStarter);
     if (readText(STORAGE_KEYS.sidebar, '0') === '1') {
       this.doc.querySelector('.workbench')?.classList.add('side-collapsed');
     }
@@ -647,14 +673,6 @@ class NikaApp {
     writeText(STORAGE_KEYS.theme, found.id);
   }
 
-  bootStarters() {
-    return STARTERS.slice(0, 3).map((s) => {
-      return buildStarterButton(this.doc, s, 'boot-starter', (starter) => {
-        this.composer.applyStarter(starter);
-      });
-    });
-  }
-
   async loadStatus() {
     try {
       const r = await this.api('/api/status');
@@ -672,8 +690,54 @@ class NikaApp {
     }
   }
 
-  focusWorkspace() {
-    this.composer.focusWorkspace(this.isMobile());
+  focusWorkspace(query = '') {
+    if (this.isMobile()) {
+      this.setMobilePage('chat');
+    }
+    this.composer?.mention?.hide();
+    this.palette?.open('workspace', { query });
+    this.syncInert?.();
+  }
+
+  async bindWorkspace(path, { silent = false } = {}) {
+    const tk = this.nav?.curThread || '';
+    if (!tk) {
+      if (!silent) {
+        this.feed?.appendSystem?.('请先选择或创建一个会话');
+      }
+      return null;
+    }
+    this.wsApi.setThread(tk);
+    const res = await this.wsApi.setWorkspace(path, { threadKey: tk });
+    if ((this.nav?.curThread || '') !== tk) {
+      return null;
+    }
+    if (!res.ok) {
+      if (!silent) {
+        const reason = res.data?.reason || res.data?.error || String(res.status);
+        this.feed?.appendSystem?.('工作区不可用: ' + reason);
+      }
+      return null;
+    }
+    const meta = res.data || {};
+    const followed = Boolean(meta.followed);
+    const bound = followed ? '' : String(meta.workspace ?? path ?? '');
+    this.composer.setWorkspace(bound, { notify: false });
+    this.composer.setFollowedWorkspace?.(followed ? meta.workspace || '' : '');
+    const row = this.model?.byKey?.get?.(tk);
+    if (row) {
+      row.workspace = bound || null;
+    }
+    this.wsDrawer?.applyWorkspaceMeta?.(meta, { reload: false });
+    this.wsDrawer?.onWorkspaceChanged?.();
+    if (!silent) {
+      this.feed?.appendSystem?.(bound ? 'ws → ' + bound : 'ws → 自动跟随');
+    }
+    return { ok: true, workspace: bound, followed };
+  }
+
+  async tryBindWorkspace(arg) {
+    return this.bindWorkspace(arg, { silent: true });
   }
 
   showHelp() {
@@ -861,13 +925,13 @@ class NikaApp {
     if (this.isMobile() && appEl.dataset.mobilePage !== 'chat') {
       return false;
     }
-    if (!this.wsDrawer?.isOpen()) {
-      return false;
-    }
-    return Boolean(this.wsDrawer.prepareFileSearch());
+    return Boolean(this.wsDrawer?.prepareFileSearch?.());
   }
 
   openFiles() {
+    if (this.wsDrawer && !this.wsDrawer.isOpen() && this.isMobile()) {
+      this.setMobilePage('chat');
+    }
     this.palette.open('files');
     this.syncInert();
   }

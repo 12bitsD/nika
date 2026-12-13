@@ -1169,7 +1169,7 @@ async def test_session_ctl_fork_mid_turn_uses_latest_settled_anchor(
 def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> None:
     from nika.ledger_records import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 14
+    assert SCHEMA_VERSION == 18
     db_path = tmp_path / "legacy_v8.db"
     conn = sqlite3.connect(db_path)
     conn.executescript(
@@ -1415,7 +1415,11 @@ class _RealDispatchProvider:
                             "call_real_dp1",
                             "message_peer",
                             json.dumps(
-                                {"specialist": "coder", "message": "第一轮审查"}
+                                {
+                                    "specialist": "coder",
+                                    "message": "第一轮审查",
+                                    "wait": True,
+                                }
                             ),
                         ),
                     ),
@@ -1432,7 +1436,11 @@ class _RealDispatchProvider:
                             "call_real_dp2",
                             "message_peer",
                             json.dumps(
-                                {"specialist": "coder", "message": "第二轮审查"}
+                                {
+                                    "specialist": "coder",
+                                    "message": "第二轮审查",
+                                    "wait": True,
+                                }
                             ),
                         ),
                     ),

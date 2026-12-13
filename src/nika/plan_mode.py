@@ -25,6 +25,7 @@ from nextloop import (
     ToolEffect,
     ToolSpec,
     ValidatedCall,
+    utc_now,
 )
 from nextloop import ToolCall as NextToolCall
 
@@ -908,9 +909,6 @@ _JQ_DENY = (
 )
 _RG_DENY_PREFIX = ("--pre", "--pre-glob", "--hostname-bin")
 
-_FORBIDDEN_SHELL = ("|", "&", ";", "<", ">", "`", "$(", "${", "\n", "\r")
-
-
 def _scan_shell(command: str) -> tuple[bool, bool]:
     """Return (has_operator, has_expansion) with POSIX quote-state tracking.
 
@@ -965,10 +963,6 @@ def _deny(command: str) -> tuple[bool, str]:
 
 def _basename(argv0: str) -> str:
     return argv0.rsplit("/", 1)[-1]
-
-
-def _has_any(args: list[str], needles: tuple[str, ...]) -> bool:
-    return any(arg in needles for arg in args)
 
 
 def _has_prefix(args: list[str], prefixes: tuple[str, ...]) -> bool:
@@ -1774,8 +1768,16 @@ async def _submit_plan_impl(
             "match": str(watch.get("match") or "true"),
             "until": str(watch.get("until") or "false"),
         }
+    from .progress import encode_waiting_approval, plan_approval_brief
+
+    snapshot = encode_waiting_approval(
+        plan_approval_brief(plan, scope="plan_approval"),
+        requested_at=utc_now(),
+    )
     ok = await ledger.mark_task_plan_pending(
-        identity.task_id, json.dumps(plan, ensure_ascii=False)
+        identity.task_id,
+        json.dumps(plan, ensure_ascii=False),
+        waiting_approval_json=snapshot,
     )
     if not ok:
         return Completed("No active task found for submit_plan", is_error=True)

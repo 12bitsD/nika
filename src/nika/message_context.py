@@ -50,7 +50,7 @@ class SenderKind(StrEnum):
 
 @dataclass(frozen=True)
 class QueuedMessage:
-    """One active or waiting message on a specialist's work queue."""
+    """One active or waiting message on a specialist session's work queue."""
 
     position: int
     task: TaskRecord
@@ -165,11 +165,11 @@ def queue_rows_to_messages(
     )
 
 
-async def load_specialist_queue(
-    ledger: NikaLedger, specialist: str, *, limit: int = 6
+async def load_session_queue(
+    ledger: NikaLedger, session_id: str, *, limit: int = 6
 ) -> tuple[QueuedMessage, ...]:
-    """Load the running + waiting queue with resolved senders and titles."""
-    rows = await ledger.list_specialist_queue_snapshot(specialist, limit=limit)
+    """Load one session's running + waiting queue with resolved senders."""
+    rows = await ledger.list_session_queue_snapshot(session_id, limit=limit)
     return queue_rows_to_messages(rows)
 
 

@@ -1,4 +1,4 @@
-"""Background runners, per-specialist serial queues, and steer buffering."""
+"""Background runners, per-session serial queues, and steer buffering."""
 
 from __future__ import annotations
 
@@ -9,7 +9,11 @@ from collections.abc import Awaitable, Callable
 
 from nextloop import AgentLoop
 
-from .contracts import SpecialistId, TaskKind, TaskStatus
+from .contracts import (
+    TASK_EXECUTABLE_STATUSES,
+    TaskKind,
+    TaskStatus,
+)
 from .db import NikaLedger
 from .ledger_records import TaskRecord
 from .wish_mode import WISH_SPECIALIST
@@ -20,21 +24,17 @@ logger = logging.getLogger(__name__)
 TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
-_OPEN_STATUSES = (TaskStatus.QUEUED, TaskStatus.RUNNING)
-_SESSION_ROLES = (SpecialistId.MAIN.value, WISH_SPECIALIST)
+_OPEN_STATUSES = TASK_EXECUTABLE_STATUSES
 
 
 def _queue_key(task: TaskRecord) -> str:
-    if (
-        task.kind == TaskKind.CONSULT
-        or str(task.specialist) in _SESSION_ROLES
-    ):
-        return f"sess:{task.session_id}"
-    return f"spec:{task.specialist}"
+    if task.kind == TaskKind.CONSULT:
+        return f"consult:{task.task_id}"
+    return f"sess:{task.session_id}"
 
 
 class RunQueue:
-    """Serializes each worker specialist globally and main per session."""
+    """Serializes non-consult tasks per resident session across all roles."""
 
     def __init__(
         self,
@@ -57,6 +57,9 @@ class RunQueue:
         self._pending_steers: dict[str, list[tuple[str, str]]] = {}
         self._prompt_drained: set[str] = set()
         self._drained_order: deque[str] = deque()
+        self._executing: dict[str, tuple[str, asyncio.Task[None]]] = {}
+        self._cancelled_ids: set[str] = set()
+        self._cancelled_order: deque[str] = deque()
 
     def _on_runner_done(self, key: str, done: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(done)
@@ -78,22 +81,12 @@ class RunQueue:
         bg.add_done_callback(self._bg_tasks.discard)
 
     def _make_fetcher(self, task: TaskRecord) -> NextTask:
-        if (
-            str(task.specialist) in _SESSION_ROLES
-            or task.kind == TaskKind.CONSULT
-        ):
-            sid = task.session_id
+        sid = task.session_id
 
-            async def fetch_session() -> TaskRecord | None:
-                return await self._ledger.get_next_queued_session_task(sid)
+        async def fetch_session() -> TaskRecord | None:
+            return await self._ledger.get_next_queued_session_task(sid)
 
-            return fetch_session
-        spec = str(task.specialist)
-
-        async def fetch_specialist() -> TaskRecord | None:
-            return await self._ledger.get_next_queued_specialist_task(spec)
-
-        return fetch_specialist
+        return fetch_session
 
     def ensure_task(self, task: TaskRecord) -> asyncio.Task[None]:
         key = _queue_key(task)
@@ -120,11 +113,27 @@ class RunQueue:
             self.pop_steers(task.task_id)
             self.notify_settled(task.task_id)
 
-    def _settle_journal(self, task_id: str) -> None:
+    async def _settle_journal(self, task: TaskRecord) -> None:
         if self._journal is None:
             return
+        task_id = task.task_id
         if task_id not in self._superseded:
-            self._journal.discard(task_id)
+            entries = self._journal.pop_entries(task_id)
+            if (
+                task.kind == TaskKind.CONSULT
+                or str(task.specialist) == WISH_SPECIALIST
+            ):
+                return
+            try:
+                await self._ledger.archive_checkpoint(
+                    thread_key=task.thread_key,
+                    task_id=task_id,
+                    entries=entries,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to archive checkpoint for %s: %s", task_id, exc
+                )
             return
         self._superseded.discard(task_id)
         result = self._journal.rollback(task_id)
@@ -143,15 +152,31 @@ class RunQueue:
 
     async def _run_one(self, task: TaskRecord, errors: list[Exception]) -> None:
         input_id = task.origin_call_id or task.origin_event_id or task.task_id
+        current = asyncio.current_task()
+        if task.task_id in self._cancelled_ids:
+            self._cancelled_ids.discard(task.task_id)
+            await self._settle_journal(task)
+            self.notify_settled(task.task_id)
+            return
+        exec_task = asyncio.create_task(self._execute(task, input_id))
+        self._executing[task.task_id] = (task.session_id, exec_task)
         try:
-            await self._execute(task, input_id)
+            await exec_task
+        except asyncio.CancelledError:
+            if current is not None and current.cancelling() > 0:
+                raise
+            if task.task_id not in self._cancelled_ids:
+                await self._ledger.set_task_status(
+                    task.task_id, TaskStatus.FAILED
+                )
         except Exception as exc:
             await self._ledger.set_task_status(task.task_id, TaskStatus.FAILED)
-            self.notify_settled(task.task_id)
             errors.append(exc)
-            return
         finally:
-            self._settle_journal(task.task_id)
+            self._executing.pop(task.task_id, None)
+            self._cancelled_ids.discard(task.task_id)
+            await self._settle_journal(task)
+            self.notify_settled(task.task_id)
         after = await self._ledger.get_task(task.task_id)
         if after is not None and after.status == TaskStatus.QUEUED:
             await asyncio.sleep(0.001)
@@ -231,15 +256,28 @@ class RunQueue:
                 if not bucket:
                     self._settled_events.pop(task_id, None)
 
-    async def cancel_session(
-        self, session_id: str, *, supersede_task_id: str = ""
+    def _mark_cancelled(self, task_id: str) -> None:
+        if task_id in self._cancelled_ids:
+            return
+        self._cancelled_ids.add(task_id)
+        self._cancelled_order.append(task_id)
+        while len(self._cancelled_order) > 512:
+            self._cancelled_ids.discard(self._cancelled_order.popleft())
+
+    async def cancel_task(
+        self, task_id: str, *, session_id: str = ""
     ) -> None:
-        if supersede_task_id:
-            self._superseded.add(supersede_task_id)
-        cancelled = await self._loop.cancel(session_id, USER_STOP_REASON)
-        runner = self._runners.get(f"sess:{session_id}")
-        if not cancelled and runner is not None and not runner.done():
-            runner.cancel()
+        """Cancel one task without killing a shared specialist runner."""
+        self._mark_cancelled(task_id)
+        entry = self._executing.get(task_id)
+        if (
+            entry is not None
+            and not entry[1].done()
+            and (not session_id or entry[0] == session_id)
+        ):
+            await self._loop.cancel(entry[0], USER_STOP_REASON)
+            entry[1].cancel()
+        self.notify_settled(task_id)
 
     async def drain(self) -> None:
         while self._bg_tasks:

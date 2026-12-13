@@ -48,6 +48,9 @@ export class SlashCommandRouter {
       this.hooks.notify('用法: /wish <愿望或目标文件>');
       return 'prefill';
     }
+    if (name.toLowerCase() === '/rewind') {
+      return false;
+    }
     const handlers = {
       '/plan': () => this.hooks.togglePlanMode?.(),
       '/dashboard': () => this.hooks.openDashboard?.(),
@@ -113,10 +116,29 @@ export class SlashCommandRouter {
 
   workspace(arg) {
     if (!arg) {
-      this.composer.focusWorkspace(this.hooks.isMobile());
+      if (this.hooks.openPalette) {
+        this.hooks.openPalette('workspace');
+      } else {
+        this.composer?.focusWorkspace?.(this.hooks.isMobile());
+      }
       return;
     }
-    this.composer.setWorkspace(arg);
-    this.hooks.notify('ws → ' + arg);
+    if (!this.hooks.tryBindWorkspace) {
+      this.hooks.openPalette?.('workspace', { query: arg });
+      return;
+    }
+    Promise.resolve(this.hooks.tryBindWorkspace(arg))
+      .then((res) => {
+        if (res?.ok) {
+          this.hooks.notify(
+            res.followed ? 'ws → 自动跟随' : 'ws → ' + (res.workspace || arg),
+          );
+        } else {
+          this.hooks.openPalette?.('workspace', { query: arg });
+        }
+      })
+      .catch(() => {
+        this.hooks.openPalette?.('workspace', { query: arg });
+      });
   }
 }

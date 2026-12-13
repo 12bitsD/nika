@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
@@ -52,10 +55,19 @@ SpecRefiner = Callable[[ToolSpec, Mapping[str, Any]], ToolSpec]
 PreToolHook = Callable[
     [str, Mapping[str, Any], str, str], Awaitable[tuple[bool, str]]
 ]
+PostToolHook = Callable[[Mapping[str, Any]], Awaitable[str]]
+TurnEndHook = Callable[[Mapping[str, Any]], Awaitable[None]]
+
+logger = logging.getLogger(__name__)
 
 _PRE_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
     "nika_pre_tool_hook_active", default=False
 )
+_POST_TOOL_HOOK_ACTIVE: ContextVar[bool] = ContextVar(
+    "nika_post_tool_hook_active", default=False
+)
+_POST_TOOL_DEFAULT_TOOLS = frozenset({"write", "edit", "bash"})
+_POST_TOOL_OUTPUT_LIMIT = 2000
 WIKI_GIT_LOCK = "wiki_git_lock"
 _CONSULT_ORCHESTRATION_TOOLS = frozenset({"consult_peer", "report_task"})
 _CHECKED_SCHEMAS_BY_ID: dict[int, Mapping[str, Any]] = {}
@@ -242,6 +254,7 @@ class NikaToolRuntime:
         self._wiki_receipts: dict[str, list[str]] = {}
         self._cloud_locked: set[str] = set()
         self._approvals: dict[str, dict[str, int]] = {}
+        self._unconsumed_task_grants: dict[str, list[str]] = {}
         self._roles: dict[str, frozenset[str]] = {}
         self._revoked: dict[str, set[str]] = {}
         self._pinned: dict[str, set[str]] = {}
@@ -251,19 +264,41 @@ class NikaToolRuntime:
         ] = {}
         self._session_strategies: dict[str, str] = {}
         self._pre_tool_hook: PreToolHook | None = None
+        self._post_tool_hook: PostToolHook | None = None
+        self._turn_end_hook: TurnEndHook | None = None
         self._guard_hooks: list[PreToolHook] = []
         self.plan_taint_for_task: Callable[[str], bool] | None = None
         self.plan_ledger: Any | None = None
         self.watch_runner: Any | None = None
         self.watch_ledger: Any | None = None
         self.workspace_mount: Any | None = None
+        self.worktree_manager: Any | None = None
+        self.session_worktree: Any = None
         self._btw_guard_registered: bool = False
+        self._bash_guard_registered: bool = False
         self._session_successors: dict[str, NikaToolRuntime] = {}
         self.write_journal = FileWriteJournal()
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
         self._pre_tool_hook = hook
+
+    def set_post_tool_hook(self, hook: PostToolHook | None) -> None:
+        """Attach an async post_tool_use hook returning feedback text."""
+        self._post_tool_hook = hook
+
+    def set_turn_end_hook(self, hook: TurnEndHook | None) -> None:
+        """Attach an async turn_end lifecycle hook."""
+        self._turn_end_hook = hook
+
+    async def run_turn_end_hook(self, payload: Mapping[str, Any]) -> None:
+        """Invoke the configured turn_end hook without blocking turn settle."""
+        if self._turn_end_hook is None:
+            return
+        try:
+            await self._turn_end_hook(payload)
+        except Exception as exc:
+            logger.warning("turn_end hook failed: %s", exc)
 
     def add_guard_hook(self, hook: PreToolHook) -> None:
         """Register a built-in guard evaluated before the extension hook."""
@@ -457,13 +492,77 @@ class NikaToolRuntime:
             veto = await self.run_pre_tool_hook(call, arguments, session_id)
             if veto is not None:
                 return veto
-        return await self._registry.execute(
+        outcome = await self._registry.execute(
             call,
             arguments,
             session_id=session_id,
             turn=turn,
             step=step,
             cancel=cancel,
+        )
+        if isinstance(outcome, Completed):
+            return await self._apply_post_tool_hook(
+                call.name, arguments, outcome
+            )
+        return outcome
+
+    def _hook_roots(self) -> tuple[Path, ...]:
+        mount = self.workspace_mount
+        roots = tuple(getattr(mount, "roots", ()) or ())
+        scratch = tuple(getattr(mount, "scratch_roots", ()) or ())
+        return tuple(r.expanduser().resolve() for r in (*roots, *scratch))
+
+    def _resolve_hook_cwd(
+        self, tool_name: str, arguments: Mapping[str, Any]
+    ) -> str:
+        raw_cwd = str(arguments.get("cwd") or "").strip()
+        roots = self._hook_roots()
+        if tool_name == "bash":
+            if raw_cwd:
+                return raw_cwd
+            return str(roots[0]) if roots else os.getcwd()
+        raw_path = str(arguments.get("path") or "").strip()
+        if not raw_path:
+            return raw_cwd or (str(roots[0]) if roots else os.getcwd())
+        target = Path(raw_path).expanduser()
+        base = roots[0] if roots else Path(os.getcwd())
+        resolved = target.resolve() if target.is_absolute() else (base / target).resolve()
+        matching = [r for r in roots if resolved == r or r in resolved.parents]
+        if matching:
+            return str(max(matching, key=lambda r: len(r.parts)))
+        return str(resolved.parent)
+
+    async def _apply_post_tool_hook(
+        self, tool_name: str, arguments: Mapping[str, Any], outcome: Completed
+    ) -> Completed:
+        if (
+            self._post_tool_hook is None
+            or tool_name not in _POST_TOOL_DEFAULT_TOOLS
+            or _POST_TOOL_HOOK_ACTIVE.get()
+        ):
+            return outcome
+        payload = {
+            "tool": tool_name,
+            "arguments": dict(arguments),
+            "is_error": outcome.is_error,
+            "cwd": self._resolve_hook_cwd(tool_name, arguments),
+            "output": outcome.content[:_POST_TOOL_OUTPUT_LIMIT],
+        }
+        token = _POST_TOOL_HOOK_ACTIVE.set(True)
+        try:
+            feedback = await self._post_tool_hook(payload)
+        except Exception as exc:
+            logger.warning(
+                "post_tool_use hook failed for %s: %s", tool_name, exc
+            )
+            return outcome
+        finally:
+            _POST_TOOL_HOOK_ACTIVE.reset(token)
+        feedback = feedback.strip()
+        if not feedback:
+            return outcome
+        return replace(
+            outcome, content=f"{outcome.content}\n\n[post_tool_use] {feedback}"
         )
 
     async def run_pre_tool_hook(
@@ -496,9 +595,6 @@ class NikaToolRuntime:
             is_error=True,
         )
 
-    def _session_successor(self, session_id: str) -> NikaToolRuntime | None:
-        return self._session_successors.get(session_id)
-
     def _inherit_presentation_state(
         self, previous: NikaToolRuntime, session_id: str
     ) -> None:
@@ -521,12 +617,17 @@ class NikaToolRuntime:
         if previous is self:
             return
         self.write_journal = previous.write_journal
+        if self._post_tool_hook is None:
+            self._post_tool_hook = previous._post_tool_hook
+        if self._turn_end_hook is None:
+            self._turn_end_hook = previous._turn_end_hook
         ids = (
             set(session_ids)
             if session_ids is not None
             else set(
                 previous._sessions.keys()
                 | previous._approvals.keys()
+                | previous._unconsumed_task_grants.keys()
                 | previous._wiki_receipts.keys()
                 | previous._cloud_locked
                 | previous._session_scopes.keys()
@@ -553,6 +654,11 @@ class NikaToolRuntime:
                 target = self._approvals.setdefault(session_id, {})
                 for scope, uses in grants.items():
                     target[scope] = target.get(scope, 0) + uses
+            pending = previous._unconsumed_task_grants.pop(session_id, [])
+            if pending:
+                self._unconsumed_task_grants.setdefault(
+                    session_id, []
+                ).extend(pending)
             previous._session_successors[session_id] = self
 
     def bind_session(self, identity: SessionIdentity) -> None:
@@ -619,6 +725,52 @@ class NikaToolRuntime:
         grants = self._target_for(session_id)._approvals.get(session_id, {})
         return grants.get(normalized_scope, 0) > 0 or grants.get("*", 0) > 0
 
+    def bind_task_grant(self, session_id: str, scope: str) -> None:
+        """Track one per-task grant as unconsumed until tool use/close."""
+        normalized_scope = scope.strip()
+        if not normalized_scope:
+            return
+        target = self._target_for(session_id)
+        target._unconsumed_task_grants.setdefault(session_id, []).append(
+            normalized_scope
+        )
+
+    def revoke_task_grant(self, session_id: str, scope: str) -> None:
+        """Revoke a task grant only when it has not already been consumed."""
+        normalized_scope = scope.strip()
+        if not normalized_scope:
+            return
+        target = self._target_for(session_id)
+        pending = target._unconsumed_task_grants.get(session_id)
+        if not pending or normalized_scope not in pending:
+            return
+        pending.remove(normalized_scope)
+        if not pending:
+            target._unconsumed_task_grants.pop(session_id, None)
+        self.revoke_approval(session_id, normalized_scope)
+
+    def revoke_approval(
+        self, session_id: str, scope: str, *, uses: int = 1
+    ) -> None:
+        """Revoke unconsumed exact-scope grants (never wildcard '*')."""
+        normalized_scope = scope.strip()
+        if not normalized_scope or uses < 1:
+            return
+        target = self._target_for(session_id)
+        grants = target._approvals.get(session_id)
+        if not grants:
+            return
+        remaining = grants.get(normalized_scope, 0)
+        if remaining <= 0:
+            return
+        left = max(0, remaining - uses)
+        if left == 0:
+            grants.pop(normalized_scope, None)
+        else:
+            grants[normalized_scope] = left
+        if not grants:
+            target._approvals.pop(session_id, None)
+
     def consume_approval(self, session_id: str, scope: str) -> bool:
         """Consume one exact-scope approval use, falling back to wildcard."""
         target = self._target_for(session_id)
@@ -636,6 +788,11 @@ class NikaToolRuntime:
                 grants[candidate] = remaining - 1
             if not grants:
                 target._approvals.pop(session_id, None)
+            pending = target._unconsumed_task_grants.get(session_id)
+            if pending and candidate in pending:
+                pending.remove(candidate)
+                if not pending:
+                    target._unconsumed_task_grants.pop(session_id, None)
             return True
         return False
 
@@ -644,6 +801,7 @@ class NikaToolRuntime:
         target = self._target_for(session_id)
         target._sessions.pop(session_id, None)
         target._approvals.pop(session_id, None)
+        target._unconsumed_task_grants.pop(session_id, None)
 
     def cleanup_session(self, session_id: str) -> None:
         """Release all per-session state after a terminal outcome."""

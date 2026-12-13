@@ -526,20 +526,28 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         assert (
             "[RuntimeContext: role=main | source=web]" in provider.user_texts[0]
         )
+        unchanged_sys = sched._prefixes.assemble(
+            session_id=dec.task.session_id,
+            base_system_prompt="fallback",
+        )
+        assert (
+            hashlib.sha256(unchanged_sys.encode("utf-8")).hexdigest()
+            == provider.system_hashes[0]
+        )
         (mem / "MEMORY.md").write_text(
             "# Memory v2\n- updated\n", encoding="utf-8"
         )
         (mem / "roles" / "main.md").write_text(
             "# Main Role v2\n", encoding="utf-8"
         )
-        same_sys = sched._prefixes.assemble(
+        refreshed_sys = sched._prefixes.assemble(
             session_id=dec.task.session_id,
             base_system_prompt="fallback",
         )
-        assert (
-            hashlib.sha256(same_sys.encode("utf-8")).hexdigest()
-            == provider.system_hashes[0]
-        )
+        # V2: unchanged memory keeps byte-identical prefix; edited MEMORY.md
+        # refreshes on the next turn while legacy roles/ remains ignored.
+        assert "# Memory v2" in refreshed_sys
+        assert "Main Role v2" not in refreshed_sys
         await sched.ingest(
             IngressEnvelope(
                 event_id="web:kv_3",
@@ -1242,10 +1250,27 @@ async def test_delivery_unknown_preserves_receipts_until_terminal_cleanup(
         assert runtime.is_cloud_locked(task.session_id)
         assert runtime.get_identity(task.session_id) is None
         assert not runtime.has_approval(task.session_id, "demo")
-        await ledger.set_task_status(task.task_id, TaskStatus.QUEUED)
-        await ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
+        assert (
+            await ledger.set_task_status(task.task_id, TaskStatus.QUEUED)
+            is False
+        )
+        followup = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="pocket:delivery-unknown-cleanup",
+                source="pocket",
+                thread_key="pocket:delivery-unknown",
+                prompt="cleanup",
+                reply_target=ReplyTarget(
+                    kind=ReplyKind.POCKET_CALLBACK,
+                    callback_url="https://pocket.example/callback",
+                    callback_token="token",
+                ),
+            )
+        )
+        assert followup.task is not None
+        await ledger.mark_task_running(followup.task.task_id)
         await sched._finalize_non_delivered_outcome(
-            task.task_id, TurnStatus.FAILED
+            followup.task.task_id, TurnStatus.FAILED
         )
         assert runtime.get_wiki_receipts(task.session_id) == ()
         assert not runtime.is_cloud_locked(task.session_id)
@@ -1265,7 +1290,7 @@ def test_custom_specialist_pack_and_default_compaction_prompt(
         pack_dir = root / name
         pack_dir.mkdir()
         (pack_dir / "pack.toml").write_text(
-            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
+            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
         )
         (pack_dir / "AGENTS.md").write_text(f"{name} agents\n")
     packs = load_specialist_packs(root, available_tools=())
@@ -1286,7 +1311,7 @@ def test_load_specialist_packs_requires_system_and_agents_md(
     (root / "main").mkdir(parents=True)
     (root / "SYSTEM.md").write_text("shared sp\n")
     (root / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
     )
     (root / "main" / "AGENTS.md").write_text("main agents\n")
     target = root if missing == "SYSTEM.md" else root / "main"

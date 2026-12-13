@@ -44,7 +44,14 @@ from nextloop.events.pending import pending_inputs
 from nextloop.events.project import _require_paired_tool_intents
 
 from .attachments import AttachmentStore
-from .contracts import AttachmentRef, OutputEvent, TaskKind, TaskStatus
+from .contracts import (
+    TASK_OPEN_STATUSES,
+    TASK_TERMINAL_STATUSES,
+    AttachmentRef,
+    OutputEvent,
+    TaskKind,
+    TaskStatus,
+)
 from .db import NikaLedger
 from .history_view import (
     HISTORY_CACHE,
@@ -65,9 +72,7 @@ logger = logging.getLogger(__name__)
 _VISIBLE_KINDS = frozenset(
     {TaskKind.INGRESS, TaskKind.DISPATCH, TaskKind.CONSULT}
 )
-_TERMINAL_STATUSES = frozenset(
-    {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
-)
+_TERMINAL_STATUSES = TASK_TERMINAL_STATUSES
 _MAX_IDEMPOTENCY_KEY_CHARS = 200
 _PAGE_EVENT_ID_RE = re.compile(
     r"(\[(?:Tool result (?:page|preview)|Folded tool result): event_id=)"
@@ -202,7 +207,7 @@ def _normalize_title(raw: str) -> str:
 
 
 @contextmanager
-def _connect(target: DbTarget, *, readonly: bool) -> Iterator[sqlite3.Connection]:
+def connect_db(target: DbTarget, *, readonly: bool) -> Iterator[sqlite3.Connection]:
     if isinstance(target, sqlite3.Connection):
         target.row_factory = sqlite3.Row
         yield target
@@ -231,7 +236,7 @@ def _connect(target: DbTarget, *, readonly: bool) -> Iterator[sqlite3.Connection
         conn.close()
 
 
-def _row_to_event(row: sqlite3.Row) -> Event:
+def row_to_event(row: sqlite3.Row) -> Event:
     return Event(
         session_id=str(row["session_id"]),
         seq=int(row["seq"]),
@@ -289,7 +294,7 @@ def _accepted_turn(
     return None
 
 
-def _select_session_prefix(
+def select_session_prefix(
     rows: Sequence[sqlite3.Row],
     session_tasks: Sequence[sqlite3.Row],
     *,
@@ -338,7 +343,7 @@ def _select_session_prefix(
     )
     for cutoff in turn_ends:
         prefix = [row for row in rows if int(row["seq"]) <= cutoff]
-        if _is_clean_prefix([_row_to_event(row) for row in prefix]):
+        if _is_clean_prefix([row_to_event(row) for row in prefix]):
             fence = (
                 str(prefix[-1]["session_id"]),
                 cutoff,
@@ -446,7 +451,7 @@ def _rewrite_attachment_paths(text: str, path_map: Mapping[str, str]) -> str:
     )
 
 
-def _is_top_level_turn(task: sqlite3.Row) -> bool:
+def is_top_level_turn(task: sqlite3.Row) -> bool:
     return (
         str(task["kind"]) == TaskKind.INGRESS.value
         and task["parent_task_id"] is None
@@ -465,7 +470,7 @@ def _select_anchor(
         )
         if found is None:
             raise ForkNotFoundError("task_not_found")
-        if not _is_top_level_turn(found):
+        if not is_top_level_turn(found):
             raise ForkBoundaryError("anchor_must_be_top_level_turn")
         if TaskStatus(str(found["status"])) not in _TERMINAL_STATUSES:
             raise ForkBusyError("task_not_settled")
@@ -475,7 +480,7 @@ def _select_anchor(
     settled = [
         t
         for t in tasks
-        if _is_top_level_turn(t)
+        if is_top_level_turn(t)
         and TaskStatus(str(t["status"])) in _TERMINAL_STATUSES
     ]
     if not settled:
@@ -501,7 +506,7 @@ def _within_watermark(
     return updated_at <= anchor_ts
 
 
-def _select_kept_tasks(
+def select_kept_tasks(
     conn: sqlite3.Connection,
     thread_key: str,
     tasks: Sequence[sqlite3.Row],
@@ -522,7 +527,7 @@ def _select_kept_tasks(
         prior_top = [
             t
             for t in tasks
-            if _is_top_level_turn(t)
+            if is_top_level_turn(t)
             and int(t["rowid"]) < anchor_rowid
             and TaskStatus(str(t["status"])) in _TERMINAL_STATUSES
         ]
@@ -545,7 +550,7 @@ def _select_kept_tasks(
                 if exclude_anchor
                 else int(task["rowid"]) <= anchor_rowid
             )
-            if _is_top_level_turn(task) and in_scope:
+            if is_top_level_turn(task) and in_scope:
                 kept.append(task)
                 kept_ids.add(tid)
         elif str(pid) in kept_ids:
@@ -621,7 +626,7 @@ def _align_clean_kept_tasks(
 ) -> list[sqlite3.Row]:
     """Align kept UI tasks with the clean paired prefix of each session."""
     while kept:
-        kept_top = [t for t in kept if _is_top_level_turn(t)]
+        kept_top = [t for t in kept if is_top_level_turn(t)]
         if not kept_top:
             return []
         clean_by_sid: dict[str, set[str]] = {}
@@ -638,7 +643,7 @@ def _align_clean_kept_tasks(
                 )
             rows = session_rows_by_sid[sid]
             sid_tasks = [t for t in kept if str(t["session_id"]) == sid]
-            prefix, _fence = _select_session_prefix(
+            prefix, _fence = select_session_prefix(
                 rows,
                 sid_tasks,
                 is_anchor_session=False,
@@ -673,7 +678,7 @@ def _align_clean_kept_tasks(
     return kept
 
 
-def _max_output_seq(
+def max_output_seq(
     conn: sqlite3.Connection, thread_key: str, kept: Sequence[sqlite3.Row]
 ) -> int:
     return max(
@@ -767,7 +772,7 @@ def prepare_fork(
     cleaned_anchor = anchor_task_id.strip()
     if exclude_anchor and not cleaned_anchor:
         raise ForkValidationError("exclude_anchor_requires_explicit_anchor")
-    with _connect(db_path, readonly=True) as conn:
+    with connect_db(db_path, readonly=True) as conn:
         owns_tx = not conn.in_transaction
         if owns_tx:
             conn.execute("BEGIN")
@@ -796,7 +801,7 @@ def prepare_fork(
             anchor = _select_anchor(thread_row, tasks, cleaned_anchor)
             anchor_tid = str(anchor["task_id"])
             explicit = bool(cleaned_anchor)
-            kept, q_anchor = _select_kept_tasks(
+            kept, q_anchor = select_kept_tasks(
                 conn,
                 thread_key,
                 tasks,
@@ -840,14 +845,14 @@ def prepare_fork(
                         session_rows_by_sid=session_rows_by_sid,
                         max_occurred_at=str(anchor["created_at"]),
                     )
-                q_cut = _max_output_seq(conn, thread_key, kept)
+                q_cut = max_output_seq(conn, thread_key, kept)
             else:
                 q_cut = (
                     q_anchor
                     if explicit and q_anchor is not None
-                    else _max_output_seq(conn, thread_key, kept)
+                    else max_output_seq(conn, thread_key, kept)
                 )
-            kept_top = [t for t in kept if _is_top_level_turn(t)]
+            kept_top = [t for t in kept if is_top_level_turn(t)]
             effective_anchor = (
                 kept_top[-1]
                 if exclude_anchor and kept_top
@@ -882,7 +887,7 @@ def prepare_fork(
                         else []
                     )
                 rows = session_rows_by_sid[sid]
-                prefix, fence = _select_session_prefix(
+                prefix, fence = select_session_prefix(
                     rows,
                     sid_tasks,
                     is_anchor_session=(
@@ -951,7 +956,13 @@ def prepare_fork(
                         parent_task_id=(
                             task_map[str(parent_id)] if parent_id else None
                         ),
-                        origin_call_id=t["origin_call_id"],
+                        origin_call_id=(
+                            ""
+                            if str(t["origin_call_id"] or "").startswith(
+                                "peer_reply_"
+                            )
+                            else t["origin_call_id"]
+                        ),
                         kind=str(t["kind"]),
                         specialist=str(t["specialist"]),
                         depth=int(t["depth"]),
@@ -1117,10 +1128,14 @@ def _check_fences(conn: sqlite3.Connection, plan: ForkPlan) -> None:
     if plan.require_idle and row["active_task_id"] is not None:
         raise ForkBusyError("thread_busy")
     if plan.exclude_anchor:
+        placeholders = ",".join("?" for _ in TASK_OPEN_STATUSES)
         open_task = conn.execute(
             "SELECT 1 FROM tasks WHERE thread_key = ? "
-            "AND status IN ('queued', 'running', 'need_decision') LIMIT 1",
-            (plan.source_thread_key,),
+            f"AND status IN ({placeholders}) LIMIT 1",
+            (
+                plan.source_thread_key,
+                *(st.value for st in sorted(TASK_OPEN_STATUSES, key=str)),
+            ),
         ).fetchone()
         if open_task is not None:
             raise ForkBusyError("thread_busy")
@@ -1197,7 +1212,7 @@ def commit_fork(
     """Materialize the fork atomically inside one BEGIN IMMEDIATE write tx."""
     key = _validate_idempotency_key(idempotency_key)
     path_map = attachment_path_map or {}
-    with _connect(db_path, readonly=False) as conn:
+    with connect_db(db_path, readonly=False) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             if key:
@@ -1362,7 +1377,7 @@ async def _resolve_live_refs(
 def _replay_lookup(
     target: DbTarget, key: str, thread_key: str, anchor_task_id: str
 ) -> tuple[ForkResult | None, str, list[str]]:
-    with _connect(target, readonly=True) as conn:
+    with connect_db(target, readonly=True) as conn:
         owns_tx = not conn.in_transaction
         if owns_tx:
             conn.execute("BEGIN")
@@ -1390,7 +1405,7 @@ def _check_regen_binding_sync(
     event_id: str,
 ) -> None:
     """Validate an existing fork_request_id replay against (anchor, model)."""
-    with _connect(target, readonly=True) as conn:
+    with connect_db(target, readonly=True) as conn:
         owns_tx = not conn.in_transaction
         if owns_tx:
             conn.execute("BEGIN")

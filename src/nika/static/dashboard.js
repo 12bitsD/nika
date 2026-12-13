@@ -1,5 +1,4 @@
 import {
-  escHtml,
   formatCompactTokens,
   formatUsd,
   renderCommitGraph,
@@ -16,7 +15,7 @@ import { createMarkdownRenderer } from './markdown.js';
 
 const TABS = [
   { id: 'overview', label: '总览' },
-  { id: 'watches', label: '盯盘' },
+  { id: 'watches', label: '自动化' },
   { id: 'specialists', label: '分身与用量' },
   { id: 'memory', label: '记忆' },
 ];
@@ -30,6 +29,12 @@ const SPEC_META = {
 };
 
 const STATE_LABELS = {
+  running: '运行中',
+  queued: '排队中',
+  blocked: '受阻挂起',
+  failed: '失败',
+  done: '已完成',
+  interrupted: '已中断',
   active: '运行中',
   sleeping: '定时休眠',
   waiting_event: '等待事件',
@@ -116,6 +121,46 @@ export function formatNextWake(iso) {
   return diff >= 0 ? `下次 ${md}` : `到点 ${md}`;
 }
 
+function describeScheduleCadence(w) {
+  if (!w || w.kind !== 'schedule') {
+    return '';
+  }
+  if (w.schedule_kind === 'once') {
+    return '单次定时';
+  }
+  if (w.cron_expr) {
+    const parts = String(w.cron_expr).trim().split(/\s+/);
+    if (
+      parts.length === 5 &&
+      parts[2] === '*' &&
+      parts[3] === '*' &&
+      parts[4] === '*' &&
+      /^\d+$/.test(parts[0]) &&
+      /^\d+$/.test(parts[1])
+    ) {
+      const utcHm = `${String(parts[1]).padStart(2, '0')}:${String(parts[0]).padStart(2, '0')}`;
+      const localHm = new Date(`2026-01-01T${utcHm}:00Z`).toLocaleTimeString(
+        'zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false },
+      );
+      return `每天 ${localHm} · cron ${w.cron_expr}`;
+    }
+    return `周期 cron ${w.cron_expr}`;
+  }
+  return '定时提醒';
+}
+
+function effectiveWatchStatus(w) {
+  const live = String(w?.live_status || w?.state || '');
+  const last = Array.isArray(w?.recent_runs) ? w.recent_runs[0] : null;
+  if (live === 'need_decision' && last?.status === 'blocked') {
+    return 'blocked';
+  }
+  if (live === 'done' && last?.status === 'failed') {
+    return 'failed';
+  }
+  return live || 'sleeping';
+}
+
 function sanitizeMemoryHtml(rawHtml) {
   const purify = createDomPurifySanitizer();
   if (!purify) {
@@ -148,7 +193,16 @@ export class DashboardController {
     this.hooks = hooks;
     this.tab = 'overview';
     this.days = 14;
-    this.watchFilter = 'all';
+    this.automationFilters = this._loadAutomationFilters();
+    this.filterSearchTimer = null;
+    this.filterComposing = false;
+    this.refreshSeq = 0;
+    this._clock = 0;
+    this.memoryLoaded = false;
+    this.memoryLoading = false;
+    this.targetSeqById = new Map();
+    this.targetOverrides = new Map();
+    this.targetPatchSeqById = new Map();
     this.memorySel = { kind: 'global', key: '' };
     this.data = null;
     this.watches = [];
@@ -304,7 +358,33 @@ export class DashboardController {
     }
   }
 
+  _loadAutomationFilters() {
+    const base = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
+    try {
+      const storage = this.doc.defaultView?.localStorage || globalThis.localStorage;
+      const saved = storage ? JSON.parse(storage.getItem('nika.dashboard.filters.v1') || 'null') : null;
+      if (saved && typeof saved === 'object') {
+        return { ...base, ...saved, q: '' };
+      }
+    } catch {
+      // Ignore unavailable storage.
+    }
+    return base;
+  }
+
+  _saveAutomationFilters() {
+    try {
+      const storage = this.doc.defaultView?.localStorage || globalThis.localStorage;
+      const { q: _q, ...persisted } = this.automationFilters;
+      storage?.setItem('nika.dashboard.filters.v1', JSON.stringify(persisted));
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }
+
   async refresh(quiet = false) {
+    const seq = ++this.refreshSeq;
+    const reqSeq = ++this._clock;
     if (!quiet) {
       this.renderLoading();
     }
@@ -316,7 +396,7 @@ export class DashboardController {
     const reqOpt = ctrl ? { signal: ctrl.signal } : {};
     try {
       const [dashRes, watchRes, imRes] = await Promise.all([
-        this.hooks.api(`/api/dashboard?days=${this.days}`, reqOpt),
+        this.hooks.api(`/api/dashboard?days=${this.days}&include_memory=0`, reqOpt),
         this.hooks.api('/api/watches', reqOpt),
         this.hooks.api('/api/im/status', reqOpt).catch(() => null),
       ]);
@@ -328,11 +408,26 @@ export class DashboardController {
         watchRes.json(),
         imRes && imRes.ok ? imRes.json().catch(() => null) : null,
       ]);
-      if (!this.opened || (ctrl && this.abortCtrl !== ctrl)) {
+      if (seq !== this.refreshSeq || (ctrl && this.abortCtrl !== ctrl)) {
         return;
       }
-      this.data = dash;
-      this.watches = watchPayload.watches || [];
+      const prevMemory = this.data?.memory;
+      this.data = dash || {};
+      if (!this.data.memory && prevMemory) {
+        this.data.memory = prevMemory;
+      }
+      this.watches = (watchPayload.watches || []).map((w) => {
+        const pending = this.targetOverrides.get(w.watch_id);
+        if (!pending) {
+          return w;
+        }
+        const patchSeq = this.targetPatchSeqById.get(w.watch_id) || 0;
+        if (w.target_source === pending || reqSeq >= patchSeq) {
+          this.targetOverrides.delete(w.watch_id);
+          return w;
+        }
+        return { ...w, target_source: pending };
+      });
       if (imPayload?.ok) {
         this.imSettings.applyPayload(imPayload, { quiet: true });
       } else if (imRes && imPayload?.error === 'im_settings_unavailable') {
@@ -343,11 +438,12 @@ export class DashboardController {
           unavailable: true,
         };
       }
-      this.syncPendingBadge(dash.overview?.pending_decisions || 0);
-      this.renderChrome();
+      if (!quiet) {
+        this.renderChrome();
+      }
       this.renderBody({ quiet });
     } catch (err) {
-      if (err?.name === 'AbortError' || !this.opened || quiet) {
+      if (err?.name === 'AbortError' || seq !== this.refreshSeq || quiet) {
         return;
       }
       const body = this.bodyEl();
@@ -359,14 +455,28 @@ export class DashboardController {
     }
   }
 
-  syncPendingBadge(count) {
-    const pill = this.doc.getElementById('dashboardBadge');
-    if (!pill) {
+  async ensureMemoryLoaded() {
+    if (this.memoryLoaded || this.memoryLoading || this.data?.memory) {
+      this.memoryLoaded = Boolean(this.data?.memory);
       return;
     }
-    const n = Number(count) || 0;
-    pill.textContent = n > 99 ? '99+' : String(n);
-    pill.classList.toggle('hidden', n <= 0);
+    this.memoryLoading = true;
+    try {
+      const res = await this.hooks.api('/api/dashboard/memory');
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const payload = await res.json();
+      this.data = { ...this.data, memory: payload.memory || {} };
+      this.memoryLoaded = true;
+      if (this.tab === 'memory') {
+        this.renderBody({ quiet: true });
+      }
+    } catch (err) {
+      this.hooks.notify?.(`加载记忆失败：${err?.message || '网络错误'}`);
+    } finally {
+      this.memoryLoading = false;
+    }
   }
 
   renderLoading() {
@@ -447,6 +557,13 @@ export class DashboardController {
       }
       this.notifyCardEl.remove();
     }
+    const prevScroll = quiet ? body.scrollTop : 0;
+    const openKeys = quiet
+      ? Array.from(body.querySelectorAll('details[open][data-detail-key]'), (d) => d.dataset.detailKey)
+      : [];
+    const activeFilter = quiet && this.filterBarEl && isWithin(this.doc.activeElement, this.filterBarEl)
+      ? this.doc.activeElement.dataset?.filterKey || ''
+      : '';
     body.replaceChildren();
     if (focusState) {
       const { el, start, end } = focusState;
@@ -473,6 +590,23 @@ export class DashboardController {
       this.renderMemoryTab(body);
     } else {
       this.renderOverviewTab(body);
+    }
+    if (quiet) {
+      body.scrollTop = prevScroll;
+      const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape : (v) => String(v);
+      for (const key of openKeys) {
+        const det = body.querySelector(`details[data-detail-key="${esc(key)}"]`);
+        if (det) {
+          det.open = true;
+        }
+      }
+      if (activeFilter && this.filterBarEl) {
+        const next = this.filterBarEl.querySelector(`[data-filter-key="${esc(activeFilter)}"]`);
+        next?.focus?.();
+      }
+    }
+    if (this.tab === 'memory' && !this.data?.memory) {
+      void this.ensureMemoryLoaded();
     }
   }
 
@@ -514,8 +648,9 @@ export class DashboardController {
   renderOverviewTab(body) {
     const ov = this.data.overview || {};
     const kpis = this.el('div', 'dash-kpi-grid');
-    const todayTok =
-      (ov.today_input_tokens || 0) + (ov.today_output_tokens || 0);
+    const todayTok = ov.today_bj_input_tokens !== undefined
+      ? (ov.today_bj_input_tokens || 0) + (ov.today_bj_output_tokens || 0)
+      : (ov.today_input_tokens || 0) + (ov.today_output_tokens || 0);
     kpis.append(
       this.kpiCard(
         '进行中的盯盘',
@@ -543,6 +678,54 @@ export class DashboardController {
       ),
     );
     body.appendChild(kpis);
+    const attention = Array.isArray(ov.attention_tasks) ? ov.attention_tasks : [];
+    if (attention.length) {
+      const attnCard = this.sectionCard('待你拍板 / 正在跑', `${attention.length} 项`);
+      const attnList = this.el('div', 'dash-compact-list');
+      for (const t of attention) {
+        const row = this.el('button', 'dash-attn-row');
+        row.type = 'button';
+        const titleText = cleanTaskTitle(t.thread_title || t.title) || t.task_id;
+        const titleEl = this.el('div', 'dash-attn-title', titleText);
+        titleEl.title = titleText;
+        const sub = t.waiting_brief ? `等待：${t.waiting_brief}` : (t.specialist || 'main');
+        row.append(
+          this.el('span', `dash-state-badge st-${t.status}`, STATE_LABELS[t.status] || t.status),
+          titleEl,
+          this.el('span', 'muted dash-attn-sub', sub),
+        );
+        row.onclick = () => {
+          this.close();
+          this.hooks.onNavigateThread?.(t.thread_key);
+        };
+        attnList.appendChild(row);
+      }
+      attnCard.appendChild(attnList);
+      body.appendChild(attnCard);
+    }
+    const upcoming = Array.isArray(ov.upcoming_wakes) ? ov.upcoming_wakes : [];
+    if (upcoming.length) {
+      const upCard = this.sectionCard('即将触发', `${upcoming.length} 项`);
+      const upList = this.el('div', 'dash-compact-list');
+      for (const w of upcoming) {
+        const row = this.el('button', 'dash-upcoming-row');
+        row.type = 'button';
+        const title = this.el('strong', 'dash-upcoming-title', w.name || w.watch_id);
+        title.title = w.name || w.watch_id;
+        row.append(
+          this.el('span', `dash-state-badge st-${w.state}`, w.kind === 'schedule' ? '定时' : '盯盘'),
+          title,
+          this.el('span', 'muted', formatNextWake(w.next_check_at)),
+        );
+        row.onclick = () => {
+          this.close();
+          this.hooks.onNavigateThread?.(w.owner_thread_key);
+        };
+        upList.appendChild(row);
+      }
+      upCard.appendChild(upList);
+      body.appendChild(upCard);
+    }
 
     const chartsRow = this.el('div', 'dash-grid-2-1');
     const trendCard = this.sectionCard(
@@ -853,8 +1036,9 @@ export class DashboardController {
     }
     const live = this.watches.find((x) => x.watch_id === w.watch_id) || w;
     const seq = (this.targetSeq = (this.targetSeq || 0) + 1);
-    live._targetSeq = seq;
-    this.abortCtrl?.abort();
+    this.targetSeqById.set(watchId, seq);
+    this.targetPatchSeqById.set(watchId, ++this._clock);
+    this.targetOverrides.set(watchId, next);
     live.target_source = next;
     w.target_source = next;
     hintEl.textContent = this.watchTargetHintText(w);
@@ -874,16 +1058,17 @@ export class DashboardController {
       const data = r && typeof r.json === 'function'
         ? await r.json().catch(() => ({}))
         : {};
-      if (live._targetSeq !== seq) {
+      if (this.targetSeqById.get(watchId) !== seq) {
         return;
       }
       if (!r || !r.ok || data?.ok === false) {
         throw new Error(data?.error || String(r?.status || '网络错误'));
       }
-      if (data.watch) {
-        live.target_source = data.watch.target_source;
-        w.target_source = data.watch.target_source;
-      }
+      const confirmed = data.watch?.target_source || next;
+      this.targetOverrides.set(watchId, confirmed);
+      const current = this.watches.find((x) => x.watch_id === watchId) || live;
+      current.target_source = confirmed;
+      w.target_source = confirmed;
       this.syncNotifySummary();
       this.hooks.notify?.(
         next === 'feishu_dm'
@@ -891,9 +1076,12 @@ export class DashboardController {
           : `已将「${w.name || w.watch_id}」设为仅 Web 展示`,
       );
     } catch (err) {
-      if (live._targetSeq !== seq) {
+      if (this.targetSeqById.get(watchId) !== seq) {
         return;
       }
+      this.targetOverrides.delete(watchId);
+      const current = this.watches.find((x) => x.watch_id === watchId) || live;
+      current.target_source = prev;
       live.target_source = prev;
       w.target_source = prev;
       select.value = prev;
@@ -902,7 +1090,8 @@ export class DashboardController {
       this.syncNotifySummary();
       this.hooks.notify?.(`更新投递渠道失败：${err?.message || err}`);
     } finally {
-      if (live._targetSeq === seq) {
+      if (this.targetSeqById.get(watchId) === seq) {
+        this.targetSeqById.delete(watchId);
         this.targetPending.delete(watchId);
         select.disabled = false;
         const selects =
@@ -910,72 +1099,259 @@ export class DashboardController {
         for (const el of selects) {
           if (el.dataset?.watchId === watchId) {
             el.disabled = false;
-            el.value = watchTargetValue(live);
+            const latest = this.watches.find((x) => x.watch_id === watchId) || w;
+            el.value = watchTargetValue(latest);
           }
         }
       }
     }
   }
 
+  filteredWatches() {
+    const f = this.automationFilters;
+    const kind = this.watchFilter && this.watchFilter !== f.kind ? this.watchFilter : f.kind;
+    const q = String(f.q || '').trim().toLowerCase();
+    const list = (this.watches || []).filter((w) => {
+      const isSched = w.kind === 'schedule' || Boolean(w.schedule_id);
+      if (kind === 'schedule' && !isSched) {
+        return false;
+      }
+      if (kind === 'watch' && isSched) {
+        return false;
+      }
+      const eff = effectiveWatchStatus(w);
+      if (f.status === 'active' && w.state === 'done' && !['running', 'queued', 'need_decision', 'failed'].includes(eff)) {
+        return false;
+      }
+      if (f.status === 'running' && eff !== 'running' && eff !== 'queued' && w.state !== 'active') {
+        return false;
+      }
+      if (f.status === 'need_decision' && eff !== 'need_decision' && eff !== 'blocked') {
+        return false;
+      }
+      if (f.status === 'sleeping' && !['sleeping', 'waiting_event', 'planning'].includes(eff)) {
+        return false;
+      }
+      if (f.status === 'paused' && w.state !== 'paused') {
+        return false;
+      }
+      if (f.status === 'failed' && eff !== 'failed') {
+        return false;
+      }
+      if (f.status === 'done' && !(w.state === 'done' && !['running', 'queued', 'need_decision', 'failed'].includes(eff))) {
+        return false;
+      }
+      if (f.target !== 'all' && watchTargetValue(w) !== f.target) {
+        return false;
+      }
+      if (f.group === 'ungrouped' && w.group_id) {
+        return false;
+      }
+      if (f.group && f.group !== 'ungrouped' && String(w.group_id || '') !== f.group) {
+        return false;
+      }
+      if (q) {
+        const hay = `${w.name || ''} ${w.goal || ''} ${w.cron_expr || ''} ${w.group_name || ''}`.toLowerCase();
+        if (!hay.includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return list.sort((a, b) => {
+      const aDone = a.state === 'done' ? 1 : 0;
+      const bDone = b.state === 'done' ? 1 : 0;
+      if (aDone !== bDone) {
+        return aDone - bDone;
+      }
+      const aRun = ['running', 'queued', 'active'].includes(effectiveWatchStatus(a)) ? 0 : 1;
+      const bRun = ['running', 'queued', 'active'].includes(effectiveWatchStatus(b)) ? 0 : 1;
+      if (aRun !== bRun) {
+        return aRun - bRun;
+      }
+      const ta = Date.parse(a.display_next_at || a.next_check_at || a.last_run_at || '') || 0;
+      const tb = Date.parse(b.display_next_at || b.next_check_at || b.last_run_at || '') || 0;
+      return aDone ? tb - ta : ta - tb;
+    });
+  }
+
+  _buildFilterSelect(key, label, options) {
+    const sel = this.el('select', 'dash-select dash-filter-select');
+    sel.dataset.filterKey = key;
+    sel.setAttribute('aria-label', label);
+    for (const [val, text] of options) {
+      const opt = this.el('option', '', text);
+      opt.value = val;
+      sel.appendChild(opt);
+    }
+    sel.value = this.automationFilters[key];
+    sel.onchange = () => {
+      this.automationFilters = { ...this.automationFilters, [key]: sel.value };
+      this._saveAutomationFilters();
+      if (this.watchListEl) {
+        this.renderWatchList(this.watchListEl);
+      }
+    };
+    return sel;
+  }
+
   renderWatchesTab(body) {
     this.syncNotifySummary();
     body.appendChild(this.ensureNotifyCard());
-    this.watchListEl = this.el('div', 'dash-watch-list');
+    const bar = this.el('div', 'dash-filter-bar');
+    this.filterBarEl = bar;
+    const f = this.automationFilters;
+    const counts = { all: 0, schedule: 0, watch: 0 };
+    for (const w of this.watches || []) {
+      if (w.state === 'done' && effectiveWatchStatus(w) === 'done') {
+        continue;
+      }
+      counts.all += 1;
+      if (w.kind === 'schedule' || w.schedule_id) {
+        counts.schedule += 1;
+      } else {
+        counts.watch += 1;
+      }
+    }
+    const seg = this.el('div', 'dash-seg dash-filter-types');
+    [
+      ['all', `全部 ${counts.all}`],
+      ['schedule', `定时提醒 ${counts.schedule}`],
+      ['watch', `盯盘 ${counts.watch}`],
+    ].forEach(([id, label]) => {
+      const btn = this.el('button', `dash-seg-btn${f.kind === id ? ' active' : ''}`, label);
+      btn.type = 'button';
+      btn.onclick = () => {
+        this.watchFilter = id;
+        this.automationFilters = { ...this.automationFilters, kind: id };
+        this._saveAutomationFilters();
+        this.renderBody({ quiet: true });
+      };
+      seg.appendChild(btn);
+    });
+    bar.appendChild(seg);
+    bar.appendChild(this._buildFilterSelect('status', '按状态筛选', [
+      ['active', '状态：未结束'],
+      ['running', '状态：运行中'],
+      ['need_decision', '状态：待拍板/受阻'],
+      ['sleeping', '状态：休眠待唤醒'],
+      ['paused', '状态：已暂停'],
+      ['failed', '状态：失败'],
+      ['done', '状态：已结束'],
+      ['all', '状态：全部'],
+    ]));
+    bar.appendChild(this._buildFilterSelect('target', '按投递渠道筛选', [
+      ['all', '渠道：全部'],
+      ['feishu_dm', '渠道：飞书推送'],
+      ['web', '渠道：仅 Web'],
+    ]));
+    const groupOpts = [['', '分组：全部'], ['ungrouped', '分组：未分组']];
+    for (const g of this.data?.groups || []) {
+      groupOpts.push([g.group_id, `分组：${g.name}`]);
+    }
+    bar.appendChild(this._buildFilterSelect('group', '按会话分组筛选', groupOpts));
+    const search = this.el('input', 'dash-filter-search');
+    search.type = 'search';
+    search.placeholder = '搜索名称 / 周期…';
+    search.setAttribute('aria-label', '搜索自动化任务');
+    search.dataset.filterKey = 'q';
+    search.value = f.q;
+    search.addEventListener('compositionstart', () => { this.filterComposing = true; });
+    search.addEventListener('compositionend', () => {
+      this.filterComposing = false;
+      this.automationFilters = { ...this.automationFilters, q: search.value };
+      if (this.watchListEl) {
+        this.renderWatchList(this.watchListEl);
+      }
+    });
+    search.addEventListener('input', () => {
+      if (this.filterComposing) {
+        return;
+      }
+      clearTimeout(this.filterSearchTimer);
+      this.filterSearchTimer = setTimeout(() => {
+        this.automationFilters = { ...this.automationFilters, q: search.value };
+        if (this.watchListEl) {
+          this.renderWatchList(this.watchListEl);
+        }
+      }, 200);
+    });
+    bar.appendChild(search);
+    const isFiltered = f.kind !== 'all' || f.status !== 'active' || f.target !== 'all' || f.group || f.q;
+    if (isFiltered) {
+      const clear = this.el('button', 'btn sm subtle', '清空筛选');
+      clear.type = 'button';
+      clear.onclick = () => {
+        this.watchFilter = 'all';
+        this.automationFilters = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
+        this._saveAutomationFilters();
+        this.renderBody({ quiet: true });
+      };
+      bar.appendChild(clear);
+    }
+    const createBtn = this.el('button', 'btn sm primary', '＋ 新建盯盘');
+    createBtn.type = 'button';
+    createBtn.onclick = () => {
+      this.close();
+      this.hooks.onNewWatch?.();
+    };
+    bar.appendChild(createBtn);
+    body.appendChild(bar);
+    this.watchListEl = this.el('div', 'dash-watch-grid');
     this.renderWatchList(this.watchListEl);
     body.appendChild(this.watchListEl);
   }
 
   renderWatchList(container) {
     container.replaceChildren();
-    const bar = this.el('div', 'dash-filter-bar');
-    const filters = this.el('div', 'dash-seg');
-    [
-      ['all', '全部'],
-      ['watch', '盯盘'],
-      ['schedule', '定时提醒'],
-    ].forEach(([id, label]) => {
-      const b = this.el('button', 'dash-seg-btn' + (this.watchFilter === id ? ' active' : ''), label);
-      b.type = 'button';
-      b.onclick = () => {
-        this.watchFilter = id;
-        this.renderBody();
-      };
-      filters.appendChild(b);
-    });
-    const newBtn = this.el('button', 'btn primary sm', '＋ 新建盯盘');
-    newBtn.type = 'button';
-    newBtn.onclick = () => {
-      this.close();
-      this.hooks.onNewWatch?.();
-    };
-    bar.append(filters, newBtn);
-    container.appendChild(bar);
-
-    const list = this.watches.filter(
-      (w) => this.watchFilter === 'all' || (w.kind || 'watch') === this.watchFilter,
-    );
+    const list = this.filteredWatches();
     if (!list.length) {
+      const hasAny = (this.watches || []).length > 0;
       container.appendChild(
-        this.el('div', 'dash-empty', '还没有盯盘或定时提醒。点击「新建盯盘」用计划模式描述目标即可创建。'),
+        this.el(
+          'div',
+          'dash-empty',
+          hasAny
+            ? '没有符合当前筛选的定时或盯盘，可调整条件或点击「清空筛选」。'
+            : '还没有定时或盯盘。点击右上角「＋ 新建盯盘」创建第一个任务。',
+        ),
       );
       return;
     }
-    const grid = this.el('div', 'dash-watch-grid');
-    list.forEach((w) => grid.appendChild(this.watchCard(w)));
-    container.appendChild(grid);
+    for (const w of list) {
+      container.appendChild(this.watchCard(w));
+    }
   }
 
   watchCard(w) {
+    const isSched = w.kind === 'schedule' || Boolean(w.schedule_id);
+    const eff = effectiveWatchStatus(w);
+    const isOpenLive = ['running', 'queued', 'need_decision', 'active'].includes(eff);
     const card = this.el('article', 'dash-watch-card');
+    card.dataset.kind = isSched ? 'schedule' : 'watch';
+    card.dataset.watchId = w.watch_id;
     const head = this.el('div', 'dash-watch-head');
     const titleWrap = this.el('div', 'dash-watch-title-wrap');
-    const st = this.el('span', `dash-state-badge st-${w.state}`);
-    st.innerHTML = renderWatchStateIcon(w.state);
-    st.appendChild(this.el('span', '', watchStateLabel(w.state)));
-    titleWrap.append(st, this.el('span', 'dash-kind-tag', w.kind === 'schedule' ? '定时提醒' : '盯盘'));
+    const st = this.el('span', `dash-state-badge st-${eff}`);
+    st.innerHTML = renderWatchStateIcon(eff);
+    const effLabel = eff === 'blocked'
+      ? '受阻挂起'
+      : (STATE_LABELS[eff] && ['running', 'queued', 'failed'].includes(eff)
+        ? STATE_LABELS[eff]
+        : watchStateLabel(eff));
+    st.appendChild(this.el('span', '', effLabel));
+    titleWrap.append(st, this.el('span', 'dash-kind-tag', isSched ? '定时提醒' : '盯盘'));
+    if (w.group_name) {
+      titleWrap.appendChild(this.el('span', 'dash-kind-tag', w.group_name));
+    }
     head.append(titleWrap, this.el('div', 'dash-watch-name', w.name || w.watch_id));
     card.appendChild(head);
-    if (w.goal) {
+    if (isSched) {
+      const cadence = describeScheduleCadence(w);
+      if (cadence) {
+        card.appendChild(this.el('p', 'dash-watch-goal mono', cadence));
+      }
+    } else if (w.goal) {
       card.appendChild(this.el('p', 'dash-watch-goal', w.goal));
     }
 
@@ -988,17 +1364,21 @@ export class DashboardController {
         ? `${formatCompactTokens(w.tokens_used || 0)} / ${formatCompactTokens(w.token_budget)}`
         : `${formatCompactTokens(w.tokens_used || 0)}（预算：不限）`;
     const meta = this.el('div', 'dash-watch-meta');
-    meta.append(
-      this.el('span', '', `唤醒 ${budgetTxt}`),
-      this.el('span', '', `Tokens ${tokTxt}`),
+    if (!isSched) {
+      meta.append(
+        this.el('span', '', `唤醒 ${budgetTxt}`),
+        this.el('span', '', `Tokens ${tokTxt}`),
+      );
+    }
+    meta.appendChild(
       this.el('span', '', w.state === 'paused'
         ? '已暂停，不会自动唤醒'
-        : formatNextWake(w.next_check_at)),
+        : formatNextWake(w.display_next_at || w.next_check_at)),
     );
     card.appendChild(meta);
 
     const receipt = w.last_receipt || {};
-    if (receipt.wake) {
+    if (!isSched && receipt.wake) {
       const receiptLine = this.el('div', 'dash-watch-receipt');
       const untilTxt = receipt.until_satisfied ? '终止条件已满足' : '继续观察中';
       const parts = [`最近回执 #${receipt.wake}`, untilTxt];
@@ -1009,30 +1389,52 @@ export class DashboardController {
       card.appendChild(receiptLine);
     }
 
-    const details = this.el('details', 'dash-watch-details');
-    details.appendChild(this.el('summary', '', '游标 · 工作项 · 长期备注'));
-    const pre = this.el('pre', 'dash-watch-json');
-    const cursor = { ...(w.cursor || {}) };
-    delete cursor._poller;
-    pre.textContent = JSON.stringify(
-      {
-        cursor,
-        work_keys: w.work_keys || {},
-        standing_notes: w.standing_notes || [],
-      },
-      null,
-      2,
-    );
-    details.appendChild(pre);
-    card.appendChild(details);
+    if (!isSched) {
+      const details = this.el('details', 'dash-watch-details');
+      details.dataset.detailKey = `cursor:${w.watch_id}`;
+      details.appendChild(this.el('summary', '', '游标 · 工作项 · 长期备注'));
+      const pre = this.el('pre', 'dash-watch-json');
+      const cursor = { ...(w.cursor || {}) };
+      delete cursor._poller;
+      pre.textContent = JSON.stringify(
+        {
+          cursor,
+          work_keys: w.work_keys || {},
+          standing_notes: w.standing_notes || [],
+        },
+        null,
+        2,
+      );
+      details.appendChild(pre);
+      card.appendChild(details);
+    }
+
+    const runs = Array.isArray(w.recent_runs) ? w.recent_runs : [];
+    if (runs.length) {
+      const runBox = this.el('div', 'dash-watch-runs');
+      runBox.appendChild(this.el('div', 'dash-watch-runs-title muted', '最近运行'));
+      for (const run of runs.slice(0, 3)) {
+        const row = this.el('button', 'dash-watch-run-row');
+        row.type = 'button';
+        const runSt = run.status || 'done';
+        row.append(
+          this.el('span', `dash-state-badge st-${runSt}`, STATE_LABELS[runSt] || runSt),
+          this.el('span', 'dash-watch-run-title', run.title || run.thread_key),
+          this.el('span', 'muted', String(run.created_at || '').slice(5, 16).replace('T', ' ')),
+        );
+        row.onclick = () => {
+          this.close();
+          this.hooks.onNavigateThread?.(run.thread_key || w.owner_thread_key);
+        };
+        runBox.appendChild(row);
+      }
+      card.appendChild(runBox);
+    }
 
     const targetRow = this.el('div', 'dash-watch-target-row');
     const targetLabel = this.el('span', 'dash-watch-target-label', '结果投递');
     const targetSel = this.el('select', 'dash-select dash-watch-target');
-    targetSel.setAttribute(
-      'aria-label',
-      `${w.name || w.watch_id} 投递渠道`,
-    );
+    targetSel.setAttribute('aria-label', `${w.name || w.watch_id} 投递渠道`);
     const im = this.imStatus;
     const feishuReady = Boolean(im?.enabled && im?.connected && im?.home);
     for (const [val, label] of [
@@ -1046,11 +1448,7 @@ export class DashboardController {
     targetSel.dataset.watchId = String(w.watch_id || '');
     targetSel.disabled = this.targetPending.has(targetSel.dataset.watchId);
     targetSel.value = watchTargetValue(w);
-    const hintEl = this.el(
-      'div',
-      'dash-watch-target-hint muted',
-      this.watchTargetHintText(w),
-    );
+    const hintEl = this.el('div', 'dash-watch-target-hint muted', this.watchTargetHintText(w));
     hintEl.classList.toggle('hidden', !hintEl.textContent);
     targetSel.onchange = () => {
       void this.changeWatchTarget(w, targetSel, hintEl);
@@ -1059,13 +1457,26 @@ export class DashboardController {
     card.append(targetRow, hintEl);
 
     const actions = this.el('div', 'dash-watch-actions');
+    if (w.owner_thread_key) {
+      const jump = this.el(
+        'button',
+        eff === 'need_decision' || eff === 'blocked' ? 'btn sm primary' : 'btn sm subtle',
+        eff === 'need_decision' ? '去拍板' : '查看会话',
+      );
+      jump.type = 'button';
+      jump.onclick = () => {
+        this.close();
+        this.hooks.onNavigateThread?.(w.owner_thread_key);
+      };
+      actions.appendChild(jump);
+    }
     const mkBtn = (label, action, cls = 'btn sm subtle') => {
       const b = this.el('button', cls, label);
       b.type = 'button';
       b.onclick = async () => {
         b.disabled = true;
         try {
-          await this.hooks.api(
+          const r = await this.hooks.api(
             `/api/watches/${encodeURIComponent(w.watch_id)}/control`,
             {
               method: 'POST',
@@ -1073,25 +1484,52 @@ export class DashboardController {
               body: JSON.stringify({ action }),
             },
           );
+          if (!r || !r.ok) {
+            throw new Error(`HTTP ${r?.status || '错误'}`);
+          }
           await this.refresh(true);
+        } catch (err) {
+          this.hooks.notify?.(`操作失败：${err?.message || err}`);
         } finally {
           b.disabled = false;
         }
       };
       return b;
     };
-    const wid = w.watch_id;
-    actions.appendChild(mkBtn('立即跑一轮', 'run_now', 'btn sm primary'));
-    if (w.state === 'paused') {
+    const wid = String(w.watch_id || '');
+    if (eff !== 'need_decision' && eff !== 'blocked') {
+      actions.appendChild(mkBtn('立即跑一轮', 'run_now', 'btn sm primary'));
+    }
+    if (w.state === 'paused' || w.state === 'failed') {
       actions.appendChild(mkBtn('恢复', 'resume'));
     } else if (w.state !== 'done') {
       actions.appendChild(mkBtn('暂停', 'pause'));
     }
     if (w.state !== 'done') {
       actions.appendChild(mkBtn('结束', 'cancel', 'btn sm subtle danger'));
-    }
-    if (!wid.startsWith('watch_sched_')) {
-      actions.appendChild(this.el('span', 'dash-watch-id muted', wid.slice(0, 16)));
+    } else if (!isOpenLive) {
+      const delBtn = this.el('button', 'btn sm subtle danger', '删除');
+      delBtn.type = 'button';
+      delBtn.onclick = async () => {
+        const confirmFn = this.doc.defaultView?.confirm || globalThis.confirm;
+        if (typeof confirmFn === 'function' && !confirmFn(`确认删除「${w.name || wid}」？历史会话仍会保留。`)) {
+          return;
+        }
+        delBtn.disabled = true;
+        try {
+          const r = await this.hooks.api(`/api/watches/${encodeURIComponent(wid)}`, { method: 'DELETE' });
+          if (!r || !r.ok) {
+            throw new Error(`HTTP ${r?.status || '错误'}`);
+          }
+          this.watches = this.watches.filter((x) => x.watch_id !== wid);
+          this.renderBody({ quiet: true });
+          this.hooks.notify?.(`已删除「${w.name || wid}」`);
+        } catch (err) {
+          this.hooks.notify?.(`删除失败：${err?.message || err}`);
+          delBtn.disabled = false;
+        }
+      };
+      actions.appendChild(delBtn);
     }
     card.appendChild(actions);
     return card;
@@ -1156,13 +1594,24 @@ export class DashboardController {
     const items = [
       { kind: 'global', key: 'MEMORY.md', title: '全局记忆', sub: 'MEMORY.md · 所有分身共享', content: mem.global_memory || '' },
     ];
+    (mem.domains || []).forEach((d) => {
+      items.push({
+        kind: 'domain',
+        key: d.slug,
+        title: d.title || d.slug,
+        sub: `domains/${d.slug}.md`,
+        content: d.content || '',
+        redirect: '',
+      });
+    });
     (mem.topics || []).forEach((t) => {
       items.push({
         kind: 'topic',
         key: t.slug,
         title: t.title || t.slug,
-        sub: `topics/${t.slug}.md`,
+        sub: t.redirect ? `topics/${t.slug}.md → ${t.redirect}` : `topics/${t.slug}.md`,
         content: t.content || '',
+        redirect: t.redirect || '',
       });
     });
     if (mem.activity_log) {
@@ -1189,7 +1638,23 @@ export class DashboardController {
     }
     const layout = this.el('div', 'dash-memory-layout');
     const nav = this.el('aside', 'dash-memory-nav');
-    nav.appendChild(this.el('div', 'dash-mem-sec', '共享记忆库（非分身隔离）'));
+    nav.appendChild(this.el('div', 'dash-mem-sec', '共享记忆库（domains + 旧 topics）'));
+    const proposals = Array.isArray(mem.skill_proposals) ? mem.skill_proposals : [];
+    if (proposals.length) {
+      nav.appendChild(
+        this.el(
+          'button',
+          'dash-mem-item' + (this.memorySel.kind === 'skills' ? ' active' : ''),
+          `技能提案 (${proposals.length})`,
+        ),
+      );
+      const sBtn = nav.lastChild;
+      sBtn.type = 'button';
+      sBtn.onclick = () => {
+        this.memorySel = { kind: 'skills', key: 'skills' };
+        this.renderBody();
+      };
+    }
     items.forEach((item) => {
       const active =
         this.memorySel.kind === item.kind && this.memorySel.key === item.key;
@@ -1236,16 +1701,51 @@ export class DashboardController {
       });
       tl.append(graph, rows);
       pane.appendChild(tl);
+    } else if (this.memorySel.kind === 'skills' && proposals.length) {
+      pane.appendChild(this.el('div', 'dash-mem-pane-title', `技能提案 (${proposals.length})`));
+      proposals.forEach((p) => {
+        const card = this.el('div', 'dash-card');
+        card.appendChild(this.el('div', 'dash-mem-item-title', p.title || '未命名提案'));
+        card.appendChild(this.el('div', 'dash-mem-item-sub', `触发：${p.trigger || '-'}`));
+        card.appendChild(this.el('div', '', `建议：${p.do_instead || '-'}`));
+        if (p.target) {
+          card.appendChild(this.el('div', 'dash-mem-item-sub', `目标：${p.target}`));
+        }
+        pane.appendChild(card);
+      });
     } else {
       const sel =
         items.find(
           (i) => i.kind === this.memorySel.kind && i.key === this.memorySel.key,
         ) || items[0];
+    if (sel.kind === 'global' && mem.global_truncated) {
+      pane.appendChild(this.el('div', 'dash-empty', '内容较长已截断展示前 32KB，完整内容请查看仓库 MEMORY.md。'));
+    }
+    if (sel.kind === 'topic' && mem.topics_truncated) {
+      pane.appendChild(this.el('div', 'dash-empty', `共 ${mem.total_topics || ''} 个主题，当前仅展示最近更新的前 30 个。`));
+    }
       pane.appendChild(this.el('div', 'dash-mem-pane-title', sel.title));
+      if (sel.redirect) {
+        const targetSlug = sel.redirect.split('/').pop().replace(/\.md$/, '');
+        const banner = this.el('div', 'dash-mem-item-sub', `已迁移至 ${sel.redirect}（点击跳转）`);
+        banner.style.cursor = 'pointer';
+        banner.onclick = () => {
+          const target = items.find((i) => i.kind === 'domain' && i.key === targetSlug);
+          if (target) {
+            this.memorySel = { kind: target.kind, key: target.key };
+            this.renderBody();
+          }
+        };
+        pane.appendChild(banner);
+      }
       const article = this.el('article', 'dash-mem-markdown md-body');
       const text = sel.content || '_（暂无内容）_';
       article.innerHTML = this.mdRenderer(text);
       article.querySelectorAll('a').forEach((a) => {
+        const href = String(a.getAttribute('href') || '');
+        if (href.startsWith('#')) {
+          return;
+        }
         a.setAttribute('rel', 'noopener noreferrer');
         a.setAttribute('target', '_blank');
       });

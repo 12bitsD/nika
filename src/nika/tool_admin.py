@@ -305,6 +305,14 @@ def _authorize_target(
         return Completed("Consult peer review is read-only", is_error=True)
     caller = str(ident.specialist) if ident is not None else ""
     role = str(args.get("role") or caller).strip()
+    if (
+        caller
+        and caller != SpecialistId.MAIN
+        and caller not in runtime._roles.get("tool_manage", frozenset())
+    ):
+        return Completed(
+            "Only 'main' may manage specialist tools", is_error=True
+        )
     if caller != SpecialistId.MAIN and role != caller:
         return Completed(
             "Only 'main' may manage tools for other roles", is_error=True

@@ -16,6 +16,10 @@ const DEFAULT_IDS = {
   closeBtn: 'modelCfgCloseBtn',
   saveBtn: 'modelCfgSaveBtn',
   remoteBtn: 'modelCfgRemoteBtn',
+  dreamingCard: 'dreamingModelCard',
+  dreamingSelect: 'dreamingModelSelect',
+  dreamingSaveBtn: 'dreamingModelSaveBtn',
+  dreamingCurrent: 'dreamingModelCurrent',
 };
 
 function formatContextWindow(value) {
@@ -110,6 +114,11 @@ export class ModelSettingsController {
     this.els.remoteBtn.onclick = () => {
       void this.loadRemote();
     };
+    if (this.els.dreamingSaveBtn) {
+      this.els.dreamingSaveBtn.onclick = () => {
+        void this.saveDreamingModel();
+      };
+    }
     this.els.alias.addEventListener('input', () => {
       this._aliasTouched = true;
     });
@@ -341,6 +350,85 @@ export class ModelSettingsController {
         ? '已拉取 ' + String(this.remoteModels.length) + ' 个网关模型 · ' + baseHint
         : baseHint,
     );
+    await this.refreshDreamingModel();
+  }
+
+  async refreshDreamingModel() {
+    const sel = this.els.dreamingSelect;
+    if (!sel) {
+      return;
+    }
+    let info = null;
+    try {
+      const r = await this.hooks.api('/api/models/dreaming');
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok && typeof data.alias === 'string') {
+        info = data;
+      }
+    } catch {
+      info = null;
+    }
+    const defaultAlias = String(info?.default || this.data.default || 'default');
+    const configured = String(info?.configured_alias || 'default');
+    const effective = String(
+      info?.alias || this.data.current?.model || defaultAlias,
+    );
+    const modelId = String(info?.model_id || '');
+    const catalogModels = Array.isArray(this.data.models) ? this.data.models : [];
+    const available = Array.isArray(info?.available) && info.available.length
+      ? info.available
+      : catalogModels.filter((m) => m && m.configured !== false);
+    const options = [
+      { value: 'default', label: `跟随默认模型 (${defaultAlias})` },
+    ];
+    available.forEach((item) => {
+      if (!item || !item.alias || item.alias === 'default') {
+        return;
+      }
+      const mid = item.model_id ? ` · ${item.model_id}` : '';
+      options.push({ value: item.alias, label: `${item.alias}${mid}` });
+    });
+    if (
+      configured !== 'default' &&
+      !options.some((o) => o.value === configured)
+    ) {
+      options.push({ value: configured, label: configured });
+    }
+    sel.textContent = '';
+    options.forEach((opt) => {
+      const el = this.doc.createElement('option');
+      el.value = opt.value;
+      el.textContent = opt.label;
+      sel.appendChild(el);
+    });
+    sel.value = configured;
+    if (this.els.dreamingCurrent) {
+      const suffix = modelId && modelId !== effective ? ` (${modelId})` : '';
+      this.els.dreamingCurrent.textContent = `当前生效：${effective}${suffix}`;
+    }
+  }
+
+  async saveDreamingModel() {
+    const alias = String(this.els.dreamingSelect?.value || 'default');
+    try {
+      const r = await this.hooks.api('/api/models/dreaming', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alias }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok || !data.ok) {
+        this.setStatus(
+          '保存记忆模型失败: ' + (data.error || String(r.status)),
+          true,
+        );
+        return;
+      }
+      this.hooks.notify?.('已保存记忆整理模型');
+      await this.refreshDreamingModel();
+    } catch (err) {
+      this.setStatus('保存记忆模型失败: ' + err.message, true);
+    }
   }
 
   renderRemoteList() {

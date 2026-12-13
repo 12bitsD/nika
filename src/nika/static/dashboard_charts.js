@@ -9,7 +9,7 @@ const DONUT_COLORS = [
   'var(--err)',
 ];
 
-export function escHtml(raw) {
+function escHtml(raw) {
   return String(raw ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
@@ -28,18 +28,28 @@ function fmt(n) {
 }
 
 export function formatCompactTokens(v) {
-  const n = num(v);
+  let n = num(v);
+  const unit = (div, digits, suffix, nextDiv) => {
+    const rounded = Number((n / div).toFixed(digits));
+    if (nextDiv && rounded * div >= nextDiv) {
+      n = nextDiv;
+      return null;
+    }
+    return String(rounded).replace(/\.0$/, '') + suffix;
+  };
   if (n >= 1e9) {
-    return (n / 1e9).toFixed(n >= 1e10 ? 0 : 1).replace(/\.0$/, '') + 'B';
+    return unit(1e9, n >= 1e10 ? 0 : 1, 'B', 0);
   }
   if (n >= 1e6) {
-    return (n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, '') + 'M';
+    return unit(1e6, n >= 1e7 ? 0 : 1, 'M', 1e9) || unit(1e9, 1, 'B', 0);
   }
   if (n >= 1e3) {
-    return (n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '') + 'k';
+    return unit(1e3, n >= 1e4 ? 0 : 1, 'k', 1e6) || unit(1e6, 1, 'M', 1e9);
   }
   return String(Math.round(n));
 }
+
+let _gradSeq = 0;
 
 export function formatUsd(v) {
   const n = Number(v);
@@ -82,6 +92,7 @@ function smoothPath(pts, minY = -Infinity, maxY = Infinity) {
 }
 
 export function renderUsageTrendChart(daysData) {
+  const gradId = `dashTrendGrad${++_gradSeq}`;
   const rows = Array.isArray(daysData) ? daysData : [];
   const W = 720;
   const H = 250;
@@ -129,7 +140,7 @@ export function renderUsageTrendChart(daysData) {
   if (n > 1) {
     const areaD =
       `${lineD} L ${fmt(pts[n - 1][0])} ${fmt(baseY)} L ${fmt(pts[0][0])} ${fmt(baseY)} Z`;
-    area = `<path d="${areaD}" fill="url(#dashTrendGrad)"/>`;
+    area = `<path d="${areaD}" fill="url(#${gradId})"/>`;
     line =
       `<path d="${lineD}" fill="none" stroke="var(--accent)" stroke-width="2" ` +
       'stroke-linecap="round" stroke-linejoin="round"/>';
@@ -179,7 +190,7 @@ export function renderUsageTrendChart(daysData) {
   return (
     `<svg class="dash-trend-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" ` +
     'role="img" aria-label="每日 Token 用量趋势">' +
-    '<defs><linearGradient id="dashTrendGrad" x1="0" y1="0" x2="0" y2="1">' +
+    `<defs><linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">` +
     '<stop offset="0%" stop-color="var(--accent)" stop-opacity="0.28"/>' +
     '<stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>' +
     '</linearGradient></defs>' +
@@ -217,7 +228,18 @@ function donutArc(cx, cy, rOuter, rInner, startDeg, endDeg) {
 }
 
 export function renderSpecialistDonut(specialists) {
-  const list = Array.isArray(specialists) ? specialists.slice(0, 5) : [];
+  const all = Array.isArray(specialists) ? specialists : [];
+  const list = all.slice(0, 5);
+  if (all.length > 5) {
+    const rest = all.slice(5).reduce(
+      (acc, s) => ({
+        input_tokens: acc.input_tokens + num(s?.input_tokens),
+        output_tokens: acc.output_tokens + num(s?.output_tokens),
+      }),
+      { input_tokens: 0, output_tokens: 0 },
+    );
+    list.push({ specialist: '其他', ...rest });
+  }
   const values = list.map((s) => num(s?.input_tokens) + num(s?.output_tokens));
   const total = values.reduce((a, b) => a + b, 0);
   const cx = 100;

@@ -23,6 +23,8 @@ from nextloop import (
     TurnTrace,
 )
 
+from .error_view import redact_display_text
+
 logger = logging.getLogger(__name__)
 
 _KEY_ARG_FIELDS = (
@@ -65,7 +67,7 @@ def format_duration_ms(ms: float | None) -> str:
 
 
 def _truncate(text: str, limit: int) -> str:
-    cleaned = " ".join(text.strip().split())
+    cleaned = " ".join(redact_display_text(text).strip().split())
     return f"{cleaned[:limit]}…" if len(cleaned) > limit else cleaned
 
 
@@ -292,7 +294,7 @@ _AGENT_STATUS_BADGES: Mapping[str, str] = MappingProxyType(
     }
 )
 _HIGH_RISK_TOOLS = frozenset(
-    {"git_host_push", "lark_full", "wiki_propose_or_write"}
+    {"git_host_push", "lark_full", "wiki_propose_or_write", "bash"}
 )
 
 
@@ -316,21 +318,24 @@ class ApprovalBrief:
     data: dict[str, Any] = field(default_factory=dict)
 
     def render_markdown(self) -> str:
-        scope = f"（范围：`{self.scope}`）" if self.scope else ""
+        safe_scope = redact_display_text(self.scope)
+        scope = f"（范围：`{safe_scope}`）" if safe_scope else ""
         lines = [f"**⚠️ 待拍板操作**{scope}"]
-        lines.extend(f"- {item}" for item in self.items)
+        lines.extend(
+            f"- {redact_display_text(item)}" for item in self.items
+        )
         if self.expires_at:
             lines.append(f"- 过期时间：`{self.expires_at}`")
         if self.detail and not self.items:
-            lines.append(f"- 原因：{self.detail}")
+            lines.append(f"- 原因：{redact_display_text(self.detail)}")
         return "\n".join(lines)
 
     def as_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
-            "scope": self.scope,
-            "items": list(self.items),
+            "scope": redact_display_text(self.scope),
+            "items": [redact_display_text(i) for i in self.items],
             "expires_at": self.expires_at,
-            "detail": self.detail,
+            "detail": redact_display_text(self.detail),
         }
         if self.kind != "approval":
             payload["kind"] = self.kind
@@ -344,13 +349,14 @@ def _format_approval_call(name: str, raw_args: str) -> str:
         parsed = json.loads(raw_args)
     except ValueError:
         parsed = None
+    safe_name = redact_display_text(name)
     if name == "git_host_push" and isinstance(parsed, Mapping):
-        repo = str(parsed.get("repo_path", ""))
-        remote = str(parsed.get("remote", "origin"))
-        branch = str(parsed.get("branch", "HEAD"))
+        repo = redact_display_text(str(parsed.get("repo_path", "")))[:160]
+        remote = redact_display_text(str(parsed.get("remote", "origin")))[:80]
+        branch = redact_display_text(str(parsed.get("branch", "HEAD")))[:80]
         return f"`git_host_push`：`{repo}` → `{remote}/{branch}`"
-    summary = summarize_tool_args(name, raw_args, limit=80)
-    return f"`{name}` {summary}".rstrip()
+    summary = summarize_tool_args(safe_name, raw_args, limit=80)
+    return f"`{safe_name}` {summary}".rstrip()
 
 
 def _decode_call(call: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -390,7 +396,7 @@ def _result_denial(payload: Mapping[str, Any]) -> tuple[str, str]:
     if "[NEED_DECISION]" not in text:
         return "", ""
     cid = str(msg.get("tool_call_id") or payload.get("tool_call_id") or "")
-    return cid, text.strip().splitlines()[0][:160]
+    return cid, redact_display_text(text.strip().splitlines()[0])[:160]
 
 
 def _collect_risky_calls(
@@ -464,67 +470,230 @@ async def _native_approval_items(
     )
 
 
-async def build_approval_brief(task: Any, store: Any) -> ApprovalBrief:
-    """Reconstruct concrete tool/args/scope behind a NEED_DECISION task."""
-    sid = str(task.session_id)
-    items, detail = await _safe_surface(store, sid)
-    native_items, expires_at = await _native_approval_items(store, sid)
-    plan_json = str(getattr(task, "plan_json", "") or "")
-    if plan_json:
-        try:
-            plan = json.loads(plan_json)
-        except ValueError:
-            plan = None
-        if isinstance(plan, dict):
-            goal = str(plan.get("goal") or "")
-            sections: list[str] = []
-            if plan.get("background"):
-                sections.append(f"背景: {plan['background']}")
-            if goal:
-                sections.append(f"目标: {goal}")
-            files = plan.get("files") or []
-            if files:
-                sections.append("涉及文件: " + ", ".join(map(str, files)))
-            steps = plan.get("steps") or []
-            if steps:
-                sections.append(
-                    "实施步骤:\n"
-                    + "\n".join(
-                        f"{i + 1}. {s}" for i, s in enumerate(steps)
-                    )
-                )
-            verification = plan.get("verification") or []
-            if verification:
-                sections.append(
-                    "验证方式:\n"
-                    + "\n".join(f"- {s}" for s in verification)
-                )
-            risks = plan.get("risks") or []
-            if risks:
-                sections.append(
-                    "风险:\n" + "\n".join(f"- {s}" for s in risks)
-                )
-            watch = plan.get("watch")
-            if isinstance(watch, dict):
-                sections.append(
-                    "盯盘规则: 每 "
-                    f"{watch.get('wake_interval_sec', 0)}s 或事件触发，"
-                    f"停止条件 {watch.get('until', 'false')}"
-                )
-            return ApprovalBrief(
-                scope=goal or str(task.pending_approval_scope or ""),
-                items=tuple(sections),
-                expires_at=expires_at,
-                detail=detail,
-                kind="plan",
-                data=plan,
-            )
+WAITING_APPROVAL_SNAPSHOT_VERSION = 1
+WAITING_APPROVAL_MAX_BYTES = 16 * 1024
+
+
+def _dump_waiting_snapshot(payload: Mapping[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def encode_waiting_approval(
+    brief: ApprovalBrief, *, requested_at: str
+) -> str:
+    """Serialize an ApprovalBrief into a bounded v1 JSON snapshot (pure)."""
+    payload: dict[str, Any] = {
+        "version": WAITING_APPROVAL_SNAPSHOT_VERSION,
+        "requested_at": requested_at,
+        "scope": redact_display_text(brief.scope),
+        "items": [redact_display_text(i) for i in brief.items],
+        "expires_at": brief.expires_at,
+        "detail": redact_display_text(brief.detail),
+        "kind": brief.kind,
+        "data": dict(brief.data),
+    }
+    raw = _dump_waiting_snapshot(payload)
+    if len(raw.encode("utf-8")) <= WAITING_APPROVAL_MAX_BYTES:
+        return raw
+    payload["items"] = [item[:512] for item in brief.items[:8]]
+    raw = _dump_waiting_snapshot(payload)
+    if len(raw.encode("utf-8")) <= WAITING_APPROVAL_MAX_BYTES:
+        return raw
+    payload["data"] = {}
+    while payload["items"]:
+        raw = _dump_waiting_snapshot(payload)
+        if len(raw.encode("utf-8")) <= WAITING_APPROVAL_MAX_BYTES:
+            return raw
+        payload["items"] = payload["items"][:-1]
+    payload["detail"] = brief.detail[:2048]
+    payload["scope"] = brief.scope[:256]
+    raw = _dump_waiting_snapshot(payload)
+    if len(raw.encode("utf-8")) > WAITING_APPROVAL_MAX_BYTES:
+        payload["detail"] = brief.detail[:512]
+        raw = _dump_waiting_snapshot(payload)
+    return raw
+
+
+def approval_brief_from_snapshot(raw: str) -> ApprovalBrief | None:
+    """Decode a persisted v1 waiting_approval snapshot; invalid -> None."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    version = obj.get("version")
+    if type(version) is not int or version != WAITING_APPROVAL_SNAPSHOT_VERSION:
+        return None
+    scope = obj.get("scope")
+    items = obj.get("items")
+    expires_at = obj.get("expires_at")
+    detail = obj.get("detail")
+    kind = obj.get("kind")
+    data = obj.get("data")
+    requested_at = obj.get("requested_at", "")
+    if not (
+        isinstance(scope, str)
+        and isinstance(items, list)
+        and all(isinstance(item, str) for item in items)
+        and (expires_at is None or isinstance(expires_at, str))
+        and isinstance(detail, str)
+        and isinstance(kind, str)
+        and isinstance(data, dict)
+        and isinstance(requested_at, str)
+    ):
+        return None
+    return ApprovalBrief(
+        scope=scope,
+        items=tuple(items),
+        expires_at=expires_at,
+        detail=detail,
+        kind=kind,
+        data=dict(data),
+    )
+
+
+def native_approval_expired_from_snapshot(raw: str) -> bool | None:
+    """Return snapshot expiry verdict, or None to fall back to live store."""
+    from datetime import UTC, datetime
+
+    brief = approval_brief_from_snapshot(raw)
+    if brief is None or not brief.expires_at:
+        return None
+    try:
+        exp = datetime.fromisoformat(brief.expires_at)
+    except ValueError:
+        return None
+    if exp.tzinfo is None:
+        exp = exp.replace(tzinfo=UTC)
+    return exp <= datetime.now(UTC)
+
+
+def plan_approval_brief(
+    plan: Mapping[str, Any],
+    *,
+    scope: str = "",
+    expires_at: str | None = None,
+    detail: str = "",
+) -> ApprovalBrief:
+    """Build the structured plan ApprovalBrief from plan fields (pure)."""
+    goal = str(plan.get("goal") or "")
+    sections: list[str] = []
+    if plan.get("background"):
+        sections.append(f"背景: {plan['background']}")
+    if goal:
+        sections.append(f"目标: {goal}")
+    files = plan.get("files") or []
+    if files:
+        sections.append("涉及文件: " + ", ".join(map(str, files)))
+    steps = plan.get("steps") or []
+    if steps:
+        sections.append(
+            "实施步骤:\n"
+            + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(steps))
+        )
+    verification = plan.get("verification") or []
+    if verification:
+        sections.append(
+            "验证方式:\n" + "\n".join(f"- {s}" for s in verification)
+        )
+    risks = plan.get("risks") or []
+    if risks:
+        sections.append("风险:\n" + "\n".join(f"- {s}" for s in risks))
+    watch = plan.get("watch")
+    if isinstance(watch, dict):
+        sections.append(
+            "盯盘规则: 每 "
+            f"{watch.get('wake_interval_sec', 0)}s 或事件触发，"
+            f"停止条件 {watch.get('until', 'false')}"
+        )
+    return ApprovalBrief(
+        scope=goal or scope,
+        items=tuple(sections),
+        expires_at=expires_at,
+        detail=detail,
+        kind="plan",
+        data=dict(plan),
+    )
+
+
+def plan_brief_from_json(
+    plan_json: str,
+    *,
+    scope: str = "",
+    expires_at: str | None = None,
+    detail: str = "",
+) -> ApprovalBrief | None:
+    """Parse plan_json into a plan ApprovalBrief, or None if invalid."""
+    if not plan_json:
+        return None
+    try:
+        plan = json.loads(plan_json)
+    except ValueError:
+        return None
+    if not isinstance(plan, dict):
+        return None
+    return plan_approval_brief(
+        plan, scope=scope, expires_at=expires_at, detail=detail
+    )
+
+
+def fallback_waiting_approval_snapshot(
+    *,
+    plan_json: str = "",
+    summary: str = "",
+    scope: str = "",
+    requested_at: str,
+) -> str:
+    """Build a minimal snapshot from row-local fields only (zero store IO)."""
+    plan_brief = plan_brief_from_json(plan_json, scope=scope)
+    if plan_brief is not None:
+        return encode_waiting_approval(
+            plan_brief, requested_at=requested_at
+        )
+    detail = ""
+    if "[NEED_DECISION]" in summary:
+        idx = summary.find("[NEED_DECISION]")
+        detail = redact_display_text(summary[idx:].splitlines()[0])[:160]
+    brief = ApprovalBrief(scope=scope, detail=detail)
+    return encode_waiting_approval(brief, requested_at=requested_at)
+
+
+async def build_approval_brief(
+    task: Any, store: Any = None
+) -> ApprovalBrief:
+    """Read persisted waiting_approval snapshot, or replay legacy rows."""
+    snapshot = approval_brief_from_snapshot(
+        str(getattr(task, "waiting_approval_json", "") or "")
+    )
+    if snapshot is not None:
+        return snapshot
+    sid = str(getattr(task, "session_id", "") or "")
+    if store is None:
+        items: tuple[str, ...] = ()
+        detail = ""
+        native_items: tuple[str, ...] = ()
+        expires_at: str | None = None
+    else:
+        items, detail = await _safe_surface(store, sid)
+        native_items, expires_at = await _native_approval_items(store, sid)
+    scope = str(getattr(task, "pending_approval_scope", "") or "")
+    plan_brief = plan_brief_from_json(
+        str(getattr(task, "plan_json", "") or ""),
+        scope=scope,
+        expires_at=expires_at,
+        detail=detail,
+    )
+    if plan_brief is not None:
+        return plan_brief
     summary = str(getattr(task, "summary", "") or "")
     if not detail and "[NEED_DECISION]" in summary:
         idx = summary.find("[NEED_DECISION]")
-        detail = summary[idx:].splitlines()[0][:160]
+        detail = redact_display_text(summary[idx:].splitlines()[0])[:160]
     return ApprovalBrief(
-        scope=str(getattr(task, "pending_approval_scope", "") or ""),
+        scope=scope,
         items=items or native_items,
         expires_at=expires_at,
         detail=detail,

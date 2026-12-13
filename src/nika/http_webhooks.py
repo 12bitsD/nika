@@ -76,6 +76,28 @@ async def _parse_and_enrich_webhook_event(
     return parsed
 
 
+def _feishu_dedupe_ids(payload: Mapping[str, Any]) -> tuple[str, str]:
+    header = payload.get("header")
+    event = payload.get("event")
+    if not isinstance(event, Mapping):
+        event = {}
+    message = event.get("message")
+    if not isinstance(message, Mapping):
+        message = {}
+    header_id = (
+        str(header.get("event_id") or "").strip()
+        if isinstance(header, Mapping)
+        else ""
+    )
+    msg_id = str(
+        message.get("message_id")
+        or event.get("message_id")
+        or event.get("comment_id")
+        or ""
+    ).strip()
+    return header_id, msg_id
+
+
 def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
     async def handle_feishu(request: Request) -> Response:
         body, within_limit = await _read_bounded_body(
@@ -93,10 +115,57 @@ def _build_feishu_route(deps: HttpDaemonDeps) -> Any:
             return JSONResponse({"error": ERR_UNAUTHORIZED}, status_code=401)
         if payload.get("type") == "url_verification":
             return JSONResponse({"challenge": _str_field(payload, "challenge")})
-        parsed = await _parse_and_enrich_webhook_event(deps, payload)
+        header_event_id, msg_id = _feishu_dedupe_ids(payload)
+        mid_key = f"feishu:{msg_id}" if msg_id else ""
+        evt_key = (
+            f"feishu_event:{header_event_id}" if header_event_id else ""
+        )
+        claimed_mid = False
+        if deps.ledger is not None:
+            if evt_key and await deps.ledger.has_ingress_event(evt_key):
+                return JSONResponse({"accepted": True, "duplicate": True})
+            if mid_key:
+                claimed_mid = await deps.ledger.try_claim_ingress_event(
+                    mid_key, source="feishu", thread_key="feishu:pending"
+                )
+                if not claimed_mid:
+                    return JSONResponse({"accepted": True, "duplicate": True})
+        try:
+            parsed = await _parse_and_enrich_webhook_event(deps, payload)
+        except BaseException:
+            if claimed_mid and deps.ledger is not None:
+                await deps.ledger.release_ingress_claim(mid_key)
+            raise
         if parsed is None:
+            if claimed_mid and deps.ledger is not None:
+                await deps.ledger.release_ingress_claim(mid_key)
             return JSONResponse({"accepted": False})
-        accepted = await deps.feishu_adapter.handle_event(parsed)
+        canonical_key = f"feishu:{parsed.message_id.strip()}"
+        preclaimed = claimed_mid and canonical_key == mid_key
+        if (
+            deps.ledger is not None
+            and not preclaimed
+            and parsed.message_id.strip()
+            and await deps.ledger.has_ingress_event(canonical_key)
+        ):
+            if claimed_mid:
+                await deps.ledger.release_ingress_claim(mid_key)
+            return JSONResponse({"accepted": True, "duplicate": True})
+        try:
+            accepted = await deps.feishu_adapter.handle_event(
+                parsed, preclaimed=preclaimed
+            )
+        except BaseException:
+            if claimed_mid and deps.ledger is not None:
+                await deps.ledger.release_ingress_claim(mid_key)
+            raise
+        if not accepted and claimed_mid and deps.ledger is not None:
+            await deps.ledger.release_ingress_claim(mid_key)
+        if accepted and deps.ledger is not None:
+            if claimed_mid and mid_key != canonical_key:
+                await deps.ledger.alias_ingress_event(mid_key, canonical_key)
+            if header_event_id:
+                await deps.ledger.alias_ingress_event(evt_key, canonical_key)
         return JSONResponse({"accepted": accepted})
 
     return handle_feishu

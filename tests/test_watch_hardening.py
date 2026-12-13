@@ -587,7 +587,7 @@ def test_fsm_budget_gate_and_rollback_transitions() -> None:
     assert rb.release_lease and not rb.wake
 
 
-async def test_owner_http_create_allows_privileged_autonomy_and_check(
+async def test_owner_http_create_gates_privileged_autonomy_on_plan(
     tmp_path: Path,
 ) -> None:
     from nika.auth import SingleUserAuth
@@ -632,13 +632,13 @@ async def test_owner_http_create_allows_privileged_autonomy_and_check(
                 },
             )
             assert res.status_code == 201, res.text
+            assert res.json()["watch"]["state"] == "planning"
             wid = res.json()["watch"]["watch_id"]
             w = await storage.ledger.get_watch(wid)
-            assert w is not None
-            assert w.autonomy == "pr_only" and w.state == "active"
-            assert w.check_spec.get("approved") is True
+            assert w is not None and w.autonomy == "pr_only"
+            assert w.check_spec.get("approved") is False
             t0 = await storage.ledger.get_active_task(f"watch:{wid}")
-            assert t0 is not None and t0.plan_taint is False
+            assert t0 is not None and t0.plan_taint is True
             await asyncio.wait_for(
                 sched._runs.wait_settled(t0.task_id), timeout=5
             )

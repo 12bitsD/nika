@@ -289,4 +289,4 @@ def test_queue_bar_shows_busy_elsewhere_hint() -> None:
         "await bar.refresh();\n"
         "process.stdout.write(JSON.stringify({ hint: bar.hintText() }));"
     )
-    assert "正忙其他会话" in out["hint"]
+    assert "等本卡当前任务收尾后按序执行" in out["hint"]
