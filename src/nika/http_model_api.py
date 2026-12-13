@@ -77,6 +77,19 @@ def _context_window_field(payload: dict[str, Any]) -> int:
     return normalize_context_window(raw)
 
 
+def _max_output_tokens_field(payload: dict[str, Any]) -> int | None:
+    if "max_output_tokens" not in payload:
+        return None
+    raw_cap = payload.get("max_output_tokens")
+    if isinstance(raw_cap, bool):
+        raise ValueError(
+            "max_output_tokens must be a positive integer or null"
+        )
+    if raw_cap is None or raw_cap == "" or raw_cap == 0:
+        return 0
+    return normalize_max_output_tokens(raw_cap)
+
+
 class ModelCatalogApi:
     """CRUD endpoints for ~/.nika/model_catalog.toml with live hot-apply."""
 
@@ -127,19 +140,8 @@ class ModelCatalogApi:
         if bad is not None:
             return bad
         alias = str(request.path_params["alias"])
-        cap: int | None = None
         try:
-            if "max_output_tokens" in payload:
-                raw_cap = payload.get("max_output_tokens")
-                if isinstance(raw_cap, bool):
-                    raise ValueError(
-                        "max_output_tokens must be a positive integer or null"
-                    )
-                cap = (
-                    0
-                    if raw_cap is None or raw_cap == "" or raw_cap == 0
-                    else normalize_max_output_tokens(raw_cap)
-                )
+            cap = _max_output_tokens_field(payload)
             info = await router.upsert_model(
                 alias,
                 model_id=_str_field(payload, "model_id"),
