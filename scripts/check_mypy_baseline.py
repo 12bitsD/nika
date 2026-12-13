@@ -22,32 +22,122 @@ _DIAG_RE = re.compile(
     r"^(?P<file>.+?):(?P<line>\d+):(?:\d+:)? error: (?P<msg>.*?)"
     r"(?:\s+\[(?P<code>[a-z0-9-]+)\])?$"
 )
+_LINELESS_ERR_RE = re.compile(
+    r"^(?:(?P<file>[^:\n]+):)?\s*error:\s*(?P<msg>.*?)"
+    r"(?:\s+\[(?P<code>[a-z0-9-]+)\])?$"
+)
+_SUMMARY_RE = re.compile(r"^Found (\d+) error")
 
 
 def _rel_file(raw_file: str, root: Path) -> str:
+    resolved = raw_file if os.path.isabs(raw_file) else str(root / raw_file)
     try:
-        return Path(os.path.relpath(raw_file, root)).as_posix()
+        return Path(os.path.relpath(resolved, root)).as_posix()
     except ValueError:
         return raw_file
 
 
+def _parse_one_line(
+    line: str, root: Path, counts: Counter[tuple[str, str, str]]
+) -> None:
+    match = _DIAG_RE.match(line)
+    if match is not None:
+        counts[
+            (
+                _rel_file(match.group("file"), root),
+                match.group("code") or "",
+                match.group("msg").strip(),
+            )
+        ] += 1
+        return
+    bare = _LINELESS_ERR_RE.match(line)
+    if bare is not None:
+        raw_file = bare.group("file") or "<global>"
+        file_key = (
+            "<global>"
+            if raw_file in ("<global>", "mypy")
+            else _rel_file(raw_file, root)
+        )
+        counts[
+            (
+                file_key,
+                bare.group("code") or "",
+                bare.group("msg").strip(),
+            )
+        ] += 1
+
+
 def parse_diagnostics(
-    output: str, root: Path
+    output: str, root: Path, stderr: str = ""
 ) -> tuple[Counter[tuple[str, str, str]], int]:
     counts: Counter[tuple[str, str, str]] = Counter()
-    total = 0
-    for raw_line in output.splitlines():
-        match = _DIAG_RE.match(raw_line.strip())
-        if match is None:
-            continue
-        total += 1
-        key = (
-            _rel_file(match.group("file"), root),
-            match.group("code") or "",
-            match.group("msg").strip(),
-        )
-        counts[key] += 1
+    reported = 0
+    for text in (output, stderr):
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            summary = _SUMMARY_RE.match(line)
+            if summary is not None:
+                reported = max(reported, int(summary.group(1)))
+            _parse_one_line(line, root, counts)
+    total = sum(counts.values())
+    if reported > total:
+        missing = reported - total
+        counts[
+            ("<unparsed>", "", f"unparsed mypy diagnostics (x{missing})")
+        ] += missing
+        total += missing
     return counts, total
+
+
+def _resolve_baseline(root: Path, baseline: Path) -> Path:
+    return baseline if baseline.is_absolute() else (root / baseline)
+
+
+def _load_baseline(path: Path) -> Counter[tuple[str, str, str]]:
+    known: Counter[tuple[str, str, str]] = Counter()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for entry in data.get("entries", []):
+        key = (
+            str(entry.get("file", "")),
+            str(entry.get("code", "")),
+            str(entry.get("message", "")),
+        )
+        known[key] += 1
+    return known
+
+
+def _report(
+    current: Counter[tuple[str, str, str]],
+    known: Counter[tuple[str, str, str]],
+    total: int,
+    returncode: int,
+) -> int:
+    new_errors = current - known
+    new_count = sum(new_errors.values())
+    if new_count:
+        sys.stderr.write(f"NEW_MYPY_ERRORS ({new_count}):\n")
+        for (file, code, msg), count in sorted(new_errors.items()):
+            suffix = f" [{code}]" if code else ""
+            sys.stderr.write(f"  {file}: {msg}{suffix} (x{count})\n")
+        return 1
+    if returncode > 1:
+        sys.stderr.write(f"MYPY_FATAL_EXIT: mypy exited with {returncode}\n")
+        return returncode
+    if returncode != 0 and total == 0:
+        sys.stderr.write(
+            "MYPY_UNPARSED_FAILURE: mypy exited non-zero without "
+            "parseable diagnostics\n"
+        )
+        return 1
+    if total == 0:
+        print("MYPY_STATUS: clean (0 errors across src tests scripts)")
+    else:
+        legacy_count = total - new_count
+        print(
+            f"MYPY_STATUS: known legacy errors: {legacy_count}; "
+            f"new mypy errors: 0 (strict full-tree mypy is NOT clean yet)"
+        )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,6 +149,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
+    baseline_path = _resolve_baseline(root, args.baseline)
+    if not baseline_path.is_file():
+        sys.stderr.write(f"error: mypy baseline not found: {baseline_path}\n")
+        return 2
     env = dict(os.environ)
     env["MYPYPATH"] = str(root / "tests") + (
         os.pathsep + env["MYPYPATH"] if env.get("MYPYPATH") else ""
@@ -78,38 +172,10 @@ def main(argv: list[str] | None = None) -> int:
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     sys.stdout.flush()
-
-    current, total = parse_diagnostics(proc.stdout, root)
-    baseline_path = args.baseline
-    known: Counter[tuple[str, str, str]] = Counter()
-    if baseline_path.is_file():
-        data = json.loads(baseline_path.read_text(encoding="utf-8"))
-        for entry in data.get("entries", []):
-            known[
-                (
-                    str(entry.get("file", "")),
-                    str(entry.get("code", "")),
-                    str(entry.get("message", "")),
-                )
-            ] += 1
-
-    new_errors = current - known
-    new_count = sum(new_errors.values())
-    legacy_count = total - new_count
-    if new_count:
-        sys.stderr.write(f"NEW_MYPY_ERRORS ({new_count}):\n")
-        for (file, code, msg), count in sorted(new_errors.items()):
-            suffix = f" [{code}]" if code else ""
-            sys.stderr.write(f"  {file}: {msg}{suffix} (x{count})\n")
-        return 1
-    if total == 0:
-        print("MYPY_STATUS: clean (0 errors across src tests scripts)")
-        return 0 if proc.returncode in (0, 1) else proc.returncode
-    print(
-        f"MYPY_STATUS: known legacy errors: {legacy_count}; "
-        f"new mypy errors: 0 (strict full-tree mypy is NOT clean yet)"
+    current, total = parse_diagnostics(proc.stdout, root, proc.stderr)
+    return _report(
+        current, _load_baseline(baseline_path), total, proc.returncode
     )
-    return 0 if proc.returncode in (0, 1) else proc.returncode
 
 
 if __name__ == "__main__":

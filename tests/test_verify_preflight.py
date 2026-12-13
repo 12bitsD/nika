@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -369,3 +370,135 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
     )
     assert proc2.returncode != 0
     assert "src/b.py" in (proc2.stdout + proc2.stderr)
+
+
+def _run_mypy_gate_with_stub(
+    tmp_path: Path,
+    stub_stdout: str,
+    stub_stderr: str,
+    mypy_rc: int,
+    *,
+    run_outside_root: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    stub = tmp_path / "mypy-stub"
+    out_file = tmp_path / "mypy.out"
+    err_file = tmp_path / "mypy.err"
+    out_file.write_text(stub_stdout, encoding="utf-8")
+    err_file.write_text(stub_stderr, encoding="utf-8")
+    _write_executable(
+        stub,
+        f'cat "{out_file}"\ncat "{err_file}" >&2\nexit {mypy_rc}\n',
+    )
+    work_cwd = tmp_path if run_outside_root else REPO_ROOT
+    baseline_arg = (
+        "scripts/mypy-baseline.json"
+        if run_outside_root
+        else str(REPO_ROOT / "scripts" / "mypy-baseline.json")
+    )
+    return subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "check_mypy_baseline.py"),
+            "--root",
+            str(REPO_ROOT),
+            "--mypy-bin",
+            str(stub),
+            "--baseline",
+            baseline_arg,
+            "--",
+            "src",
+            "tests",
+            "scripts",
+        ],
+        cwd=work_cwd,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+
+
+def test_mypy_gate_fails_on_lineless_error_mixed_with_known_baseline(
+    tmp_path: Path,
+) -> None:
+    entries = json.loads(
+        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(
+            encoding="utf-8"
+        )
+    )["entries"]
+    first = entries[0]
+    known = (
+        f"{REPO_ROOT}/{first['file']}:10: error: "
+        f"{first['message']}  [{first['code']}]"
+    )
+    lineless = (
+        f"{REPO_ROOT}/src/nika/new_bad.py: error: Cannot parse file  [syntax]"
+    )
+    proc = _run_mypy_gate_with_stub(
+        tmp_path, f"{known}\n{lineless}\nFound 2 errors in 2 files\n", "", 1
+    )
+    assert proc.returncode != 0
+    assert known in proc.stdout and lineless in proc.stdout
+
+
+def test_mypy_gate_fails_on_unparseable_nonzero_mypy_output(
+    tmp_path: Path,
+) -> None:
+    proc = _run_mypy_gate_with_stub(
+        tmp_path,
+        "",
+        "mypy: error: INTERNAL ERROR -- crashed before diagnostics\n",
+        1,
+    )
+    assert proc.returncode != 0
+    assert "clean" not in proc.stdout.lower()
+    assert "INTERNAL ERROR" in proc.stderr
+
+
+def test_mypy_gate_resolves_relative_baseline_outside_repo_root(
+    tmp_path: Path,
+) -> None:
+    entries = json.loads(
+        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(
+            encoding="utf-8"
+        )
+    )["entries"]
+    first = entries[0]
+    known = (
+        f"{REPO_ROOT}/{first['file']}:42: error: "
+        f"{first['message']}  [{first['code']}]"
+    )
+    proc = _run_mypy_gate_with_stub(
+        tmp_path,
+        f"{known}\nFound 1 error in 1 file\n",
+        "",
+        1,
+        run_outside_root=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "new mypy errors: 0" in proc.stdout
+    assert known in proc.stdout
+
+
+def test_mypy_gate_normalizes_cwd_relative_diagnostics_outside_root(
+    tmp_path: Path,
+) -> None:
+    entries = json.loads(
+        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(
+            encoding="utf-8"
+        )
+    )["entries"]
+    first = entries[0]
+    # mypy runs with cwd=root and emits repo-relative paths by default.
+    rel_diag = (
+        f"{first['file']}:42: error: {first['message']}  [{first['code']}]"
+    )
+    proc = _run_mypy_gate_with_stub(
+        tmp_path,
+        f"{rel_diag}\nFound 1 error in 1 file\n",
+        "",
+        1,
+        run_outside_root=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "new mypy errors: 0" in proc.stdout
