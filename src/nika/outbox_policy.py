@@ -9,17 +9,19 @@ from dataclasses import dataclass
 MAX_OUTBOX_ATTEMPTS = 5
 
 _PERMANENT_HTTP_RE = re.compile(r"\b(400|401|403|404|410|413|414|422)\b")
-_PERMANENT_FEISHU_CODES = frozenset({
-    "230001",  # invalid parameter
-    "230002",  # parameter missing/invalid
-    "230006",  # bot not in chat / no permission to send
-    "230011",  # chat_id invalid or bot not in group
-    "230027",  # lack of tenant/im scope permission
-    "99991661",
-    "99991663",
-    "99991664",
-    "99991668",
-})
+_PERMANENT_FEISHU_CODES = frozenset(
+    {
+        "230001",  # invalid parameter
+        "230002",  # parameter missing/invalid
+        "230006",  # bot not in chat / no permission to send
+        "230011",  # chat_id invalid or bot not in group
+        "230027",  # lack of tenant/im scope permission
+        "99991661",
+        "99991663",
+        "99991664",
+        "99991668",
+    }
+)
 _PERMANENT_KEYWORDS = (
     "invalid chat_id",
     "invalid param",
@@ -41,34 +43,50 @@ class OutboxFailure:
     detail: str
 
 
-def classify_outbox_error(exc: BaseException) -> str:
-    """Classify a transport exception into permanent, ambiguous, or retryable."""
-    raw = str(exc)
-    low = raw.lower()
-    status = getattr(exc, "status_code", None)
-    code = getattr(exc, "code", None)
+def _status_category(status: object, code: object) -> str:
     if status is not None:
-        code_int = int(status) if str(status).isdigit() else 0
-        if code_int == 408 or code_int == 429:
+        code_int = int(str(status)) if str(status).isdigit() else 0
+        if code_int in (408, 429):
             return "retryable"
         if 400 <= code_int < 500:
             return "permanent"
     if code is not None and str(code) in _PERMANENT_FEISHU_CODES:
         return "permanent"
-    if (
+    return ""
+
+
+def _is_lost_confirmation(exc: BaseException, low: str) -> bool:
+    return (
         isinstance(exc, TimeoutError | asyncio.TimeoutError)
         or "timed out" in low
         or "timeout" in low
         or "ack lost" in low
-    ):
+    )
+
+
+def _is_permanent_text(raw: str, low: str) -> bool:
+    if _PERMANENT_HTTP_RE.search(raw):
+        return True
+    if any(k in low for k in _PERMANENT_KEYWORDS):
+        return True
+    codes = re.findall(r"\b\d{5,8}\b", raw)
+    return any(c in _PERMANENT_FEISHU_CODES for c in codes)
+
+
+def classify_outbox_error(exc: BaseException) -> str:
+    """Classify a transport exception: permanent | ambiguous | retryable."""
+    raw = str(exc)
+    low = raw.lower()
+    by_meta = _status_category(
+        getattr(exc, "status_code", None), getattr(exc, "code", None)
+    )
+    if by_meta:
+        return by_meta
+    if _is_lost_confirmation(exc, low):
         return "ambiguous"
     if "429" in raw or "too many requests" in low or "rate limit" in low:
         return "retryable"
-    if _PERMANENT_HTTP_RE.search(raw):
-        return "permanent"
-    if any(k in low for k in _PERMANENT_KEYWORDS):
-        return "permanent"
-    if any(c in _PERMANENT_FEISHU_CODES for c in re.findall(r"\b\d{5,8}\b", raw)):
+    if _is_permanent_text(raw, low):
         return "permanent"
     return "retryable"
 
@@ -95,7 +113,8 @@ def classify_outbox_failure(
         )
     if attempts >= MAX_OUTBOX_ATTEMPTS:
         extra = (
-            "; delivery unknown — remote may have accepted before confirmation "
+            "; delivery unknown — remote may have accepted "
+            "before confirmation "
             f"was lost ({dedup_note})"
             if category == "ambiguous"
             else f"; {dedup_note}"

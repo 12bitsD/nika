@@ -345,7 +345,6 @@ async def test_consecutive_interrupted_wakes_hit_persistent_cap(
     tmp_path: Path,
 ) -> None:
     db_path = tmp_path / "wake_crash_cap.db"
-    store = SQLiteEventStore(str(db_path))
     ledger = NikaLedger(db_path)
     provider = _ScriptedProvider(["ok"] * 10)
     try:

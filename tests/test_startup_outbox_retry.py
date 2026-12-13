@@ -164,7 +164,6 @@ async def test_startup_successful_drain_does_not_spawn_retry_pump(
         await ledger.close()
 
 
-
 class _ScriptedOutboxTransport(FeishuTransport):
     def __init__(self, script: list[BaseException | str]) -> None:
         self.script = list(script)
@@ -208,7 +207,12 @@ class _ScriptedOutboxTransport(FeishuTransport):
 
 class _IdempotentScriptedTransport(_ScriptedOutboxTransport):
     async def send_card_idempotent(
-        self, channel_id: str, text: str, *, idempotency_key: str, meta: object = None
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        idempotency_key: str,
+        meta: object = None,
     ) -> str:
         del meta
         return await self._do_send(text, idempotency_key=idempotency_key)
@@ -240,7 +244,9 @@ async def test_permanent_4xx_moves_outbox_to_diagnosable_failed_terminal(
     db = tmp_path / "perm.db"
     store = SQLiteEventStore(str(db))
     ledger = NikaLedger(db)
-    tx = _ScriptedOutboxTransport([RuntimeError("400 Bad Request: invalid chat_id")])
+    tx = _ScriptedOutboxTransport(
+        [RuntimeError("400 Bad Request: invalid chat_id")]
+    )
     sched = _make_scheduler(store, ledger, tx)
     try:
         tk = "web:perm"
@@ -304,7 +310,7 @@ async def test_lost_ack_with_remote_dedup_is_external_exactly_once(
         await ledger.close()
 
 
-async def test_lost_ack_without_remote_dedup_is_bounded_not_claimed_exactly_once(
+async def test_lost_ack_without_remote_dedup_is_bounded_not_exactly_once(
     tmp_path: Path,
 ) -> None:
     db = tmp_path / "nodedup.db"

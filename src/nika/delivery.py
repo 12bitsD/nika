@@ -49,6 +49,7 @@ from .feishu import (
     IdempotentCardTransport,
     OutboundMediaTransport,
     PreviewProgressBridge,
+    supports_remote_dedup,
 )
 from .ledger_records import (
     APPROVAL_SCOPES,
@@ -56,13 +57,13 @@ from .ledger_records import (
     SettlePolicy,
     TaskRecord,
 )
-from .outbox_policy import classify_outbox_failure
 from .outbound import (
     collect_outbound_files,
     guess_outbound_mime,
     is_native_feishu_image,
     rewrite_local_links,
 )
+from .outbox_policy import classify_outbox_failure
 from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
 from .progress import (
@@ -147,9 +148,13 @@ def _decision_validation_error(
         active is not None
         and active.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value
     )
-    allowed_decisions = ("approve", "reject", "revise") if is_plan_scope else (
-        "approve",
-        "reject",
+    allowed_decisions = (
+        ("approve", "reject", "revise")
+        if is_plan_scope
+        else (
+            "approve",
+            "reject",
+        )
     )
     if decision not in allowed_decisions:
         return {
@@ -434,7 +439,10 @@ class TaskDeliveryOwner:
 
     async def _with_worktree_receipt(self, task: TaskRecord, text: str) -> str:
         wt_manager = getattr(self._deps, "worktrees", None)
-        if wt_manager is None or str(task.specialist) != SpecialistId.CODER.value:
+        if (
+            wt_manager is None
+            or str(task.specialist) != SpecialistId.CODER.value
+        ):
             return text
         try:
             receipt = await wt_manager.receipt_for_session(task.session_id)
@@ -563,10 +571,8 @@ class TaskDeliveryOwner:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
         if latest.final_message_id == message.final_message_id:
             return
-        settled_owner = (
-            await self._deps.ledger.find_task_by_final_message(
-                latest.session_id, message.final_message_id
-            )
+        settled_owner = await self._deps.ledger.find_task_by_final_message(
+            latest.session_id, message.final_message_id
         )
         if (
             settled_owner is not None
@@ -587,9 +593,7 @@ class TaskDeliveryOwner:
         waiting_approval_json = ""
         live_approval: ApprovalBrief | None = None
         if latest.report_status == ReportStatus.NEED_DECISION:
-            live_approval = await build_approval_brief(
-                latest, self._deps.store
-            )
+            live_approval = await build_approval_brief(latest, self._deps.store)
             waiting_approval_json = (
                 latest.waiting_approval_json
                 or encode_waiting_approval(
@@ -741,14 +745,10 @@ class TaskDeliveryOwner:
     ) -> tuple[str, str]:
         lines = body.splitlines()
         receipts = [
-            ln.strip()
-            for ln in lines
-            if ln.startswith(("📝 Wiki:", "📄 Doc:"))
+            ln.strip() for ln in lines if ln.startswith(("📝 Wiki:", "📄 Doc:"))
         ]
         kept = [
-            ln
-            for ln in lines
-            if not ln.startswith(("📝 Wiki:", "📄 Doc:"))
+            ln for ln in lines if not ln.startswith(("📝 Wiki:", "📄 Doc:"))
         ]
         telemetry = ""
         if not failure_or_pending(task):
@@ -851,11 +851,8 @@ class TaskDeliveryOwner:
             failure = classify_outbox_failure(
                 exc,
                 attempts=rec.attempts + 1,
-                remote_dedup=(
-                    target.kind == ReplyKind.FEISHU_CARD
-                    and isinstance(
-                        self._deps.feishu_transport, IdempotentCardTransport
-                    )
+                remote_dedup=supports_remote_dedup(
+                    self._deps.feishu_transport, target
                 ),
             )
             await self._deps.ledger.mark_outbox_attempt_failed(
@@ -877,11 +874,7 @@ class TaskDeliveryOwner:
         await self._deps.ledger.mark_outbox_sent(
             rec.outbox_id, external_id=ext_id or "", claim=claim
         )
-        if (
-            chunk_index == 0
-            and ext_id
-            and target.kind == ReplyKind.FEISHU_CARD
-        ):
+        if chunk_index == 0 and ext_id and target.kind == ReplyKind.FEISHU_CARD:
             await self._deps.ledger.set_live_card_id(task.task_id, ext_id)
         return ext_id
 
@@ -982,9 +975,8 @@ class TaskDeliveryOwner:
         )
         dest = _reply_dest(target)
         for idx, extra in enumerate(chunks[1:], 1):
-            async def _send_extra(
-                key: str, chunk: str = extra
-            ) -> str:
+
+            async def _send_extra(key: str, chunk: str = extra) -> str:
                 return await self._send_card_dest(
                     dest,
                     chunk,
@@ -1156,6 +1148,7 @@ class TaskDeliveryOwner:
                     task.task_id,
                 )
                 return
+
             async def _send_pocket(_key: str) -> str:
                 assert self._deps.pocket_callback_sender is not None
                 await self._deps.pocket_callback_sender(

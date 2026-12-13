@@ -61,25 +61,20 @@ def _requeue_wake(st: _WakeState) -> _WakeState:
     )
 
 
-def _wake_transitions(
-    st: _WakeState,
-) -> list[tuple[str, _WakeState]]:
-    out: list[tuple[str, _WakeState]] = []
-    if not st.daemon_up:
-        # Process boot settles any in-flight RUNNING wake (charging the same
-        # persistent budget) and runs the startup unwoken-children scan.
-        booted = (
-            _wake_nonterminal_failure(st) if st.wake == "running" else st
-        )
-        booted = replace(booted, daemon_up=True)
-        out.append(("restart_recover", booted))
-        if _unwoken(booted):
-            out.append(("startup_scan", _requeue_wake(booted)))
-        return out
+def _wake_boot_transitions(st: _WakeState) -> list[tuple[str, _WakeState]]:
+    # Process boot settles any in-flight RUNNING wake (charging the same
+    # persistent budget) and runs the startup unwoken-children scan.
+    booted = _wake_nonterminal_failure(st) if st.wake == "running" else st
+    booted = replace(booted, daemon_up=True)
+    out = [("restart_recover", booted)]
+    if _unwoken(booted):
+        out.append(("startup_scan", _requeue_wake(booted)))
+    return out
 
-    # Unconditional crash: NO artificial cap on how many times the process dies.
-    out.append(("crash", replace(st, daemon_up=False)))
 
+def _wake_live_transitions(st: _WakeState) -> list[tuple[str, _WakeState]]:
+    # Unconditional crash: no artificial cap on how many times the process dies.
+    out = [("crash", replace(st, daemon_up=False))]
     # Live-process backoff pump: requeues FAILED wakes without any restart.
     if st.wake == "failed" and _unwoken(st):
         out.append(("live_wake_retry", _requeue_wake(st)))
@@ -95,6 +90,14 @@ def _wake_transitions(
         out.append(("wake_succeed", replace(st, wake="done")))
         out.append(("wake_fail", _wake_nonterminal_failure(st)))
     return out
+
+
+def _wake_transitions(
+    st: _WakeState,
+) -> list[tuple[str, _WakeState]]:
+    if not st.daemon_up:
+        return _wake_boot_transitions(st)
+    return _wake_live_transitions(st)
 
 
 @dataclass(frozen=True)
@@ -123,7 +126,11 @@ def _outbox_transitions(
         (
             "remote_400",
             replace(
-                st, row="failed", attempts=attempts, category="permanent", pump=False
+                st,
+                row="failed",
+                attempts=attempts,
+                category="permanent",
+                pump=False,
             ),
         )
     )
@@ -134,7 +141,11 @@ def _outbox_transitions(
             (
                 "remote_429",
                 replace(
-                    st, row="failed", attempts=attempts, category="retryable", pump=False
+                    st,
+                    row="failed",
+                    attempts=attempts,
+                    category="retryable",
+                    pump=False,
                 ),
             )
         )
@@ -152,7 +163,8 @@ def _outbox_transitions(
                 row="sent",
                 attempts=attempts,
                 remote_seen=True,
-                remote_msgs=st.remote_msgs + (0 if st.remote_seen and st.dedup else 1),
+                remote_msgs=st.remote_msgs
+                + (0 if st.remote_seen and st.dedup else 1),
                 pump=False,
             ),
         )
@@ -160,11 +172,15 @@ def _outbox_transitions(
 
     # 4) Remote accepts but confirmation is lost (timeout / connection drop).
     if not st.remote_seen:
-        after_accept = replace(st, remote_seen=True, remote_msgs=st.remote_msgs + 1)
+        after_accept = replace(
+            st, remote_seen=True, remote_msgs=st.remote_msgs + 1
+        )
     else:
         # Retry hits remote dedup (no duplicate) or re-sends without dedup.
         after_accept = (
-            replace(st) if st.dedup else replace(st, remote_msgs=st.remote_msgs + 1)
+            replace(st)
+            if st.dedup
+            else replace(st, remote_msgs=st.remote_msgs + 1)
         )
     if attempts >= MAX_OUTBOX_ATTEMPTS:
         out.append(
@@ -249,7 +265,12 @@ def _check_wake_invariants(
             n
             for lbl, n in step(s)
             if lbl
-            in ("live_wake_retry", "watch_deliver", "wake_start", "wake_succeed")
+            in (
+                "live_wake_retry",
+                "watch_deliver",
+                "wake_start",
+                "wake_succeed",
+            )
         ]
         for s in parents
     }
@@ -304,7 +325,9 @@ def test_formal_async_wake_recovery_exhaustive() -> None:
 
 
 def test_formal_outbox_startup_recovery_exhaustive() -> None:
-    with_dedup = _explore(_OutboxState(row="pending", dedup=True), _outbox_transitions)
+    with_dedup = _explore(
+        _OutboxState(row="pending", dedup=True), _outbox_transitions
+    )
     without_dedup = _explore(
         _OutboxState(row="pending", dedup=False), _outbox_transitions
     )
@@ -456,6 +479,7 @@ async def test_unwoken_sql_matches_model_on_reachable_states(
 
 def test_formal_consecutive_crashes_must_consume_persistent_budget() -> None:
     """Without charging crashes to wake_retries, consecutive crashes loop."""
+
     def old_crash_only(st: _WakeState) -> list[tuple[str, _WakeState]]:
         return [
             (lbl, nxt)
@@ -482,7 +506,11 @@ async def test_outbox_model_paths_match_sqlite_terminal_states(
     scenarios: list[tuple[list[str], str, int]] = [
         (["remote_400"], "failed", 1),
         (["remote_429"] * MAX_OUTBOX_ATTEMPTS, "failed", MAX_OUTBOX_ATTEMPTS),
-        (["remote_lose_ack"] * MAX_OUTBOX_ATTEMPTS, "failed", MAX_OUTBOX_ATTEMPTS),
+        (
+            ["remote_lose_ack"] * MAX_OUTBOX_ATTEMPTS,
+            "failed",
+            MAX_OUTBOX_ATTEMPTS,
+        ),
         (["remote_429", "remote_ack"], "sent", 2),
         (["remote_429", "remote_400"], "failed", 2),
     ]
@@ -506,15 +534,16 @@ async def test_outbox_model_paths_match_sqlite_terminal_states(
                 assert act in step_map
                 st = step_map[act]
                 if st.row == "sent":
-                    await ledger.mark_outbox_sent(current.outbox_id, external_id="om_1")
-                else:
-                    exc = (
-                        RuntimeError("400 Bad Request: invalid chat_id")
-                        if act == "remote_400"
-                        else TimeoutError("ack lost")
-                        if act == "remote_lose_ack"
-                        else RuntimeError("429 Too Many Requests")
+                    await ledger.mark_outbox_sent(
+                        current.outbox_id, external_id="om_1"
                     )
+                else:
+                    exc_by_act = {
+                        "remote_400": RuntimeError("400 invalid chat_id"),
+                        "remote_lose_ack": TimeoutError("ack lost"),
+                        "remote_429": RuntimeError("429 Too Many Requests"),
+                    }
+                    exc = exc_by_act.get(act, RuntimeError("429"))
                     failure = classify_outbox_failure(
                         exc, attempts=current.attempts + 1, remote_dedup=True
                     )
@@ -531,3 +560,148 @@ async def test_outbox_model_paths_match_sqlite_terminal_states(
             assert st.row == expected_row and st.attempts == expected_attempts
         finally:
             await ledger.close()
+
+
+@dataclass(frozen=True)
+class _DrainState:
+    """Drainer batch lifecycle under flush() cancellation."""
+
+    queued: int  # deltas not yet popped from the bridge queue
+    popped: int  # deltas popped into the current batch, not yet committed
+    persisted: int  # deltas committed to SQLite
+    phase: str  # idle|collecting|persisting|done
+    flush_cancelled: bool = False
+    shielded: bool = True
+
+
+def _drain_transitions(
+    st: _DrainState,
+) -> list[tuple[str, _DrainState]]:
+    if st.phase == "done":
+        return []
+    out: list[tuple[str, _DrainState]] = []
+    if st.phase == "idle" and st.queued > 0:
+        take = st.queued
+        out.append(
+            (
+                "pop_batch",
+                replace(st, queued=0, popped=take, phase="collecting"),
+            )
+        )
+    if st.phase == "collecting":
+        out.append(("begin_sqlite_await", replace(st, phase="persisting")))
+    if st.phase == "persisting":
+        if not st.flush_cancelled:
+            out.append(("cancel_flush", replace(st, flush_cancelled=True)))
+            out.append(
+                (
+                    "sqlite_commit",
+                    replace(
+                        st,
+                        persisted=st.persisted + st.popped,
+                        popped=0,
+                        phase="done",
+                    ),
+                )
+            )
+        elif st.shielded:
+            # Shielded emit task finishes the SQLite write before unwinding.
+            out.append(
+                (
+                    "shielded_commit",
+                    replace(
+                        st,
+                        persisted=st.persisted + st.popped,
+                        popped=0,
+                        phase="done",
+                    ),
+                )
+            )
+        else:
+            # Unshielded await is cancelled mid-write; finally marks task_done
+            # and the in-flight batch is lost from both queue and ledger.
+            out.append(
+                (
+                    "cancelled_mid_write",
+                    replace(st, popped=0, phase="done"),
+                )
+            )
+    return out
+
+
+def test_formal_stream_cancel_mid_persist_exhaustive() -> None:
+    parents = _explore(
+        _DrainState(queued=3, popped=0, persisted=1, phase="idle"),
+        _drain_transitions,
+    )
+    assert len(parents) > 3
+    for st in parents:
+        assert st.persisted + st.popped + st.queued == 4
+        if st.phase == "done":
+            assert st.persisted == 4, _trace(parents, st)
+
+    unshielded_parents = _explore(
+        _DrainState(
+            queued=3, popped=0, persisted=1, phase="idle", shielded=False
+        ),
+        _drain_transitions,
+    )
+    lost = [
+        st
+        for st in unshielded_parents
+        if st.phase == "done" and st.persisted == 1
+    ]
+    assert lost, "unshielded model must reproduce the 1/4 data-loss trace"
+
+
+async def test_stream_drain_model_matches_sqlite_persistence(
+    tmp_path: Path,
+) -> None:
+    """Cross-check the model's terminal state counts against NikaLedger."""
+    from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+
+    ledger = NikaLedger(tmp_path / "drain_model.db")
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_dm",
+                "web",
+                "web:dm",
+                "hello",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        task = dec.task
+        st = _DrainState(queued=3, popped=0, persisted=1, phase="idle")
+        await ledger.append_output_events_batch(
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist="main",
+            items=[("text_delta", {"delta": "d0 "})],
+        )
+        for wanted in (
+            "pop_batch",
+            "begin_sqlite_await",
+            "cancel_flush",
+            "shielded_commit",
+        ):
+            step_map = dict(_drain_transitions(st))
+            assert wanted in step_map
+            st = step_map[wanted]
+            if wanted == "shielded_commit":
+                await ledger.append_output_events_batch(
+                    thread_key=task.thread_key,
+                    task_id=task.task_id,
+                    session_id=task.session_id,
+                    specialist="main",
+                    items=[
+                        ("text_delta", {"delta": f"d{i} "}) for i in range(1, 4)
+                    ],
+                )
+        rows = await ledger.list_output_events(task.thread_key, limit=20)
+        persisted = sum(1 for r in rows if r.kind == "text_delta")
+        assert st.phase == "done" and persisted == st.persisted == 4
+    finally:
+        await ledger.close()
