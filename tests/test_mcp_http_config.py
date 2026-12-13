@@ -101,6 +101,8 @@ async def test_mcp_http_config_bridge_resolves_secret_headers_and_calls_server(
     assert http_cfg.timeout_seconds == 12.0
     assert stdio_cfg.driver == "mcp"
     assert stdio_cfg.command == ("npx", "-y", "mcp-stdio")
+    assert stdio_cfg.artifact_dir == str(artifacts)
+    assert "secret-tok" not in repr(http_cfg)
 
     seen: list[dict[str, Any]] = []
     client = _mock_mcp_client(seen)
