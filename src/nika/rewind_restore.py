@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from collections.abc import Mapping
@@ -14,7 +13,12 @@ from nextloop import utc_now
 from nextloop.events.summary import SessionSummary
 
 from .db import NikaLedger
-from .fork_ops import DbTarget, _connect, _row_to_event
+from .file_snapshot import (
+    decide_restore,
+    load_blobs,
+    read_file_bytes,
+)
+from .fork_ops import DbTarget, connect_db, row_to_event
 
 _KEEP_BACKUPS_PER_THREAD = 20
 
@@ -32,10 +36,6 @@ class RewindBackup:
     anchor_task_id: str
     mode: str
     created_at: str
-
-
-def _sha(data: bytes | None) -> str:
-    return hashlib.sha256(data).hexdigest() if data is not None else ""
 
 
 async def list_rewind_backups(
@@ -86,7 +86,7 @@ def load_backup_row(
     target: DbTarget, *, thread_key: str, backup_id: str
 ) -> tuple[RewindBackup, dict[str, Any], dict[str, bytes]]:
     """Fetch one backup snapshot and its file blobs; raise if missing."""
-    with _connect(target, readonly=True) as conn:
+    with connect_db(target, readonly=True) as conn:
         if backup_id:
             row: sqlite3.Row | None = conn.execute(
                 "SELECT backup_id, thread_key, anchor_task_id, snapshot_json, "
@@ -105,16 +105,9 @@ def load_backup_row(
             raise RewindBackupError("backup_not_found")
         snap = json.loads(str(row["snapshot_json"]))
         files_meta = snap.get("files") or {}
-        hashes = sorted(
-            {str(m.get("sha256") or "") for m in files_meta.values()} - {""}
+        blobs = load_blobs(
+            conn, (str(m.get("sha256") or "") for m in files_meta.values())
         )
-        blobs: dict[str, bytes] = {}
-        for sha in hashes:
-            b = conn.execute(
-                "SELECT data FROM checkpoint_blobs WHERE sha256 = ?", (sha,)
-            ).fetchone()
-            if b is not None:
-                blobs[sha] = bytes(b["data"])
     meta = RewindBackup(
         backup_id=str(row["backup_id"]),
         thread_key=str(row["thread_key"]),
@@ -146,17 +139,15 @@ def plan_file_restore(
     pre: dict[str, bytes | None] = {}
     conflicts: list[str] = []
     for raw_path, meta in files_meta.items():
-        p = Path(raw_path)
-        current = p.read_bytes() if p.is_file() else None
+        current = read_file_bytes(Path(raw_path))
         target = _restore_target(raw_path, meta, blobs)
-        if current == target:
-            continue
-        post_hash = str(meta.get("post_hash") or "")
-        if post_hash and _sha(current) != post_hash:
+        post_hash = str(meta.get("post_hash") or "") or None
+        decision = decide_restore(current, target, post_hash)
+        if decision == "conflict":
             conflicts.append(raw_path)
-            continue
-        pre[raw_path] = current
-        plan[raw_path] = target
+        elif decision == "write":
+            pre[raw_path] = current
+            plan[raw_path] = target
     return plan, pre, tuple(conflicts)
 
 
@@ -255,7 +246,7 @@ def refresh_session_meta(conn: sqlite3.Connection, sid: str) -> None:
         "SELECT * FROM session_events WHERE session_id = ? ORDER BY seq ASC",
         (sid,),
     ).fetchall()
-    summary = SessionSummary.from_events(sid, [_row_to_event(r) for r in rows])
+    summary = SessionSummary.from_events(sid, [row_to_event(r) for r in rows])
     conn.execute(
         "INSERT INTO session_meta(session_id, summary_json) VALUES (?, ?) "
         "ON CONFLICT(session_id) DO UPDATE "

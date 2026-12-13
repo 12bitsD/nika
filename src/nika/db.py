@@ -11,7 +11,6 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import re
@@ -50,6 +49,7 @@ from .contracts import (
     parse_specialist,
 )
 from .error_view import redact_display_text
+from .file_snapshot import put_blob
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
 )
@@ -225,7 +225,7 @@ _LOCAL_JOBS_TABLE_BODY = (
     "status TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, "
     "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
     "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
-    "timeout_seconds REAL)"
+    "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '')"
 )
 _TASKS_TABLE_BODY = """(
     task_id           TEXT PRIMARY KEY,
@@ -1507,6 +1507,11 @@ class NikaLedger:
             self._conn.execute(
                 "ALTER TABLE local_jobs ADD COLUMN timeout_seconds REAL"
             )
+        if "thread_key" not in job_cols:
+            self._conn.execute(
+                "ALTER TABLE local_jobs ADD COLUMN "
+                "thread_key TEXT NOT NULL DEFAULT ''"
+            )
         if version < 9:
             self._migrate_v9_locked()
         if version < 10:
@@ -1822,8 +1827,8 @@ class NikaLedger:
         await self._run_write(
             lambda conn: conn.execute(
                 "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
-                "created_at, log_path, started_token, timeout_seconds) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "created_at, log_path, started_token, timeout_seconds, "
+                "thread_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record["job_id"],
                     record["pgid"],
@@ -1834,6 +1839,7 @@ class NikaLedger:
                     record["log_path"],
                     record.get("started_token", ""),
                     record.get("timeout_seconds"),
+                    record.get("thread_key", ""),
                 ),
             )
         )
@@ -1857,7 +1863,7 @@ class NikaLedger:
             row = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds FROM local_jobs WHERE job_id = ?",
+                "timeout_seconds, thread_key FROM local_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -1871,7 +1877,7 @@ class NikaLedger:
             rows = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds FROM local_jobs "
+                "timeout_seconds, thread_key FROM local_jobs "
                 "WHERE status = 'running' ORDER BY created_at ASC"
             ).fetchall()
             return tuple(dict(row) for row in rows)
@@ -1943,17 +1949,7 @@ class NikaLedger:
                 (cp_id,),
             )
             for entry in entries:
-                before_hash = (
-                    hashlib.sha256(entry.before).hexdigest()
-                    if entry.before is not None
-                    else ""
-                )
-                if entry.before is not None:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO checkpoint_blobs(sha256, data) "
-                        "VALUES (?, ?)",
-                        (before_hash, entry.before),
-                    )
+                before_hash = put_blob(conn, entry.before)
                 conn.execute(
                     "INSERT OR REPLACE INTO checkpoint_entries("
                     "checkpoint_id, path, before_hash, after_hash"

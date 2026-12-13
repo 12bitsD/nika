@@ -515,13 +515,10 @@ async def _handle_inspect(
 def _team_ctl_schema(
     specialists: Sequence[str],
 ) -> tuple[ToolSpec, ActionSchema]:
+    from .orchestration import with_specialist_enum
+
     names = list(specialists) or list(_TEAM_SPECIALISTS)
-    params = dict(TEAM_CTL_SPEC.parameters)
-    props = dict(params["properties"])
-    spec_prop = dict(props["specialist"])
-    spec_prop["enum"] = names
-    props["specialist"] = spec_prop
-    params["properties"] = props
+    spec = with_specialist_enum(TEAM_CTL_SPEC, names)
     actions = dict(TEAM_CTL_ACTION_SCHEMA.actions)
     queue_spec = actions["queue"]
     q_props = dict(queue_spec.properties)
@@ -537,10 +534,7 @@ def _team_ctl_schema(
             },
         },
     )
-    return (
-        replace(TEAM_CTL_SPEC, parameters=params),
-        ActionSchema(field="action", actions=actions),
-    )
+    return spec, ActionSchema(field="action", actions=actions)
 
 
 def register_team_ops(
