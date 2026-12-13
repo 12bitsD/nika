@@ -16,6 +16,7 @@ from .contracts import (
 )
 from .db import NikaLedger
 from .ledger_records import TaskRecord
+from .wish_mode import WISH_SPECIALIST
 from .write_journal import FileWriteJournal
 
 logger = logging.getLogger(__name__)

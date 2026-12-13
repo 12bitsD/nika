@@ -782,7 +782,7 @@ class NikaScheduler:
             thread_key=parent.thread_key,
         )
         session_busy = await self._session_busy(
-            parent.thread_key, spec_id.value
+            parent.thread_key, str(spec_id)
         )
         detach_reason = ""
         if req.wait:
