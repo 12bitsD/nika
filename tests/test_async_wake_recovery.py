@@ -1,0 +1,313 @@
+"""Startup recovery of FAILED/INTERRUPTED async peer_reply wake turns."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from nextloop import (
+    CandidateRequest,
+    FinishReason,
+    ModelProvider,
+    ModelResponse,
+    ProviderError,
+    SQLiteEventStore,
+)
+
+from nika.contracts import ReplyKind, ReplyTarget, TaskKind
+from nika.db import MAX_ASYNC_WAKE_RETRIES, NikaLedger
+from nika.events import OutputEventBus
+from nika.feishu import RecordedFeishuTransport
+from nika.ledger_records import SCHEMA_VERSION, ChildTaskSpec, TaskRecord
+from nika.packs import SpecialistPack
+from nika.scheduler import NikaScheduler, SchedulerDeps
+from nika.tools import NikaToolRuntime
+
+MAX_WAKE_FAILURES = MAX_ASYNC_WAKE_RETRIES + 1
+
+
+class _ScriptedProvider(ModelProvider):
+    def __init__(self, outcomes: list[str]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls = 0
+        self.wake_prompts = 0
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        self.calls += 1
+        if any(
+            "peer_reply_" in (m.content or "") for m in request.messages
+        ):
+            self.wake_prompts += 1
+        outcome = (
+            self.outcomes.pop(0) if self.outcomes else "ok"
+        )
+        if outcome == "fail":
+            raise ProviderError("simulated llm outage", retryable=False)
+        return ModelResponse(content="ack", finish_reason=FinishReason.STOP)
+
+
+def _packs() -> dict[Any, SpecialistPack]:
+    from nextloop import LoopConfig
+
+    cfg = LoopConfig(system_prompt="test pack")
+    return {
+        role: SpecialistPack(
+            specialist=role,
+            tools=frozenset(),
+            skills=(),
+            loop_config=cfg,
+        )
+        for role in ("main", "coder")
+    }
+
+
+def _make_scheduler(
+    store: SQLiteEventStore, ledger: NikaLedger, provider: ModelProvider
+) -> NikaScheduler:
+    return NikaScheduler(
+        SchedulerDeps(
+            ledger=ledger,
+            store=store,
+            provider=provider,
+            runtime=NikaToolRuntime(),
+            packs=_packs(),
+            feishu_transport=RecordedFeishuTransport(),
+            event_bus=OutputEventBus(ledger),
+        )
+    )
+
+
+async def _seed_settled_async_child(
+    ledger: NikaLedger, tk: str
+) -> tuple[TaskRecord, TaskRecord]:
+    parent = await ledger.create_card_agent_task(
+        ChildTaskSpec(
+            parent_task_id=None,
+            origin_event_id="ev_parent",
+            origin_call_id=None,
+            thread_key=tk,
+            kind=TaskKind.INGRESS,
+            specialist="main",
+            depth=0,
+            prompt="boss",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    await ledger.mark_task_running(parent.task_id)
+    await ledger.settle_delivered(parent.task_id, "fm_parent", "queued")
+    child = await ledger.create_card_agent_task(
+        ChildTaskSpec(
+            parent_task_id=parent.task_id,
+            origin_event_id="ev_parent",
+            origin_call_id="call_async_1",
+            thread_key=tk,
+            kind=TaskKind.DISPATCH,
+            specialist="coder",
+            depth=0,
+            prompt="async child work",
+            async_wait=True,
+        )
+    )
+    await ledger.mark_task_running(child.task_id)
+    await ledger.settle_delivered(child.task_id, "fm_child", "child done")
+    return parent, child
+
+
+async def _wake_row(ledger: NikaLedger, tk: str) -> TaskRecord:
+    wakes = [
+        t
+        for t in await ledger.list_tasks_for_thread(tk)
+        if str(t.origin_call_id or "").startswith("peer_reply_")
+    ]
+    assert len(wakes) == 1
+    return wakes[0]
+
+
+async def _boot_and_drain(
+    store: SQLiteEventStore, ledger: NikaLedger, provider: ModelProvider
+) -> None:
+    sched = _make_scheduler(store, ledger, provider)
+    try:
+        await sched.recover()
+        await asyncio.wait_for(sched.drain(), timeout=5.0)
+    finally:
+        await sched.close()
+
+
+async def _assert_exhausted_terminal(
+    store: SQLiteEventStore,
+    ledger: NikaLedger,
+    provider: _ScriptedProvider,
+    tk: str,
+) -> None:
+    exhausted = await _wake_row(ledger, tk)
+    assert "retry" in (exhausted.summary or "").lower()
+    events = await ledger.list_output_events(tk, limit=200)
+    reasons = [str(e.payload.get("reason", "")) for e in events]
+    assert "async_wake_retry_exhausted" in reasons
+    calls_before = provider.calls
+    await _boot_and_drain(store, ledger, provider)
+    assert provider.calls == calls_before
+    assert (await _wake_row(ledger, tk)).status.value == "failed"
+
+
+async def test_failed_wake_recovers_until_retry_cap_then_stops(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wake_cap.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["fail"] * 10)
+    try:
+        tk = "web:wake_cap"
+        _, child = await _seed_settled_async_child(ledger, tk)
+        for attempt in range(1, MAX_WAKE_FAILURES + 1):
+            await _boot_and_drain(store, ledger, provider)
+            wake = await _wake_row(ledger, tk)
+            fresh_child = await ledger.get_task(child.task_id)
+            assert fresh_child is not None
+            assert wake.status.value == "failed"
+            assert wake.wake_retries == attempt
+            if attempt < MAX_WAKE_FAILURES:
+                assert fresh_child.reply_delivered_at is None
+                pending = await ledger.list_unwoken_detached_children()
+                assert [c.task_id for c, _ in pending] == [child.task_id]
+            else:
+                assert fresh_child.reply_delivered_at is not None
+                assert await ledger.list_unwoken_detached_children() == ()
+
+        await _assert_exhausted_terminal(store, ledger, provider, tk)
+    finally:
+        await ledger.close()
+
+
+async def test_failed_wake_recovers_and_delivers_once_on_retry(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wake_ok.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["fail", "ok"])
+    try:
+        tk = "web:wake_ok"
+        await _seed_settled_async_child(ledger, tk)
+        await _boot_and_drain(store, ledger, provider)
+        assert (await _wake_row(ledger, tk)).status.value == "failed"
+        await _boot_and_drain(store, ledger, provider)
+        wake = await _wake_row(ledger, tk)
+        assert wake.status.value == "done"
+        assert provider.calls == 2
+        await _boot_and_drain(store, ledger, provider)
+        assert provider.calls == 2
+    finally:
+        await ledger.close()
+
+
+async def test_crashed_running_wake_is_interrupted_and_requeued(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wake_crash.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["ok"])
+    try:
+        tk = "web:wake_crash"
+        _, child = await _seed_settled_async_child(ledger, tk)
+        wake = await ledger.create_async_reply_wake(
+            ChildTaskSpec(
+                parent_task_id=child.task_id,
+                origin_event_id=None,
+                origin_call_id=f"peer_reply_{child.task_id}",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="main",
+                depth=1,
+                prompt="wake",
+            )
+        )
+        assert wake is not None
+        await ledger.mark_task_running(wake.task_id)
+        await _boot_and_drain(store, ledger, provider)
+        settled = await _wake_row(ledger, tk)
+        assert settled.status.value == "done"
+        assert provider.calls == 1
+    finally:
+        await ledger.close()
+
+
+async def test_user_stopped_wake_is_never_requeued(tmp_path: Path) -> None:
+    db_path = tmp_path / "wake_stopped.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["ok"])
+    try:
+        tk = "web:wake_stopped"
+        _, child = await _seed_settled_async_child(ledger, tk)
+        wake = await ledger.create_async_reply_wake(
+            ChildTaskSpec(
+                parent_task_id=child.task_id,
+                origin_event_id=None,
+                origin_call_id=f"peer_reply_{child.task_id}",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="main",
+                depth=1,
+                prompt="wake",
+            )
+        )
+        assert wake is not None
+        await ledger.mark_task_running(wake.task_id)
+        await ledger.set_task_status(
+            wake.task_id,
+            wake.status.INTERRUPTED,
+            stop_reason="user_stopped",
+        )
+        await _boot_and_drain(store, ledger, provider)
+        assert provider.calls == 0
+        assert await ledger.list_unwoken_detached_children() == ()
+    finally:
+        await ledger.close()
+
+
+def test_v18_to_v19_migration_adds_wake_retries_idempotently(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "mig19.db"
+    ledger = NikaLedger(db_path)
+    asyncio.run(ledger.close())
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.execute("ALTER TABLE tasks DROP COLUMN wake_retries")
+        raw.execute("PRAGMA user_version = 18")
+        raw.commit()
+    finally:
+        raw.close()
+
+    async def _verify() -> None:
+        for _ in range(2):
+            upgraded = NikaLedger(db_path)
+            try:
+                ver = upgraded._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                assert ver == 19 and SCHEMA_VERSION == 19
+                cols = {
+                    str(r[1])
+                    for r in upgraded._conn.execute(
+                        "PRAGMA table_info(tasks)"
+                    )
+                }
+                assert "wake_retries" in cols
+            finally:
+                await upgraded.close()
+
+    asyncio.run(_verify())

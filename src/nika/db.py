@@ -30,6 +30,9 @@ from uuid import uuid4
 from nextloop import new_id, utc_now
 
 from .contracts import (
+    MAX_ASYNC_WAKE_RETRIES as MAX_ASYNC_WAKE_RETRIES,
+)
+from .contracts import (
     QUEUE_TOMBSTONE_MARKERS,
     TASK_EXECUTABLE_STATUSES,
     TASK_OPEN_STATUSES,
@@ -169,6 +172,53 @@ _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
+
+def _record_wake_failure_locked(
+    conn: sqlite3.Connection,
+    task: TaskRecord,
+    status: TaskStatus,
+    reason: str,
+    now: str,
+) -> None:
+    """Track bounded peer_reply wake retries; leave a terminal trail at cap."""
+    if (
+        status != TaskStatus.FAILED
+        or reason
+        or not str(task.origin_call_id or "").startswith("peer_reply_")
+    ):
+        return
+    retries = task.wake_retries + 1
+    if retries <= MAX_ASYNC_WAKE_RETRIES:
+        conn.execute(
+            "UPDATE tasks SET wake_retries = ? WHERE task_id = ?",
+            (retries, task.task_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET reply_delivered_at = NULL "
+            "WHERE task_id = ? AND async_wait = 1",
+            (task.parent_task_id,),
+        )
+        return
+    note = (
+        f"async wake retry exhausted after {retries} failures "
+        f"(max_retries={MAX_ASYNC_WAKE_RETRIES})"
+    )
+    conn.execute(
+        "UPDATE tasks SET wake_retries = ?, summary = ? WHERE task_id = ?",
+        (retries, note, task.task_id),
+    )
+    conn.execute(
+        "UPDATE tasks SET reply_delivered_at = COALESCE(reply_delivered_at, ?) "
+        "WHERE task_id = ? AND async_wait = 1",
+        (now, task.parent_task_id),
+    )
+    logger.warning(
+        "Async reply wake %s exhausted %d retries",
+        task.task_id,
+        MAX_ASYNC_WAKE_RETRIES,
+    )
+
+
 def _task_status_in(statuses: frozenset[TaskStatus]) -> str:
     """Render a deterministic SQL IN-list from an authoritative set."""
     return ", ".join(f"'{s.value}'" for s in TaskStatus if s in statuses)
@@ -268,7 +318,8 @@ _TASKS_TABLE_BODY = """(
     plan_json       TEXT NOT NULL DEFAULT '',
     stop_reason     TEXT NOT NULL DEFAULT '',
     granted_approval_scope TEXT NOT NULL DEFAULT '',
-    waiting_approval_json TEXT NOT NULL DEFAULT ''
+    waiting_approval_json TEXT NOT NULL DEFAULT '',
+    wake_retries   INTEGER NOT NULL DEFAULT 0
 )"""
 
 _THREAD_GROUPS_TABLE_SQL = """
@@ -1478,6 +1529,17 @@ class NikaLedger:
             "WHERE origin_call_id LIKE 'peer_reply_%'"
         )
 
+    def _migrate_v19_locked(self) -> None:
+        cols = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(tasks)")
+        }
+        if "wake_retries" not in cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN wake_retries "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+
     def _migrate_v18_locked(self) -> None:
         self._conn.execute("DROP INDEX IF EXISTS tasks_running_specialist_idx")
 
@@ -1560,6 +1622,7 @@ class NikaLedger:
         if self._has_legacy_tasks_locked():
             self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
+        self._migrate_v19_locked()
         job_cols = {
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(local_jobs)")
@@ -2930,6 +2993,47 @@ class NikaLedger:
 
         return await self._run_write(_create)
 
+    def _requeue_wake_found(
+        self,
+        conn: sqlite3.Connection,
+        found: sqlite3.Row,
+        child_task_id: str | None,
+        now: str,
+    ) -> TaskRecord | None:
+        status = str(found["status"])
+        if str(found["stop_reason"] or "") or status in (
+            "running",
+            "done",
+            "need_decision",
+            "blocked",
+        ):
+            return None
+        if status == "queued":
+            conn.execute(
+                "UPDATE tasks SET reply_delivered_at = ?, "
+                "reply_claimed_at = NULL WHERE task_id = ? "
+                "AND reply_delivered_at IS NULL",
+                (now, child_task_id),
+            )
+            return None
+        if status not in ("interrupted", "failed") or (
+            status == "failed"
+            and int(found["wake_retries"] or 0) > MAX_ASYNC_WAKE_RETRIES
+        ):
+            return None
+        conn.execute(
+            "UPDATE tasks SET status = 'queued', "
+            "waiting_approval_json = '', updated_at = ? WHERE task_id = ?",
+            (now, str(found["task_id"])),
+        )
+        conn.execute(
+            "UPDATE tasks SET reply_delivered_at = ?, "
+            "reply_claimed_at = NULL WHERE task_id = ? "
+            "AND reply_delivered_at IS NULL",
+            (now, child_task_id),
+        )
+        return self._require_task_locked(str(found["task_id"]))
+
     async def create_async_reply_wake(
         self, spec: ChildTaskSpec
     ) -> TaskRecord | None:
@@ -2967,37 +3071,9 @@ class NikaLedger:
                 (spec.parent_task_id, spec.origin_call_id),
             ).fetchone()
             if found is not None:
-                status = str(found["status"])
-                if str(found["stop_reason"] or "") or status in (
-                    "running",
-                    "done",
-                    "need_decision",
-                    "blocked",
-                ):
-                    return None
-                if status == "queued":
-                    conn.execute(
-                        "UPDATE tasks SET reply_delivered_at = ?, "
-                        "reply_claimed_at = NULL WHERE task_id = ? "
-                        "AND reply_delivered_at IS NULL",
-                        (now, spec.parent_task_id),
-                    )
-                    return None
-                if status in ("interrupted", "failed"):
-                    conn.execute(
-                        "UPDATE tasks SET status = 'queued', "
-                        "waiting_approval_json = '', updated_at = ? "
-                        "WHERE task_id = ?",
-                        (now, str(found["task_id"])),
-                    )
-                    conn.execute(
-                        "UPDATE tasks SET reply_delivered_at = ?, "
-                        "reply_claimed_at = NULL WHERE task_id = ? "
-                        "AND reply_delivered_at IS NULL",
-                        (now, spec.parent_task_id),
-                    )
-                    return self._require_task_locked(str(found["task_id"]))
-                return None
+                return self._requeue_wake_found(
+                    conn, found, spec.parent_task_id, now
+                )
             sid = self._resident_session_id_locked(
                 conn,
                 thread_key=spec.thread_key,
@@ -3948,6 +4024,9 @@ class NikaLedger:
                 TaskStatus.FAILED,
                 TaskStatus.BLOCKED,
             ):
+                _record_wake_failure_locked(
+                    self._conn, task, status, reason, now
+                )
                 conn.execute(
                     "UPDATE threads SET active_task_id = NULL, "
                     "updated_at = ? WHERE active_task_id = ?",

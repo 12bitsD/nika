@@ -982,7 +982,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 18 and ver == 18
+        assert SCHEMA_VERSION == 19 and ver == 19
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")
@@ -1282,7 +1282,7 @@ async def test_native_approval_expiry_without_snapshot_expiry_uses_store(
 
 
 def test_turns_terminal_keeps_stopped_sync_pseudo_state() -> None:
-    from tests.support import STATIC_URI, run_web_module
+    from support import STATIC_URI, run_web_module
 
     out = run_web_module(
         f"import {{ FeedView }} from '{STATIC_URI}turns.js';\n"

@@ -21,7 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
-import jsonschema  # type: ignore[import-untyped]
+import jsonschema
 from nextloop import (
     Completed,
     ToolCall,

@@ -19,6 +19,15 @@ dependencies = [
   "uvicorn[standard]>=0.32,<1",
 ]
 
+[project.optional-dependencies]
+dev = [
+  "mypy>=1.13,<3",
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.24,<2",
+  "ruff>=0.8,<1",
+  "types-jsonschema>=4.23,<5",
+]
+
 [project.urls]
 Homepage = "https://github.com/12bitsD/nika"
 Repository = "https://github.com/12bitsD/nika"
@@ -58,5 +67,6 @@ ignore = ["E501", "SIM102", "SIM114"]
 [tool.mypy]
 python_version = "3.11"
 strict = true
+explicit_package_bases = true
 mypy_path = "src"
 cache_dir = ".local/cache/mypy"

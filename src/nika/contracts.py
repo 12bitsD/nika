@@ -52,6 +52,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
 CONSULT_GUARDED_TOOLS = frozenset(
     {"wiki", "feishu_doc", "report_task", "consult_peer"}
 )
+MAX_ASYNC_WAKE_RETRIES = 2
 ORCHESTRATION_TOOLS = (
     "message_peer",
     "report_task",
