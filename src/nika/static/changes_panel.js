@@ -146,7 +146,9 @@ export class ChangesPanelController {
     this.status = null;
     this.touched = [];
     this.commits = [];
+    this.cardChanges = null;
     this.diffPath = '';
+    this.diffScope = '';
     this.diffData = null;
     this._listGen = 0;
     this._diffGen = 0;
@@ -161,7 +163,9 @@ export class ChangesPanelController {
     this.status = null;
     this.touched = [];
     this.commits = [];
+    this.cardChanges = null;
     this.diffPath = '';
+    this.diffScope = '';
     this.diffData = null;
   }
 
@@ -172,15 +176,25 @@ export class ChangesPanelController {
       this._touchedSeq = 0;
     }
     const afterSeq = this._touchedSeq;
-    const [status, touched, log] = await Promise.all([
+    const isWorktree = Boolean(this.api?.browseTarget) || this._wasWorktree;
+    const [status, touched, log, card] = await Promise.all([
       this.api?.gitStatus({ refresh: force }),
       this.api?.touched(afterSeq, this.checkPaths ? this.checkPaths() : []),
       this.api?.gitLog({ limit: 15 }),
+      isWorktree && this.api?.gitCard
+        ? this.api.gitCard({ refresh: force })
+        : Promise.resolve(null),
     ]);
     if (gen !== this._listGen) {
       return;
     }
     this.status = status || { available: false, is_repo: false };
+    this._wasWorktree =
+      Boolean(this.api?.browseTarget) || card?.browse_target === 'worktree';
+    this.cardChanges =
+      card?.browse_target === 'worktree' && card?.available !== false
+        ? card
+        : null;
     this._lastTouched = touched || null;
     const incoming = touched?.files || [];
     if (!afterSeq) {
@@ -206,13 +220,24 @@ export class ChangesPanelController {
     this.render();
   }
 
-  async openDiff(path, { staged = false } = {}) {
+  async openDiff(path, { staged = false, scope = '' } = {}) {
     const gen = ++this._diffGen;
     this.diffPath = path;
+    this.diffScope = scope === 'card' ? 'card' : '';
     this.diffData = null;
     this.render();
-    let data = await this.api?.gitDiff(path, { staged });
-    if (!staged && data && !data.patch && this._stagedOnly(path)) {
+    this.root?.querySelector?.('.diff-box')?.scrollIntoView?.({ block: 'nearest' });
+    let data = await this.api?.gitDiff(path, {
+      staged,
+      scope: this.diffScope,
+    });
+    if (
+      !staged &&
+      this.diffScope !== 'card' &&
+      data &&
+      !data.patch &&
+      this._stagedOnly(path)
+    ) {
       data = await this.api?.gitDiff(path, { staged: true });
     }
     if (gen !== this._diffGen) {
@@ -233,8 +258,12 @@ export class ChangesPanelController {
     }
     const wrap = el(this.doc, 'div', 'diff-box');
     const head = el(this.doc, 'div', 'diff-head');
+    const pathSpan = el(this.doc, 'span', 'diff-path', this.diffPath);
+    head.append(pathSpan);
+    if (this.diffScope === 'card') {
+      head.appendChild(el(this.doc, 'span', 'chg-chip', '本卡净改动'));
+    }
     head.append(
-      el(this.doc, 'span', 'diff-path', this.diffPath),
       actionBtn(this.doc, '打开文件', 'data-diff-open', this.diffPath),
       actionBtn(this.doc, '关闭', 'data-diff-close'),
     );
@@ -331,7 +360,9 @@ export class ChangesPanelController {
         }
       }
     }
-    const oldSecs = this.root.querySelectorAll?.('.chg-sec') || [];
+    const oldSecs = Array.from(this.root.querySelectorAll?.('.chg-sec') || []).filter(
+      (sec) => !sec.classList?.contains?.('chg-card-sec'),
+    );
     const secKeys = ['touched', 'git', 'log'];
     oldSecs.forEach((sec, i) => {
       if (secKeys[i] && typeof sec.open === 'boolean') {
@@ -409,12 +440,59 @@ export class ChangesPanelController {
     }
     frag.appendChild(touchedSec);
 
+    const card = this.cardChanges;
+    const cardFiles = card?.files || [];
+    const cardCommits = card?.commits || [];
+    if (card && (cardFiles.length || cardCommits.length)) {
+      const cardSec = el(this.doc, 'details', 'chg-sec chg-card-sec');
+      cardSec.open = true;
+      const baseLabel = card.base_ref ? '（相对 ' + card.base_ref + '）' : '';
+      cardSec.appendChild(
+        el(
+          this.doc,
+          'summary',
+          'chg-summary',
+          '本卡净改动 (' + cardFiles.length + ')' + baseLabel,
+        ),
+      );
+      if (cardCommits.length) {
+        cardSec.appendChild(
+          el(
+            this.doc,
+            'div',
+            'ws-empty sm chg-card-commits',
+            '本卡提交 ' + cardCommits.length + ' 个 · 最新：' + (cardCommits[0].subject || ''),
+          ),
+        );
+      }
+      for (const f of cardFiles.slice(0, 200)) {
+        const row = el(this.doc, 'div', 'chg-row');
+        row.appendChild(el(this.doc, 'span', 'chg-status s-' + f.status, f.status));
+        const open = el(this.doc, 'button', 'chg-file', f.path);
+        open.type = 'button';
+        open.title = f.path;
+        open.setAttribute('data-chg-card-diff', f.path);
+        row.appendChild(open);
+        const tags = [];
+        if (f.untracked) tags.push('未跟踪');
+        if (f.staged) tags.push('暂存');
+        if (f.unstaged) tags.push('未暂存');
+        if (f.committed) tags.push('已提交');
+        for (const tag of tags) {
+          row.appendChild(el(this.doc, 'span', 'chg-chip', tag));
+        }
+        cardSec.appendChild(row);
+      }
+      frag.appendChild(cardSec);
+    }
+
     const files = st.files || [];
     const gitSec = el(this.doc, 'details', 'chg-sec');
     gitSec.open = this._secOpen.git;
     gitSec.appendChild(
-      el(this.doc, 'summary', 'chg-summary', '工作区改动 (' + files.length + ')'),
+      el(this.doc, 'summary', 'chg-summary', '未提交改动 (' + files.length + ')'),
     );
+    this._renderDiff(gitSec);
     if (st.is_repo && !files.length) {
       gitSec.appendChild(el(this.doc, 'div', 'ws-empty sm', '工作区干净，没有未提交改动。'));
     }
@@ -432,12 +510,11 @@ export class ChangesPanelController {
       acts.append(
         actionBtn(this.doc, '审查', 'data-chg-review', f.path),
         actionBtn(this.doc, '继续改', 'data-chg-edit', f.path),
-        actionBtn(this.doc, '回滚', 'data-chg-rollback', f.path),
+        actionBtn(this.doc, '让分身还原', 'data-chg-rollback', f.path),
       );
       row.append(open, acts);
       gitSec.appendChild(row);
     }
-    this._renderDiff(gitSec);
     frag.appendChild(gitSec);
 
     if (st.is_repo) {
@@ -486,6 +563,8 @@ export class ChangesPanelController {
         this.mode = this.mode === 'side' ? 'unified' : 'side';
         writeText(STORAGE_KEYS.diffMode, this.mode);
         this.render();
+      } else if ((btn = hit('data-chg-card-diff'))) {
+        void this.openDiff(btn.getAttribute('data-chg-card-diff'), { scope: 'card' });
       } else if ((btn = hit('data-chg-diff'))) {
         void this.openDiff(btn.getAttribute('data-chg-diff'));
       } else if ((btn = hit('data-diff-open')) || (btn = hit('data-chg-open-file'))) {
@@ -494,6 +573,7 @@ export class ChangesPanelController {
         this.onOpenFile?.(path);
       } else if ((btn = hit('data-diff-close'))) {
         this.diffPath = '';
+        this.diffScope = '';
         this.diffData = null;
         this.render();
       } else if ((btn = hit('data-chg-review'))) {

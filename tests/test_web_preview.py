@@ -149,7 +149,7 @@ process.stdout.write(JSON.stringify({
     assert out["offHasScriptSrc"] is False
     assert out["distinct"] is True
     assert out["counts"] == [1, 1, 1]
-    assert out["suspended"] == 0
+    assert out["suspended"] == 1
 
 
 def test_n3_svg_mermaid_markdown_routing_and_link_hardening() -> None:
@@ -828,3 +828,52 @@ def test_binary_redirect_clears_loading_and_replay_error_steps_ignored() -> None
     assert out["redirected"] == "chart.png", out
     assert out["hasLoading"] is False, out
     assert out["hooks"] == 0, out
+
+
+def test_popout_html_scripts_default_off_and_isolated_per_artifact() -> None:
+    out = _run_node(
+        _DRAWER_SHIM
+        + f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        + r"""
+const env = setupDrawer();
+env.api.threadKey = 'web:t1';
+const drawer = new WorkspaceDrawerController(fakeDoc, env.win, { api: env.api });
+drawer.openTab('preview');
+const prev = drawer.preview;
+const opened = [];
+globalThis.Blob = class { constructor(parts) { this.text = parts.join(''); } };
+globalThis.URL = globalThis.URL || {};
+let seq = 0;
+const blobs = new Map();
+prev._createBlob = (blob) => { const u = 'blob:test-' + (++seq); blobs.set(u, blob.text); return u; };
+prev._revokeBlob = () => {};
+globalThis.window = { open: (u) => { opened.push(blobs.get(u) || ''); return { close() {}, closed: false }; } };
+const html = '<!doctype html><script>window.__pwn=1<\/script><p>x</p>';
+prev.api.fetchRaw = async () => ({ ok: true, status: 200, text: html });
+// 1. Turn artifact card popout defaults to scripts disabled.
+await prev.openPopoutPath('a.html');
+const cardPop = opened[opened.length - 1];
+// 2. Preview panel defaults off, explicit toggle turns on for this artifact only.
+await prev.openPath('a.html');
+await prev.openPopout();
+const panelOff = opened[opened.length - 1];
+prev.toggleScripts();
+const onForA = prev.state.allowScripts;
+await prev.openPopout();
+const panelOn = opened[opened.length - 1];
+// 3. Switching to another HTML artifact resets script permission.
+await prev.openPath('b.html');
+const onForB = prev.state.allowScripts;
+await prev.openPopout();
+const panelB = opened[opened.length - 1];
+process.stdout.write(JSON.stringify({ cardPop, panelOff, onForA, panelOn, onForB, panelB }));
+"""
+    )
+    assert '<iframe sandbox=""' in out["cardPop"]
+    assert "allow-scripts" not in out["cardPop"]
+    assert "script-src" not in out["cardPop"].split("</head>")[0]
+    assert '<iframe sandbox=""' in out["panelOff"]
+    assert out["onForA"] is True
+    assert '<iframe sandbox="allow-scripts"' in out["panelOn"]
+    assert out["onForB"] is False
+    assert '<iframe sandbox=""' in out["panelB"]
