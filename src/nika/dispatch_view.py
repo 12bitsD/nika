@@ -10,6 +10,7 @@ from typing import Any
 from nextloop import EventType
 
 from .contracts import (
+    TASK_EXECUTABLE_STATUSES,
     PeerMessageRequest,
     SpecialistId,
     TaskKind,
@@ -305,24 +306,40 @@ def _merge_card_agents(
     ]
     for agent in agents:
         spec = str(agent["specialist"])
-        queue = snapshots.get(spec, ())
+        local_queue = [
+            snap for snap in snapshots.get(spec, ())
+            if snap.task.thread_key == tk
+        ]
+        local_running = next(
+            (s.task for s in local_queue if s.task.status == TaskStatus.RUNNING),
+            None,
+        )
+        if local_running is not None:
+            agent["status"] = "running"
+            agent["task_id"] = local_running.task_id
+            if local_running.session_id:
+                agent["session_id"] = local_running.session_id
+        remote_running = next(
+            (
+                s.task
+                for s in snapshots.get(spec, ())
+                if s.task.status == TaskStatus.RUNNING
+                and s.task.thread_key != tk
+            ),
+            None,
+        )
+        if remote_running is not None:
+            agent["global_status"] = "running"
+            agent["parallel_elsewhere"] = True
+            agent["running_thread_key"] = remote_running.thread_key
+            if local_running is None:
+                agent["busy_elsewhere"] = True
+                flat = " ".join(str(remote_running.prompt or "").split())
+                agent["running_preview"], _ = _clip_preview(flat, 80)
         local_queued = 0
         first_local_pos = 0
-        for idx, snap in enumerate(queue, start=1):
-            cur = snap.task
-            if idx == 1 and cur.status == TaskStatus.RUNNING:
-                agent["global_status"] = "running"
-                if cur.thread_key == tk:
-                    agent["status"] = "running"
-                    agent["task_id"] = cur.task_id
-                    if cur.session_id:
-                        agent["session_id"] = cur.session_id
-                else:
-                    agent["busy_elsewhere"] = True
-                    agent["running_thread_key"] = cur.thread_key
-                    flat = " ".join(str(cur.prompt or "").split())
-                    agent["running_preview"], _ = _clip_preview(flat, 80)
-            if cur.status == TaskStatus.QUEUED and cur.thread_key == tk:
+        for idx, snap in enumerate(local_queue, start=1):
+            if snap.task.status == TaskStatus.QUEUED:
                 local_queued += 1
                 if not first_local_pos:
                     first_local_pos = idx
@@ -350,9 +367,15 @@ async def build_card_agents(
     *,
     focus: str = "main",
     hidden_specialists: frozenset[str] = frozenset(),
+    prefetched_card_agents: Sequence[Any] | None = None,
+    prefetched_queues: Mapping[str, Sequence[Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Snapshot card specialists enriched with global queue presence."""
-    card_agents = await ledger.get_card_agents(tk)
+    """Snapshot card specialists enriched with per-session queue presence."""
+    card_agents = (
+        list(prefetched_card_agents)
+        if prefetched_card_agents is not None
+        else await ledger.get_card_agents(tk)
+    )
     worker_specs = sorted(
         {
             str(t.specialist)
@@ -361,13 +384,18 @@ async def build_card_agents(
             and not _is_hidden_spec(str(t.specialist), hidden_specialists)
         }
     )
-    snapshots = (
-        await ledger.list_team_queue_snapshots(
-            worker_specs, limit=_AGENT_QUEUE_LIMIT
+    if prefetched_queues is not None and all(
+        s in prefetched_queues for s in worker_specs
+    ):
+        snapshots = prefetched_queues
+    else:
+        snapshots = (
+            await ledger.list_team_queue_snapshots(
+                worker_specs, limit=_AGENT_QUEUE_LIMIT
+            )
+            if worker_specs
+            else {}
         )
-        if worker_specs
-        else {}
-    )
     return _merge_card_agents(
         card_agents,
         snapshots,
@@ -387,7 +415,7 @@ def format_cross_card_inflight(
     foreign = [
         t for t in tasks
         if t.kind != TaskKind.CONSULT
-        and t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)
+        and t.status in TASK_EXECUTABLE_STATUSES
         and t.thread_key != thread_key
     ]
     if not foreign:
@@ -412,9 +440,15 @@ async def build_dispatch_board(
     include_started_at: bool = True,
     focus: str = "main",
     include_agents: bool = False,
+    prefetched_open_tasks: Sequence[Any] | None = None,
+    prefetched_card_agents: Sequence[Any] | None = None,
 ) -> dict[str, Any]:
-    """Snapshot open worker dispatches with global per-specialist queue ranks."""
-    open_tasks = await ledger.list_open_card_tasks(thread_key)
+    """Snapshot open worker dispatches with per-session queue ranks."""
+    open_tasks = (
+        tuple(prefetched_open_tasks)
+        if prefetched_open_tasks is not None
+        else await ledger.list_open_card_tasks(thread_key)
+    )
     running = 0
     queued = 0
     waiting = 0
@@ -441,7 +475,13 @@ async def build_dispatch_board(
             worker_specs.add(spec)
 
     card_agents = (
-        await ledger.get_card_agents(thread_key) if include_agents else ()
+        (
+            list(prefetched_card_agents)
+            if prefetched_card_agents is not None
+            else await ledger.get_card_agents(thread_key)
+        )
+        if include_agents
+        else ()
     )
     if include_agents:
         for t in card_agents:
@@ -482,10 +522,12 @@ async def build_dispatch_board(
     items: list[dict[str, Any]] = []
     for task in candidates:
         spec = str(task.specialist)
-        queue = snapshots.get(spec, ())
+        queue = [
+            s for s in snapshots.get(spec, ())
+            if s.task.thread_key == thread_key
+        ]
         queue_pos = 0
         ahead = 0
-        busy_elsewhere = False
         running_preview = ""
         sender = ""
         for idx, snap in enumerate(queue):
@@ -497,7 +539,6 @@ async def build_dispatch_board(
                     sender = str(snap.parent.specialist)
             if idx == 0 and cur.status == TaskStatus.RUNNING:
                 if cur.task_id != task.task_id:
-                    busy_elsewhere = cur.thread_key != thread_key
                     flat = " ".join(str(cur.prompt or "").split())
                     running_preview, _ = _clip_preview(
                         flat, _BOARD_TITLE_CHARS
@@ -533,7 +574,7 @@ async def build_dispatch_board(
                 ),
                 "queue_position": queue_pos if is_queued and queue_pos else 0,
                 "ahead_count": ahead if is_queued and queue_pos else 0,
-                "busy_elsewhere": busy_elsewhere,
+                "busy_elsewhere": False,
                 "running_preview": running_preview,
             }
         )

@@ -33,6 +33,7 @@ from .workspace import HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD
 from .workspace import resolve_dir_nofollow
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
+MAX_RAW_BYTES = 10 * 1024 * 1024
 MAX_WINDOW_BYTES = 128 * 1024
 MAX_LINE_CHARS = 4000
 MAX_TREE_ENTRIES = 500
@@ -52,7 +53,30 @@ _MUTATING_TOOLS = frozenset({"write", "edit", "batch_edit"})
 _READ_TOOLS = frozenset({"read", "grep"})
 _STREAM_PATH_RE = re.compile(r'"path"\s*:\s*"((?:\\.|[^"\\])*)"')
 _STREAM_CWD_RE = re.compile(r'"cwd"\s*:\s*"((?:\\.|[^"\\])*)"')
-_FOLLOW_MARKERS = (".git", "pyproject.toml", "package.json")
+_FOLLOW_MARKERS = (
+    ".git",
+    "pyproject.toml",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "Gemfile",
+    "composer.json",
+)
+_SEARCH_SKIP_DIRS = frozenset(
+    {
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "venv",
+        ".next",
+        ".nuxt",
+        ".tox",
+    }
+)
 _FOLLOW_SOURCE_EXTS = frozenset(
     {
         ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".go",
@@ -214,6 +238,8 @@ class EffectiveRoot:
     root_rel_parts: tuple[str, ...]
     root_path: Path
     display_name: str
+    browse_kind: str = "workspace"
+    git_roots: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -447,6 +473,124 @@ def resolve_effective_root(
     )
 
 
+def authorized_scratch_dirs(
+    scratch_root: Path | None, thread_paths: Sequence[str]
+) -> list[Path]:
+    """Derive scratch subdirectories this thread has touched (server hints)."""
+    if scratch_root is None:
+        return []
+    try:
+        root = scratch_root.expanduser().resolve()
+    except OSError:
+        return []
+    out: list[Path] = []
+    for raw in thread_paths:
+        if not raw or not Path(raw).is_absolute():
+            continue
+        norm = Path(os.path.normpath(raw))
+        if not _contained(root, norm) or norm == root:
+            continue
+        rel = norm.relative_to(root).parts
+        if any(is_denied_segment(seg) for seg in rel):
+            continue
+        for depth in range(1, len(rel) + 1):
+            cand = root.joinpath(*rel[:depth])
+            if cand not in out:
+                out.append(cand)
+    return out
+
+
+def resolve_thread_browse_target(
+    target: str,
+    *,
+    workspace_roots: Sequence[Path],
+    card_worktree: Path | None = None,
+    worktree_root: Path | None = None,
+    scratch_root: Path | None = None,
+    thread_scratch_paths: Sequence[str] = (),
+) -> EffectiveRoot | WorkspaceUnavailable:
+    """Authorize an explicit browse target from server-derived thread state.
+
+    Allowed targets are limited to configured workspace roots, this card's
+    registered worktree (never sibling cards' worktrees), and scratch
+    subdirectories this thread itself touched. Unregistered scratch dirs,
+    anchor roots, and ``~/.nika`` are never opened.
+    """
+    raw = (target or "").strip()
+    if not raw:
+        return WorkspaceUnavailable("workspace_not_set")
+    roots = _resolved_roots(workspace_roots)
+    wt_root: Path | None = None
+    if worktree_root is not None:
+        try:
+            wt_root = worktree_root.expanduser().resolve()
+        except OSError:
+            wt_root = None
+    sc_root: Path | None = None
+    if scratch_root is not None:
+        try:
+            sc_root = scratch_root.expanduser().resolve()
+        except OSError:
+            sc_root = None
+    try:
+        norm_cand = Path(os.path.normpath(os.path.expanduser(raw)))
+        cand = norm_cand.resolve() if norm_cand.is_absolute() else None
+    except OSError:
+        cand = None
+
+    if wt_root is not None and cand is not None and _contained(wt_root, cand):
+        wt_allowed: Path | None = None
+        if card_worktree is not None:
+            try:
+                resolved_wt = card_worktree.expanduser().resolve()
+            except OSError:
+                resolved_wt = None
+            if (
+                resolved_wt is not None
+                and resolved_wt != wt_root
+                and _contained(wt_root, resolved_wt)
+            ):
+                wt_allowed = resolved_wt
+        if wt_allowed is None or not _contained(wt_allowed, cand):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        eff = resolve_effective_root((wt_root,), raw)
+        if (
+            isinstance(eff, WorkspaceUnavailable)
+            or not _follow_root_allowed(wt_root, eff.root_rel_parts)
+        ):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        return EffectiveRoot(
+            anchor_root=eff.anchor_root,
+            root_rel_parts=eff.root_rel_parts,
+            root_path=eff.root_path,
+            display_name=eff.display_name,
+            browse_kind="worktree",
+            git_roots=tuple(roots),
+        )
+
+    if sc_root is not None and cand is not None and _contained(sc_root, cand):
+        if cand == sc_root:
+            return WorkspaceUnavailable("workspace_outside_roots")
+        allowed = authorized_scratch_dirs(sc_root, thread_scratch_paths)
+        if not any(_contained(d, cand) for d in allowed):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        eff = resolve_effective_root((sc_root,), raw)
+        if (
+            isinstance(eff, WorkspaceUnavailable)
+            or not _follow_root_allowed(sc_root, eff.root_rel_parts)
+        ):
+            return WorkspaceUnavailable("workspace_outside_roots")
+        return EffectiveRoot(
+            anchor_root=eff.anchor_root,
+            root_rel_parts=eff.root_rel_parts,
+            root_path=eff.root_path,
+            display_name=eff.display_name,
+            browse_kind="scratch",
+        )
+
+    return resolve_effective_root(roots, raw)
+
+
 def _resolved_roots(workspace_roots: Sequence[Path]) -> list[Path]:
     roots: list[Path] = []
     for raw_root in workspace_roots:
@@ -489,11 +633,9 @@ def _follow_root_allowed(anchor: Path, parts: Sequence[str]) -> bool:
 def _nearest_project_root(
     anchor: Path, parts: tuple[str, ...]
 ) -> tuple[str, ...] | None:
-    """Climb at most 3 levels for a project marker; never return anchor."""
+    """Climb to the nearest allowed project root; never return anchor."""
     cur = parts
-    for _ in range(4):
-        if not cur:
-            return None
+    while cur:
         if _follow_root_allowed(anchor, cur) and _has_marker_at(anchor, cur):
             return cur
         cur = cur[:-1]
@@ -546,123 +688,317 @@ def _candidate_bases(anchor: Path) -> list[tuple[str, ...]]:
     return out
 
 
-def resolve_followed_root(
-    workspace_roots: Sequence[Path],
-    thread_workspace: str | None,
-    activities: Sequence[Mapping[str, Any]] = (),
-) -> EffectiveRoot | WorkspaceUnavailable:
-    """Explicit /ws wins; otherwise infer only on strong in-root evidence."""
-    if (thread_workspace or "").strip():
-        return resolve_effective_root(workspace_roots, thread_workspace)
-    roots = _resolved_roots(workspace_roots)
-    if not roots:
-        return WorkspaceUnavailable("roots_not_configured")
-
-    def _match_anchor(raw: str) -> tuple[Path, tuple[str, ...]] | None:
-        if not raw or _has_control_or_bad_sep(raw):
-            return None
-        if raw.startswith(("~", "/")):
-            if raw.startswith("~"):
-                return None
-            norm = Path(os.path.normpath(raw))
-            matching = [r for r in roots if _contained(r, norm)]
-            if not matching:
-                return None
-            anchor = max(matching, key=lambda p: len(p.parts))
-            return anchor, norm.relative_to(anchor).parts
-        parts = raw.split("/")
-        if any(p in ("", ".", "..") for p in parts):
-            return None
-        for anchor in roots:
-            if _can_walk(anchor, parts):
-                return anchor, tuple(parts)
-            for base in _candidate_bases(anchor):
-                if _can_walk(anchor, (*base, *parts)):
-                    return anchor, (*base, *parts)
+def _locate_file_under_roots(
+    roots: Sequence[Path], raw_path: str
+) -> tuple[Path, tuple[str, ...]] | None:
+    """Resolve a touched file path to (anchor, rel_parts) with nofollow checks."""
+    if not raw_path or _has_control_or_bad_sep(raw_path):
         return None
+    if raw_path.startswith(("~", "/")):
+        if raw_path.startswith("~"):
+            return None
+        norm = Path(os.path.normpath(raw_path))
+        matching = [r for r in roots if _contained(r, norm)]
+        if not matching:
+            return None
+        anchor = max(matching, key=lambda r: len(r.parts))
+        parts = norm.relative_to(anchor).parts
+        if len(parts) < 2:
+            return None
+        if not _regular_file_under(anchor, "/".join(parts)):
+            return None
+        return anchor, parts
+    parts = tuple(p for p in raw_path.split("/") if p and p != ".")
+    if not parts or ".." in parts or any(":" in p for p in parts):
+        return None
+    rel = "/".join(parts)
+    for anchor in roots:
+        if _regular_file_under(anchor, rel):
+            return anchor, parts
+        for base in _candidate_bases(anchor):
+            if _regular_file_under(anchor, "/".join((*base, *parts))):
+                return anchor, (*base, *parts)
+    return None
 
-    # 1. Explicit absolute bash cwd inside a configured root.
+
+def _project_or_dir_root(
+    anchor: Path, parts: tuple[str, ...]
+) -> EffectiveRoot | None:
+    if not _follow_root_allowed(anchor, parts):
+        return None
+    proj = _nearest_project_root(anchor, parts)
+    chosen = proj if proj is not None else parts
+    if not _follow_root_allowed(anchor, chosen):
+        return None
+    return EffectiveRoot(
+        anchor_root=anchor,
+        root_rel_parts=chosen,
+        root_path=anchor.joinpath(*chosen),
+        display_name="/".join(chosen),
+    )
+
+
+def _match_dir_anchor(
+    roots: Sequence[Path], raw: str
+) -> tuple[Path, tuple[str, ...]] | None:
+    if not raw or _has_control_or_bad_sep(raw) or raw.startswith("~"):
+        return None
+    if raw.startswith("/"):
+        norm = Path(os.path.normpath(raw))
+        matching = [r for r in roots if _contained(r, norm)]
+        if not matching:
+            return None
+        anchor = max(matching, key=lambda p: len(p.parts))
+        return anchor, norm.relative_to(anchor).parts
+    parts = raw.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return None
+    for anchor in roots:
+        if _can_walk(anchor, parts):
+            return anchor, tuple(parts)
+        for base in _candidate_bases(anchor):
+            if _can_walk(anchor, (*base, *parts)):
+                return anchor, (*base, *parts)
+    return None
+
+
+def _follow_from_write(
+    roots: Sequence[Path], activities: Sequence[Mapping[str, Any]]
+) -> EffectiveRoot | None:
+    """Bind the latest written file's project root (or parent dir if unmarked)."""
+    for act in reversed(activities):
+        if act.get("op") != "write" or not act.get("path"):
+            continue
+        hit = _locate_file_under_roots(roots, str(act["path"]))
+        if hit is None:
+            continue
+        anchor, fparts = hit
+        eff = _project_or_dir_root(anchor, fparts[:-1])
+        if eff is not None:
+            return eff
+    return None
+
+
+def _follow_from_bash_cwd(
+    roots: Sequence[Path], activities: Sequence[Mapping[str, Any]]
+) -> EffectiveRoot | None:
     for act in reversed(activities):
         cwd_raw = str(act.get("cwd") or "")
         if act.get("op") != "bash" or not cwd_raw.startswith("/"):
             continue
-        hit = _match_anchor(cwd_raw)
+        hit = _match_dir_anchor(roots, cwd_raw)
         if hit is None:
             continue
-        anchor, parts = hit
-        proj = _nearest_project_root(anchor, parts)
-        chosen = proj if proj is not None else parts
-        if _follow_root_allowed(anchor, chosen):
-            return EffectiveRoot(
-                anchor_root=anchor,
-                root_rel_parts=chosen,
-                root_path=anchor.joinpath(*chosen),
-                display_name="/".join(chosen),
-            )
+        eff = _project_or_dir_root(hit[0], hit[1])
+        if eff is not None:
+            return eff
+    return None
 
-    # 2. >=2 distinct source files under one candidate project root.
-    counts: dict[tuple[Path, tuple[str, ...]], set[str]] = {}
+
+def _follow_from_reads(
+    roots: Sequence[Path], activities: Sequence[Mapping[str, Any]]
+) -> EffectiveRoot | None:
+    """Bind a project root backed by >=2 distinct touched source files."""
+    by_anchor: dict[Path, dict[tuple[str, ...], set[str]]] = {}
     order: list[tuple[Path, tuple[str, ...]]] = []
     for act in activities:
         if act.get("op") not in ("read", "write") or not act.get("path"):
             continue
         raw_path = str(act["path"])
-        ext = Path(raw_path).suffix.lower()
-        if ext not in _FOLLOW_SOURCE_EXTS:
+        if Path(raw_path).suffix.lower() not in _FOLLOW_SOURCE_EXTS:
             continue
-        if raw_path.startswith(("/", "~")):
-            hit = _match_anchor(raw_path)
-        else:
-            hit = None
-            for anchor in roots:
-                if _regular_file_under(anchor, raw_path):
-                    hit = (anchor, tuple(raw_path.split("/")))
-                    break
-                for base in _candidate_bases(anchor):
-                    if _regular_file_under(
-                        anchor, "/".join((*base, raw_path))
-                    ):
-                        hit = (anchor, (*base, *raw_path.split("/")))
-                        break
-                if hit is not None:
-                    break
+        hit = _locate_file_under_roots(roots, raw_path)
         if hit is None:
             continue
         anchor, fparts = hit
         parent = fparts[:-1]
-        for depth in range(min(4, len(parent))):
-            cand = parent[: len(parent) - depth]
-            if not cand or not _follow_root_allowed(anchor, cand):
-                continue
-            key = (anchor, cand)
-            if key not in counts:
-                counts[key] = set()
-                order.append(key)
-            counts[key].add("/".join(fparts))
-    for key in reversed(order):
-        anchor, cand = key
-        proj = _nearest_project_root(anchor, cand)
+        proj = _nearest_project_root(anchor, parent)
         if proj is None:
             continue
-        proj_files = {
-            f
-            for (a, _c), files in counts.items()
-            if a == anchor
-            for f in files
-            if f.startswith("/".join(proj) + "/")
-        }
-        if len(proj_files) >= 2:
+        key = (anchor, proj)
+        buckets = by_anchor.setdefault(anchor, {})
+        if proj not in buckets:
+            buckets[proj] = set()
+            order.append(key)
+        buckets[proj].add("/".join(fparts))
+    for anchor, proj in reversed(order):
+        if len(by_anchor[anchor][proj]) >= 2:
             return EffectiveRoot(
                 anchor_root=anchor,
                 root_rel_parts=proj,
                 root_path=anchor.joinpath(*proj),
                 display_name="/".join(proj),
             )
-    return WorkspaceUnavailable("workspace_not_set")
+    return None
+
+
+def resolve_followed_root(
+    workspace_roots: Sequence[Path],
+    thread_workspace: str | None,
+    activities: Sequence[Mapping[str, Any]] = (),
+) -> EffectiveRoot | WorkspaceUnavailable:
+    """Explicit /ws wins when usable; otherwise auto-follow from activity.
+
+    A stale explicit binding (missing or outside configured roots) degrades
+    to activity-based follow instead of deadlocking; the original explicit
+    error is returned only when no safe activity root can be found either.
+    """
+    explicit_err: WorkspaceUnavailable | None = None
+    if (thread_workspace or "").strip():
+        explicit = resolve_effective_root(workspace_roots, thread_workspace)
+        if not isinstance(explicit, WorkspaceUnavailable):
+            return explicit
+        if explicit.reason not in (
+            "workspace_missing",
+            "workspace_outside_roots",
+        ):
+            return explicit
+        explicit_err = explicit
+    roots = _resolved_roots(workspace_roots)
+    if not roots:
+        return explicit_err or WorkspaceUnavailable("roots_not_configured")
+    for probe in (_follow_from_write, _follow_from_bash_cwd, _follow_from_reads):
+        eff = probe(roots, activities)
+        if eff is not None:
+            return eff
+    return explicit_err or WorkspaceUnavailable("workspace_not_set")
+
+
+def _child_dirs_no_follow(anchor: Path, parts: tuple[str, ...]) -> list[str]:
+    try:
+        with _open_dir(anchor, parts) as fd:
+            out: list[str] = []
+            for name in sorted(_list_dir(fd)):
+                if name.startswith(".") or is_denied_segment(name):
+                    continue
+                try:
+                    st = _stat_no_follow(name, fd)
+                except (OSError, WorkspaceFsError):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    out.append(name)
+            return out
+    except (OSError, WorkspaceFsError):
+        return []
+
+
+_WorkspaceHit = tuple[tuple[int, int, int, str], dict[str, Any]]
+
+
+def _dir_match_rank(name: str, rel: str, term: str) -> int | None:
+    if not term or name == term or rel == term:
+        return 0
+    if name.startswith(term):
+        return 1
+    if term in name:
+        return 2
+    if term in rel:
+        return 3
+    return None
+
+
+def _score_workspace_dir(
+    anchor: Path, parts: tuple[str, ...], term: str
+) -> _WorkspaceHit | None:
+    rel = "/".join(parts)
+    hay_name = parts[-1].lower()
+    hay_rel = rel.lower()
+    rank = _dir_match_rank(hay_name, hay_rel, term)
+    if rank is None:
+        return None
+    is_proj = _has_marker_at(anchor, parts)
+    return (
+        (rank, 0 if is_proj else 1, len(hay_rel), hay_rel),
+        {"path": rel, "name": parts[-1], "is_project": is_proj},
+    )
+
+
+def _scan_workspace_dirs(
+    anchor: Path,
+    term: str,
+    *,
+    budget: int,
+    max_depth: int,
+) -> tuple[list[_WorkspaceHit], int, bool]:
+    scored: list[_WorkspaceHit] = []
+    seen: set[tuple[str, ...]] = set()
+    queue: deque[tuple[str, ...]] = deque([()])
+    scanned = 0
+    while queue and scanned < budget:
+        parent = queue.popleft()
+        if len(parent) >= max_depth:
+            continue
+        entries = _child_dirs_no_follow(anchor, parent)
+        if not entries:
+            continue
+        scanned += 1
+        for name in entries:
+            if name.lower() in _SEARCH_SKIP_DIRS:
+                continue
+            parts = (*parent, name)
+            if parts in seen:
+                continue
+            seen.add(parts)
+            if term or len(parts) == 1:
+                hit = _score_workspace_dir(anchor, parts, term)
+                if hit is not None:
+                    scored.append(hit)
+            if term and len(parts) < max_depth:
+                queue.append(parts)
+    return scored, scanned, scanned >= budget and bool(queue)
+
+
+def search_workspaces(
+    workspace_roots: Sequence[Path],
+    query: str = "",
+    *,
+    max_depth: int = 4,
+    scan_limit: int = 600,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """Bounded, nofollow directory search under the configured roots."""
+    roots = _resolved_roots(workspace_roots)
+    if not roots:
+        return {
+            "available": True,
+            "roots_configured": False,
+            "results": [],
+            "truncated": False,
+        }
+    term = (query or "").strip().lower()[:200]
+    scored: list[_WorkspaceHit] = []
+    remaining = scan_limit
+    truncated = False
+    per_root = max(120, scan_limit // len(roots))
+    for anchor in roots:
+        if remaining <= 0:
+            truncated = True
+            break
+        budget = min(remaining, per_root)
+        hits, used, hit_limit = _scan_workspace_dirs(
+            anchor, term, budget=budget, max_depth=max_depth
+        )
+        scored.extend(hits)
+        remaining -= used
+        if hit_limit:
+            truncated = True
+    scored.sort(key=lambda item: item[0])
+    if len(scored) > limit:
+        truncated = True
+    return {
+        "available": True,
+        "roots_configured": True,
+        "results": [item for _, item in scored[:limit]],
+        "truncated": truncated,
+    }
 
 
 def _read_regular_file(
-    eff: EffectiveRoot, rel: str, *, byte_cap: int = MAX_FILE_BYTES
+    eff: EffectiveRoot,
+    rel: str,
+    *,
+    byte_cap: int = MAX_FILE_BYTES,
+    max_bytes: int = MAX_FILE_BYTES,
 ) -> tuple[bytes, os.stat_result]:
     parts = rel.split("/")
     try:
@@ -683,7 +1019,7 @@ def _read_regular_file(
             raise WorkspaceFsError(403, "not_regular_file")
         if st.st_nlink != 1:
             raise WorkspaceFsError(403, "hardlink_denied")
-        if st.st_size > MAX_FILE_BYTES:
+        if st.st_size > max_bytes:
             raise WorkspaceFsError(413, "file_too_large")
         chunks: list[bytes] = []
         total = 0
@@ -707,7 +1043,9 @@ def read_raw_file(
     mime = _RAW_MIME.get(ext)
     if mime is None:
         raise WorkspaceFsError(415, "unsupported_media_type")
-    data, st = _read_regular_file(eff, clean)
+    data, st = _read_regular_file(
+        eff, clean, byte_cap=MAX_RAW_BYTES, max_bytes=MAX_RAW_BYTES
+    )
     if ext in _RASTER_MIME and not _matches_raster_magic(ext, data):
         raise WorkspaceFsError(415, "unsupported_media_type")
     return data, mime, st
@@ -811,27 +1149,74 @@ def _check_worktree_file(eff: EffectiveRoot, rel: str) -> bool:
     return True
 
 
-def probe_path(eff: EffectiveRoot, rel: str) -> PathProbe:
-    """Check existence without following symlinks; unsafe paths -> absent."""
-    try:
-        clean = normalize_rel_path(rel)
-    except PathValidationError:
-        return PathProbe(False)
-    parts = clean.split("/")
-    try:
-        with _open_dir(
-            eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
-        ) as pfd:
-            st = _stat_no_follow(parts[-1], pfd)
-    except OSError:
-        return PathProbe(False)
-    if stat.S_ISLNK(st.st_mode):
+@dataclass(frozen=True)
+class _StatOutcome:
+    """Leaf stat result separating parent/stat errors from a missing leaf."""
+
+    st: os.stat_result | None = None
+    missing_leaf: bool = False
+
+
+def _probe_from_stat(outcome: _StatOutcome) -> PathProbe:
+    st = outcome.st
+    if st is None or stat.S_ISLNK(st.st_mode):
         return PathProbe(False)
     if stat.S_ISDIR(st.st_mode):
         return PathProbe(True, is_dir=True)
     if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
         return PathProbe(True, size=st.st_size)
     return PathProbe(False)
+
+
+def _stat_paths_by_parent(
+    eff: EffectiveRoot, rels: Iterable[str]
+) -> dict[str, _StatOutcome]:
+    """Stat normalized relative paths while sharing one dir_fd per parent."""
+    by_parent: dict[str, dict[str, str]] = {}
+    for rel in dict.fromkeys(rels):
+        if not rel:
+            continue
+        parent, _, leaf = rel.rpartition("/")
+        by_parent.setdefault(parent, {})[leaf] = rel
+    out: dict[str, _StatOutcome] = {}
+    for parent, leaves in by_parent.items():
+        parent_parts = (
+            *eff.root_rel_parts,
+            *(parent.split("/") if parent else ()),
+        )
+        try:
+            with _open_dir(eff.anchor_root, parent_parts) as pfd:
+                for leaf, rel in leaves.items():
+                    try:
+                        out[rel] = _StatOutcome(st=_stat_no_follow(leaf, pfd))
+                    except FileNotFoundError:
+                        out[rel] = _StatOutcome(missing_leaf=True)
+                    except OSError:
+                        out[rel] = _StatOutcome()
+        except OSError:
+            for rel in leaves.values():
+                out[rel] = _StatOutcome()
+    return out
+
+
+def _probe_paths(
+    eff: EffectiveRoot, rels: Iterable[str]
+) -> dict[str, PathProbe]:
+    clean_rels: list[str] = []
+    out: dict[str, PathProbe] = {}
+    for rel in dict.fromkeys(rels):
+        try:
+            clean_rels.append(normalize_rel_path(rel))
+        except PathValidationError:
+            out[rel] = PathProbe(False)
+    for rel, outcome in _stat_paths_by_parent(eff, clean_rels).items():
+        out[rel] = _probe_from_stat(outcome)
+    return out
+
+
+def probe_path(eff: EffectiveRoot, rel: str) -> PathProbe:
+    """Check existence without following symlinks; unsafe paths -> absent."""
+    return _probe_paths(eff, (rel,)).get(rel, PathProbe(False))
 
 
 def list_directory(eff: EffectiveRoot, rel: str) -> DirListing:
@@ -926,7 +1311,7 @@ def build_file_index(eff: EffectiveRoot) -> FileIndex:
     return FileIndex(files=files, total=len(files), truncated=truncated)
 
 
-def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
+def _normalize_touched_rel(raw_path: str, eff: EffectiveRoot) -> str | None:
     if not raw_path or len(raw_path) > 4096:
         return None
     if redact_display_text(raw_path) != raw_path or "[REDACTED]" in raw_path:
@@ -945,23 +1330,25 @@ def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
     else:
         rel = raw_path
     try:
-        clean = normalize_rel_path(rel)
+        return normalize_rel_path(rel)
     except PathValidationError:
         return None
-    parts = clean.split("/")
-    try:
-        with _open_dir(
-            eff.anchor_root, (*eff.root_rel_parts, *parts[:-1])
-        ) as pfd:
-            try:
-                st = _stat_no_follow(parts[-1], pfd)
-            except FileNotFoundError:
-                return clean
-    except OSError:
-        return None
+
+
+def _clamp_from_stat(clean: str, outcome: _StatOutcome) -> str | None:
+    st = outcome.st
+    if st is None:
+        return clean if outcome.missing_leaf else None
     if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
         return None
     return clean
+
+
+def _clamp_touched_path(raw_path: str, eff: EffectiveRoot) -> str | None:
+    clean = _normalize_touched_rel(raw_path, eff)
+    if clean is None:
+        return None
+    return _clamp_from_stat(clean, _stat_paths_by_parent(eff, (clean,))[clean])
 
 
 def extract_tool_ws_hint(name: str, arguments: Any) -> dict[str, str] | None:
@@ -1015,12 +1402,20 @@ class WorkspaceActivityTracker:
     """Bounded per-thread in-memory activity ledger updated on step emit."""
 
     def __init__(
-        self, *, max_threads: int = 64, max_events: int = 200
+        self,
+        *,
+        max_threads: int = 64,
+        max_events: int = 200,
+        max_session_paths: int = 1024,
     ) -> None:
         self._max_threads = max_threads
         self._max_events = max_events
+        self._max_session_paths = max_session_paths
         self._threads: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._latest_seq: OrderedDict[str, int] = OrderedDict()
+        self._session_paths: OrderedDict[tuple[Any, ...], tuple[str, ...]] = (
+            OrderedDict()
+        )
         self._lock = threading.Lock()
 
     def record(
@@ -1101,6 +1496,23 @@ class WorkspaceActivityTracker:
             if not buf:
                 return [], latest
             return [r for r in tuple(buf) if r["seq"] > after_seq], latest
+
+    def session_paths_get(self, key: tuple[Any, ...]) -> tuple[str, ...] | None:
+        """Cached raw path strings keyed by session watermark + card scope."""
+        with self._lock:
+            hit = self._session_paths.get(key)
+            if hit is not None:
+                self._session_paths.move_to_end(key)
+            return hit
+
+    def session_paths_put(
+        self, key: tuple[Any, ...], paths: tuple[str, ...]
+    ) -> None:
+        with self._lock:
+            self._session_paths[key] = paths
+            self._session_paths.move_to_end(key)
+            while len(self._session_paths) > self._max_session_paths:
+                self._session_paths.popitem(last=False)
 
 
 def _summary_path(summary: Any) -> str:
@@ -1329,9 +1741,7 @@ def collect_touched_files(
             if buf["size"] < 4096 and delta:
                 buf["parts"].append(delta[: 4096 - buf["size"]])
                 buf["size"] += len(delta)
-            hint = extract_tool_ws_hint(
-                str(buf["name"]), "".join(buf["parts"])
-            )
+            hint = extract_tool_ws_hint(str(buf["name"]), "".join(buf["parts"]))
             if hint is not None:
                 if hint.get("path"):
                     records.append(
@@ -1356,7 +1766,13 @@ def collect_touched_files(
                     continue
                 if hint.get("path"):
                     records.append(
-                        (seq, sid, spec, tname or hint.get("op", ""), hint["path"])
+                        (
+                            seq,
+                            sid,
+                            spec,
+                            tname or hint.get("op", ""),
+                            hint["path"],
+                        )
                     )
                 if hint.get("cwd"):
                     cwd_candidates.append((seq, hint["cwd"]))
@@ -1401,22 +1817,22 @@ def collect_touched_files(
         else:
             scan_sids = []
             per_sid = 0
+        session_db_id = ""
+        card_input_ids_fs = frozenset(card_input_ids)
+        if tracker is not None and scan_sids and per_sid:
+            db_file = str(
+                conn.execute("PRAGMA database_list").fetchone()[2] or ""
+            )
+            session_db_id = db_file or f"mem:{id(conn)}"
+        root_key = str(eff.root_path)
         for sid in scan_sids:
             if not per_sid:
                 break
-            srows = conn.execute(
-                "SELECT turn, event_type, payload_json FROM session_events "
-                "WHERE session_id = ? AND event_type IN ('input/accepted', "
-                "'tool/call', 'TOOL_CALL', 'assistant/message') "
-                "ORDER BY seq DESC LIMIT ?",
-                (sid, per_sid),
-            ).fetchall()
             meta = session_meta.get(sid, {})
             specs = sorted(meta.get("specs") or ())
             spec_label = specs[-1] if specs else ""
             seq_rank = int(meta.get("seq") or latest_seq or 0)
             tool_label = str(meta.get("tool") or "edit")
-            parsed: list[tuple[int, dict[str, Any]]] = []
             shared_sid = (
                 conn.execute(
                     "SELECT 1 FROM tasks WHERE session_id = ? "
@@ -1425,45 +1841,83 @@ def collect_touched_files(
                 ).fetchone()
                 is not None
             )
-            owned_turns: set[int] = set()
-            if shared_sid:
-                for irow in conn.execute(
-                    "SELECT turn, payload_json FROM session_events "
-                    "WHERE session_id = ? AND event_type = 'input/accepted' "
-                    "ORDER BY seq DESC LIMIT 64",
+            cache_key: tuple[Any, ...] | None = None
+            paths: tuple[str, ...] | None = None
+            if tracker is not None:
+                wm_row = conn.execute(
+                    "SELECT seq, event_id FROM session_events "
+                    "WHERE session_id = ? ORDER BY seq DESC LIMIT 1",
                     (sid,),
-                ).fetchall():
+                ).fetchone()
+                watermark = (
+                    (int(wm_row["seq"]), str(wm_row["event_id"]))
+                    if wm_row is not None
+                    else (0, "")
+                )
+                cache_key = (
+                    session_db_id,
+                    thread_key,
+                    root_key,
+                    sid,
+                    per_sid,
+                    shared_sid,
+                    card_input_ids_fs,
+                    watermark,
+                )
+                paths = tracker.session_paths_get(cache_key)
+            if paths is None:
+                srows = conn.execute(
+                    "SELECT turn, event_type, payload_json FROM session_events "
+                    "WHERE session_id = ? AND event_type IN ('input/accepted', "
+                    "'tool/call', 'TOOL_CALL', 'assistant/message') "
+                    "ORDER BY seq DESC LIMIT ?",
+                    (sid, per_sid),
+                ).fetchall()
+                parsed: list[tuple[int, dict[str, Any]]] = []
+                owned_turns: set[int] = set()
+                if shared_sid:
+                    for irow in conn.execute(
+                        "SELECT turn, payload_json FROM session_events "
+                        "WHERE session_id = ? AND event_type = 'input/accepted' "
+                        "ORDER BY seq DESC LIMIT 64",
+                        (sid,),
+                    ).fetchall():
+                        try:
+                            ip = json.loads(str(irow["payload_json"]))
+                        except ValueError:
+                            continue
+                        if (
+                            isinstance(ip, dict)
+                            and str(ip.get("input_id") or "") in card_input_ids
+                        ):
+                            owned_turns.add(int(irow["turn"] or 0))
+                foreign_turns: set[int] = set()
+                for srow in srows:
                     try:
-                        ip = json.loads(str(irow["payload_json"]))
+                        sp = json.loads(str(srow["payload_json"]))
                     except ValueError:
                         continue
-                    if (
-                        isinstance(ip, dict)
-                        and str(ip.get("input_id") or "") in card_input_ids
+                    if not isinstance(sp, dict):
+                        continue
+                    turn_no = int(srow["turn"] or 0)
+                    if str(srow["event_type"] or "") == "input/accepted":
+                        input_id = str(sp.get("input_id") or "")
+                        if input_id and input_id not in card_input_ids:
+                            foreign_turns.add(turn_no)
+                        continue
+                    parsed.append((turn_no, sp))
+                extracted: list[str] = []
+                for turn_no, sp in parsed:
+                    if turn_no in foreign_turns or (
+                        shared_sid and turn_no not in owned_turns
                     ):
-                        owned_turns.add(int(irow["turn"] or 0))
-            foreign_turns: set[int] = set()
-            for srow in srows:
-                try:
-                    sp = json.loads(str(srow["payload_json"]))
-                except ValueError:
-                    continue
-                if not isinstance(sp, dict):
-                    continue
-                turn_no = int(srow["turn"] or 0)
-                if str(srow["event_type"] or "") == "input/accepted":
-                    input_id = str(sp.get("input_id") or "")
-                    if input_id and input_id not in card_input_ids:
-                        foreign_turns.add(turn_no)
-                    continue
-                parsed.append((turn_no, sp))
-            for turn_no, sp in parsed:
-                if turn_no in foreign_turns or (
-                    shared_sid and turn_no not in owned_turns
-                ):
-                    continue
-                for path in _paths_from_session_payload(sp):
-                    records.append((seq_rank, sid, spec_label, tool_label, path))
+                        continue
+                    extracted.extend(_paths_from_session_payload(sp))
+                paths = tuple(extracted)
+                if tracker is not None and cache_key is not None:
+                    tracker.session_paths_put(cache_key, paths)
+            for path in paths:
+                records.append((seq_rank, sid, spec_label, tool_label, path))
 
     check_set: set[str] = set()
     for raw_chk in check_paths:
@@ -1474,18 +1928,36 @@ def collect_touched_files(
         if len(check_set) >= 200:
             break
 
-    merged: dict[str, dict[str, Any]] = {}
-    for seq, sid, spec, tname, raw_path in sorted(
-        records, key=lambda r: r[0]
-    ):
+    norm_cache: dict[str, str | None] = {}
+    clamp_cache: dict[str, str | None] = {}
+    candidate_rels: list[str] = list(check_set)
+    for *_rest, raw_path in records:
         if not raw_path:
             continue
-        clean = _clamp_touched_path(raw_path, eff)
+        if raw_path not in norm_cache:
+            norm_cache[raw_path] = _normalize_touched_rel(raw_path, eff)
+        clean_rel = norm_cache[raw_path]
+        if clean_rel is not None:
+            candidate_rels.append(clean_rel)
+    stat_map = _stat_paths_by_parent(eff, candidate_rels)
+
+    merged: dict[str, dict[str, Any]] = {}
+    for seq, sid, spec, tname, raw_path in sorted(records, key=lambda r: r[0]):
+        if not raw_path:
+            continue
+        if raw_path not in clamp_cache:
+            clean_rel = norm_cache[raw_path]
+            clamp_cache[raw_path] = (
+                _clamp_from_stat(clean_rel, stat_map[clean_rel])
+                if clean_rel is not None
+                else None
+            )
+        clean = clamp_cache[raw_path]
         if clean is None:
             continue
         entry = merged.get(clean)
         if entry is None:
-            probe = probe_path(eff, clean)
+            probe = _probe_from_stat(stat_map[clean])
             entry = {
                 "path": clean,
                 "exists": probe.exists,
@@ -1516,7 +1988,7 @@ def collect_touched_files(
     deleted_paths: list[str] = []
     for clean in check_set:
         entry = merged.get(clean)
-        exists = probe_path(eff, clean).exists
+        exists = _probe_from_stat(stat_map[clean]).exists
         if not exists:
             deleted_paths.append(clean)
         if entry is not None:
@@ -1643,6 +2115,35 @@ def _resolve_below_anchor(anchor: Path, target: Path) -> Path | None:
     return resolved
 
 
+def _resolve_git_location(eff: EffectiveRoot, target: Path) -> Path | None:
+    """Allow in-anchor git dirs, or linked worktree gitdirs of allowed repos."""
+    below = _resolve_below_anchor(eff.anchor_root, target)
+    if below is not None:
+        return below
+    if eff.browse_kind != "worktree" or not eff.git_roots:
+        return None
+    try:
+        lexical = Path(os.path.abspath(os.path.normpath(str(target))))
+        resolved = target.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved != lexical or not resolved.is_dir():
+        return None
+    for root in eff.git_roots:
+        if resolved.name == ".git" and _contained(root, resolved.parent):
+            return resolved
+        if (
+            resolved.parent.name == "worktrees"
+            and resolved.parent.parent.name == ".git"
+            and _contained(root, resolved.parent.parent.parent)
+        ):
+            base = resolved.parent.parent.parent
+            rel = resolved.relative_to(base).parts
+            if _can_walk(base, rel):
+                return resolved
+    return None
+
+
 def _preflight_dot_git(eff: EffectiveRoot) -> str:
     """Inspect E/.git before spawning git; return '' or degradation code."""
     try:
@@ -1666,7 +2167,7 @@ def _preflight_dot_git(eff: EffectiveRoot) -> str:
         target = Path(text[len("gitdir:") :].strip())
         if not target.is_absolute():
             target = eff.root_path / target
-        resolved = _resolve_below_anchor(eff.anchor_root, target)
+        resolved = _resolve_git_location(eff, target)
         if resolved is None:
             return "gitdir_outside_root"
         common_raw = _read_small_regular(resolved / "commondir", 4096)
@@ -1675,7 +2176,7 @@ def _preflight_dot_git(eff: EffectiveRoot) -> str:
             cpath = Path(ctext)
             if not cpath.is_absolute():
                 cpath = resolved / cpath
-            if _resolve_below_anchor(eff.anchor_root, cpath) is None:
+            if _resolve_git_location(eff, cpath) is None:
                 return "gitdir_outside_root"
     elif not stat.S_ISDIR(st.st_mode):
         return "gitdir_outside_root"
@@ -1810,8 +2311,8 @@ class WorkspaceGitReader:
 
         def _check() -> GitContext:
             wt = _resolve_below_anchor(eff.anchor_root, _abs(lines[1]))
-            gd = _resolve_below_anchor(eff.anchor_root, _abs(lines[2]))
-            cd = _resolve_below_anchor(eff.anchor_root, _abs(lines[3]))
+            gd = _resolve_git_location(eff, _abs(lines[2]))
+            cd = _resolve_git_location(eff, _abs(lines[3]))
             if (
                 wt is None
                 or gd is None
@@ -1965,8 +2466,232 @@ class WorkspaceGitReader:
             "truncated": len(files) > 1000,
         }
 
+    async def _find_merge_base(
+        self, eff: EffectiveRoot, base_commit: str = ""
+    ) -> tuple[str, str]:
+        candidates = []
+        if re.fullmatch(r"[0-9a-fA-F]{7,40}", base_commit):
+            candidates.append(base_commit)
+        candidates.extend(["origin/main", "main", "origin/master", "master"])
+        head_rc, _head_out, _e, head_to = await self._run(
+            eff, ["rev-parse", "--verify", "HEAD"]
+        )
+        if head_to or head_rc != 0:
+            return "", ""
+        for cand in candidates:
+            rc, out, _err, timed_out = await self._run(
+                eff, ["merge-base", "HEAD", cand]
+            )
+            mb = out.strip()
+            if (
+                not timed_out
+                and rc == 0
+                and re.fullmatch(r"[0-9a-f]{40}", mb)
+            ):
+                return cand, mb
+        return "", ""
+
+    async def card_changes(
+        self, eff: EffectiveRoot, *, base_commit: str = ""
+    ) -> dict[str, Any]:
+        """Net changes on this branch vs base: committed, staged, unstaged, untracked.
+
+        Files whose content matches the base are excluded even if touched by
+        intermediate commits (reverted changes are not net changes).
+        """
+        ctx = await self.discover(eff)
+        base: dict[str, Any] = {
+            **_git_envelope(ctx),
+            "base_ref": "",
+            "merge_base": "",
+            "commits": [],
+            "files": [],
+            "truncated": False,
+        }
+        if not ctx.is_repo or ctx.degraded or ctx.work_tree is None:
+            return base
+        if await self._recheck_attrs(ctx):
+            return {
+                **base,
+                "degraded": True,
+                "degraded_reason": "custom_git_attributes",
+            }
+        ref, mb = await self._find_merge_base(eff, base_commit)
+        if not mb:
+            return base
+        base["base_ref"] = ref
+        base["merge_base"] = mb
+        prefix = eff.root_path.relative_to(ctx.work_tree).as_posix()
+        prefix = "" if prefix == "." else prefix + "/"
+
+        def _clean_rel(raw_path: str) -> str | None:
+            rel = _strip_prefix(raw_path, prefix)
+            if rel is None:
+                return None
+            try:
+                return normalize_rel_path(rel)
+            except PathValidationError:
+                return None
+
+        diff_fut = self._run(
+            eff,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-status",
+                "-z",
+                mb,
+                "--",
+                ".",
+            ],
+        )
+        head_fut = self._run(
+            eff,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                f"{mb}..HEAD",
+                "--",
+                ".",
+            ],
+        )
+        stat_fut = self._run(
+            eff,
+            ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
+        )
+        log_fut = self._run(
+            eff,
+            [
+                "log",
+                "-n",
+                "30",
+                "--date=iso-strict",
+                "--pretty=format:%H%x00%h%x00%an%x00%ad%x00%s",
+                f"{mb}..HEAD",
+                "--",
+            ],
+        )
+        (rc_d, out_d, _ed, to_d), (rc_h, out_h, _eh, to_h), (
+            rc_s,
+            out_s,
+            _es,
+            to_s,
+        ), (rc_l, out_l, _el, to_l) = await asyncio.gather(
+            diff_fut, head_fut, stat_fut, log_fut
+        )
+
+        committed_set: set[str] = set()
+        if not to_h and rc_h == 0:
+            for tok in out_h.split("\x00"):
+                clean = _clean_rel(tok) if tok else None
+                if clean:
+                    committed_set.add(clean)
+
+        work_state: dict[str, tuple[bool, bool, bool]] = {}
+        untracked: list[str] = []
+        if not to_s and rc_s == 0:
+            tokens = out_s.split("\x00")
+            i = 0
+            while i < len(tokens):
+                rec = tokens[i]
+                i += 1
+                if len(rec) < 4:
+                    continue
+                xy, raw_path = rec[:2], rec[3:]
+                if xy[0] in ("R", "C") and i < len(tokens):
+                    i += 1
+                clean = _clean_rel(raw_path)
+                if not clean:
+                    continue
+                is_untracked = xy == "??"
+                staged = not is_untracked and xy[0] != " "
+                unstaged = not is_untracked and xy[1] != " "
+                work_state[clean] = (staged, unstaged, is_untracked)
+                if is_untracked:
+                    untracked.append(clean)
+
+        by_path: dict[str, dict[str, Any]] = {}
+        if not to_d and rc_d == 0:
+            tokens = out_d.split("\x00")
+            i = 0
+            while i + 1 < len(tokens):
+                code = tokens[i]
+                raw_path = tokens[i + 1]
+                i += 2
+                if not code:
+                    continue
+                status = code[0]
+                orig = ""
+                if status in ("R", "C") and i < len(tokens):
+                    orig = raw_path
+                    raw_path = tokens[i]
+                    i += 1
+                clean = _clean_rel(raw_path)
+                if not clean:
+                    continue
+                orig_clean = _clean_rel(orig) if orig else ""
+                by_path[clean] = {
+                    "path": clean,
+                    "status": status,
+                    "orig_path": orig_clean or "",
+                }
+        for clean in untracked:
+            if clean not in by_path:
+                by_path[clean] = {
+                    "path": clean,
+                    "status": "A",
+                    "orig_path": "",
+                }
+
+        files: list[dict[str, Any]] = []
+        for clean in sorted(by_path):
+            staged, unstaged, is_untracked = work_state.get(
+                clean, (False, False, False)
+            )
+            files.append(
+                {
+                    **by_path[clean],
+                    "committed": clean in committed_set,
+                    "staged": staged,
+                    "unstaged": unstaged,
+                    "untracked": is_untracked,
+                }
+            )
+        commits: list[dict[str, Any]] = []
+        if not to_l and rc_l == 0:
+            for line in out_l.splitlines():
+                fields = line.split("\x00")
+                if len(fields) != 5:
+                    continue
+                sha, short_sha, author, date, subject = fields
+                commits.append(
+                    {
+                        "sha": sha,
+                        "short_sha": short_sha,
+                        "author": author,
+                        "date": date,
+                        "subject": subject,
+                    }
+                )
+        return {
+            **base,
+            "commits": commits,
+            "files": files[:500],
+            "truncated": len(files) > 500,
+        }
+
     async def diff(
-        self, eff: EffectiveRoot, rel: str, *, staged: bool
+        self,
+        eff: EffectiveRoot,
+        rel: str,
+        *,
+        staged: bool,
+        card: bool = False,
+        base_commit: str = "",
     ) -> dict[str, Any]:
         clean = normalize_rel_path(rel)
         ctx = await self.discover(eff)
@@ -1989,6 +2714,9 @@ class WorkspaceGitReader:
                 "degraded_reason": "custom_git_attributes",
             }
         exists = await asyncio.to_thread(_check_worktree_file, eff, clean)
+        mb = ""
+        if card:
+            _ref, mb = await self._find_merge_base(eff, base_commit)
         rc_ls, out_ls, _e, to_ls = await self._run(
             eff, ["ls-files", "--cached", "-z", "--", clean]
         )
@@ -1996,6 +2724,11 @@ class WorkspaceGitReader:
             reason = "git_timeout" if to_ls else "git_unavailable"
             return {**base, "degraded": True, "degraded_reason": reason}
         tracked = bool(out_ls.strip("\x00"))
+        if mb and not tracked:
+            rc_b, out_b, _eb, to_b = await self._run(
+                eff, ["ls-tree", "--name-only", mb, "--", clean]
+            )
+            tracked = not to_b and rc_b == 0 and bool(out_b.strip())
         if not tracked and exists and not staged:
             return await asyncio.to_thread(
                 self._untracked_diff, eff, clean, base
@@ -2007,6 +2740,8 @@ class WorkspaceGitReader:
         if staged:
             args.append("--cached")
         args.extend(["--no-ext-diff", "--no-textconv", "--relative", "-U3"])
+        if mb:
+            args.append(mb)
         _rc, out, _err, timed_out = await self._run(eff, [*args, "--", clean])
         if timed_out or _rc is None:
             reason = "git_timeout" if timed_out else "git_unavailable"

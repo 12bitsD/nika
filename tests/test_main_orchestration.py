@@ -242,6 +242,7 @@ class _ParallelDispatchProvider:
                                 "files": ["app.py"],
                                 "constraints": "Do not change API",
                                 "acceptance": "pytest rc=0",
+                                "wait": True,
                             }
                         ),
                     ),
@@ -252,6 +253,7 @@ class _ParallelDispatchProvider:
                             {
                                 "specialist": "doc_research",
                                 "message": "Check spec",
+                                "wait": True,
                             }
                         ),
                     ),
@@ -385,7 +387,11 @@ class _TeamCtlAndReceiptProvider:
                         "m_disp",
                         "message_peer",
                         json.dumps(
-                            {"specialist": "coder", "message": "bump VALUE"}
+                            {
+                                "specialist": "coder",
+                                "message": "bump VALUE",
+                                "wait": True,
+                            }
                         ),
                     ),
                 ),
@@ -597,10 +603,10 @@ async def test_team_ctl_queue_lists_running_and_waiting_messages(
             await ledger.mark_task_running(t1.task_id)
             await ledger.create_card_agent_task(
                 ChildTaskSpec(
-                    parent_task_id=parents["web:qb"],
+                    parent_task_id=parents["web:qa"],
                     origin_event_id="ev_c2",
                     origin_call_id="m_2",
-                    thread_key="web:qb",
+                    thread_key="web:qa",
                     kind=TaskKind.DISPATCH,
                     specialist="coder",
                     depth=0,
@@ -612,7 +618,7 @@ async def test_team_ctl_queue_lists_running_and_waiting_messages(
                     parent_task_id=None,
                     origin_event_id="ev_c3",
                     origin_call_id=None,
-                    thread_key="web:qc",
+                    thread_key="web:qa",
                     kind=TaskKind.INGRESS,
                     specialist="coder",
                     depth=0,
@@ -645,10 +651,10 @@ async def test_team_ctl_queue_lists_running_and_waiting_messages(
                 "| main（分身协作 · Web 会话「web:qa」）：fix export bug" in text
             )
             assert "#2 [等待中] task_id=" in text
-            assert "| 牢大（本人直聊 · Web 会话「web:qc」）：看看日志" in text
+            assert "| 牢大（本人直聊 · Web 会话「web:qa」）：看看日志" in text
             assert "#3 [等待中] task_id=" in text
             assert (
-                "| main（分身协作 · Web 会话「web:qb」）：audit retry logic"
+                "| main（分身协作 · Web 会话「web:qa」）：audit retry logic"
                 in text
             )
 

@@ -6,6 +6,7 @@ export class WorkspaceApiClient {
   constructor(fetchImpl) {
     this.fetch = fetchImpl || ((...args) => fetch(...args));
     this.threadKey = '';
+    this.browseTarget = '';
     this._ctrl = null;
     this._gen = 0;
     this._cache = new Map();
@@ -26,8 +27,57 @@ export class WorkspaceApiClient {
     this._inflight.clear();
   }
 
+  setBrowseTarget(path) {
+    const next = String(path || '').trim();
+    if (next === this.browseTarget) {
+      return;
+    }
+    this.browseTarget = next;
+    this._gen += 1;
+    this._cache.clear();
+    this._inflight.clear();
+  }
+
   invalidate() {
     this._cache.clear();
+  }
+
+  async searchWorkspaces(q = '', { signal } = {}) {
+    const qs = new URLSearchParams();
+    if (q) {
+      qs.set('q', String(q));
+    }
+    const url = '/api/workspaces/search' + (qs.toString() ? '?' + qs.toString() : '');
+    try {
+      const resp = await this.fetch(url, signal ? { signal } : {});
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        return { available: false, results: [], error: data.error || String(resp.status) };
+      }
+      return data;
+    } catch (err) {
+      if (err?.name === 'AbortError') {
+        throw err;
+      }
+      return { available: false, results: [], error: String(err || 'network') };
+    }
+  }
+
+  async setWorkspace(workspace, { threadKey } = {}) {
+    const tk = String(threadKey ?? this.threadKey ?? '');
+    if (!tk) {
+      return { ok: false, status: 400, data: { error: 'no_thread' } };
+    }
+    const resp = await this.fetch(threadApiUrl(tk, '/workspace'), {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspace: String(workspace ?? '') }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      this.invalidate();
+    }
+    return { ok: resp.ok, status: resp.status, data };
   }
 
   async _get(suffix, params = {}, { ttl = 0, refresh = false } = {}) {
@@ -38,6 +88,9 @@ export class WorkspaceApiClient {
       this._ctrl = new AbortController();
     }
     const qs = new URLSearchParams(params);
+    if (this.browseTarget) {
+      qs.set('target', this.browseTarget);
+    }
     const url = threadApiUrl(this.threadKey, suffix) +
       (qs.toString() ? '?' + qs.toString() : '');
     const cacheKey = this.threadKey + ' ' + url;
@@ -122,6 +175,9 @@ export class WorkspaceApiClient {
       return '';
     }
     const qs = new URLSearchParams({ path: String(path || '') });
+    if (this.browseTarget) {
+      qs.set('target', this.browseTarget);
+    }
     return (
       threadApiUrl(this.threadKey, '/workspace/raw') + '?' + qs.toString()
     );
@@ -187,11 +243,16 @@ export class WorkspaceApiClient {
     return this._get('/workspace/git/status', {}, { ttl: 5000, refresh });
   }
 
-  gitDiff(path, { staged = false } = {}) {
-    return this._get('/workspace/git/diff', {
-      path,
-      staged: staged ? '1' : '0',
-    });
+  gitCard({ refresh = false } = {}) {
+    return this._get('/workspace/git/card', {}, { ttl: 5000, refresh });
+  }
+
+  gitDiff(path, { staged = false, scope = '' } = {}) {
+    const params = { path, staged: staged ? '1' : '0' };
+    if (scope === 'card') {
+      params.scope = 'card';
+    }
+    return this._get('/workspace/git/diff', params);
   }
 
   gitLog({ limit = 15, path = '' } = {}) {

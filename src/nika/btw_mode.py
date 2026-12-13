@@ -476,12 +476,6 @@ class BtwRunner:
             raise RuntimeError(error)
         return answer
 
-    def stop_thread(self, thread_key: str) -> None:
-        for hid in tuple(self._by_thread.get(thread_key, ())):
-            handle = self._handles.get(hid)
-            if handle is not None:
-                handle.cancel()
-
     async def close(self) -> None:
         self._closed = True
         handles = tuple(self._handles.values())

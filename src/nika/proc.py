@@ -79,10 +79,8 @@ async def _collect_process_output(
     return out_b, err_b, await proc.wait()
 
 
-async def _kill_and_reap(
-    proc: asyncio.subprocess.Process,
-    comm: asyncio.Task[tuple[bytes, bytes, int]],
-) -> None:
+async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
+    """SIGKILL the child process group (or taskkill tree) and reap the child."""
     if os.name == "nt":
         completed: subprocess.CompletedProcess[bytes] | None = None
         with suppress(OSError):
@@ -111,6 +109,15 @@ async def _kill_and_reap(
             if killpg is not None and sigkill is not None:
                 killpg(proc.pid, sigkill)
     with suppress(TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=_POST_KILL_WAIT_SECONDS)
+
+
+async def _kill_and_reap(
+    proc: asyncio.subprocess.Process,
+    comm: asyncio.Task[tuple[bytes, bytes, int]],
+) -> None:
+    await kill_and_reap_group(proc)
+    with suppress(TimeoutError):
         await asyncio.wait_for(
             asyncio.shield(comm), timeout=_POST_KILL_WAIT_SECONDS
         )
@@ -118,8 +125,6 @@ async def _kill_and_reap(
         comm.cancel()
         with suppress(asyncio.CancelledError):
             await comm
-    with suppress(TimeoutError):
-        await asyncio.wait_for(proc.wait(), timeout=_POST_KILL_WAIT_SECONDS)
 
 
 async def _wait_for_completion(

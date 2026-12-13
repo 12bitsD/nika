@@ -1259,16 +1259,19 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
             )
         ]
         events = [chunk for chunk in chunks if chunk.startswith(b"id: ")]
-        assert len(events) == 250
-        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == list(
-            range(1, 251)
-        )
-        assert [
+        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == [
+            64,
+            128,
+            192,
+            250,
+        ]
+        joined = "".join(
             json.loads(chunk.split(b"data: ", 1)[1].split(b"\n", 1)[0])[
                 "payload"
             ]["delta"]
             for chunk in events
-        ] == [str(idx) for idx in range(250)]
+        )
+        assert joined == "".join(str(idx) for idx in range(250))
     finally:
         await ledger.close()
 
@@ -1727,7 +1730,7 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         assert f'data-theme="{removed}"' not in css
     for landmark in (
         'id="sidebar"',
-        'id="mStarterList"',
+        'id="mSpecSel"',
         'id="sourceTabs"',
         'id="themeDots"',
         'id="mobileSessions"',
@@ -1892,8 +1895,19 @@ def test_card_actions_require_thread_and_follow_session_state() -> None:
     running = build_cardkit2_payload(
         "working", thread_key="feishu:dm:oc_1", state="running"
     )
-    stop = running["body"]["elements"][-1]["actions"][0]
-    assert stop["value"] == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
+    stop_row = running["body"]["elements"][-1]
+    assert stop_row["tag"] == "column_set"
+    stop = stop_row["columns"][0]["elements"][0]
+    stop_val = dict(stop["behaviors"][0]["value"])
+    first_nonce = str(stop_val.pop("action_id", ""))
+    assert stop_val == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
+    assert first_nonce
+    again = build_cardkit2_payload(
+        "working", thread_key="feishu:dm:oc_1", state="running"
+    )
+    assert again["body"]["elements"][-1]["columns"][0]["elements"][0][
+        "behaviors"
+    ][0]["value"]["action_id"] != first_nonce
     decision = build_cardkit2_payload(
         "approve",
         thread_key="feishu:dm:oc_1",
@@ -2141,22 +2155,29 @@ async def test_cardkit2_agent_switch_buttons_and_callback() -> None:
         state="running",
         agents=[("main", "running", False), ("coder", "running", True)],
     )
-    action_rows = [
-        el for el in card["body"]["elements"] if el["tag"] == "action"
+    button_rows = [
+        el for el in card["body"]["elements"] if el["tag"] == "column_set"
     ]
-    switch_row = next(
-        r
-        for r in action_rows
-        if any(a["value"].get("action") == "switch" for a in r["actions"])
+    row_buttons = [
+        [col["elements"][0] for col in r["columns"]] for r in button_rows
+    ]
+    buttons = next(
+        btns
+        for btns in row_buttons
+        if any(
+            b["behaviors"][0]["value"].get("action") == "switch" for b in btns
+        )
     )
-    main_btn, coder_btn = switch_row["actions"]
-    assert main_btn["value"] == {
+    main_btn, coder_btn = buttons
+    main_val = dict(main_btn["behaviors"][0]["value"])
+    assert main_val.pop("action_id", "")
+    assert main_val == {
         "action": "switch",
         "thread_key": "feishu:thread:omt_sw",
         "target": "main",
     }
     assert main_btn["type"] == "default"
-    assert coder_btn["value"]["target"] == "coder"
+    assert coder_btn["behaviors"][0]["value"]["target"] == "coder"
     assert coder_btn["type"] == "primary"
     ctl = parse_lark_card_action(
         {

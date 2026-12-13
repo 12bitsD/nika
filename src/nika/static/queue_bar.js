@@ -33,7 +33,6 @@ export class QueueBar {
     this.items = [];
     this.runningTaskId = '';
     this.specialistBusy = false;
-    this.counts = {};
     this.expanded = new Set();
     this.editing = new Set();
     this.drafts = new Map();
@@ -63,8 +62,7 @@ export class QueueBar {
     void this.refresh();
   }
 
-  applyHistory(data) {
-    this.counts = data?.queue_counts || {};
+  applyHistory() {
     void this.refresh();
   }
 
@@ -111,6 +109,7 @@ export class QueueBar {
       this.items = Array.isArray(data.items) ? data.items : [];
       this.runningTaskId = String(data.running_task_id || '');
       this.specialistBusy = Boolean(data.specialist_busy);
+      this.parallelElsewhere = Boolean(data.parallel_elsewhere);
       this.render();
     } catch {
       // Keep last known queue state on transient network errors.
@@ -282,11 +281,11 @@ export class QueueBar {
   }
 
   hintText() {
-    if (this.runningTaskId) {
-      return '等当前任务收尾后按序执行';
+    if (this.runningTaskId || this.specialistBusy) {
+      return '等本卡当前任务收尾后按序执行';
     }
-    if (this.specialistBusy) {
-      return '分身正忙其他会话，空闲后按序执行';
+    if (this.parallelElsewhere) {
+      return '即将执行（其他卡并行运行中，不阻塞本卡）';
     }
     return '即将执行';
   }

@@ -1,4 +1,4 @@
-"""Read-only workspace HTTP API: tree, file windows, touched files, and Git."""
+"""Workspace HTTP API: tree, files, Git, folder search, and binding."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,8 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from .http_auth import _require_web_auth
+from .http_errors import ERR_INVALID_JSON
+from .webhook_ingress import _parse_json_object, _read_bounded_body
 from .workspace_browser import (
     EffectiveRoot,
     FileIndex,
@@ -32,7 +35,10 @@ from .workspace_browser import (
     normalize_rel_path,
     read_file_window,
     read_raw_file,
+    resolve_effective_root,
     resolve_followed_root,
+    resolve_thread_browse_target,
+    search_workspaces,
 )
 
 if TYPE_CHECKING:
@@ -153,7 +159,7 @@ def _etag_matches(header: str, etag: str) -> bool:
 
 
 class WorkspaceApi:
-    """GET-only workspace inspection routes behind single-user cookie auth."""
+    """Workspace inspection, search, and binding routes behind cookie auth."""
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
@@ -173,9 +179,16 @@ class WorkspaceApi:
             Route(f"{base}/raw", self.raw, methods=["GET"]),
             Route(f"{base}/touched", self.touched, methods=["GET"]),
             Route(f"{base}/git/status", self.git_status, methods=["GET"]),
+            Route(f"{base}/git/card", self.git_card, methods=["GET"]),
             Route(f"{base}/git/diff", self.git_diff, methods=["GET"]),
             Route(f"{base}/git/log", self.git_log, methods=["GET"]),
             Route(base, self.meta, methods=["GET"]),
+            Route(base, self.bind_workspace, methods=["PUT"]),
+            Route(
+                "/api/workspaces/search",
+                self.search_workspaces,
+                methods=["GET"],
+            ),
         ]
 
     def _tracker(self) -> WorkspaceActivityTracker | None:
@@ -185,34 +198,108 @@ class WorkspaceApi:
             return tracker
         return None
 
-    async def _root_info(
-        self, request: Request
-    ) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool]:
-        tk = str(request.path_params.get("thread_key", ""))
-        if self._deps.ledger is None:
-            return WorkspaceUnavailable("thread_not_found"), False
-        thread = await self._deps.ledger.get_thread(tk)
-        if thread is None:
-            return WorkspaceUnavailable("thread_not_found"), False
+    def _roots(self) -> Sequence[Path]:
         sched_deps = getattr(self._deps.scheduler, "_deps", None)
         live_roots = (
             getattr(sched_deps, "workspace_roots", None) if sched_deps else None
         )
-        roots = tuple(live_roots) if live_roots else self._deps.workspace_roots
-        explicit = bool((thread.workspace or "").strip())
+        return tuple(live_roots) if live_roots else self._deps.workspace_roots
+
+    def _worktree_mgr(self) -> Any | None:
+        sched_deps = getattr(self._deps.scheduler, "_deps", None)
+        return getattr(sched_deps, "worktrees", None) if sched_deps else None
+
+    def _worktree_root(self) -> Path:
+        wt_mgr = self._worktree_mgr()
+        mgr_root = getattr(wt_mgr, "root", None) if wt_mgr else None
+        raw = self._deps.worktree_root or mgr_root
+        return Path(raw) if raw else Path("~/.nika/worktrees")
+
+    def _scratch_root(self) -> Path:
+        return (
+            Path(self._deps.scratch_root)
+            if self._deps.scratch_root
+            else Path("~/.nika/scratch")
+        )
+
+    async def _card_worktree(
+        self, tk: str, thread: Any
+    ) -> tuple[dict[str, Any], str]:
+        wt_mgr = self._worktree_mgr()
+        lookup = getattr(wt_mgr, "info_for_thread", None) if wt_mgr else None
+        if lookup is None:
+            return {"available": False}, ""
+        info = await lookup(tk, thread)
+        if info is None or not info.path.is_dir():
+            return {"available": False}, ""
+        return (
+            {
+                "available": True,
+                "path": str(info.path),
+                "name": info.path.name,
+                "branch": info.branch,
+                "base_commit": info.base_commit,
+            },
+            info.base_commit,
+        )
+
+    async def _resolve_request_root(
+        self, request: Request
+    ) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool, dict[str, Any], str]:
+        tk = str(request.path_params.get("thread_key", ""))
+        if self._deps.ledger is None:
+            return (
+                WorkspaceUnavailable("thread_not_found"),
+                False,
+                {"available": False},
+                "",
+            )
+        thread = await self._deps.ledger.get_thread(tk)
+        if thread is None:
+            return (
+                WorkspaceUnavailable("thread_not_found"),
+                False,
+                {"available": False},
+                "",
+            )
+        wt_payload, wt_base = await self._card_worktree(tk, thread)
+        roots = self._roots()
         tracker = self._tracker()
-        acts = (
-            ()
-            if explicit or tracker is None
-            else tracker.activities(tk)
+        acts = () if tracker is None else tracker.activities(tk, limit=80)
+        target = request.query_params.get("target", "").strip()
+        if target:
+            wt_path = (
+                Path(str(wt_payload["path"]))
+                if wt_payload.get("available") and wt_payload.get("path")
+                else None
+            )
+            scratch_paths = [
+                str(act[key])
+                for act in acts
+                for key in ("path", "cwd")
+                if act.get(key)
+            ]
+            eff = await asyncio.to_thread(
+                resolve_thread_browse_target,
+                target,
+                workspace_roots=roots,
+                card_worktree=wt_path,
+                worktree_root=self._worktree_root(),
+                scratch_root=self._scratch_root(),
+                thread_scratch_paths=scratch_paths,
+            )
+            return eff, False, wt_payload, wt_base
+        raw_ws = (thread.workspace or "").strip()
+        eff, followed = await asyncio.to_thread(
+            _resolve_root_and_follow, roots, raw_ws, acts
         )
-        eff = await asyncio.to_thread(
-            resolve_followed_root,
-            roots,
-            thread.workspace,
-            acts,
-        )
-        return eff, not explicit and not isinstance(eff, WorkspaceUnavailable)
+        return eff, followed, wt_payload, wt_base
+
+    async def _root_info(
+        self, request: Request
+    ) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool]:
+        eff, followed, _wt, _base = await self._resolve_request_root(request)
+        return eff, followed
 
     async def _root(
         self, request: Request
@@ -278,7 +365,9 @@ class WorkspaceApi:
         denied = _require_web_auth(self._deps, request)
         if denied is not None:
             return denied
-        eff, followed = await self._root_info(request)
+        eff, followed, wt_payload, _base = await self._resolve_request_root(
+            request
+        )
         if isinstance(eff, WorkspaceUnavailable):
             return _json(
                 _unavailable(
@@ -286,6 +375,8 @@ class WorkspaceApi:
                     workspace="",
                     root_name="",
                     followed=False,
+                    browse_target="workspace",
+                    worktree=wt_payload,
                     active_dir="",
                     git={"is_repo": False},
                 )
@@ -306,10 +397,67 @@ class WorkspaceApi:
                 "workspace": eff.display_name,
                 "root_name": eff.root_path.name or eff.display_name,
                 "followed": followed,
+                "browse_target": eff.browse_kind,
+                "worktree": wt_payload,
                 "active_dir": active_dir,
                 "git": git_info,
             }
         )
+
+    async def search_workspaces(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        q = request.query_params.get("q", "")
+        out = await asyncio.to_thread(search_workspaces, self._roots(), q)
+        return _json(out)
+
+    async def bind_workspace(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        ledger = self._deps.ledger
+        if ledger is None:
+            return _json({"error": "ledger_unavailable"}, status_code=503)
+        raw_body, within_limit = await _read_bounded_body(request, 16_384)
+        if not within_limit:
+            return _json({"error": "payload_too_large"}, status_code=413)
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return _json({"error": ERR_INVALID_JSON}, status_code=400)
+        raw_ws = payload.get("workspace")
+        if not isinstance(raw_ws, str):
+            return _json(
+                {"error": "invalid_workspace", "reason": "invalid_type"},
+                status_code=400,
+            )
+        cleaned = raw_ws.strip()
+        if cleaned:
+            eff = await asyncio.to_thread(
+                resolve_effective_root, self._roots(), cleaned
+            )
+            if isinstance(eff, WorkspaceUnavailable):
+                return _json(
+                    {
+                        "error": "invalid_workspace",
+                        "reason": eff.reason,
+                        "available": False,
+                    },
+                    status_code=400,
+                )
+            stored = (
+                "/".join(eff.root_rel_parts)
+                if eff.root_rel_parts
+                else str(eff.root_path)
+            )
+        else:
+            stored = ""
+        tk = str(request.path_params.get("thread_key", ""))
+        try:
+            await ledger.set_thread_workspace(tk, stored)
+        except (ValueError, sqlite3.Error):
+            return _json({"error": "invalid_thread"}, status_code=400)
+        return await self.meta(request)
 
     async def tree(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -499,6 +647,30 @@ class WorkspaceApi:
         data = await self._git_status_singleflight(eff)
         return _json({"available": True, **data})
 
+    async def git_card(self, request: Request) -> Response:
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        eff, _followed, _wt, wt_base = await self._resolve_request_root(request)
+        if isinstance(eff, WorkspaceUnavailable):
+            return _json(
+                _unavailable(
+                    eff.reason,
+                    is_repo=False,
+                    commits=[],
+                    files=[],
+                    truncated=False,
+                )
+            )
+        data = await self._git.card_changes(eff, base_commit=wt_base)
+        return _json(
+            {
+                "available": True,
+                "browse_target": eff.browse_kind,
+                **data,
+            }
+        )
+
     async def git_diff(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
         if denied is not None:
@@ -513,7 +685,8 @@ class WorkspaceApi:
             return _path_error(exc)
         except _ParamError:
             return _json({"error": "invalid_param"}, status_code=400)
-        eff = await self._root(request)
+        card = request.query_params.get("scope", "") == "card"
+        eff, _followed, _wt, wt_base = await self._resolve_request_root(request)
         if isinstance(eff, WorkspaceUnavailable):
             return _json(
                 _unavailable(
@@ -528,7 +701,9 @@ class WorkspaceApi:
                 )
             )
         try:
-            data = await self._git.diff(eff, rel, staged=staged)
+            data = await self._git.diff(
+                eff, rel, staged=staged, card=card, base_commit=wt_base
+            )
         except WorkspaceFsError as exc:
             return _json({"error": exc.code}, status_code=exc.status)
         return _json({"available": True, **data})
@@ -555,6 +730,20 @@ class WorkspaceApi:
             )
         data = await self._git.log(eff, limit=limit, rel=rel)
         return _json({"available": True, **data})
+
+
+def _resolve_root_and_follow(
+    roots: Sequence[Path],
+    raw_ws: str,
+    activities: Sequence[Mapping[str, Any]],
+) -> tuple[EffectiveRoot | WorkspaceUnavailable, bool]:
+    eff = resolve_followed_root(roots, raw_ws, activities)
+    if isinstance(eff, WorkspaceUnavailable):
+        return eff, False
+    if not raw_ws:
+        return eff, True
+    explicit = resolve_effective_root(roots, raw_ws)
+    return eff, isinstance(explicit, WorkspaceUnavailable)
 
 
 def _read_touched_off_loop(

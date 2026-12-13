@@ -11,12 +11,14 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import io
 import json
 import logging
 import mimetypes
 import re
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -76,6 +78,7 @@ class FeishuInboundEvent:
     root_message_id: str = ""
     attachments: tuple[AttachmentRef, ...] = ()
     group_context: tuple[GroupContextMessage, ...] = ()
+    merged_message_ids: tuple[str, ...] = ()
 
 
 class FeishuTransport(Protocol):
@@ -121,6 +124,18 @@ class ActionCardTransport(Protocol):
 
 
 @runtime_checkable
+class IdempotentCardTransport(Protocol):
+    async def send_card_idempotent(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        idempotency_key: str,
+        meta: CardMeta | None = None,
+    ) -> str: ...
+
+
+@runtime_checkable
 class OutboundMediaTransport(Protocol):
     async def send_image(
         self, channel_id: str, data: bytes, filename: str
@@ -161,6 +176,11 @@ def strip_bot_mention_prefix(text: str) -> str:
     return re.sub(r"^\s*@_user_\d+\s*", "", text, count=1).strip()
 
 
+def _with_action_id(value: dict[str, Any]) -> dict[str, Any]:
+    """Attach a per-render nonce so card clicks never collide on message_id."""
+    return {**value, "action_id": secrets.token_hex(8)}
+
+
 def _switch_button(
     thread_key: str,
     spec: str,
@@ -174,11 +194,16 @@ def _switch_button(
             "tag": "plain_text",
             "content": agent_button_label(spec, status),
         },
-        "value": {
-            "action": "switch",
-            "thread_key": thread_key,
-            "target": spec,
-        },
+        "behaviors": [
+            {
+                "type": "callback",
+                "value": _with_action_id({
+                    "action": "switch",
+                    "thread_key": thread_key,
+                    "target": spec,
+                }),
+            }
+        ],
     }
 
 
@@ -204,12 +229,17 @@ def _card_model_switch_buttons(
                 "tag": "plain_text",
                 "content": f"{'● ' if active else ''}{alias}",
             },
-            "value": {
-                "action": "switch_model",
-                "thread_key": thread_key,
-                "target": alias,
-                "specialist": role,
-            },
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": _with_action_id({
+                        "action": "switch_model",
+                        "thread_key": thread_key,
+                        "target": alias,
+                        "specialist": role,
+                    }),
+                }
+            ],
         }
         for alias, _model_id, active in choices
     ]
@@ -274,6 +304,25 @@ def _decision_form_element(actions: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _button_row(buttons: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Lay out buttons in an auto-wrapping Card 2.0 row (`action` is V1-only)."""
+    return {
+        "tag": "column_set",
+        "flex_mode": "flow",
+        "horizontal_spacing": "8px",
+        "horizontal_align": "left",
+        "columns": [
+            {
+                "tag": "column",
+                "width": "auto",
+                "vertical_align": "top",
+                "elements": [btn],
+            }
+            for btn in buttons
+        ],
+    }
+
+
 def _card_interactive_elements(
     *,
     state: str,
@@ -287,25 +336,19 @@ def _card_interactive_elements(
     out: list[dict[str, Any]] = []
     if agents and thread_key.strip():
         out.append(
-            {
-                "tag": "action",
-                "actions": _card_agent_switch_buttons(thread_key, agents),
-            }
+            _button_row(_card_agent_switch_buttons(thread_key, agents))
         )
     if model_choices and thread_key.strip():
         out.append(
-            {
-                "tag": "action",
-                "actions": _card_model_switch_buttons(
-                    thread_key, model_role, model_choices
-                ),
-            }
+            _button_row(
+                _card_model_switch_buttons(thread_key, model_role, model_choices)
+            )
         )
     actions = _card_action_buttons(state, thread_key, approval_id)
     if actions and state == CardState.NEED_DECISION:
         out.append(_decision_form_element(actions))
     elif actions:
-        out.append({"tag": "action", "actions": actions})
+        out.append(_button_row(actions))
     if footer.strip():
         out.append(
             {
@@ -358,7 +401,7 @@ def build_cardkit2_payload(
     )
     return {
         "schema": "2.0",
-        "config": {"wide_screen_mode": True, "update_multi": True},
+        "config": {"width_mode": "default", "update_multi": True},
         "body": {"elements": elements},
     }
 
@@ -374,7 +417,14 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "停止"},
-                "value": {"action": "stop", "thread_key": thread_key},
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": _with_action_id(
+                            {"action": "stop", "thread_key": thread_key}
+                        ),
+                    }
+                ],
             }
         ]
     if state in (CardState.ERROR, CardState.INTERRUPTED):
@@ -387,10 +437,15 @@ def _card_action_buttons(
                     "tag": "plain_text",
                     "content": "一键续跑" if is_resume else "重试",
                 },
-                "value": {
-                    "action": "resume" if is_resume else "retry",
-                    "thread_key": thread_key,
-                },
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": _with_action_id({
+                            "action": "resume" if is_resume else "retry",
+                            "thread_key": thread_key,
+                        }),
+                    }
+                ],
             }
         ]
     if state == CardState.NEED_DECISION:
@@ -399,23 +454,23 @@ def _card_action_buttons(
                 "tag": "button",
                 "type": "primary",
                 "text": {"tag": "plain_text", "content": "批准继续"},
-                "value": {
+                "value": _with_action_id({
                     "action": "decide",
                     "decision": "approve",
                     "approval_id": approval_id,
                     "thread_key": thread_key,
-                },
+                }),
             },
             {
                 "tag": "button",
                 "type": "danger",
                 "text": {"tag": "plain_text", "content": "拒绝"},
-                "value": {
+                "value": _with_action_id({
                     "action": "decide",
                     "decision": "reject",
                     "approval_id": approval_id,
                     "thread_key": thread_key,
-                },
+                }),
             },
         ]
     return []
@@ -451,35 +506,44 @@ def _lark_message_id(operation: str, response: Any) -> str:
 
 
 def _send_lark_message(
-    messages: Any, *, channel_id: str, msg_type: str, content: str
+    messages: Any,
+    *,
+    channel_id: str,
+    msg_type: str,
+    content: str,
+    uuid: str | None = None,
 ) -> Any:
     import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
 
     if channel_id.startswith("oc_"):
+        body = (
+            im_v1.CreateMessageRequestBody.builder()
+            .receive_id(channel_id)
+            .msg_type(msg_type)
+            .content(content)
+        )
+        if uuid:
+            body.uuid(uuid)
         request = (
             im_v1.CreateMessageRequest.builder()
             .receive_id_type("chat_id")
-            .request_body(
-                im_v1.CreateMessageRequestBody.builder()
-                .receive_id(channel_id)
-                .msg_type(msg_type)
-                .content(content)
-                .build()
-            )
+            .request_body(body.build())
             .build()
         )
         response = messages.create(request)
     elif channel_id.startswith(("om_", "omt_")):
+        body = (
+            im_v1.ReplyMessageRequestBody.builder()
+            .msg_type(msg_type)
+            .content(content)
+            .reply_in_thread(channel_id.startswith("omt_"))
+        )
+        if uuid:
+            body.uuid(uuid)
         request = (
             im_v1.ReplyMessageRequest.builder()
             .message_id(channel_id)
-            .request_body(
-                im_v1.ReplyMessageRequestBody.builder()
-                .msg_type(msg_type)
-                .content(content)
-                .reply_in_thread(channel_id.startswith("omt_"))
-                .build()
-            )
+            .request_body(body.build())
             .build()
         )
         response = messages.reply(request)
@@ -489,11 +553,22 @@ def _send_lark_message(
 
 
 def _send_lark_card_request(
-    messages: Any, *, channel_id: str, card: str
+    messages: Any, *, channel_id: str, card: str, uuid: str | None = None
 ) -> Any:
     return _send_lark_message(
-        messages, channel_id=channel_id, msg_type="interactive", content=card
+        messages,
+        channel_id=channel_id,
+        msg_type="interactive",
+        content=card,
+        uuid=uuid,
     )
+
+
+def _feishu_uuid(idempotency_key: str) -> str:
+    """Feishu uuid body field is capped at 50 chars."""
+    if len(idempotency_key) <= 50:
+        return idempotency_key
+    return hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()[:50]
 
 
 def _encode_action_card(text: str, meta: CardMeta | None) -> str:
@@ -537,6 +612,28 @@ class LarkApiFeishuTransport:
 
     async def send_card(self, channel_id: str, text: str) -> str:
         return await self.send_action_card(channel_id, text)
+
+    async def send_card_idempotent(
+        self,
+        channel_id: str,
+        text: str,
+        *,
+        idempotency_key: str,
+        meta: CardMeta | None = None,
+    ) -> str:
+        card = _encode_action_card(text, meta)
+        key = _feishu_uuid(idempotency_key)
+
+        def _send() -> Any:
+            return _send_lark_card_request(
+                self._client.im.v1.message,
+                channel_id=channel_id,
+                card=card,
+                uuid=key,
+            )
+
+        response = await asyncio.to_thread(_send)
+        return _lark_message_id("Feishu card send", response)
 
     async def send_action_card(
         self,
@@ -958,6 +1055,7 @@ class LiveStatusCardSession:
     card_sync: CardSyncPort | None = None
     steps_board: CardStepsBoard = field(default_factory=CardStepsBoard)
     footer_provider: Callable[[], str] | None = None
+    finalize_idempotency_key: str | None = None
     _finalized: bool = field(default=False, init=False)
     _pending_progress: str | None = field(default=None, init=False, repr=False)
     _lock: asyncio.Lock = field(
@@ -1006,7 +1104,17 @@ class LiveStatusCardSession:
     async def _send_card(self, text: str, state: str, approval_id: str) -> str:
         meta = await self._card_meta(state, approval_id)
         rendered = self._render(text)
-        if isinstance(self.transport, ActionCardTransport):
+        if (
+            self.finalize_idempotency_key
+            and isinstance(self.transport, IdempotentCardTransport)
+        ):
+            card_id = await self.transport.send_card_idempotent(
+                self.channel_id,
+                rendered,
+                idempotency_key=self.finalize_idempotency_key,
+                meta=meta,
+            )
+        elif isinstance(self.transport, ActionCardTransport):
             card_id = await self.transport.send_action_card(
                 self.channel_id, rendered, meta=meta
             )
@@ -1418,7 +1526,12 @@ class FeishuAdapter:
                 logger.debug("Feishu /btw card delivery skipped", exc_info=True)
 
     async def _try_slash_command(
-        self, text: str, thread_key: str, actor: str, chat_id: str
+        self,
+        text: str,
+        thread_key: str,
+        actor: str,
+        chat_id: str,
+        event_id: str = "",
     ) -> bool:
         if not text.startswith("/"):
             return False
@@ -1455,6 +1568,7 @@ class FeishuAdapter:
             ledger=deps.ledger if deps is not None else None,
             im_settings_store=self._im_settings_store,
             chat_id=chat_id,
+            event_id=event_id,
             skill_admin=getattr(deps, "skill_admin", None),
         )
         if reply is None:
@@ -1531,41 +1645,105 @@ class FeishuAdapter:
         await self._transport.send_action_card(chat_id, reply, meta=meta)
         return True
 
-    async def handle_event(self, event: FeishuInboundEvent) -> bool:
+    async def handle_event(
+        self, event: FeishuInboundEvent, *, preclaimed: bool = False
+    ) -> bool:
         actor = event.actor_id.strip()
         if not self._allowlist or actor not in self._allowlist:
             return False
-        cleaned_text = strip_bot_mention_prefix(event.text)
-        thread_key = await self._resolve_thread_key(
-            event, derive_feishu_thread_key(event)
+        ledger = getattr(
+            getattr(self._scheduler, "_deps", None), "ledger", None
         )
-        if await self._try_slash_command(
-            cleaned_text, thread_key, actor, event.chat_id
-        ):
-            return True
-        cleaned_event = replace(event, text=cleaned_text)
-        prompt = format_feishu_prompt(cleaned_event)
-        if not prompt:
-            return False
-        target = self._build_reply_target(cleaned_event)
-        envelope = IngressEnvelope(
-            event_id=f"feishu:{event.message_id.strip()}",
-            source=derive_feishu_source(cleaned_event),
-            thread_key=thread_key,
-            prompt=prompt,
-            reply_target=target,
-            actor_id=actor,
-            speaker=SpeakerContext(actor_id=actor, is_owner=True),
-            attachments=event.attachments,
+        source = derive_feishu_source(event)
+        mid = event.message_id.strip()
+        event_key = f"feishu:{mid}"
+        extra_mids = tuple(
+            dict.fromkeys(
+                m.strip()
+                for m in event.merged_message_ids
+                if m.strip() and m.strip() != mid
+            )
         )
-        ingest_outcome = getattr(self._scheduler, "ingest_with_outcome", None)
-        if callable(ingest_outcome):
-            outcome: IngestOutcome = await ingest_outcome(envelope)
-            if outcome.duplicate:
+        claimed = False
+        if ledger is not None and mid:
+            if preclaimed:
+                claimed = True
+            else:
+                if await ledger.has_ingress_event(event_key):
+                    return True
+                claimed = await ledger.try_claim_ingress_event(
+                    event_key,
+                    source=source,
+                    thread_key=(
+                        event.thread_id or event.chat_id or event.doc_token
+                    ),
+                )
+                if not claimed:
+                    return True
+        try:
+            cleaned_text = strip_bot_mention_prefix(event.text)
+            thread_key = await self._resolve_thread_key(
+                event, derive_feishu_thread_key(event)
+            )
+            if await self._try_slash_command(
+                cleaned_text,
+                thread_key,
+                actor,
+                event.chat_id,
+                event_id=event_key if mid else "",
+            ):
+                if claimed and ledger is not None:
+                    await ledger.finalize_ingress_claim(
+                        event_key,
+                        source=source,
+                        thread_key=thread_key,
+                        task_id=f"slash:{mid}",
+                    )
+                    for extra in extra_mids:
+                        await ledger.alias_ingress_event(
+                            f"feishu:{extra}", event_key
+                        )
                 return True
-        else:
-            await self._scheduler.ingest(envelope)
-        await self._ack_receipt(event.message_id.strip())
+            cleaned_event = replace(event, text=cleaned_text)
+            prompt = format_feishu_prompt(cleaned_event)
+            if not prompt:
+                if claimed and ledger is not None:
+                    await ledger.release_ingress_claim(event_key)
+                    for extra in extra_mids:
+                        await ledger.release_ingress_claim(f"feishu:{extra}")
+                return False
+            target = self._build_reply_target(cleaned_event)
+            envelope = IngressEnvelope(
+                event_id=event_key,
+                source=source,
+                thread_key=thread_key,
+                prompt=prompt,
+                reply_target=target,
+                actor_id=actor,
+                speaker=SpeakerContext(actor_id=actor, is_owner=True),
+                attachments=event.attachments,
+            )
+            ingest_outcome = getattr(
+                self._scheduler, "ingest_with_outcome", None
+            )
+            if callable(ingest_outcome):
+                outcome: IngestOutcome = await ingest_outcome(envelope)
+                if outcome.duplicate:
+                    return True
+            else:
+                await self._scheduler.ingest(envelope)
+            if claimed and ledger is not None:
+                for extra in extra_mids:
+                    await ledger.alias_ingress_event(
+                        f"feishu:{extra}", event_key
+                    )
+        except BaseException:
+            if claimed and ledger is not None:
+                await ledger.release_ingress_claim(event_key)
+                for extra in extra_mids:
+                    await ledger.release_ingress_claim(f"feishu:{extra}")
+            raise
+        await self._ack_receipt(mid)
         return True
 
     @staticmethod

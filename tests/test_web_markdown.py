@@ -423,3 +423,81 @@ def test_sanitize_allows_hyphenated_css_fns_but_blocks_lookalikes() -> None:
     assert out["fakeLinear"] is False
     assert out["fakeMix"] is False
     assert out["urlInside"] is False
+
+
+def test_formatted_and_escaped_shortcut_refs_rebind_settled_blocks() -> None:
+    """PR #93 R1: refs split across inline tokens ([**b**][], [`x`], [a\\*b])
+    must rebind settled paragraphs when their definition arrives later."""
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const rafs = mockAnimationFrames();\n"
+        "const flush = () => {\n"
+        "  for (const fn of [...rafs.values()]) fn();\n"
+        "  rafs.clear();\n"
+        "};\n"
+        "const runCase = (p1, def) => {\n"
+        "  const feed = makeFeedView(FeedView);\n"
+        "  const full = p1 + '\\n\\n' + def + '\\n';\n"
+        "  const chunks = [p1 + '\\n\\n[', def.slice(1) + '\\n'];\n"
+        "  let seq = 1;\n"
+        "  for (const c of chunks) {\n"
+        "    feed.applyEvent({\n"
+        "      kind: 'text_delta', task_id: 't1', seq: seq++,\n"
+        "      payload: { delta: c, step: 1 },\n"
+        "    });\n"
+        "    flush();\n"
+        "  }\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'final', task_id: 't1', seq: seq++,\n"
+        "    payload: { text: full },\n"
+        "  });\n"
+        "  return feed.turns.get('t1').body.innerHTML;\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  escaped: runCase(\n"
+        "    'Escaped \\\\[nope\\\\] and [a\\\\*b] here.',\n"
+        "    '[a\\\\*b]: https://example.com/esc',\n"
+        "  ),\n"
+        "  boldCollapsed: runCase(\n"
+        "    'See [**bold**][] here.',\n"
+        "    '[**bold**]: https://example.com/bold',\n"
+        "  ),\n"
+        "  codeShortcut: runCase(\n"
+        "    'See [`foo`] here.',\n"
+        "    '[`foo`]: https://example.com/code',\n"
+        "  ),\n"
+        "  plain: runCase(\n"
+        "    'See [plain] here.',\n"
+        "    '[plain]: https://example.com/plain',\n"
+        "  ),\n"
+        "}));"
+    )
+    first_p = {k: v.split("</p>")[0] for k, v in out.items()}
+    assert 'href="https://example.com/esc"' in first_p["escaped"]
+    assert 'href="https://example.com/bold"' in first_p["boldCollapsed"]
+    assert 'href="https://example.com/code"' in first_p["codeShortcut"]
+    assert 'href="https://example.com/plain"' in first_p["plain"]
+    assert 'href="https://example.com/nope"' not in out["escaped"]
+
+
+def test_settled_code_block_refreshes_after_language_load() -> None:
+    """PR #93 R1: a fenced block settled into IncrementalBlockStream before
+    hljs-python loaded must be re-parsed once the grammar arrives."""
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        f"import {{ loadLanguage }} from '{_STATIC}highlight.js';\n"
+        "const r = createMarkdownRenderer({ sanitize: (h) => h });\n"
+        "const stream = r.createStream();\n"
+        "const md = '```python\\nx = 1\\n```\\n\\nafter\\n';\n"
+        "const before = stream.update(md, (t) => t, true)[0];\n"
+        "await loadLanguage('python');\n"
+        "const after = stream.update(md, (t) => t, false)[0];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  pendingBefore: before.key.includes(':pending-hl'),\n"
+        "  pendingAfter: after.key.includes(':pending-hl'),\n"
+        "  hlAfter: after.html.includes('hljs-'),\n"
+        "}));"
+    )
+    assert out["pendingBefore"] is True
+    assert out["pendingAfter"] is False
+    assert out["hlAfter"] is True

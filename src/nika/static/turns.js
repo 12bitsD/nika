@@ -20,13 +20,21 @@ import {
   shouldRepositionTurn,
 } from './session_state.js';
 import { StreamingFrameScheduler } from './stream_frames.js';
+import {
+  OPEN_TASK_STATUS_SET,
+  TERMINAL_TASK_STATUS_SET,
+} from './task_status.js';
 import { TurnView } from './turn_view.js';
+import {
+  isResumePayload,
+  terminalEventStatus,
+  threadStore,
+} from './thread_store.js';
 
-const ACTIVE_STATUSES = new Set([
-  'queued', 'running', 'need_decision', 'blocked',
-]);
+const ACTIVE_STATUSES = OPEN_TASK_STATUS_SET;
 const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
-const TERMINAL = new Set(['done', 'failed', 'interrupted', 'stopped']);
+// Sync pseudo-state 'stopped' stays local, outside TaskStatus sets.
+const TERMINAL = new Set([...TERMINAL_TASK_STATUS_SET, 'stopped']);
 const PHASE_RANK = Object.freeze({
   queued: 1,
   running: 2,
@@ -76,6 +84,10 @@ function setHidden(el, hidden) {
   }
 }
 
+function progIsNotTerminal(prog) {
+  return prog?.phase !== 'terminal' && prog?.phase !== 'approval';
+}
+
 export class FeedView {
   constructor(doc, feedEl, hooks) {
     this.doc = doc;
@@ -103,9 +115,10 @@ export class FeedView {
     this.approvalId = '';
     this.approvalSeq = 0;
     this.replaying = false;
+    this.historicalOnly = false;
+    this.backfillOpen = false;
     this.filterDirty = false;
     this.activeSig = '';
-    this.activeIdsKey = '';
     this.activeSpec = '';
     this.scrollCache = new Map();
     this.viewKey = '';
@@ -121,18 +134,42 @@ export class FeedView {
       },
       true,
     );
-    this.frames = new StreamingFrameScheduler((views, follow) => {
-      for (const view of views) {
-        view.flushStreaming();
-      }
-      if (this.filterDirty) {
-        this.applyFilter();
-      }
-      this.syncRunning();
-      if (follow) {
-        this.scroller.follow();
-      }
-    });
+    this._frameSelection = null;
+    this.frames = new StreamingFrameScheduler(
+      (views) => {
+        const selection = this._frameSelection;
+        for (const view of views) {
+          view.flushStreaming({ selection, measured: true });
+        }
+        this._frameSelection = null;
+        if (this.filterDirty) {
+          this.applyFilter();
+        }
+        this.syncRunning();
+      },
+      {
+        onMeasure: (views) => {
+          this._frameSelection = this.captureFrameSelection();
+          let feedRect = null;
+          let feedRead = false;
+          const getFeedRect = () => {
+            if (!feedRead) {
+              feedRead = true;
+              feedRect = this.feedEl.getBoundingClientRect?.() || null;
+            }
+            return feedRect;
+          };
+          this.scroller.prepareFrame();
+          for (const view of views) {
+            view.measureStreaming?.(getFeedRect);
+          }
+        },
+        onFollow: ({ follow }) => {
+          this._frameSelection = null;
+          this.scroller.finishFrame({ follow });
+        },
+      },
+    );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
     bindInternalAnchors(feedEl, doc);
     this.handlers = {
@@ -146,6 +183,20 @@ export class FeedView {
       attachment: (ev) => this.onAttachment(ev),
       state_sync: (ev) => this.onStateSync(ev),
     };
+    feedEl.addEventListener?.('contentvisibilityautostatechange', (ev) => {
+      if (ev.skipped) {
+        return;
+      }
+      const view = this.turns.get(ev.target?.dataset?.taskId || '');
+      if (
+        view &&
+        !view.streaming &&
+        view.needsLongLayout?.() &&
+        !view.longMeasured
+      ) {
+        view.syncLongReply(view.composeText(), false);
+      }
+    });
     this.doc.addEventListener?.('visibilitychange', () => {
       const hidden = this.doc.visibilityState === 'hidden';
       for (const view of this.turns.values()) {
@@ -158,12 +209,44 @@ export class FeedView {
     });
   }
 
-  hasTurns() {
-    return this.turns.size > 0;
+  captureFrameSelection() {
+    const sel = this.doc.getSelection?.();
+    return {
+      activeElement: this.doc.activeElement || null,
+      collapsed: !sel || sel.isCollapsed || !(sel.rangeCount > 0),
+      anchorNode: sel?.anchorNode || null,
+      focusNode: sel?.focusNode || null,
+    };
   }
 
-  scrollToEnd() {
-    this.scroller.scrollToBottom();
+  syncContentVisibility() {
+    if (!this.inner) {
+      return;
+    }
+    const cv = this.turns.size >= 20 ? '1' : '0';
+    if (this.inner.dataset.cv !== cv) {
+      this.inner.dataset.cv = cv;
+    }
+  }
+
+  eventThreadKey(ev = null) {
+    return (
+      ev?.thread_key
+      || (this.hooks.currentThread ? this.hooks.currentThread() : '')
+    );
+  }
+
+  reopenTurnForRun(taskId) {
+    const view = this.turns.get(taskId);
+    view?.reopenForRun();
+    threadStore.clearRunLatch(this.eventThreadKey(), taskId);
+    const prog = this.taskProgress.get(taskId);
+    if (prog && (prog.phase === 'terminal' || prog.phase === 'approval')) {
+      prog.phase = 'queued';
+      prog.phaseRank = PHASE_RANK.queued;
+      prog.waitSince = this.clock();
+    }
+    this.waitingTasks.delete(taskId);
   }
 
   setViewKey(key) {
@@ -205,6 +288,14 @@ export class FeedView {
     if (typeof img.getBoundingClientRect !== 'function' || !img.isConnected) {
       return;
     }
+    const win = this.doc.defaultView;
+    if (
+      typeof win?.getComputedStyle === 'function' &&
+      win.getComputedStyle(this.feedEl)?.overflowAnchor === 'auto'
+    ) {
+      // Native scroll anchoring already compensates above-viewport growth.
+      return;
+    }
     const feedRect = this.feedEl.getBoundingClientRect?.();
     if (!feedRect) {
       return;
@@ -235,6 +326,7 @@ export class FeedView {
     this.hooks.onApproval(null);
     this.stopStopwatch();
     this.frames.clear();
+    this._frameSelection = null;
     this.activeTasks.clear();
     this.waitingTasks.clear();
     this.taskProgress.clear();
@@ -244,7 +336,6 @@ export class FeedView {
     this.retiredQueueTasks.clear();
     this.filterDirty = false;
     this.activeSig = '';
-    this.activeIdsKey = '';
     this.activeSpec = '';
     this._regenGateSig = '';
     this.scroller.reset();
@@ -261,7 +352,7 @@ export class FeedView {
       fetchBoard: () => this.fetchDispatchBoard(),
       onBoardTasks: (list) => this.applyDispatchBoardTasks(list, true),
     });
-    this.bootBanner = buildBootBanner(this.doc, this.hooks.bootStarters());
+    this.bootBanner = buildBootBanner(this.doc);
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
@@ -697,25 +788,57 @@ export class FeedView {
     this.historyMeta = meta;
     const live = this.hooks;
     const nil = () => {};
+    const historicalOnly = Boolean(meta.historicalOnly);
+    const prevHistorical = this.historicalOnly;
+    const prevBackfillOpen = this.backfillOpen;
+    const prevPreKeys = this._preHistoryKeys;
+    this._preHistoryKeys = new Set(this.turns.keys());
     this.replaying = true;
+    this.historicalOnly = historicalOnly;
+    this.backfillOpen = historicalOnly && Boolean(meta.backfillOpen);
     for (const view of new Set(this.turns.values())) {
       view.steps.deferDom = true;
     }
-    this.hooks = { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
+    this.hooks = historicalOnly
+      ? {
+          ...live,
+          onSettled: nil,
+          onUserPrompt: nil,
+          onRunning: nil,
+          onApproval: nil,
+          onTurnSettled: nil,
+          onFilterChanged: nil,
+        }
+      : { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
     try {
       this.loadTurns(turns);
       for (const ev of events || []) {
         this.applyEvent(ev);
       }
+      if (historicalOnly) {
+        for (const turn of turns || []) {
+          const view = this.turns.get(turn?.task_id);
+          if (view?.isHistorical) {
+            view.markSettled();
+          }
+        }
+      }
     } finally {
       this.hooks = live;
       this.replaying = false;
+      this.historicalOnly = prevHistorical;
+      this.backfillOpen = prevBackfillOpen;
+      this._preHistoryKeys = prevPreKeys;
       this.syncLoadMore(meta.hasMoreTurns, meta.onLoadEarlier);
-      this.finishHistory(meta.preserveScroll, meta.dispatchTasks);
+      this.finishHistory(
+        meta.preserveScroll, meta.dispatchTasks, historicalOnly,
+      );
     }
   }
 
-  finishHistory(preserveScroll = false, dispatchTasks = null) {
+  finishHistory(
+    preserveScroll = false, dispatchTasks = null, historicalOnly = false,
+  ) {
     const placed = new Set(this.turns.values());
     const cards = [];
     for (const view of placed) {
@@ -723,18 +846,21 @@ export class FeedView {
       if (!view.placed) {
         this.placeTurn(view, Number.POSITIVE_INFINITY);
       }
-      if (view.dispatchCard) {
+      if (view.dispatchCard && !historicalOnly) {
         cards.push(view.dispatchCard);
       }
     }
-    this.board?.seedFromCards(cards);
-    if (Array.isArray(dispatchTasks)) {
-      this.applyDispatchBoardTasks(dispatchTasks);
-    } else if (this.board?.items.size) {
-      this.board.scheduleBoardFetch();
+    if (!historicalOnly) {
+      this.board?.seedFromCards(cards);
+      if (Array.isArray(dispatchTasks)) {
+        this.applyDispatchBoardTasks(dispatchTasks);
+      } else if (this.board?.items.size) {
+        this.board.scheduleBoardFetch();
+      }
     }
     this.frames.flushNow({ follow: false });
     this.activeSig = '';
+    this.approvalId = '';
     this.applyFilter();
     this.syncRunning();
     this.hooks.onHistoryRendered?.(Boolean(preserveScroll));
@@ -782,6 +908,21 @@ export class FeedView {
     if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
       return null;
     }
+    const existing = this.turns.get(turn.task_id);
+    if (
+      this.historicalOnly
+      && existing
+      && !existing.isHistorical
+      && this._preHistoryKeys?.has(turn.task_id)
+    ) {
+      if (Number(turn.first_seq) > 0) {
+        existing.firstSeq = Math.min(existing.firstSeq, Number(turn.first_seq));
+      }
+      if (Number(turn.last_seq) > 0) {
+        existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
+      }
+      return existing;
+    }
     const prompt = String(turn.prompt || '');
     if (DECISION_PROMPT_RE.test(prompt)) {
       const prior = this.findPriorSessionTurn(turn.session_id);
@@ -804,7 +945,28 @@ export class FeedView {
     if (Number(turn.last_seq) > 0) {
       view.lastSeq = Math.max(view.lastSeq || 0, Number(turn.last_seq));
     }
-    view.isBlocked = turn.status === 'blocked';
+    if (this.historicalOnly) {
+      view.isHistorical = !(
+        this.backfillOpen && ACTIVE_STATUSES.has(turn.status)
+      );
+      if (!view.isHistorical) {
+        view.isBlocked = false;
+        view.runStartedAt = turn.started_at || view.runStartedAt || '';
+      }
+    } else {
+      view.isBlocked = turn.status === 'blocked';
+      if (TERMINAL.has(turn.status)) {
+        view.settledAt = turn.completed_at || turn.updated_at || view.settledAt || '';
+      }
+      view.runStartedAt = turn.started_at || view.runStartedAt || '';
+      threadStore.latchRun(this.eventThreadKey(), turn.task_id, {
+        status: turn.status,
+        seq: Number(turn.last_seq) || 0,
+        settledAt: turn.completed_at || turn.updated_at || '',
+        startedAt: turn.started_at || '',
+        specialist: turn.specialist || '',
+      });
+    }
     view.isTopLevel = turn.kind === 'ingress' && !turn.parent_task_id;
     view.promptTruncated = Boolean(turn.prompt_truncated);
     if (this.isStructuredDispatch(turn)) {
@@ -861,7 +1023,33 @@ export class FeedView {
     }
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
-    if (p.status === 'running') {
+    if (this.historicalOnly) {
+      if (!view.isHistorical) {
+        return;
+      }
+      if (p.prompt) {
+        view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
+      }
+      return;
+    }
+    const reopenRun = (
+      !this.replaying
+      && p.status === 'running'
+      && (view.terminal || view.isBlocked)
+      && threadStore.shouldReopenTerminal(this.eventThreadKey(ev), ev, {
+        terminal: Boolean(view.terminal),
+        isBlocked: Boolean(view.isBlocked),
+        settledAt: view.settledAt,
+        runStartedAt: view.runStartedAt,
+      })
+    );
+    if (reopenRun) {
+      this.reopenTurnForRun(ev.task_id);
+    }
+    if (p.status === 'running' && (!view.terminal || reopenRun)) {
+      if (p.started_at) {
+        view.runStartedAt = p.started_at;
+      }
       this.markActive(ev.task_id, ev.specialist);
     }
     if (p.kind) {
@@ -899,8 +1087,17 @@ export class FeedView {
 
   loadTurns(turns) {
     for (const turn of turns || []) {
-      this.loadHistoryTurn(turn);
-      if (ACTIVE_STATUSES.has(turn.status)) {
+      const view = this.loadHistoryTurn(turn);
+      if (this.historicalOnly && view?.isHistorical) {
+        view.markSettled();
+        continue;
+      }
+      if (turn.status === 'need_decision') {
+        this.advancePhase(turn.task_id, 'approval', {
+          specialist: turn.specialist,
+        });
+        this.waitingTasks.add(turn.task_id);
+      } else if (ACTIVE_STATUSES.has(turn.status)) {
         const phase = turn.status === 'queued' ? 'queued' : 'running';
         this.advancePhase(turn.task_id, phase, {
           specialist: turn.specialist,
@@ -1012,10 +1209,58 @@ export class FeedView {
     }
     const key = id || SYS_TURN;
     const existing = this.turns.get(key);
+    const tk = this.eventThreadKey(ev);
+    if (!this.replaying) {
+      const syncState = ev.payload?.state || '';
+      const runEvent = ev.kind === 'task_started'
+        || ev.kind === 'step'
+        || ev.kind === 'text_delta'
+        || (ev.kind === 'state_sync' && (syncState === 'running' || syncState === 'queued'));
+      if (runEvent && threadStore.isStaleRunEvent(tk, ev)) {
+        return;
+      }
+      if (isResumePayload(ev.payload) && id) {
+        const latch = threadStore.runLatch(tk, id);
+        const seq = Number(ev.seq) || 0;
+        if (!latch?.seq || !seq || seq >= latch.seq) {
+          threadStore.clearRunLatch(tk, id);
+        }
+      }
+      const term = terminalEventStatus(ev);
+      if (term) {
+        threadStore.latchRun(tk, id, {
+          status: term,
+          seq: ev.seq,
+          settledAt: ev.created_at || '',
+          startedAt: ev.payload?.started_at || existing?.runStartedAt || '',
+          specialist: ev.specialist || ev.payload?.specialist || '',
+        });
+      }
+    }
     if (existing) {
       this.placeTurn(existing, ev.seq);
     }
-    this.handlers[ev.kind]?.(ev);
+    if (
+      this.historicalOnly
+      && existing
+      && !existing.isHistorical
+      && this._preHistoryKeys?.has(key)
+    ) {
+      if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
+        // Thread-level specialist switch has no per-turn state to regress.
+      } else if (id) {
+        return;
+      }
+    }
+    const liveBoard = this.board;
+    if (this.historicalOnly) {
+      this.board = null;
+    }
+    try {
+      this.handlers[ev.kind]?.(ev);
+    } finally {
+      this.board = liveBoard;
+    }
     const view = this.turns.get(key);
     if (view) {
       this.placeTurn(view, ev.seq);
@@ -1063,9 +1308,7 @@ export class FeedView {
     let reason = '';
     if (this.replaying) {
       reason = '正在加载历史记录，请稍候';
-    } else if (
-      [...this.activeTasks].some((id) => !this.turns.get(id)?.isBlocked)
-    ) {
+    } else if (this.activeTasks.size > 0) {
       reason = '当前会话有任务正在运行，结束后可重新生成';
     } else if (this.waitingTasks.size > 0 || this.approvalId) {
       reason = '有待拍板的审批，处理后可重新生成';
@@ -1081,6 +1324,7 @@ export class FeedView {
   }
 
   syncRunning({ force = false } = {}) {
+    this.syncContentVisibility();
     this.syncRegenGate();
     if (this.replaying) {
       return;
@@ -1111,7 +1355,6 @@ export class FeedView {
       }
       this.activeSig = 'idle';
       this.activeSpec = '';
-      this.activeIdsKey = '';
       this.hooks.onRunning(false, '');
       return;
     }
@@ -1176,7 +1419,6 @@ export class FeedView {
     if (!force && sig === this.activeSig) {
       return;
     }
-    this.activeIdsKey = idsKey;
     this.activeSpec = spec;
     this.activeSig = sig;
     this.hooks.onRunning(true, label);
@@ -1332,7 +1574,6 @@ export class FeedView {
       this.advancePhase(taskId, 'terminal');
     }
     this.activeSig = '';
-    this.activeIdsKey = '';
     this.activeSpec = '';
     this.syncRunning();
   }
@@ -1362,6 +1603,9 @@ export class FeedView {
       this.board?.setActivity(ev.task_id, act, ev.created_at);
     }
     if (view.recordStep(payload, { live: !this.replaying })) {
+      if (this.historicalOnly) {
+        return;
+      }
       if (view.dispatchCard && !view.dispatchCard.state.startedAt) {
         view.updateDispatch({
           status: 'running',
@@ -1396,6 +1640,7 @@ export class FeedView {
         specialist: ev.specialist || 'main',
         sessionId: ev.session_id || '',
         taskId: ev.task_id || '',
+        seq: Number(ev.seq) || 0,
       });
     }
     if (
@@ -1415,7 +1660,9 @@ export class FeedView {
 
   onDelta(ev) {
     const view = this.ensureEventTurn(ev);
-    view.isBlocked = false;
+    if (!view.terminal && progIsNotTerminal(this.taskProgress.get(ev.task_id))) {
+      view.isBlocked = false;
+    }
     this.consumeTaskResumeActivity(ev.task_id);
     const step = Number(ev.payload?.step) || 0;
     if (Number.isFinite(ev.payload?.ttft_ms)) {
@@ -1426,6 +1673,9 @@ export class FeedView {
     }
     view.steps.clearWaiting();
     view.stopWaiting?.();
+    if (this.historicalOnly) {
+      return;
+    }
     const prog = this.taskProgress.get(ev.task_id);
     if (
       view.terminal
@@ -1453,12 +1703,15 @@ export class FeedView {
     }
   }
 
-  settleTurn(view, opts) {
+  settleTurn(view, opts, evCreatedAt = '') {
     if (!view) {
       return;
     }
     this.frames.cancel(view);
     view.settle(opts);
+    if (opts?.terminal) {
+      view.settledAt = evCreatedAt || view.settledAt || new Date().toISOString();
+    }
   }
 
   onFinal(ev) {
@@ -1485,22 +1738,20 @@ export class FeedView {
     this.settleTurn(view, {
       text: ev.payload?.text || '', terminal: true, finalized: true,
       telemetry: ev.payload?.telemetry || '',
-    });
+    }, ev.created_at);
+    if (this.historicalOnly) {
+      return;
+    }
     this.clearApproval(ev.task_id);
     if (this.isTurnVisible(view) && !this.replaying) {
       announceStatus(this.doc, (view.spec || 'main') + ' 回复已完成');
     }
     view.isBlocked = ev.payload?.alert_reason === 'blocked';
-    if (view.isBlocked) {
-      this.advancePhase(ev.task_id, 'running', { specialist: ev.specialist });
-      this.markActive(ev.task_id, ev.specialist);
-    } else {
-      this.advancePhase(ev.task_id, 'terminal', {
-        specialist: ev.specialist,
-      });
-      this.markInactive(ev.task_id);
-    }
-    this.hooks.onTurnSettled?.();
+    this.advancePhase(ev.task_id, 'terminal', {
+      specialist: ev.specialist,
+    });
+    this.markInactive(ev.task_id);
+    this.hooks.onTurnSettled?.(ev.task_id || '');
     this.hooks.onSettled();
   }
 
@@ -1526,11 +1777,12 @@ export class FeedView {
       this.board?.upsertFromCard(view.dispatchCard);
     }
     this.settleTurn(view, { text, label: 'done' });
+    if (this.historicalOnly) {
+      return;
+    }
     view.isBlocked = ev.payload?.report_status === 'blocked';
     view.isTopLevel = false;
-    if (!this.activeTasks.has(ev.task_id)) {
-      this.markInactive(ev.task_id);
-    }
+    this.markInactive(ev.task_id);
   }
 
   onDecision(ev) {
@@ -1538,9 +1790,13 @@ export class FeedView {
     if (Number.isFinite(p.ttft_ms)) {
       this.ensureEventTurn(ev).recordTurnTtft(p.ttft_ms);
     }
+    const view = this.ensureEventTurn(ev);
+    if (this.historicalOnly && view.isHistorical) {
+      this.settleTurn(view, { text: p.text || '', label: 'waiting' });
+      return;
+    }
     this.approvalSeq += 1;
     const id = p.approval_id || ev.task_id || 'default';
-    const view = this.ensureEventTurn(ev);
     view.promptRendered = false;
     view.approval = {
       id,
@@ -1574,9 +1830,12 @@ export class FeedView {
       retryable: Boolean(p.retryable),
       onRetry: () => this.deps_retry(),
     });
+    if (this.historicalOnly) {
+      return;
+    }
     this.clearApproval(ev.task_id);
     this.markInactive(ev.task_id);
-    this.hooks.onTurnSettled?.();
+    this.hooks.onTurnSettled?.(ev.task_id || '');
     this.hooks.onSettled();
   }
 
@@ -1606,14 +1865,38 @@ export class FeedView {
     }
   }
 
-  applyLifecycleSync(p, id, specialist, evCreatedAt = '') {
+  applyLifecycleSync(p, id, specialist, evCreatedAt = '', ev = null) {
     const view = this.turns.get(id);
+    if (this.historicalOnly) {
+      if (view?.isHistorical && (p.state === 'blocked' || TERMINAL_SYNC_STATES.has(p.state))) {
+        this.settleTurn(view, { label: p.state, terminal: true }, evCreatedAt);
+      }
+      return;
+    }
     if (
       view?.terminal
       && !shouldApplyTaskSync({ terminal: true, state: p.state })
       && (p.state === 'running' || p.state === 'queued')
     ) {
-      return;
+      const wire = ev || {
+        task_id: id,
+        specialist: specialist || p.specialist || view.spec,
+        created_at: evCreatedAt,
+        payload: p,
+      };
+      if (
+        p.state === 'running'
+        && threadStore.shouldReopenTerminal(this.eventThreadKey(wire), wire, {
+          terminal: true,
+          isBlocked: Boolean(view.isBlocked),
+          settledAt: view.settledAt,
+          runStartedAt: view.runStartedAt || '',
+        })
+      ) {
+        this.reopenTurnForRun(id);
+      } else {
+        return;
+      }
     }
     if (view?.dispatchCard) {
       if (p.state === 'queued' || p.state === 'running') {
@@ -1652,6 +1935,29 @@ export class FeedView {
       this.board?.upsertFromCard(view.dispatchCard);
     }
     if (isResumedDecision(p) || p.state === 'resumed') {
+      if (view?.terminal || view?.isBlocked) {
+        const wire = ev || {
+          task_id: id,
+          specialist: specialist || p.specialist || view.spec,
+          created_at: evCreatedAt,
+          payload: p,
+        };
+        if (
+          !threadStore.shouldReopenTerminal(
+            this.eventThreadKey(wire),
+            wire,
+            {
+              terminal: Boolean(view.terminal),
+              isBlocked: Boolean(view.isBlocked),
+              settledAt: view.settledAt,
+              runStartedAt: view.runStartedAt || '',
+            },
+          )
+        ) {
+          return;
+        }
+        this.reopenTurnForRun(id);
+      }
       if (view?.dispatchCard) {
         view.updateDispatch({
           allowResume: true,
@@ -1665,8 +1971,8 @@ export class FeedView {
     if (p.state === 'running') {
       this.markActive(id, specialist);
     }
-    if (isResumedDecision(p)) {
-      if (view) {
+    if (isResumedDecision(p) || p.state === 'resumed') {
+      if (isResumedDecision(p) && view) {
         view.approval = null;
         view.decidedAt = Date.now();
         const key = view.sessionId || specialist || 'main';
@@ -1697,14 +2003,17 @@ export class FeedView {
       this.markActive(id, specialist || p.specialist);
       return;
     }
-    if (TERMINAL_SYNC_STATES.has(p.state)) {
+    if (p.state === 'blocked' || TERMINAL_SYNC_STATES.has(p.state)) {
       if (view) {
         view.approval = null;
+        if (p.state === 'blocked') {
+          view.isBlocked = true;
+        }
       }
-      this.settleTurn(view, { label: p.state, terminal: true });
+      this.settleTurn(view, { label: p.state, terminal: true }, evCreatedAt);
       this.markInactive(id);
-      this.hooks.onTurnSettled?.();
-    this.hooks.onSettled();
+      this.hooks.onTurnSettled?.(id || '');
+      this.hooks.onSettled();
     }
   }
 
@@ -1750,6 +2059,9 @@ export class FeedView {
   onStateSync(ev) {
     const p = ev.payload || {};
     if (p.state === 'queue_updated' && p.op === 'dispatch_board') {
+      if (this.historicalOnly) {
+        return;
+      }
       const list = Array.isArray(p.dispatch_tasks) ? p.dispatch_tasks : [];
       this.applyDispatchBoardTasks(list);
       this.hooks.onThreadActivity?.(p.thread_activity || null);
@@ -1757,7 +2069,20 @@ export class FeedView {
     }
     if (p.state === 'running') {
       const view = this.ensureEventTurn(ev);
-      if (view.dispatchCard) {
+      if (this.historicalOnly) {
+        return;
+      }
+      const staleTerminal = view.terminal && !threadStore.shouldReopenTerminal(
+        this.eventThreadKey(ev),
+        ev,
+        {
+          terminal: true,
+          isBlocked: Boolean(view.isBlocked),
+          settledAt: view.settledAt,
+          runStartedAt: view.runStartedAt || '',
+        },
+      );
+      if (view.dispatchCard && !staleTerminal) {
         view.updateDispatch({
           status: 'running',
           startedAt: p.started_at || ev.created_at,
@@ -1766,8 +2091,11 @@ export class FeedView {
         });
         this.board?.upsertFromCard(view.dispatchCard);
       }
+      if (!staleTerminal && p.started_at) {
+        view.runStartedAt = p.started_at;
+      }
       this.applyLifecycleSync(
-        p, ev.task_id || '', ev.specialist, ev.created_at,
+        p, ev.task_id || '', ev.specialist, ev.created_at, ev,
       );
       return;
     }
@@ -1778,6 +2106,7 @@ export class FeedView {
         if (view && !view.body && !view.steps.byNum.size) {
           this.turns.delete(p.task_id);
           view.root.remove();
+          view.dispose();
           this.filterDirty = true;
           this.applyFilter();
         }
@@ -1812,14 +2141,14 @@ export class FeedView {
     }
     this.renderInterruptedResume(p, id);
     if (p.state === 'archived') {
-      this.hooks.onTurnSettled?.();
+      this.hooks.onTurnSettled?.(id || '');
     this.hooks.onSettled();
       return;
     }
     if (
       id &&
       (p.state === 'queued' || p.state === 'running') &&
-      !this.turns.get(id)?.terminal
+      (!this.turns.get(id)?.terminal || this.turns.get(id)?.isBlocked)
     ) {
       const view = this.ensureTurn(
         id,
@@ -1836,8 +2165,8 @@ export class FeedView {
         });
       }
     }
-    this.applyLifecycleSync(p, id, ev.specialist, ev.created_at);
-    if (APPROVAL_CLEAR_STATES.has(p.state)) {
+    this.applyLifecycleSync(p, id, ev.specialist, ev.created_at, ev);
+    if (!this.historicalOnly && APPROVAL_CLEAR_STATES.has(p.state)) {
       this.applyFilter();
       this.syncRunning();
     }

@@ -22,7 +22,10 @@ from .contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 18
+STOP_REASON_USER = "user_stop"
+STOP_REASON_REJECT = "approval_reject"
+STOP_REASON_PARENT_CANCEL = "parent_cancel"
 THREAD_TITLE_MAX = 20
 THREAD_GROUP_NAME_MAX = 20
 APPROVAL_SCOPES = frozenset(ApprovalScope)
@@ -45,6 +48,15 @@ _APPROVAL_DENIAL_PATTERNS = (
             re.DOTALL,
         ),
         ApprovalScope.GIT_HOST_PUSH,
+    ),
+    (
+        re.compile(
+            r"(?:\[HOOK_VETO\] )?\[NEED_DECISION\] Dangerous bash blocked "
+            r"\(.+\)\. Call report_task\(status='need_decision'\) "
+            r"to ask user for one-time approval\.",
+            re.DOTALL,
+        ),
+        ApprovalScope.DANGEROUS_BASH,
     ),
     (
         re.compile(
@@ -108,6 +120,9 @@ class TaskRecord:
     watch_id: str | None = None
     plan_taint: bool = False
     plan_json: str = ""
+    stop_reason: str = ""
+    granted_approval_scope: str = ""
+    waiting_approval_json: str = ""
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -150,6 +165,15 @@ class ThreadRecord:
     forked_from_task_id: str | None = None
     execution_mode: str = "normal"
     last_read_seq: int = 0
+
+
+@dataclass(frozen=True)
+class DreamingSessionRef:
+    """One (thread, session) unit awaiting per-session Dreaming digestion."""
+
+    thread_key: str
+    session_id: str
+    source: str
 
 
 @dataclass(frozen=True)
@@ -435,6 +459,7 @@ def _approval_scope_from_text(text: str) -> str:
 
 
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
+    keys = set(row.keys())
     rep = row["report_status"]
     return TaskRecord(
         task_id=str(row["task_id"]),
@@ -462,6 +487,19 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         watch_id=str(row["watch_id"]) if row["watch_id"] else None,
         plan_taint=bool(row["plan_taint"] or 0),
         plan_json=str(row["plan_json"] or ""),
+        stop_reason=(
+            str(row["stop_reason"] or "") if "stop_reason" in keys else ""
+        ),
+        granted_approval_scope=(
+            str(row["granted_approval_scope"] or "")
+            if "granted_approval_scope" in keys
+            else ""
+        ),
+        waiting_approval_json=(
+            str(row["waiting_approval_json"] or "")
+            if "waiting_approval_json" in keys
+            else ""
+        ),
     )
 
 
@@ -544,20 +582,6 @@ def _row_to_output(row: sqlite3.Row) -> OutputEvent:
     )
 
 
-def _row_to_schedule(row: sqlite3.Row) -> ScheduleRecord:
-    return ScheduleRecord(
-        schedule_id=str(row["schedule_id"]),
-        kind=str(row["kind"]),
-        expr=str(row["expr"]),
-        prompt=str(row["prompt"]),
-        target_source=str(row["target_source"]),
-        enabled=bool(row["enabled"]),
-        last_run_at=row["last_run_at"],
-        next_run_at=str(row["next_run_at"]),
-        created_at=str(row["created_at"]),
-    )
-
-
 def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
     return WatchRecord(
         watch_id=str(row["watch_id"]),
@@ -621,4 +645,53 @@ def _row_to_watch_event(row: sqlite3.Row) -> WatchEventRecord:
         payload=json.loads(str(row["payload_json"] or "{}")),
         created_at=str(row["created_at"]),
         row_id=int(row["row_id"] or 0),
+    )
+
+
+@dataclass(frozen=True)
+class OutboxRecord:
+    """Durable outbound delivery intent for crash-safe retry and dedupe."""
+
+    outbox_id: str
+    thread_key: str
+    task_id: str | None
+    kind: str
+    idempotency_key: str
+    reply_target: ReplyTarget | None
+    chunk_index: int
+    text: str
+    footer: str
+    approval_brief_json: str
+    alert_reason: str
+    status: str
+    attempts: int
+    last_error: str
+    external_id: str
+    sent_at: str
+    created_at: str
+    updated_at: str
+    claimed_at: str = ""
+
+
+def _row_to_outbox(row: sqlite3.Row) -> OutboxRecord:
+    return OutboxRecord(
+        outbox_id=str(row["outbox_id"]),
+        thread_key=str(row["thread_key"]),
+        task_id=str(row["task_id"]) if row["task_id"] else None,
+        kind=str(row["kind"]),
+        idempotency_key=str(row["idempotency_key"]),
+        reply_target=_decode_target(row["reply_target_json"]),
+        chunk_index=int(row["chunk_index"]),
+        text=str(row["text"]),
+        footer=str(row["footer"] or ""),
+        approval_brief_json=str(row["approval_brief_json"] or ""),
+        alert_reason=str(row["alert_reason"] or ""),
+        status=str(row["status"]),
+        attempts=int(row["attempts"]),
+        last_error=str(row["last_error"] or ""),
+        external_id=str(row["external_id"] or ""),
+        sent_at=str(row["sent_at"] or ""),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+        claimed_at=str(row["claimed_at"] or ""),
     )

@@ -173,12 +173,12 @@ def _write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "SYSTEM.md").write_text("shared sp\n")
     (specs_dir / "main").mkdir()
     (specs_dir / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
     )
     (specs_dir / "main" / "AGENTS.md").write_text("main\n")
     (specs_dir / "coder").mkdir()
     (specs_dir / "coder" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
     )
     (specs_dir / "coder" / "AGENTS.md").write_text("coder\n")
 
@@ -211,7 +211,7 @@ class _RoutingTestProvider:
                 ToolCall(
                     call_id="d1",
                     name="message_peer",
-                    arguments='{"specialist":"coder","message":"fix bug"}',
+                    arguments='{"specialist":"coder","message":"fix bug","wait":true}',
                 ),
             ),
             finish_reason=FinishReason.TOOL_CALLS,
@@ -1397,22 +1397,23 @@ async def test_deliver_retry_preserves_receipts_and_lock(
             dec.task.session_id, "📝 Wiki: work:a.md · rev 1"
         )
         rt.record_cloud_locked(dec.task.session_id)
-        owner = TaskDeliveryOwner(
-            dec.task,
-            SchedulerDeps(ledger, store, _EchoProvider(), rt, {}, tx),
-        )
-        with pytest.raises(RuntimeError, match="transient"):
-            await owner.deliver(
-                FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
-            )
-        assert rt.get_wiki_receipts(dec.task.session_id)
-        assert rt.is_cloud_locked(dec.task.session_id) is True
+        deps = SchedulerDeps(ledger, store, _EchoProvider(), rt, {}, tx)
+        owner = TaskDeliveryOwner(dec.task, deps)
         await owner.deliver(
             FinalMessage("fm_1", dec.task.session_id, 1, 1, "done")
         )
-        assert "rev 1" in tx.last_footer
+        pending = await ledger.list_pending_outbox()
+        assert len(pending) == 1 and pending[0].attempts == 1
+        assert "rev 1" in pending[0].footer
         assert rt.get_wiki_receipts(dec.task.session_id) == ()
         assert rt.is_cloud_locked(dec.task.session_id) is False
+        sched = NikaScheduler(deps)
+        try:
+            await sched.recover()
+        finally:
+            await sched.close()
+        assert await ledger.list_pending_outbox() == ()
+        assert "rev 1" in tx.last_footer
     finally:
         store.close()
         await ledger.close()

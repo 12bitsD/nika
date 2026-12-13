@@ -50,15 +50,21 @@ async def _blank_envelope(*_args: Any, **_kwargs: Any) -> str:
 
 
 async def _legacy_fifo_specialist(
-    self: NikaLedger, specialist: str
+    self: NikaLedger, session_id: str
 ) -> TaskRecord | None:
+    row = await self._query_one_task(
+        "SELECT * FROM tasks WHERE session_id = ? AND kind != 'consult' LIMIT 1",
+        (session_id,),
+    )
+    if row is None:
+        return None
     return await self._query_one_task(
         "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
         "AND status = 'queued' AND NOT EXISTS ("
         "  SELECT 1 FROM tasks r WHERE r.specialist = tasks.specialist "
         "  AND r.kind != 'consult' AND r.status = 'running'"
         ") ORDER BY created_at ASC, rowid ASC LIMIT 1",
-        (specialist,),
+        (str(row.specialist),),
     )
 
 
@@ -94,7 +100,7 @@ def _strip_envelope_if_disabled() -> None:
 
         setattr(  # noqa: B010
             NikaLedger,
-            "get_next_queued_specialist_task",
+            "get_next_queued_session_task",
             _legacy_fifo_specialist,
         )
         setattr(  # noqa: B010
@@ -360,10 +366,15 @@ async def _collect_comm_artifacts(
     marks: Mapping[str, float] | None = None,
     wall_seconds: float = 0.0,
 ) -> ExecutionArtifacts:
-    all_tasks = [
-        *(await ledger.list_settled_tasks()),
-        *(await ledger.list_unfinished_tasks()),
+    settled = await ledger.list_settled_tasks()
+    unfinished = await ledger.list_unfinished_tasks()
+    known_ids = {t.task_id for t in (*settled, *unfinished)}
+    waiting = [
+        t
+        for t in await ledger.list_waiting_approval_tasks()
+        if t.task_id not in known_ids
     ]
+    all_tasks = [*settled, *unfinished, *waiting]
     non_consult = [
         t
         for t in all_tasks

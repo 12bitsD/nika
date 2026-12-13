@@ -79,6 +79,7 @@ async def _cmd_agent(
     target: SlashControlTarget,
     packs: Mapping[Any, Any] | None,
     ledger: Any,
+    event_id: str = "",
 ) -> str:
     if not arg:
         focus = await ledger.get_focus_specialist(tk) if ledger else "main"
@@ -96,6 +97,7 @@ async def _cmd_agent(
             source="feishu_text",
             actor_id=actor,
             target=arg,
+            event_id=event_id,
         )
     )
     if not res.get("ok"):
@@ -117,7 +119,8 @@ async def _cmd_workspace(arg: str, tk: str, ledger: Any) -> str:
 
 
 async def _cmd_archive(
-    name: str, tk: str, actor: str, target: SlashControlTarget
+    name: str, tk: str, actor: str, target: SlashControlTarget,
+    event_id: str = "",
 ) -> str:
     res = await target.apply_control(
         ControlAction(
@@ -125,6 +128,7 @@ async def _cmd_archive(
             thread_key=tk,
             source="feishu_text",
             actor_id=actor,
+            event_id=event_id,
         )
     )
     if name == "/new":
@@ -311,7 +315,8 @@ async def _cmd_local_setting(
 
 
 async def _cmd_stop(
-    tk: str, actor: str, scheduler: SlashControlTarget
+    tk: str, actor: str, scheduler: SlashControlTarget,
+    event_id: str = "",
 ) -> str | None:
     res = await scheduler.apply_control(
         ControlAction(
@@ -319,12 +324,15 @@ async def _cmd_stop(
             thread_key=tk,
             source="feishu_text",
             actor_id=actor,
+            event_id=event_id,
         )
     )
     return None if res.get("ok") else "⏹ 当前没有正在执行的任务"
 
 
-async def _cmd_plan(arg: str, tk: str, actor: str, target: Any) -> str:
+async def _cmd_plan(
+    arg: str, tk: str, actor: str, target: Any, event_id: str = ""
+) -> str:
     """Toggle Plan Mode on the current Feishu thread and confirm the mode."""
     arg_l = arg.strip().lower()
     mode = "plan" if arg_l in ("", "on", "plan", "1", "true") else "normal"
@@ -339,6 +347,7 @@ async def _cmd_plan(arg: str, tk: str, actor: str, target: Any) -> str:
             source="feishu_text",
             actor_id=actor,
             target=mode,
+            event_id=event_id,
         )
     )
     if not res.get("ok"):
@@ -368,8 +377,8 @@ async def _cmd_queue(
     parts = arg.split()
     if not parts:
         if not rows:
-            return f"📭 `{focus}` 当前没有排队待发的消息。"
-        lines = [f"📬 `{focus}` 待发队列（共 {len(rows)} 条）："]
+            return f"📭 本卡 `{focus}` 当前没有排队待发的消息。"
+        lines = [f"📬 本卡 `{focus}` 待发队列（共 {len(rows)} 条）："]
         for idx, row in enumerate(rows, start=1):
             lines.append(f"{idx}. {_queue_preview(row.prompt)}")
         lines.append("用法：`/queue del 序号` 删除 · `/queue steer 序号` 立即插话")
@@ -404,11 +413,11 @@ async def _cmd_queue(
     if kind == ControlActionKind.QUEUE_DELETE:
         return f"🗑 已删除队列第 {pos} 条：{_queue_preview(row.prompt, 40)}"
     reason = str(res.get("reason", ""))
-    if reason in ("specialist_busy", "queued"):
+    if reason in ("session_busy", "queued"):
         qpos = int(res.get("position", pos))
-        if reason == "specialist_busy":
+        if reason == "session_busy":
             return (
-                f"⏳ `{focus}` 正忙其他会话，原队列第 {pos} 条仍在队列中"
+                f"⏳ `{focus}` 正在本卡忙，原队列第 {pos} 条仍在队列中"
                 f"（第 {qpos} 位），空闲后按序执行。"
             )
         return f"⏳ 原队列第 {pos} 条按原顺序等待执行（第 {qpos} 位）。"
@@ -457,6 +466,7 @@ async def handle_feishu_slash_command(
     im_settings_store: Any = None,
     chat_id: str = "",
     skill_admin: Any = None,
+    event_id: str = "",
 ) -> str | None:
     """Return a user-facing reply for handled slash commands, else None."""
     if not cleaned_text.startswith("/"):
@@ -469,18 +479,38 @@ async def handle_feishu_slash_command(
     if static is not None:
         return static
     if name == "/stop":
-        return await _cmd_stop(thread_key, actor_id, scheduler)
+        return await _cmd_stop(
+            thread_key, actor_id, scheduler, event_id=event_id
+        )
     if name == "/queue":
         return await _cmd_queue(arg, thread_key, actor_id, scheduler, ledger)
     if name in ("/new", "/archive"):
-        return await _cmd_archive(name, thread_key, actor_id, scheduler)
+        return await _cmd_archive(
+            name, thread_key, actor_id, scheduler, event_id=event_id
+        )
     if name == "/plan":
-        return await _cmd_plan(arg, thread_key, actor_id, scheduler)
+        return await _cmd_plan(
+            arg, thread_key, actor_id, scheduler, event_id=event_id
+        )
     if name == "/compact":
         return await _cmd_compact(thread_key, actor_id, scheduler)
+    if name == "/rewind":
+        if ledger is None:
+            return "当前环境不支持 /rewind。"
+        from .rewind_command import handle_rewind_command
+
+        store = getattr(getattr(scheduler, "_deps", None), "store", None)
+        return await handle_rewind_command(
+            cleaned_text,
+            ledger=ledger,
+            thread_key=thread_key,
+            store=store,
+            scheduler=scheduler,
+        )
     if name == "/agent":
         return await _cmd_agent(
-            arg, thread_key, actor_id, scheduler, packs, ledger
+            arg, thread_key, actor_id, scheduler, packs, ledger,
+            event_id=event_id,
         )
     local = await _cmd_local_setting(
         name, arg, thread_key, chat_id, ledger, im_settings_store

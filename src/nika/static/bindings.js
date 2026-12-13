@@ -144,9 +144,6 @@ export function bindNavEvents(doc, actions) {
   }
   doc.getElementById(IDS.archToggleBtn).onclick = actions.toggleArchived;
   doc.getElementById(IDS.mArchToggleBtn).onclick = actions.toggleArchived;
-  doc.getElementById('guideFocusBtn').onclick = () => {
-    actions.openPalette?.('root');
-  };
   doc.querySelectorAll('.src-tab').forEach((btn) => {
     btn.onclick = () => actions.selectSource(btn.dataset.src || '');
   });
@@ -199,6 +196,18 @@ function bindPaletteInput(palette, actions) {
       return;
     }
     palette.render();
+    if (palette.mode === 'workspace') {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(() => {
+        timer = null;
+        if (palette.isOpen() && palette.mode === 'workspace') {
+          void palette.searchWorkspaces(palette.els.input.value);
+        }
+      }, SEARCH_DEBOUNCE_MS);
+      return;
+    }
     if (timer !== null) {
       clearTimeout(timer);
     }
@@ -279,8 +288,9 @@ export function bindConfigEvents(composer, palette, actions) {
     composer.setSpecialist(composer.mSpecSel.value);
     actions.switchAgent?.(composer.mSpecSel.value);
   });
-  composer.mWsInput.addEventListener('change', () => {
-    composer.setWorkspace(composer.mWsInput.value.trim());
+  composer.mWsInput.addEventListener('focus', () => {
+    composer.mWsInput.blur?.();
+    actions.focusWorkspace?.();
   });
   bindPaletteInput(palette, actions);
 }

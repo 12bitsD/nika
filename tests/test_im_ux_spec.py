@@ -4212,3 +4212,262 @@ async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
         await sched.close()
         bundle.store.close()
         await bundle.ledger.close()
+
+
+def test_cardkit2_payload_avoids_v1_action_containers() -> None:
+    """Card 2.0 rejects `"tag": "action"` (Feishu 230099); use column_set."""
+    from nika.feishu import build_cardkit2_payload
+
+    def _walk(node: Any) -> list[dict[str, Any]]:
+        if isinstance(node, dict):
+            return [node] + [
+                item for v in node.values() for item in _walk(v)
+            ]
+        if isinstance(node, list):
+            return [item for v in node for item in _walk(v)]
+        return []
+
+    switch_pair = ["switch", "switch"]
+    expected_by_state = {
+        CardState.RUNNING: [*switch_pair, "switch_model", "stop"],
+        CardState.ERROR: [*switch_pair, "switch_model", "retry"],
+        CardState.INTERRUPTED: [*switch_pair, "switch_model", "resume"],
+        CardState.NEED_DECISION: [
+            *switch_pair,
+            "switch_model",
+            "decide",
+            "decide",
+        ],
+    }
+    for state, expected_actions in expected_by_state.items():
+        card = build_cardkit2_payload(
+            "状态正文",
+            steps=["✓ read src/nika/feishu.py"],
+            thread_key="feishu:dm:oc_v2",
+            state=state,
+            approval_id="appr_1",
+            agents=[("main", "running", True), ("coder", "idle", False)],
+            model_choices=[("kimi-k3.1-pro", "kimi-k3.1-pro", True)],
+        )
+        assert card["schema"] == "2.0"
+        nodes = _walk(card)
+        assert not any(n.get("tag") == "action" for n in nodes)
+        assert not any("actions" in n for n in nodes)
+        assert any(n.get("tag") == "column_set" for n in nodes)
+
+        seen: list[str] = []
+        for btn in (n for n in nodes if n.get("tag") == "button"):
+            if btn.get("form_action_type") == "submit":
+                val = btn["value"]
+            else:
+                behavior = btn["behaviors"][0]
+                assert behavior["type"] == "callback"
+                val = behavior["value"]
+                assert "value" not in btn
+            seen.append(val["action"])
+            parsed = parse_lark_card_action(
+                {
+                    "operator": {"open_id": "ou_owner"},
+                    "action": {"value": val, "form_value": {}},
+                }
+            )
+            assert isinstance(parsed, ControlAction)
+        assert seen == expected_actions
+
+
+async def test_feishu_card_streams_only_final_reply_not_step_narration() -> None:
+    """Intermediate assistant deltas between tools must never hit Feishu."""
+    from nextloop import PreviewKind
+
+    from nika.feishu import PreviewProgressBridge
+
+    now = [20.0]
+    tx = RecordedFeishuTransport()
+    card = LiveStatusCardSession(
+        transport=tx,
+        channel_id="oc_final_only",
+        thread_key="feishu:dm:oc_final_only",
+        clock=lambda: now[0],
+    )
+    bridge = PreviewProgressBridge(card, label="main")
+    for step, narration, tool_name in (
+        (1, "先看一下配置文件", "read"),
+        (2, "准备修改调度器参数", "edit"),
+    ):
+        bridge.publish(
+            _preview(
+                PreviewKind.ATTEMPT_STARTED,
+                step=step,
+                delta={"mode": "provider_delta"},
+            )
+        )
+        bridge.publish(
+            _preview(
+                PreviewKind.DELTA,
+                step=step,
+                delta={"channel": "content", "delta": narration},
+            )
+        )
+        bridge.publish(
+            _preview(
+                PreviewKind.DELTA,
+                step=step,
+                delta={
+                    "channel": "tool_call",
+                    "index": 0,
+                    "call_id": f"c_{step}",
+                    "name_delta": tool_name,
+                    "arguments_delta": '{"path":"src/nika/scheduler.py"}',
+                },
+            )
+        )
+        now[0] += 3.0
+        await bridge.flush()
+
+    await card.finalize("改完了，单测全绿。", state=CardState.FINAL)
+    assert len(tx.created_cards) == 1
+    all_card_texts = [t for *_, t in tx.created_cards + tx.patched_cards]
+    assert all("先看一下配置文件" not in t for t in all_card_texts)
+    assert all("准备修改调度器参数" not in t for t in all_card_texts)
+    assert "改完了，单测全绿。" in tx.patched_cards[-1][-1]
+
+
+async def test_real_card2_callback_envelope_e2e_decide_and_cli(
+    tmp_path: Path,
+) -> None:
+    """Real Feishu card.action.trigger v2 + lark-cli envelopes reach scheduler."""
+    from nika.contracts import ReportStatus, TaskStatus
+    from nika.feishu import CardMeta, _encode_action_card
+    from nika.feishu_live import _normalize_lark_cli_card_action
+
+    tk = "feishu:dm:oc_card2_real"
+    storage = build_ledger_store(tmp_path / "card2_cb.db")
+    tx = RecordedFeishuTransport()
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage,
+            StaticModelProvider("resumed after approval"),
+            NikaToolRuntime(),
+            feishu_transport=tx,
+        )
+    )
+    handler = _make_card_action_handler(
+        sched, frozenset({"ou_owner"}), "ou_owner"
+    )
+    try:
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev_cb_1",
+                source="feishu_dm",
+                thread_key=tk,
+                prompt="deploy?",
+                reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_card2_real"),
+            )
+        )
+        assert dec.task is not None
+        await storage.ledger.record_report(
+            dec.task.task_id, ReportStatus.NEED_DECISION, "ok?"
+        )
+        await storage.ledger.set_task_status(
+            dec.task.task_id, TaskStatus.NEED_DECISION
+        )
+
+        card_json = json.loads(
+            _encode_action_card(
+                "等你拍板",
+                CardMeta(
+                    thread_key=tk,
+                    state=CardState.NEED_DECISION,
+                    approval_id=dec.task.task_id,
+                ),
+            )
+        )
+        assert card_json["schema"] == "2.0"
+        form = next(
+            el for el in card_json["body"]["elements"] if el["tag"] == "form"
+        )
+        approve_btn = next(
+            el
+            for el in form["elements"]
+            if el.get("tag") == "button"
+            and el.get("value", {}).get("decision") == "approve"
+        )
+
+        envelope = {
+            "schema": "2.0",
+            "header": {
+                "event_id": "evt_card2_approve_1",
+                "event_type": "card.action.trigger",
+                "create_time": "1734000000000",
+                "token": "v_token",
+                "app_id": "cli_app",
+                "tenant_key": "tenant_1",
+            },
+            "event": {
+                "operator": {
+                    "union_id": "on_owner",
+                    "user_id": "u_owner",
+                    "open_id": "ou_owner",
+                },
+                "token": "c_token",
+                "action": {
+                    "tag": "button",
+                    "name": approve_btn["name"],
+                    "form_action_type": approve_btn["form_action_type"],
+                    "value": approve_btn["value"],
+                    "form_value": {"note": "先跑单测再推"},
+                },
+                "host": "im",
+                "context": {
+                    "open_message_id": "om_card2_real",
+                    "open_chat_id": "oc_card2_real",
+                },
+            },
+        }
+        parsed = parse_lark_card_action(envelope)
+        assert parsed is not None
+        assert parsed.action == ControlActionKind.DECIDE
+        assert parsed.decision == "approve"
+        assert parsed.approval_id == dec.task.task_id
+        assert parsed.text == "先跑单测再推"
+        assert parsed.actor_id == "ou_owner"
+
+        await handler(envelope)
+        await sched.drain()
+        settled = await storage.ledger.get_task(dec.task.task_id)
+        assert settled is not None
+        assert settled.status == TaskStatus.DONE
+
+        # lark-cli NDJSON envelope for a stop button rendered in Card 2.0.
+        run_card = json.loads(
+            _encode_action_card(
+                "执行中",
+                CardMeta(thread_key=tk, state=CardState.RUNNING),
+            )
+        )
+        stop_row = next(
+            el
+            for el in run_card["body"]["elements"]
+            if el["tag"] == "column_set"
+        )
+        stop_btn = stop_row["columns"][0]["elements"][0]
+        stop_val = stop_btn["behaviors"][0]["value"]
+        cli_norm = _normalize_lark_cli_card_action(
+            {
+                "event_id": "evt_cli_stop_1",
+                "operator_id": "ou_owner",
+                "open_message_id": "om_card2_real",
+                "open_chat_id": "oc_card2_real",
+                "action_name": "",
+                "action_value": json.dumps(stop_val, ensure_ascii=False),
+                "form_value": "{}",
+            }
+        )
+        assert cli_norm is not None
+        cli_action = parse_lark_card_action(cli_norm)
+        assert cli_action is not None
+        assert cli_action.action == ControlActionKind.STOP
+        assert cli_action.thread_key == tk
+    finally:
+        await sched.close()
+        await storage.close()

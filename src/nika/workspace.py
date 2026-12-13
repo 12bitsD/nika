@@ -24,7 +24,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nextloop import (
     Cancelled,
@@ -37,6 +37,10 @@ from nextloop import (
 )
 
 from .contracts import SpecialistId
+
+if TYPE_CHECKING:
+    from .local_jobs import LocalJobManager
+
 from .device_link import (
     DEFAULT_REMOTE_DETACH_TIMEOUT,
     DEFAULT_REMOTE_SYNC_TIMEOUT,
@@ -50,7 +54,7 @@ from .tools import NikaToolRuntime
 PROTECTED_LOWER = frozenset(
     {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
 )
-PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git"})
+PROTECTED_ANYWHERE = frozenset({"agents.md", "claude.md", ".git", ".nika"})
 
 SECRET_PREFIXES = (
     "NIKA_",
@@ -112,6 +116,11 @@ def _sanitize_env(base_env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in base_env.items() if not _is_secret_env_key(k)}
 
 
+def _session_worktree(runtime: NikaToolRuntime, session_id: str) -> Any | None:
+    lookup = getattr(runtime, "session_worktree", None)
+    return lookup(session_id) if callable(lookup) else None
+
+
 def _allowed_roots_for(
     runtime: NikaToolRuntime, session_id: str, mount: WorkspaceMount
 ) -> tuple[Path, ...]:
@@ -119,8 +128,64 @@ def _allowed_roots_for(
     ident = runtime.get_identity(session_id)
     if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
         return tuple(r.expanduser().resolve() for r in mount.scratch_roots)
-    combined = (*mount.roots, *mount.scratch_roots)
+    wt = _session_worktree(runtime, session_id)
+    prefix = (wt.path,) if wt is not None else ()
+    combined = (*prefix, *mount.roots, *mount.scratch_roots)
     return tuple(r.expanduser().resolve() for r in combined)
+
+
+async def _session_explicit_workspace(
+    runtime: NikaToolRuntime, session_id: str, roots: Sequence[Path]
+) -> Path | None:
+    """Resolve a valid explicit /ws binding when no worktree owns this session.
+
+    Invalid, missing, or out-of-roots bindings return None so callers keep
+    their original safe fallback.
+    """
+    if not session_id or not roots:
+        return None
+    if _session_worktree(runtime, session_id) is not None:
+        return None
+    ident = runtime.get_identity(session_id)
+    if ident is None or ident.specialist == SpecialistId.TOP_TALENT:
+        return None
+    ledger = runtime.watch_ledger or runtime.plan_ledger
+    if ledger is None or not ident.task_id:
+        return None
+    task = await ledger.get_task(ident.task_id)
+    if task is None:
+        return None
+    thread = await ledger.get_thread(task.thread_key)
+    raw = (thread.workspace or "").strip() if thread is not None else ""
+    if not raw:
+        return None
+    from .workspace_browser import EffectiveRoot, resolve_effective_root
+
+    eff = await asyncio.to_thread(resolve_effective_root, tuple(roots), raw)
+    return eff.root_path if isinstance(eff, EffectiveRoot) else None
+
+
+def _guard_main_checkout_write(
+    runtime: NikaToolRuntime, session_id: str, raw_path: str
+) -> Completed | None:
+    """Redirect coder file-tool writes from the shared checkout to its worktree."""
+    wt = _session_worktree(runtime, session_id)
+    if wt is None:
+        return None
+    raw = Path(raw_path).expanduser()
+    if not raw.is_absolute():
+        return None
+    try:
+        resolved = raw.resolve()
+        rel = resolved.relative_to(wt.main_repo)
+    except ValueError:
+        return None
+    if wt.path == wt.main_repo or wt.path in resolved.parents:
+        return None
+    return Completed(
+        f"主仓目录为共享只读视图，请改写到本卡片独立 worktree：{wt.path / rel}",
+        is_error=True,
+    )
 
 
 def _has_symlink_below_root(matching_root: Path, lexical: Path) -> bool:
@@ -1066,8 +1131,8 @@ BASH_SPEC = ToolSpec(
             "detach": {
                 "type": "boolean",
                 "description": (
-                    "仅配合 device 使用：true 立即返回 job_id 后台运行，"
-                    "用 device_link 的 job_status/job_logs/job_kill 跟踪"
+                    "true 立即返回 job_id 后台运行，本机用 job_ctl 跟踪；"
+                    "配合 device 时用 device_link 的 job_status/job_logs/job_kill 跟踪"
                 ),
             },
         },
@@ -1088,20 +1153,38 @@ class _WorkspaceToolSet:
         mount: WorkspaceMount,
         clean_env: Mapping[str, str],
         device_link: DeviceLinkRunner | None = None,
+        local_jobs: LocalJobManager | None = None,
     ) -> None:
         self._runtime = runtime
         self._mount = mount
         self._env = clean_env
         self._device_link = device_link
+        self._local_jobs = local_jobs
 
     def _journal_task_id(self, session_id: str) -> str:
         ident = self._runtime.get_identity(session_id)
         return ident.task_id if ident is not None else ""
 
+    async def _tool_roots(self, session_id: str) -> tuple[Path, ...]:
+        roots = _allowed_roots_for(self._runtime, session_id, self._mount)
+        if _session_worktree(self._runtime, session_id) is not None:
+            return roots
+        ws = await _session_explicit_workspace(
+            self._runtime, session_id, self._mount.roots
+        )
+        if ws is None or ws in roots:
+            return roots
+        return (ws, *roots)
+
     async def write(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
+        blocked = _guard_main_checkout_write(
+            self._runtime, ctx.session_id, str(args["path"])
+        )
+        if blocked is not None:
+            return blocked
+        roots = await self._tool_roots(ctx.session_id)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
         )
@@ -1120,7 +1203,12 @@ class _WorkspaceToolSet:
     async def edit(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
+        blocked = _guard_main_checkout_write(
+            self._runtime, ctx.session_id, str(args["path"])
+        )
+        if blocked is not None:
+            return blocked
+        roots = await self._tool_roots(ctx.session_id)
         target = resolve_write_path(
             str(args["path"]), roots, self._mount.denied_write_roots
         )
@@ -1143,7 +1231,7 @@ class _WorkspaceToolSet:
     async def grep(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
-        roots = _allowed_roots_for(self._runtime, ctx.session_id, self._mount)
+        roots = await self._tool_roots(ctx.session_id)
         raw_p = str(args.get("path") or "") or (str(roots[0]) if roots else "")
         target = resolve_read_path(raw_p, roots)
         return await asyncio.to_thread(
@@ -1191,6 +1279,14 @@ class _WorkspaceToolSet:
         if not ok:
             return Completed(reason, is_error=True)
         roots = readonly_bash_roots(self._runtime, ctx.session_id)
+        if not raw_cwd and _session_worktree(self._runtime, ctx.session_id) is None:
+            ws = await _session_explicit_workspace(
+                self._runtime, ctx.session_id, self._mount.roots
+            )
+            if ws is not None and ws.is_dir():
+                raw_cwd = str(ws)
+                if ws not in roots:
+                    roots = (ws, *roots)
         cwd = resolve_readonly_bash_cwd(raw_cwd, roots)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
@@ -1234,6 +1330,15 @@ class _WorkspaceToolSet:
             scratch_roots=scratch,
         )
 
+    async def _session_thread_key(self, ledger: Any, session_id: str) -> str:
+        if ledger is None:
+            return ""
+        identity = self._runtime.get_identity(session_id)
+        if identity is None or not identity.task_id:
+            return ""
+        task = await ledger.get_task(identity.task_id)
+        return task.thread_key if task is not None else ""
+
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
@@ -1262,16 +1367,47 @@ class _WorkspaceToolSet:
         device = str(args.get("device") or "").strip()
         if device and device != "local":
             return await self._bash_remote(device, args, ctx)
-        if args.get("detach"):
-            return Completed(
-                "detach=true requires a Device Link node name in 'device'; "
-                "use `nohup ... &` for untracked local background commands.",
-                is_error=True,
-            )
-        timeout = _local_bash_timeout(args.get("timeout_seconds"))
+        if not raw_cwd:
+            wt = _session_worktree(self._runtime, ctx.session_id)
+            if wt is not None and wt.path.is_dir():
+                raw_cwd = str(wt.path)
+            else:
+                ws = await _session_explicit_workspace(
+                    self._runtime, ctx.session_id, self._mount.roots
+                )
+                if ws is not None and ws.is_dir():
+                    raw_cwd = str(ws)
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        if args.get("detach"):
+            if self._local_jobs is None:
+                return Completed(
+                    "detach=true requires a Device Link node name in 'device'; "
+                    "use `nohup ... &` for untracked local background commands.",
+                    is_error=True,
+                )
+            raw_timeout = args.get("timeout_seconds")
+            thread_key = await self._session_thread_key(ledger, ctx.session_id)
+            job = await self._local_jobs.start(
+                str(args["command"]),
+                cwd=str(cwd),
+                timeout_seconds=(
+                    float(raw_timeout) if raw_timeout is not None else None
+                ),
+                thread_key=thread_key,
+            )
+            return Completed(
+                f"job_id={job.job_id}\nstatus={job.status}\n"
+                f"log_path={job.log_path}\n"
+                "Use job_ctl(action='status'|'logs'|'kill', job_id=...).",
+                structured={
+                    "job_id": job.job_id,
+                    "status": job.status,
+                    "log_path": job.log_path,
+                },
+            )
+        timeout = _local_bash_timeout(args.get("timeout_seconds"))
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         if watch_autonomy == "pr_only":
             import tempfile
@@ -1296,13 +1432,16 @@ def register_workspace_tools(
     *,
     base_env: Mapping[str, str] | None = None,
     device_link: DeviceLinkRunner | None = None,
+    local_jobs: LocalJobManager | None = None,
 ) -> None:
     """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
         base_env if base_env is not None else {"PATH": "/usr/bin:/bin"}
     )
     runtime.workspace_mount = mount
-    toolset = _WorkspaceToolSet(runtime, mount, clean_env, device_link)
+    toolset = _WorkspaceToolSet(
+        runtime, mount, clean_env, device_link, local_jobs
+    )
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]
     runtime.register(WRITE_SPEC, toolset.write, roles=fs_roles)

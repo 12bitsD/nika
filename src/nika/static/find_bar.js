@@ -565,7 +565,30 @@ export class FindBar {
       target = this.renderToolHit(view, hit);
     }
     if (target && typeof target.scrollIntoView === 'function') {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      feed?.scroller?.cancelAnchorSettle?.();
+      if (feed?.scroller) {
+        feed.scroller.pinned = false;
+      }
+      const center = () => {
+        if (jseq === this.jumpSeq && target.isConnected !== false) {
+          target.scrollIntoView({ behavior: 'instant', block: 'center' });
+        }
+      };
+      if (feed?.scroller?.runProgrammatic) {
+        feed.scroller.runProgrammatic(center);
+      } else {
+        center();
+      }
+      // Offscreen content-visibility:auto turns materialize during the jump;
+      // re-center once after layout settles so the hit stays in the viewport.
+      const raf = this.win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      raf?.(() => {
+        if (feed?.scroller?.runProgrammatic) {
+          feed.scroller.runProgrammatic(center);
+        } else {
+          center();
+        }
+      });
     }
   }
 }

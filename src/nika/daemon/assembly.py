@@ -31,6 +31,7 @@ from ..events import OutputEventBus
 from ..extensions import FilesystemExtensionEngine
 from ..feishu import (
     FeishuAdapter,
+    FeishuInboundEvent,
     FeishuTransport,
     LarkApiFeishuTransport,
     RecordedFeishuTransport,
@@ -53,10 +54,20 @@ from ..feishu_live import (
 from ..host_git import GIT_HOST_PUSH_SPEC, register_host_git_tools
 from ..http_app import HttpDaemonDeps, NikaHttpServer
 from ..lark_tools import LARK_FULL_SPEC, LARK_READ_SPEC, register_lark_cli_tools
+from ..local_jobs import (
+    JOB_CTL_SPEC,
+    LocalJobManager,
+    register_local_job_tools,
+)
 from ..mcp_bridge import build_nextloop_mcp_configs
+from ..memory_ops import MEMORY_CTL_SPEC
 from ..models import RoutingModelProvider, configured_model_alias
 from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
-from ..packs import SpecialistPack, load_specialist_packs
+from ..packs import (
+    SpecialistPack,
+    load_specialist_packs,
+    strip_custom_specialist_tools,
+)
 from ..pocket import (
     POCKET_TOOL_SPEC,
     PocketAdapter,
@@ -108,6 +119,11 @@ from ..workspace import (
     WorkspaceMount,
     register_workspace_tools,
 )
+from ..worktrees import (
+    WORKTREE_CTL_SPEC,
+    WorktreeManager,
+    register_worktree_tools,
+)
 
 _DECLARED_TOOL_SPECS = (
     WIKI_TOOL_SPEC,
@@ -136,6 +152,9 @@ _DECLARED_TOOL_SPECS = (
     SKILL_MANAGE_SPEC,
     DEVICE_LINK_SPEC,
     DEVICE_TRANSFER_SPEC,
+    WORKTREE_CTL_SPEC,
+    JOB_CTL_SPEC,
+    MEMORY_CTL_SPEC,
 )
 ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
@@ -344,8 +363,30 @@ def _build_feishu_ws_bridge(
         transport=transport,
         im_settings_store=im_settings_store,
     )
+    ledger = getattr(getattr(scheduler, "_deps", None), "ledger", None)
+    has_event = (
+        (lambda mid: ledger.has_ingress_event(f"feishu:{mid}"))
+        if ledger is not None
+        else None
+    )
+    claim_event = (
+        (
+            lambda mid: ledger.try_claim_ingress_event(
+                f"feishu:{mid}", source="feishu", thread_key="feishu:pending"
+            )
+        )
+        if ledger is not None
+        else None
+    )
+
+    async def _handle_preclaimed(event: FeishuInboundEvent) -> bool:
+        return await adapter.handle_event(event, preclaimed=True)
+
     batcher = FeishuBurstBatcher(
-        adapter.handle_event, window_ms=burst_window_ms
+        _handle_preclaimed,
+        window_ms=burst_window_ms,
+        has_event=has_event,
+        claim_event=claim_event,
     )
 
     is_cli = ws_transport.strip().lower() == "lark_cli_event"
@@ -356,30 +397,48 @@ def _build_feishu_ws_bridge(
         actor_id, message = _feishu_sender_and_message(payload)
         if not actor_id or actor_id not in allowlist or message is None:
             return
-        if is_cli:
-            inbound = await parse_cli_inbound_with_transport(
-                message,
-                actor_id=actor_id,
-                transport=transport,
-                attachments=attachments,
-                asr=asr,
+        mid = str(message.get("message_id") or "").strip()
+        claimed_mid = False
+        if ledger is not None and mid:
+            claimed_mid = await ledger.try_claim_ingress_event(
+                f"feishu:{mid}",
+                source="feishu",
+                thread_key=str(message.get("chat_id") or "feishu:pending"),
             )
-        else:
-            inbound = await parse_feishu_multimodal_message(
-                message,
-                actor_id=actor_id,
-                attachments=attachments,
-                fetcher=transport.fetch_resource,
-                asr=asr,
-            )
-        if inbound is not None:
+            if not claimed_mid:
+                return
+        try:
+            if is_cli:
+                inbound = await parse_cli_inbound_with_transport(
+                    message,
+                    actor_id=actor_id,
+                    transport=transport,
+                    attachments=attachments,
+                    asr=asr,
+                )
+            else:
+                inbound = await parse_feishu_multimodal_message(
+                    message,
+                    actor_id=actor_id,
+                    attachments=attachments,
+                    fetcher=transport.fetch_resource,
+                    asr=asr,
+                )
+            if inbound is None:
+                if claimed_mid and ledger is not None:
+                    await ledger.release_ingress_claim(f"feishu:{mid}")
+                return
             enriched = await enrich_feishu_inbound_context(
                 inbound,
                 message,
                 transport=transport,
                 allowlist=allowlist,
             )
-            await batcher.submit(enriched)
+            await batcher.submit(enriched, preclaimed=claimed_mid)
+        except BaseException:
+            if claimed_mid and ledger is not None:
+                await ledger.release_ingress_claim(f"feishu:{mid}")
+            raise
 
     owner_id = owner_open_id.strip() or credentials.owner_open_id.strip()
     on_card_action = _make_card_action_handler(scheduler, allowlist, owner_id)
@@ -456,6 +515,8 @@ def _build_serve_http(
     skill_admin: SkillAdmin | None = None,
     memory_dir: Path | None = None,
     workspace_roots: Sequence[Path] = (),
+    worktree_root: Path | None = None,
+    scratch_root: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -490,6 +551,8 @@ def _build_serve_http(
             status_provider=status_provider,
             skill_admin=skill_admin,
             workspace_roots=tuple(workspace_roots),
+            worktree_root=worktree_root,
+            scratch_root=scratch_root,
         )
     )
 
@@ -680,6 +743,8 @@ def _assemble_serve_tool_runtime(
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
+    local_jobs: LocalJobManager | None = None,
+    specialist_dirs: Sequence[Path] = (),
 ) -> NikaToolRuntime:
     runtime = NikaToolRuntime()
     register_session_tools(
@@ -687,11 +752,14 @@ def _assemble_serve_tool_runtime(
     )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
+    from ..bash_guard import register_bash_guard
     from ..btw_mode import register_btw_guard
     from ..plan_mode import register_plan_tools
 
     register_plan_tools(runtime, ledger)
     register_btw_guard(runtime)
+    spec_dirs = specialist_dirs or (cfg.runtime.home_dir / "specialists",)
+    register_bash_guard(runtime, specialist_dirs=spec_dirs)
     register_watch_tools(runtime, ledger)
     register_lark_cli_tools(runtime)
     register_host_git_tools(
@@ -700,19 +768,51 @@ def _assemble_serve_tool_runtime(
         base_env=env,
     )
     dl_runner = _configured_device_link_runner(cfg, env)
+    worktrees_root = cfg.runtime.home_dir / "worktrees"
+    scratch_roots = (cfg.workspace.scratch_root, worktrees_root)
+    jobs = local_jobs or LocalJobManager(
+        cfg.runtime.home_dir, ledger, base_env=env
+    )
     register_workspace_tools(
         runtime,
         WorkspaceMount(
             roots=cfg.workspace.roots,
-            scratch_roots=(cfg.workspace.scratch_root,),
+            scratch_roots=scratch_roots,
+            denied_write_roots=(cfg.runtime.home_dir / "specialists",),
         ),
         base_env=env,
         device_link=dl_runner,
+        local_jobs=jobs,
     )
+    wt_manager = WorktreeManager(
+        cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
+    )
+    runtime.worktree_manager = wt_manager
+    runtime.session_worktree = wt_manager.session_info
+
+    async def _worktree_session_thread(session_id: str) -> str:
+        ident = runtime.get_identity(session_id)
+        if ident is None:
+            return ""
+        task = await ledger.get_task(ident.task_id)
+        return task.thread_key if task is not None else ""
+
+    async def _worktree_thread_busy(thread_key: str) -> bool:
+        running = await ledger.get_running_specialist_task(thread_key, "coder")
+        return running is not None
+
+    register_worktree_tools(
+        runtime,
+        wt_manager,
+        thread_by_key=ledger.get_thread,
+        session_thread_key=_worktree_session_thread,
+        busy_check=_worktree_thread_busy,
+    )
+    register_local_job_tools(runtime, jobs)
     register_read_tool(
         runtime,
-        read_roots=(*cfg.workspace.roots, cfg.workspace.scratch_root),
-        scratch_roots=(cfg.workspace.scratch_root,),
+        read_roots=(*cfg.workspace.roots, *scratch_roots),
+        scratch_roots=scratch_roots,
         wiki_repos={name: repo.root_path for name, repo in cfg.wikis.items()},
     )
     _register_configured_wiki_tools(runtime, cfg, wiki_registry)
@@ -766,6 +866,7 @@ def _load_serve_packs(
         repo_root / "specialists",
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
+        home_dir=cfg.runtime.home_dir if cfg is not None else None,
     )
     default_roles: dict[str, set[str]] = {}
     narrowed: dict[Any, SpecialistPack] = {}
@@ -777,10 +878,13 @@ def _load_serve_packs(
             if cfg is not None
             else None
         )
-        effective = (
-            frozenset(route.tools)
-            if route is not None and route.tools
-            else pack.tools & available
+        effective = strip_custom_specialist_tools(
+            pack.specialist,
+            (
+                frozenset(route.tools)
+                if route is not None and route.tools
+                else pack.tools & available
+            ),
         )
         narrowed[key] = replace(pack, tools=effective)
     admin = skill_admin or SkillAdmin(
@@ -833,7 +937,9 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = frozenset(route.tools)
+        configured = strip_custom_specialist_tools(
+            name, frozenset(route.tools)
+        )
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})
@@ -862,6 +968,7 @@ def build_configured_serve_runtime(
     lark_cli_available: bool | None = None,
     feishu_doc_transport: FeishuDocTransport | None = None,
     skill_admin: SkillAdmin | None = None,
+    local_jobs: LocalJobManager | None = None,
 ) -> ConfiguredServeRuntime:
     wiki_registry = WikiRegistry(cfg.wikis) if cfg.wikis else None
     # Stage pack/skill scanning in an isolated SkillAdmin so a failed reload
@@ -886,6 +993,11 @@ def build_configured_serve_runtime(
         lark_cli_available=lark_cli_available,
         feishu_doc_transport=feishu_doc_transport,
         skill_admin=admin,
+        local_jobs=local_jobs,
+        specialist_dirs=(
+            cfg.runtime.home_dir / "specialists",
+            repo_root / "specialists",
+        ),
     )
     packs = _load_serve_packs(
         repo_root, runtime, cfg, skill_admin=staging_admin
@@ -894,7 +1006,10 @@ def build_configured_serve_runtime(
     specialist_tools = _serve_specialist_tools(cfg, runtime)
     specialist_mcp_configs = {
         name: build_nextloop_mcp_configs(
-            cfg.mcp_servers, allowed_names=route.mcp
+            cfg.mcp_servers,
+            allowed_names=route.mcp,
+            env=env,
+            artifact_dir=cfg.runtime.attachments_dir / "mcp",
         )
         for name, route in cfg.specialists.items()
         if route.mcp

@@ -223,7 +223,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "}));"
     )
     assert out["specCount"] == 5 and out["mSpecCount"] == 5
-    assert out["srcCount"] == 5
+    assert out["srcCount"] == 3
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
     assert "open:web:x" in out["calls"]
     assert "feed.history" in out["calls"]
@@ -1490,29 +1490,19 @@ def test_composer_constructor_defers_thread_binding_until_activation() -> None:
     assert out["ok"] is True
 
 
-def test_apply_starter_with_draft_on_empty_thread_preserves_draft() -> None:
+def test_boot_banner_renders_text_only_without_starter_hooks() -> None:
     out = _run_node(
-        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
-        "let cur = 'web:a';\n"
-        "const composer = makeComposer(ComposerController, {\n"
-        "  currentThread: () => cur,\n"
-        "  newSession: () => {\n"
-        "    cur = 'web:new'; composer.activateThread(cur);\n"
-        "  },\n"
-        "  api: async () => ({}),\n"
-        "});\n"
-        "composer.activateThread('web:a');\n"
-        "composer.input.value = 'my draft';\n"
-        "composer.applyStarter({ prompt: 'starter prompt' });\n"
-        "const afterStarter = composer.input.value;\n"
-        "cur = 'web:a';\n"
-        "composer.activateThread('web:a');\n"
+        f"import {{ buildBootBanner }} from '{_STATIC}sidebar.js';\n"
+        "const banner = buildBootBanner(fakeDoc);\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  afterStarter, restored: composer.input.value,\n"
+        "  cls: banner.className, children: banner.children.length,\n"
+        "  html: banner.innerHTML,\n"
         "}));"
     )
-    assert out["afterStarter"] == "starter prompt"
-    assert out["restored"] == "my draft"
+    assert out["cls"] == "boot-banner"
+    assert out["children"] == 0
+    assert "boot-starter" not in out["html"]
+
 
 
 def test_decide_guards_double_click_and_keeps_newer_approval() -> None:
@@ -1651,7 +1641,7 @@ def test_archive_notice_does_not_leak_after_thread_switch() -> None:
     assert out["notices"] == []
 
 
-def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
+def test_blocked_task_settles_live_and_after_reload_and_resumes() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "const runs = [];\n"
@@ -1663,13 +1653,32 @@ def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
         "  kind: 'final', task_id: 't1', specialist: 'coder',\n"
         "  payload: { text: 'waiting on X', alert_reason: 'blocked' },\n"
         "});\n"
+        "const blockedView = live.turns.get('t1');\n"
+        "const blockedState = {\n"
+        "  running: runs.at(-1),\n"
+        "  isBlocked: blockedView.isBlocked,\n"
+        "  active: live.activeTasks.has('t1'),\n"
+        "  actions: Boolean(blockedView.root.querySelector('.turn-actions')),\n"
+        "};\n"
+        "// Same task_id one-click resume must reopen running and stream.\n"
+        "live.applyEvent({\n"
+        "  kind: 'state_sync', task_id: 't1', specialist: 'coder',\n"
+        "  payload: { state: 'running' },\n"
+        "});\n"
+        "const resumedRunning = runs.at(-1);\n"
+        "const resumedPhase = live.taskProgress.get('t1')?.phase;\n"
+        "live.applyEvent({\n"
+        "  kind: 'text_delta', task_id: 't1', specialist: 'coder',\n"
+        "  payload: { step: 2, delta: 'resumed tail' },\n"
+        "});\n"
+        "live.frames.flushNow({ follow: false });\n"
         "const replayRuns = [];\n"
         "const replay = makeFeedView(FeedView, {\n"
         "  onRunning: (r) => replayRuns.push(r),\n"
         "});\n"
         "replay.applyHistory([\n"
         "  { task_id: 't1', prompt: 'do it', status: 'blocked',\n"
-        "    specialist: 'coder' },\n"
+        "    kind: 'ingress', specialist: 'coder' },\n"
         "], []);\n"
         "const doneRuns = [];\n"
         "const done = makeFeedView(FeedView, {\n"
@@ -1681,11 +1690,28 @@ def test_blocked_task_keeps_stop_available_live_and_after_reload() -> None:
         "  payload: { text: 'ok', alert_reason: '' },\n"
         "});\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  live: runs.at(-1), replay: replayRuns.at(-1), done: doneRuns.at(-1),\n"
+        "  blockedState, resumedRunning, resumedPhase,\n"
+        "  resumedBlocked: blockedView.isBlocked,\n"
+        "  resumedText: blockedView.composeText(),\n"
+        "  replay: replayRuns.at(-1),\n"
+        "  replayActions: Boolean(\n"
+        "    replay.turns.get('t1').root.querySelector('.turn-actions'),\n"
+        "  ),\n"
+        "  done: doneRuns.at(-1),\n"
         "}));"
     )
-    assert out["live"] is True
-    assert out["replay"] is True
+    assert out["blockedState"] == {
+        "running": False,
+        "isBlocked": True,
+        "active": False,
+        "actions": True,
+    }
+    assert out["resumedRunning"] is True
+    assert out["resumedPhase"] == "running"
+    assert out["resumedBlocked"] is False
+    assert "resumed tail" in out["resumedText"]
+    assert out["replay"] is False
+    assert out["replayActions"] is True
     assert out["done"] is False
 
 
@@ -2969,3 +2995,43 @@ def test_slash_definitions_keep_files_and_search_distinct() -> None:
     assert out["files"] == 1
     assert out["search"] == 1
     assert out["calls"] == ["files", "search"]
+
+
+def test_composer_retry_reuses_request_id_until_edit_or_success() -> None:
+    """PR #94 R1 P2: unchanged failed draft retry must reuse request UUID."""
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const posted = [];\n"
+        "let failNext = true;\n"
+        "const composer = makeComposer(ComposerController, {\n"
+        "  currentThread: () => 'web:retry',\n"
+        "});\n"
+        "composer.postMessage = async (_tk, body) => {\n"
+        "  posted.push(body.client_request_id);\n"
+        "  if (failNext) {\n"
+        "    failNext = false;\n"
+        "    throw new Error('network timeout after commit');\n"
+        "  }\n"
+        "  return { accepted: true, data: {\n"
+        "    task_id: 't1', text: body.text,\n"
+        "  } };\n"
+        "};\n"
+        "composer.input.value = 'same draft';\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "const sameRetry = [posted[0], posted[1]];\n"
+        "composer.input.value = 'edited draft';\n"
+        "failNext = true;\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "const editedRetry = [posted[2], posted[3]];\n"
+        "composer.input.value = 'next message';\n"
+        "await composer.submit('web:retry', () => true);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  posted, sameRetry, editedRetry, afterSuccess: posted[4],\n"
+        "}));"
+    )
+    assert out["sameRetry"][0] == out["sameRetry"][1]
+    assert out["editedRetry"][0] == out["editedRetry"][1]
+    assert out["editedRetry"][0] != out["sameRetry"][0]
+    assert out["afterSuccess"] != out["editedRetry"][0]

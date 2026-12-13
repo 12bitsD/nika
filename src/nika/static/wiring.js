@@ -1,11 +1,12 @@
 import { setRunningUi } from './controls.js';
+import { threadStore } from './thread_store.js';
 import {
   buildRootCommands,
   buildSessionPaletteItems,
-  buildStarterPaletteItems,
 } from './palette_items.js';
 
 function handleSent(app, label, steered, taskId, meta = {}) {
+  threadStore.bumpLocal(app.nav?.curThread || '');
   const id = taskId || app.feed.lastTaskId;
   const resumed = steered && Boolean(app.feed.approvalId);
   const agent = app.composer.specialist || app.agentBar?.focus || 'main';
@@ -45,13 +46,14 @@ export function createComposerHooks(app) {
       app.agentBar?.activeSessionId() || '',
     ),
     closePalette: () => app.palette.close(),
-    openPalette: (mode) => {
+    openPalette: (mode, opts) => {
       app.composer.mention?.hide();
-      app.palette.open(mode);
+      app.palette.open(mode, opts);
     },
+    bindWorkspace: (path) => app.bindWorkspace(path),
+    tryBindWorkspace: (arg) => app.tryBindWorkspace(arg),
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
-    hasTurns: () => app.feed.turns.size > 0,
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
@@ -128,9 +130,6 @@ export function createPaletteActions(app) {
       showArchived: app.model.showArchived,
     }),
     commands: () => rootCommands(app),
-    starterItems: () => buildStarterPaletteItems((s) => {
-      app.composer.applyStarter(s);
-    }),
     sessionItems: () => buildSessionPaletteItems(
       app.model,
       app.nav.paletteRows,
@@ -159,6 +158,8 @@ export function createPaletteActions(app) {
     },
     refreshThreads: (q) => app.nav.refreshPalette(q),
     searchMessages: (q, opt) => app.searchMessagesGlobal(q, opt),
+    searchWorkspaces: (q, opt) => app.wsApi.searchWorkspaces(q, opt),
+    bindWorkspace: (path) => app.bindWorkspace(path),
     searchItems: (hits, q) => app.buildGlobalSearchItems(hits, q),
     focusComposer: () => app.composer.focus(),
     onVisibilityChange: () => app.syncInert?.(),

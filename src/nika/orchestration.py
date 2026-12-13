@@ -13,8 +13,8 @@ Spec / Ownership:
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from nextloop import (
@@ -34,6 +34,7 @@ from .contracts import (
     SpecialistId,
     TaskKind,
     TaskStatus,
+    parse_specialist,
 )
 from .db import ChildTaskSpec, NikaLedger, TaskRecord
 from .packs import SpecialistPack, is_hidden_specialist
@@ -140,7 +141,7 @@ def _require_consult_args(
     ident: SessionIdentity | None,
     args: Mapping[str, Any],
     packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack],
-) -> tuple[SessionIdentity, SpecialistId, str]:
+) -> tuple[SessionIdentity, SpecialistId | str, str]:
     """Validate depth=0 caller, non-empty artifact/question, and peer pack."""
     if ident is None:
         raise ValueError("Unbound session identity")
@@ -152,9 +153,9 @@ def _require_consult_args(
     question = str(args["question"]).strip()
     if not artifact or not question:
         raise ValueError("artifact and question must be non-empty")
-    target = SpecialistId(str(args["specialist"]))
-    if target not in packs and target.value not in packs:
-        raise ValueError(f"Peer specialist '{target.value}' unavailable")
+    target = parse_specialist(str(args["specialist"]).strip())
+    if target not in packs and str(target) not in packs:
+        raise ValueError(f"Peer specialist '{target}' unavailable")
     if target == ident.specialist:
         raise ValueError(f"{ident.specialist} may not consult itself")
     prompt = (
@@ -174,8 +175,13 @@ async def _execute_or_replay_consult(
         return Completed(child.summary or "(empty review)")
     if child.status == TaskStatus.RUNNING:
         raise RuntimeError("Concurrent duplicate consult_peer rejected")
+    if child.stop_reason:
+        raise RuntimeError("consult_peer task was cancelled")
     if child.status == TaskStatus.FAILED:
-        await ledger.set_task_status(child.task_id, TaskStatus.QUEUED)
+        if not await ledger.set_task_status(
+            child.task_id, TaskStatus.QUEUED
+        ):
+            raise RuntimeError("consult_peer task was cancelled")
     out = await run_consult(child)
     if not out:
         raise RuntimeError("consult_peer failed or produced no output")
@@ -219,9 +225,13 @@ class _OrchestrationHandlers:
                     raise ValueError(
                         f"Handoff target '{handoff_target}' is hidden"
                     )
-        await self.ledger.record_report(
+        recorded = await self.ledger.record_report(
             task.task_id, rep, summary, handoff_target=handoff_target
         )
+        if not recorded:
+            raise RuntimeError(
+                "Task was stopped or settled; ignoring late report_task"
+            )
         return Completed(summary, concludes_turn=True)
 
     async def consult(
@@ -252,11 +262,22 @@ class _OrchestrationHandlers:
         )
 
 
+def with_specialist_enum(spec: ToolSpec, names: Sequence[str]) -> ToolSpec:
+    """Return a copy of spec with properties.specialist.enum set to names."""
+    params = dict(spec.parameters)
+    props = dict(params["properties"])
+    props["specialist"] = {**props["specialist"], "enum": list(names)}
+    params["properties"] = props
+    return replace(spec, parameters=params)
+
+
 def register_specialist_orchestration(
     runtime: NikaToolRuntime,
     ledger: NikaLedger,
     packs: Mapping[SpecialistId, SpecialistPack] | Mapping[str, SpecialistPack],
     run_consult: Callable[[TaskRecord], Awaitable[str | None]],
+    *,
+    specialists: Sequence[str] | None = None,
 ) -> None:
     """Register report_task and consult_peer once onto the shared runtime."""
     existing = {spec.name for spec in runtime.catalog()}
@@ -268,8 +289,13 @@ def register_specialist_orchestration(
             roles=["main", "coder", "doc_research", "eval", "top_talent"],
         )
     if "consult_peer" not in existing:
+        names = (
+            list(specialists)
+            if specialists
+            else [t.value for t in CONSULT_TARGETS]
+        )
         runtime.register(
-            CONSULT_PEER_SPEC,
+            with_specialist_enum(CONSULT_PEER_SPEC, names),
             handlers.consult,
             roles=["main", "coder", "doc_research"],
         )
