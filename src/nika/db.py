@@ -53,6 +53,7 @@ from .contracts import (
 )
 from .error_view import redact_display_text
 from .file_snapshot import put_blob
+from .outbox_policy import MAX_OUTBOX_ATTEMPTS
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
 )
@@ -180,9 +181,14 @@ def _record_wake_failure_locked(
     reason: str,
     now: str,
 ) -> None:
-    """Track bounded peer_reply wake retries; leave a terminal trail at cap."""
+    """Share one persistent retry budget across FAILED and INTERRUPTED wakes.
+
+    User-stopped wakes never consume budget and never get revived. Exhausted
+    wakes settle as terminal FAILED with an observable summary and keep the
+    child marked delivered so neither live nor startup recovery requeues them.
+    """
     if (
-        status != TaskStatus.FAILED
+        status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
         or reason
         or not str(task.origin_call_id or "").startswith("peer_reply_")
     ):
@@ -200,11 +206,12 @@ def _record_wake_failure_locked(
         )
         return
     note = (
-        f"async wake retry exhausted after {retries} failures "
-        f"(max_retries={MAX_ASYNC_WAKE_RETRIES})"
+        f"async wake retry exhausted after {retries} failed/interrupted "
+        f"attempts (max_retries={MAX_ASYNC_WAKE_RETRIES})"
     )
     conn.execute(
-        "UPDATE tasks SET wake_retries = ?, summary = ? WHERE task_id = ?",
+        "UPDATE tasks SET status = 'failed', wake_retries = ?, summary = ? "
+        "WHERE task_id = ?",
         (retries, note, task.task_id),
     )
     conn.execute(
@@ -358,7 +365,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     alert_reason        TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL DEFAULT 'pending' CHECK (
                         status IN (
-                            'pending', 'sent', 'acked', 'superseded'
+                            'pending', 'sent', 'acked', 'superseded', 'failed'
                         )),
     claimed_at          TEXT NOT NULL DEFAULT '',
     attempts            INTEGER NOT NULL DEFAULT 0,
@@ -1529,6 +1536,31 @@ class NikaLedger:
             "WHERE origin_call_id LIKE 'peer_reply_%'"
         )
 
+    def _migrate_v20_locked(self) -> None:
+        """Widen delivery_outbox.status CHECK to allow terminal 'failed'."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'delivery_outbox'"
+        ).fetchone()
+        if row is None or "'failed'" in str(row[0]):
+            return
+        for idx in (
+            "idx_delivery_outbox_status",
+            "idx_delivery_outbox_task",
+            "idx_delivery_outbox_gc",
+        ):
+            self._conn.execute(f"DROP INDEX IF EXISTS {idx}")
+        self._conn.execute(
+            "ALTER TABLE delivery_outbox RENAME TO delivery_outbox_v19"
+        )
+        for stmt in _OUTBOX_TABLE_SQL.split(";"):
+            if stmt.strip():
+                self._conn.execute(stmt)
+        self._conn.execute(
+            "INSERT INTO delivery_outbox SELECT * FROM delivery_outbox_v19"
+        )
+        self._conn.execute("DROP TABLE delivery_outbox_v19")
+
     def _migrate_v19_locked(self) -> None:
         cols = {
             str(row["name"])
@@ -1623,6 +1655,7 @@ class NikaLedger:
             self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
         self._migrate_v19_locked()
+        self._migrate_v20_locked()
         job_cols = {
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(local_jobs)")
@@ -3017,8 +3050,7 @@ class NikaLedger:
             )
             return None
         if status not in ("interrupted", "failed") or (
-            status == "failed"
-            and int(found["wake_retries"] or 0) > MAX_ASYNC_WAKE_RETRIES
+            int(found["wake_retries"] or 0) > MAX_ASYNC_WAKE_RETRIES
         ):
             return None
         conn.execute(
@@ -4013,12 +4045,9 @@ class NikaLedger:
                     "WHERE active_task_id = ?",
                     (task_id, task_id, now, task_id),
                 )
-                if str(task.origin_call_id or "").startswith("peer_reply_"):
-                    conn.execute(
-                        "UPDATE tasks SET reply_delivered_at = NULL "
-                        "WHERE task_id = ? AND async_wait = 1",
-                        (task.parent_task_id,),
-                    )
+                _record_wake_failure_locked(
+                    self._conn, task, status, reason, now
+                )
             elif status in (
                 TaskStatus.DONE,
                 TaskStatus.FAILED,
@@ -7285,16 +7314,35 @@ class NikaLedger:
         return await self._run_write(_update)
 
     async def mark_outbox_attempt_failed(
-        self, outbox_id: str, error: str, *, claim: str = ""
+        self,
+        outbox_id: str,
+        error: str,
+        *,
+        claim: str = "",
+        terminal: bool = False,
     ) -> bool:
-        """Record a failed send attempt while keeping the row pending."""
+        """Record a failed attempt; move to terminal 'failed' when capped."""
+        permanent = error.startswith("[permanent]")
+        exhausted = error.startswith("[exhausted")
         return await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE delivery_outbox SET attempts = attempts + 1, "
+                "status = CASE WHEN ? OR ? OR ? "
+                "OR attempts + 1 >= ? THEN 'failed' ELSE 'pending' END, "
                 "last_error = ?, claimed_at = '', updated_at = ? "
                 "WHERE outbox_id = ? AND status = 'pending' "
                 "AND (? = '' OR claimed_at = ?)",
-                (error[:1000], utc_now(), outbox_id, claim, claim),
+                (
+                    int(terminal),
+                    int(permanent),
+                    int(exhausted),
+                    MAX_OUTBOX_ATTEMPTS,
+                    error[:1000],
+                    utc_now(),
+                    outbox_id,
+                    claim,
+                    claim,
+                ),
             ).rowcount
             == 1
         )

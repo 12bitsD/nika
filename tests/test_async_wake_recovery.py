@@ -299,7 +299,7 @@ def test_v18_to_v19_migration_adds_wake_retries_idempotently(
                 ver = upgraded._conn.execute(
                     "PRAGMA user_version"
                 ).fetchone()[0]
-                assert ver == 19 and SCHEMA_VERSION == 19
+                assert ver == SCHEMA_VERSION and SCHEMA_VERSION >= 19
                 cols = {
                     str(r[1])
                     for r in upgraded._conn.execute(
@@ -311,3 +311,88 @@ def test_v18_to_v19_migration_adds_wake_retries_idempotently(
                 await upgraded.close()
 
     asyncio.run(_verify())
+
+
+async def test_failed_wake_retries_in_live_process_without_restart(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wake_live.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["fail", "ok"])
+    sched = _make_scheduler(store, ledger, provider)
+    sched._wake_retry_initial_delay = 0.01
+    try:
+        tk = "web:wake_live"
+        await _seed_settled_async_child(ledger, tk)
+        await sched.recover()
+        for _ in range(100):
+            await asyncio.wait_for(sched.drain(), timeout=2.0)
+            wake = await _wake_row(ledger, tk)
+            if wake.status.value == "done":
+                break
+            await asyncio.sleep(0.01)
+        wake = await _wake_row(ledger, tk)
+        assert provider.calls == 2, "live process never retried failed wake"
+        assert wake.status.value == "done"
+        assert wake.wake_retries == 1
+    finally:
+        await sched.close()
+        await ledger.close()
+
+
+async def test_consecutive_interrupted_wakes_hit_persistent_cap(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wake_crash_cap.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["ok"] * 10)
+    try:
+        tk = "web:wake_crash_cap"
+        _, child = await _seed_settled_async_child(ledger, tk)
+        wake = await ledger.create_async_reply_wake(
+            ChildTaskSpec(
+                parent_task_id=child.task_id,
+                origin_event_id=None,
+                origin_call_id=f"peer_reply_{child.task_id}",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="main",
+                depth=1,
+                prompt="wake",
+            )
+        )
+        assert wake is not None
+        spec = ChildTaskSpec(
+            parent_task_id=child.task_id,
+            origin_event_id=None,
+            origin_call_id=f"peer_reply_{child.task_id}",
+            thread_key=tk,
+            kind=TaskKind.DISPATCH,
+            specialist="main",
+            depth=1,
+            prompt="wake",
+        )
+        from nika.contracts import TaskStatus
+
+        for attempt in range(1, MAX_WAKE_FAILURES + 1):
+            await ledger.mark_task_running(wake.task_id)
+            await ledger.set_task_status(wake.task_id, TaskStatus.INTERRUPTED)
+            current = await ledger.get_task(wake.task_id)
+            assert current is not None
+            assert current.wake_retries == attempt
+            requeued = await ledger.create_async_reply_wake(spec)
+            if attempt < MAX_WAKE_FAILURES:
+                assert requeued is not None
+                assert requeued.status == TaskStatus.QUEUED
+            else:
+                assert requeued is None
+        final = await ledger.get_task(wake.task_id)
+        assert final is not None
+        assert final.status.value == "failed"
+        assert final.wake_retries == MAX_WAKE_FAILURES
+        assert await ledger.list_unwoken_detached_children() == ()
+        assert provider.calls == 0
+    finally:
+        await ledger.close()

@@ -56,6 +56,7 @@ from .ledger_records import (
     SettlePolicy,
     TaskRecord,
 )
+from .outbox_policy import classify_outbox_failure
 from .outbound import (
     collect_outbound_files,
     guess_outbound_mime,
@@ -810,7 +811,7 @@ class TaskDeliveryOwner:
             text=text,
             alert_reason=alert_reason,
         )
-        if rec.status == "superseded":
+        if rec.status in ("superseded", "failed"):
             return rec.external_id
         if rec.status in ("sent", "acked"):
             if (
@@ -847,8 +848,21 @@ class TaskDeliveryOwner:
         try:
             ext_id = await send_fn(rec.idempotency_key)
         except Exception as exc:
+            failure = classify_outbox_failure(
+                exc,
+                attempts=rec.attempts + 1,
+                remote_dedup=(
+                    target.kind == ReplyKind.FEISHU_CARD
+                    and isinstance(
+                        self._deps.feishu_transport, IdempotentCardTransport
+                    )
+                ),
+            )
             await self._deps.ledger.mark_outbox_attempt_failed(
-                rec.outbox_id, str(exc), claim=claim
+                rec.outbox_id,
+                failure.detail,
+                claim=claim,
+                terminal=failure.terminal,
             )
             if self._deps.on_outbox_retry is not None:
                 self._deps.on_outbox_retry()
