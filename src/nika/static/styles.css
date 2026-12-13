@@ -3941,3 +3941,37 @@ mark.find-hit.active,
   border-radius: 4px; padding: 0 5px; font-size: 11px; line-height: 18px; cursor: pointer;
 }
 .tool-card-hunk-link:hover { text-decoration: underline; }
+
+.ap-md-layout { display: flex; align-items: flex-start; min-height: 100%; }
+.ap-toc-pane {
+  display: none; flex: 0 0 210px; position: sticky; top: 0;
+  max-height: 100%; overflow: auto; padding: 12px 8px 12px 4px;
+  border-right: 1px solid var(--line); margin-right: 14px;
+}
+.ap-md-layout.toc-open .ap-toc-pane { display: block; }
+.ap-md-content { flex: 1; min-width: 0; }
+.ap-toc-item {
+  display: block; width: 100%; text-align: left; background: none; border: 0;
+  padding: 4px 8px; border-radius: 4px; color: var(--fg); cursor: pointer;
+  font-size: 12px; line-height: 1.45; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-toc-item:hover, .ap-toc-item.active { background: var(--surface-2, rgba(0,0,0,.06)); }
+.ap-toc-d1 { font-weight: 600; }
+.ap-toc-d2 { padding-left: 14px; font-weight: 600; }
+.ap-toc-d3 { padding-left: 24px; }
+.ap-toc-d4 { padding-left: 34px; opacity: .85; }
+.md-math-display { display: block; overflow-x: auto; margin: 10px 0; text-align: center; }
+.md-math-error, .md-mermaid-error {
+  display: block; padding: 8px 10px; margin: 8px 0; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--surface-1);
+  color: var(--fg); font-size: 12px;
+}
+.md-math-error code { margin-left: 4px; }
+.md-mermaid-host { margin: 12px 0; overflow-x: auto; }
+.md-mermaid { display: flex; justify-content: center; }
+.md-mermaid svg { max-width: 100%; height: auto; }
+.ap-missing-res {
+  display: inline-block; padding: 4px 8px; margin: 4px 0; font-size: 12px;
+  border: 1px dashed var(--line); border-radius: 4px; color: var(--fg-muted, var(--fg));
+}

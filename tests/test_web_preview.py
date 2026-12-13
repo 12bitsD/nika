@@ -183,10 +183,13 @@ const xxeBanner = drawer.preview.bannerText.textContent;
 const xxeCode = findAll(root, (e) => e.classList.contains('cv-code')).map((c) => c.textContent).join('');
 
 await drawer.openPreviewPath('docs/flow.mmd');
+await new Promise((r) => setTimeout(r, 10));
 const mmdFrames = findAll(root, (e) => e.tagName === 'IFRAME' || e.tagName === 'IMG').length;
-const mmdCode = findAll(root, (e) => e.classList.contains('cv-code')).map((c) => c.textContent).join('');
-drawer.preview.setView('rendered');
 const mmdView = drawer.preview.state.view;
+const mmdCode = root.textContent;
+drawer.preview.setView('source');
+const mmdSourceView = drawer.preview.state.view;
+drawer.preview.setView('rendered');
 
 await drawer.openPreviewPath('docs/README.md');
 const mdBox = findAll(root, (e) => e.classList.contains('ap-md'))[0];
@@ -225,7 +228,7 @@ process.stdout.write(JSON.stringify({
   svgRef: svgImgs[0]?.getAttribute('referrerpolicy'),
   svgInline: svgInline.length,
   xxeImgs, xxeBanner, xxeHasEntity: xxeCode.includes('<!ENTITY'),
-  mmdFrames, mmdView, mmdEscaped: mmdCode.includes('<img src=x onerror=alert(1)>'),
+  mmdFrames, mmdView, mmdSourceView, mmdEscaped: mmdCode.includes('<img src=x onerror=alert(1)>'),
   mdHasScript: mdHtml.includes('<script>'),
   mdEscapedScript: mdHtml.includes('&lt;script&gt;'),
   extTarget: ext.getAttribute('target'), extRel: ext.getAttribute('rel'),
@@ -245,7 +248,8 @@ process.stdout.write(JSON.stringify({
     assert "源码" in out["xxeBanner"]
     assert out["xxeHasEntity"] is True
     assert out["mmdFrames"] == 0
-    assert out["mmdView"] == "source"
+    assert out["mmdView"] == "rendered"
+    assert out["mmdSourceView"] == "source"
     assert out["mmdEscaped"] is True
     assert out["mdHasScript"] is False
     assert out["mdEscapedScript"] is True
