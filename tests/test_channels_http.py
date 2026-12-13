@@ -33,6 +33,7 @@ from support import (
 
 import nika.auth as auth_module
 import nika.http_app as http_module
+import nika.web_ui as web_ui_module
 from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
 from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
 from nika.config import (
@@ -1423,8 +1424,9 @@ async def test_terminal_ui_serves_split_static_assets() -> None:
     ) as client:
         index = await client.get("/")
         assert index.status_code == 200
-        assert '/static/styles.css' in index.text
-        assert '/static/app.js' in index.text
+        rev = web_ui_module.static_asset_rev()
+        assert f'/static/_v/{rev}/styles.css' in index.text
+        assert f'/static/_v/{rev}/app.js' in index.text
         css = await client.get("/static/styles.css")
         assert css.status_code == 200
         assert css.headers["content-type"].startswith("text/css")
