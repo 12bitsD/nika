@@ -188,6 +188,7 @@ export class ChangesPanelController {
   }
 
   async refresh({ force = false } = {}) {
+    this._captureActiveDraft();
     const gen = ++this._listGen;
     if (force) {
       this.api?.invalidate();
@@ -275,16 +276,24 @@ export class ChangesPanelController {
   }
 
   _annButton(item) {
+    const key = this._scopeKey();
     const id = annotationId(item);
-    const existing = this.annotations.get(this._scopeKey(), id);
+    const existing = this.annotations.get(key, id);
+    const hasDraft = Boolean(
+      this.annotations.getDraft?.(key, id)?.trim(),
+    );
     const btn = el(
       this.doc,
       'button',
-      'diff-ann-btn' + (existing ? ' has-ann' : ''),
-      existing ? '💬' : '+',
+      'diff-ann-btn' + (existing || hasDraft ? ' has-ann' : ''),
+      existing ? '💬' : hasDraft ? '✎' : '+',
     );
     btn.type = 'button';
-    btn.title = existing ? '编辑此行批注' : '添加此行批注';
+    btn.title = existing
+      ? '编辑此行批注'
+      : hasDraft
+        ? '继续编辑未保存批注'
+        : '添加此行批注';
     btn.setAttribute('aria-label', (existing ? '编辑批注 ' : '批注 ') + item.path + ' L' + String(item.line));
     btn.setAttribute('data-ann-toggle', id);
     btn.setAttribute('data-ann-path', item.path);
@@ -299,7 +308,9 @@ export class ChangesPanelController {
     if (!item || annotationId(item) !== id) {
       return null;
     }
-    const existing = this.annotations.get(this._scopeKey(), id);
+    const key = this._scopeKey();
+    const existing = this.annotations.get(key, id);
+    const draftText = this.annotations.getDraft?.(key, id) || '';
     const wrap = el(this.doc, 'div', 'diff-ann-editor');
     const label = el(
       this.doc,
@@ -310,7 +321,7 @@ export class ChangesPanelController {
     const ta = el(this.doc, 'textarea', 'diff-ann-input');
     ta.rows = 2;
     ta.placeholder = '写下你的意见… (Enter 保存 · Shift+Enter 换行 · Esc 取消)';
-    ta.value = existing ? existing.comment : '';
+    ta.value = draftText || (existing ? existing.comment : '');
     ta.setAttribute('data-ann-input', id);
     const acts = el(this.doc, 'div', 'diff-ann-editor-acts');
     acts.append(
@@ -459,6 +470,24 @@ export class ChangesPanelController {
     }
     wrap.appendChild(body);
     box.appendChild(wrap);
+  }
+
+  _captureActiveDraft() {
+    if (!this._editingAnnId || !this._editingAnnDraft) {
+      return;
+    }
+    const ta = this.root?.querySelector?.('.diff-ann-input');
+    if (
+      ta &&
+      ta.getAttribute?.('data-ann-input') === this._editingAnnId &&
+      typeof ta.value === 'string'
+    ) {
+      this.annotations.setDraft?.(
+        this._scopeKey(),
+        this._editingAnnId,
+        ta.value,
+      );
+    }
   }
 
   render() {
@@ -674,13 +703,25 @@ export class ChangesPanelController {
     if (!item) {
       return;
     }
+    const key = this._scopeKey();
+    const id = this._editingAnnId;
     const ta = this.root?.querySelector?.('.diff-ann-input');
     const comment = ta ? ta.value : '';
-    this.annotations.set(this._scopeKey(), {
+    this.annotations.set(key, {
       ...item,
       comment,
       scope: this.diffScope,
     });
+    this.annotations.removeDraft?.(key, id);
+    this._editingAnnId = '';
+    this._editingAnnDraft = null;
+    this.render();
+  }
+
+  _cancelEditingAnnotation() {
+    if (this._editingAnnId) {
+      this.annotations.removeDraft?.(this._scopeKey(), this._editingAnnId);
+    }
     this._editingAnnId = '';
     this._editingAnnDraft = null;
     this.render();
@@ -696,7 +737,9 @@ export class ChangesPanelController {
       let btn;
       if ((btn = hit('data-ann-toggle'))) {
         const id = btn.getAttribute('data-ann-toggle');
-        if (this._editingAnnId === id) {
+        const same = this._editingAnnId === id;
+        this._captureActiveDraft();
+        if (same) {
           this._editingAnnId = '';
           this._editingAnnDraft = null;
         } else {
@@ -712,11 +755,12 @@ export class ChangesPanelController {
       } else if (hit('data-ann-save')) {
         this._saveEditingAnnotation();
       } else if (hit('data-ann-cancel')) {
-        this._editingAnnId = '';
-        this._editingAnnDraft = null;
-        this.render();
+        this._cancelEditingAnnotation();
       } else if ((btn = hit('data-ann-remove'))) {
-        this.annotations.remove(this._scopeKey(), btn.getAttribute('data-ann-remove'));
+        const key = this._scopeKey();
+        const id = btn.getAttribute('data-ann-remove');
+        this.annotations.remove(key, id);
+        this.annotations.removeDraft?.(key, id);
         this._editingAnnId = '';
         this._editingAnnDraft = null;
         this.render();
@@ -725,6 +769,7 @@ export class ChangesPanelController {
         const text = formatAnnotationsDraft(this.annotations.list(key));
         if (text) {
           this.annotations.clear(key);
+          this.annotations.clearDrafts?.(key);
           this._editingAnnId = '';
           this._editingAnnDraft = null;
           this.render();
@@ -732,6 +777,7 @@ export class ChangesPanelController {
         }
       } else if (hit('data-ann-clear-all')) {
         this.annotations.clear(this._scopeKey());
+        this.annotations.clearDrafts?.(this._scopeKey());
         this._editingAnnId = '';
         this._editingAnnDraft = null;
         this.render();
@@ -771,6 +817,13 @@ export class ChangesPanelController {
         this.onPromptAgent?.('请帮我审查提交 ' + sha + '（' + (subject || '') + '）。');
       }
     });
+    this.root.addEventListener('input', (ev) => {
+      const ta = ev.target?.closest?.('.diff-ann-input');
+      const id = ta?.getAttribute?.('data-ann-input');
+      if (id && typeof ta.value === 'string') {
+        this.annotations.setDraft?.(this._scopeKey(), id, ta.value);
+      }
+    });
     this.root.addEventListener('keydown', (ev) => {
       if (!ev.target?.closest?.('.diff-ann-input') || isImeComposing(ev)) {
         return;
@@ -781,9 +834,7 @@ export class ChangesPanelController {
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation?.();
-        this._editingAnnId = '';
-        this._editingAnnDraft = null;
-        this.render();
+        this._cancelEditingAnnotation();
       }
     });
   }

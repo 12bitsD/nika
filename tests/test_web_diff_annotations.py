@@ -140,3 +140,110 @@ def test_tool_card_edit_hunk_links_jump_and_stale_ref_notice() -> None:
     assert out["outOfRange"]["sel"] == 1
     assert out["outOfRange"]["loaded"] == 50
     assert "超出当前文件范围" in out["outOfRange"]["notice"]
+
+
+def test_unsaved_annotation_draft_survives_refresh_adjacent_click_and_scope_switch() -> None:
+    out = _run_node(
+        f"import {{ ChangesPanelController }} from '{_STATIC}changes_panel.js';\n"
+        f"import {{ DiffAnnotationStore }} from '{_STATIC}diff_annotations.js';\n"
+        "const scope = { tk: 'web:t1', repo: 'demo' };\n"
+        "let sentCount = 0;\n"
+        "const patch = '@@ -10,2 +10,3 @@\\n context line ten\\n+new line eleven\\n+added line twelve\\n';\n"
+        "const api = {\n"
+        "  threadKey: 'web:t1', browseTarget: '',\n"
+        "  gitStatus: async () => ({ available: true, is_repo: true, files: [] }),\n"
+        "  touched: async () => ({ files: [] }),\n"
+        "  gitLog: async () => ({ commits: [] }),\n"
+        "  gitDiff: async () => ({ available: true, patch }),\n"
+        "  invalidate() {},\n"
+        "};\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const panel = new ChangesPanelController(fakeDoc, root, {\n"
+        "  api, annotations: new DiffAnnotationStore(),\n"
+        "  getScopeKey: () => scope.tk + '\\0' + scope.repo,\n"
+        "  onSendAnnotations: () => { sentCount += 1; },\n"
+        "});\n"
+        "await panel.refresh();\n"
+        "await panel.openDiff('src/a.py');\n"
+        "const allBtns = () => { const out = []; const walk = (e) => { if (e.tagName === 'BUTTON') out.push(e); (e.children || []).forEach(walk); }; walk(root); return out; };\n"
+        "const annBtn = (code) => allBtns().find((b) => b.getAttribute('data-ann-toggle') !== null && b.getAttribute('data-ann-code') === code);\n"
+        "const findInput = () => { let hit = null; const walk = (e) => { if (e.tagName === 'TEXTAREA') hit = e; (e.children || []).forEach(walk); }; walk(root); return hit; };\n"
+        "const clickAnn = (el) => root.listeners.click({ target: { closest: (s) => s === '[data-ann-toggle]' ? el : null } });\n"
+        "const pressKey = (ta, key) => { ta.closest = (s) => s === '.diff-ann-input' ? ta : null; root.listeners.keydown({ target: ta, key, shiftKey: false, preventDefault() {}, stopPropagation() {} }); };\n"
+        "clickAnn(annBtn('new line eleven'));\n"
+        "findInput().value = '草稿未保存-十一行';\n"
+        "await panel.refresh({ force: true });\n"
+        "await panel.openDiff('src/a.py');\n"
+        "const afterRefresh = findInput()?.value;\n"
+        "clickAnn(annBtn('added line twelve'));\n"
+        "findInput().value = '十二行草稿';\n"
+        "clickAnn(annBtn('new line eleven'));\n"
+        "const backTo11 = findInput()?.value;\n"
+        "scope.tk = 'web:t2'; scope.repo = 'other'; panel.render();\n"
+        "await panel.openDiff('src/other.py');\n"
+        "scope.tk = 'web:t1'; scope.repo = 'demo';\n"
+        "await panel.openDiff('src/a.py');\n"
+        "if (!findInput()) clickAnn(annBtn('new line eleven'));\n"
+        "const afterScopeBack = findInput()?.value;\n"
+        "pressKey(findInput(), 'Enter');\n"
+        "clickAnn(annBtn('added line twelve'));\n"
+        "const backTo12 = findInput()?.value;\n"
+        "pressKey(findInput(), 'Escape');\n"
+        "clickAnn(annBtn('added line twelve'));\n"
+        "const afterEsc12 = findInput()?.value;\n"
+        "process.stdout.write(JSON.stringify({ afterRefresh, backTo11, afterScopeBack, backTo12, afterEsc12, sentCount, savedCount: panel.annotations.list('web:t1\\0demo').length }));"
+    )
+    assert out["afterRefresh"] == "草稿未保存-十一行"
+    assert out["backTo11"] == "草稿未保存-十一行"
+    assert out["afterScopeBack"] == "草稿未保存-十一行"
+    assert out["backTo12"] == "十二行草稿"
+    assert out["afterEsc12"] == ""
+    assert out["sentCount"] == 0
+    assert out["savedCount"] == 1
+
+
+def test_long_file_stale_anchor_opens_first_screen_and_race_safe() -> None:
+    out = _run_node(
+        f"import {{ CodeViewerController }} from '{_STATIC}code_viewer.js';\n"
+        "const total = 2000;\n"
+        "const lines = Array.from({ length: total }, (_, i) => 'line ' + String(i + 1));\n"
+        "const calls = [];\n"
+        "let releaseFirstScreen;\n"
+        "const gate = new Promise((r) => { releaseFirstScreen = r; });\n"
+        "let holdNextFirstScreen = false;\n"
+        "const api = {\n"
+        "  file: async (path, opt = {}) => {\n"
+        "    const off = Number(opt.offset) || 1;\n"
+        "    const lim = Number(opt.limit) || 500;\n"
+        "    calls.push([path, off]);\n"
+        "    if (holdNextFirstScreen && off === 1) { holdNextFirstScreen = false; await gate; }\n"
+        "    const body = path === 'other.py' ? ['other 1', 'other 2', 'other 3', 'other 4', 'other 5'] : lines.slice(off - 1, off - 1 + lim);\n"
+        "    return { available: true, path, offset: off, lines: body, total_lines: path === 'other.py' ? 5 : total, next_offset: off + body.length <= total ? off + body.length : null, truncated: off + body.length <= total };\n"
+        "  },\n"
+        "};\n"
+        "const root = fakeDoc.createElement('div');\n"
+        "const quoted = [];\n"
+        "const cv = new CodeViewerController(fakeDoc, root, { api, onQuote: (r) => quoted.push(r) });\n"
+        "await cv.openPath('big.py', { line: 1497, expect: 'OLD_ANCHOR_GONE' });\n"
+        "const rows = root.querySelectorAll('.cv-line');\n"
+        "const firstVisible = Number(rows[0]?.getAttribute('data-line') || 0);\n"
+        "const selectedLines = rows.filter((r) => r.classList.contains('is-selected')).map((r) => Number(r.getAttribute('data-line')));\n"
+        "root.listeners.click({ target: { closest: (s) => s === '[data-cv-quote]' ? {} : null } });\n"
+        "const staleState = { firstLine: cv.state.firstLine, firstVisible, selectedLines, notice: cv._notice, footer: root.textContent.includes('已加载 500/2000 行'), quote: quoted[0] };\n"
+        "holdNextFirstScreen = true;\n"
+        "const slow = cv.openPath('big.py', { line: 1497, expect: 'OLD_ANCHOR_GONE' });\n"
+        "await new Promise((r) => setTimeout(r, 5));\n"
+        "await cv.openPath('other.py', { line: 5 });\n"
+        "releaseFirstScreen();\n"
+        "await slow;\n"
+        "const afterRace = { path: cv.state.path, firstLine: cv.state.firstLine, sel: cv.state.selStart, notice: cv._notice };\n"
+        "process.stdout.write(JSON.stringify({ calls, staleState, afterRace }));"
+    )
+    assert out["calls"][:2] == [["big.py", 1397], ["big.py", 1]]
+    assert out["staleState"]["firstLine"] == 1
+    assert out["staleState"]["firstVisible"] == 1
+    assert out["staleState"]["selectedLines"] == [1]
+    assert "无法确认原行号" in out["staleState"]["notice"]
+    assert out["staleState"]["footer"] is True
+    assert out["staleState"]["quote"] == "`big.py#L1`"
+    assert out["afterRace"] == {"path": "other.py", "firstLine": 1, "sel": 5, "notice": ""}

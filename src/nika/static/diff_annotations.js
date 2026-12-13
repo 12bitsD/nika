@@ -38,6 +38,42 @@ export function formatAnnotationsDraft(items) {
 export class DiffAnnotationStore {
   constructor() {
     this.buckets = new Map();
+    this.drafts = new Map();
+  }
+
+  _draftKey(scopeKey, id) {
+    return String(scopeKey || '') + '\0' + String(id || '');
+  }
+
+  getDraft(scopeKey, id) {
+    return this.drafts.get(this._draftKey(scopeKey, id)) || '';
+  }
+
+  setDraft(scopeKey, id, text) {
+    const k = this._draftKey(scopeKey, id);
+    const val = String(text ?? '');
+    if (!val) {
+      this.drafts.delete(k);
+      return;
+    }
+    this.drafts.delete(k);
+    this.drafts.set(k, val);
+    while (this.drafts.size > 256) {
+      this.drafts.delete(this.drafts.keys().next().value);
+    }
+  }
+
+  removeDraft(scopeKey, id) {
+    this.drafts.delete(this._draftKey(scopeKey, id));
+  }
+
+  clearDrafts(scopeKey) {
+    const prefix = String(scopeKey || '') + '\0';
+    for (const k of this.drafts.keys()) {
+      if (k.startsWith(prefix)) {
+        this.drafts.delete(k);
+      }
+    }
   }
 
   _bucket(key, create = false) {
@@ -105,5 +141,6 @@ export class DiffAnnotationStore {
 
   clearAll() {
     this.buckets.clear();
+    this.drafts.clear();
   }
 }
