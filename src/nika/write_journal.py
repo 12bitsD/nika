@@ -16,6 +16,15 @@ class RollbackResult:
 
 
 @dataclass(frozen=True)
+class JournalEntry:
+    """Settled per-file snapshot captured during one task."""
+
+    path: str
+    before: bytes | None
+    after_hash: str
+
+
+@dataclass(frozen=True)
 class _FileBackup:
     original: bytes | None
     last_hash: str
@@ -59,6 +68,19 @@ class FileWriteJournal:
 
     def discard(self, task_id: str) -> None:
         self._backups.pop(task_id, None)
+
+    def pop_entries(self, task_id: str) -> tuple[JournalEntry, ...]:
+        """Drain settled file snapshots for archival without rolling back."""
+        bucket = self._backups.pop(task_id, {})
+        return tuple(
+            JournalEntry(
+                path=str(target),
+                before=backup.original,
+                after_hash=backup.last_hash,
+            )
+            for target, backup in bucket.items()
+            if backup.last_hash
+        )
 
     def _restore_one(self, target: Path, backup: _FileBackup) -> str:
         current = target.read_bytes() if target.is_file() else None

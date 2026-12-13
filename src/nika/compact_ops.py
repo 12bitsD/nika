@@ -175,7 +175,7 @@ def _resident_tool_specs(
     from nextloop import CompositeToolRuntime, ToolRegistry
     from nextloop.execute.result_read import with_result_reads
 
-    from .contracts import SessionIdentity, SpecialistId, TaskKind
+    from .contracts import SessionIdentity, TaskKind, parse_specialist
     from .plan_mode import PLAN_BLOCKED_TOOLS
     from .skill_admin import safe_skill_view
     from .tools import ScopedToolRuntime
@@ -185,7 +185,7 @@ def _resident_tool_specs(
         identity = SessionIdentity(
             session_id=sid,
             task_id=sid,
-            specialist=SpecialistId(specialist),
+            specialist=parse_specialist(specialist),
             kind=TaskKind.INGRESS,
             depth=0,
         )

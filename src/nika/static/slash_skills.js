@@ -11,6 +11,7 @@ export const RESERVED_SLASH_NAMES = new Set([
   'rename',
   'set-home',
   'plan',
+  'rewind',
   'archive',
   'help',
   'theme',

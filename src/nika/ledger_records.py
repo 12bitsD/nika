@@ -51,6 +51,15 @@ _APPROVAL_DENIAL_PATTERNS = (
     ),
     (
         re.compile(
+            r"(?:\[HOOK_VETO\] )?\[NEED_DECISION\] Dangerous bash blocked "
+            r"\(.+\)\. Call report_task\(status='need_decision'\) "
+            r"to ask user for one-time approval\.",
+            re.DOTALL,
+        ),
+        ApprovalScope.DANGEROUS_BASH,
+    ),
+    (
+        re.compile(
             r"Unauthorized write outside '[^']+' in repo '[^']+': .+",
             re.DOTALL,
         ),
