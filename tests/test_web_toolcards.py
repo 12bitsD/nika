@@ -539,6 +539,20 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
         "decide.update({ status: 'need_decision',\n"
         "  reportStatus: 'need_decision', summary: '是否继续？' });\n"
         "const decisionOpen = decide.open;\n"
+        "const blk = new DispatchCard(fakeDoc, {});\n"
+        "blk.update({ status: 'running', goal: 'g' });\n"
+        "blk.update({ status: 'blocked',\n"
+        "  reportStatus: 'blocked', summary: '缺少仓库访问权限' });\n"
+        "const blockedOpen = blk.open && !blk.foot.classList.contains('hidden');\n"
+        "const blkAria = blk.headToggle.getAttribute('aria-expanded');\n"
+        "const blkManual = new DispatchCard(fakeDoc, {});\n"
+        "blkManual.update({ status: 'running', goal: 'g' });\n"
+        "blkManual.headToggle.onclick();\n"
+        "blkManual.update({ status: 'blocked',\n"
+        "  reportStatus: 'blocked', summary: '受阻原因' });\n"
+        "const blockedKeptCollapsed = !blkManual.open;\n"
+        "blkManual.update({ summary: '补充受阻细节' });\n"
+        "const blockedStillCollapsed = !blkManual.open;\n"
         "const feed = makeFeedView(FeedView);\n"
         "feed.applyHistory(\n"
         "  [{ task_id: 'h1', kind: 'dispatch', specialist: 'main',\n"
@@ -550,7 +564,8 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
         "process.stdout.write(JSON.stringify({\n"
         "  runningOpen, doneCollapsed, expanded, keptOpenAfterUpdate,\n"
         "  keptClosedAfterUpdate, userCollapsedRunning,\n"
-        "  stayedCollapsedOnDone, decisionOpen,\n"
+        "  stayedCollapsedOnDone, decisionOpen, blockedOpen, blkAria,\n"
+        "  blockedKeptCollapsed, blockedStillCollapsed,\n"
         "  histOpen: histCard.open, histPreview: histCard.previewEl.textContent,\n"
         "}));"
     )
@@ -563,7 +578,7 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
         "bodyHidden": True,
         "footHidden": True,
         "previewHidden": False,
-        "preview": "结果 已支持 Markdown 与 resolve_alias。 见文档 - 第二点",
+        "preview": "结果 已支持 Markdown 与 resolve_alias。 见文档 第二点",
     }
     assert out["expanded"] is True
     assert out["keptOpenAfterUpdate"] is True
@@ -571,8 +586,33 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
     assert out["userCollapsedRunning"] is True
     assert out["stayedCollapsedOnDone"] is True
     assert out["decisionOpen"] is True
+    assert out["blockedOpen"] is True
+    assert out["blkAria"] == "true"
+    assert out["blockedKeptCollapsed"] is True
+    assert out["blockedStillCollapsed"] is True
     assert out["histOpen"] is False
     assert out["histPreview"] == "历史回执"
+
+
+def test_dispatch_card_snippet_strips_table_and_list_markers() -> None:
+    out = _run_node(
+        f"import {{ DispatchCard }} from '{_STATIC}dispatch_card.js';\n"
+        "const c = new DispatchCard(fakeDoc, {});\n"
+        "c.update({ taskId: 'snip', specialist: 'eval', status: 'done',\n"
+        "  reportStatus: 'done',\n"
+        "  summary: '| 模块 | 结论 |\\n| :--- | ---: |\\n"
+        "| `db.py` | **正常** |\\n\\n---\\n\\n"
+        "- [x] 第一项\\n* 第二项\\n1. 第三项\\n  - 子项\\n> 备注' });\n"
+        "const tableSnippet = c.previewEl.textContent;\n"
+        "c.update({ summary: '--- | ---\\n| --- |\\n+ 唯一项' });\n"
+        "const bareDelimSnippet = c.previewEl.textContent;\n"
+        "c.dispose();\n"
+        "process.stdout.write(JSON.stringify({ tableSnippet, bareDelimSnippet }));"
+    )
+    assert out["tableSnippet"] == (
+        "模块 结论 db.py 正常 第一项 第二项 第三项 子项 备注"
+    )
+    assert out["bareDelimSnippet"] == "唯一项"
 
 
 def test_dispatch_card_renders_markdown_in_all_text_sections() -> None:
