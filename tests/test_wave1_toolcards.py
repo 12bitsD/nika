@@ -176,7 +176,9 @@ async def test_tool_projection_redacts_sqlite_sse_and_both_history_modes(
     target = ws / "demo.txt"
     target.write_text("old line\nkeep\n", encoding="utf-8")
     secret_block = _secret_payload()
-    split_output = "A" * 8170 + _FAKE_SK + "\n" + secret_block + "\nB" * 300
+    split_output = (
+        "A" * 8170 + "\n" + _FAKE_SK + "\n" + secret_block + "\nB" * 300
+    )
     runtime = NikaToolRuntime()
     register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
 
@@ -867,6 +869,50 @@ def test_nika_own_python_sources_are_not_mangled_by_redaction() -> None:
                 if a != b:
                     corrupted.append(f"{py.name}:{idx}: {a} -> {b}")
     assert corrupted == [], corrupted[:10]
+
+
+def test_token_redaction_respects_word_and_hyphen_left_boundary() -> None:
+    from nika import redaction as search_redaction
+
+    prose = (
+        "Render a <=2KB task-scoped snapshot from authorized active atoms.",
+        "session-scoped and repo-scoped caches stay disk-backed",
+        "risk-based desk-check mask-scoped",
+        "task-scoped-snapshot keeps hyphenated prose intact",
+        "my_github_pat_placeholder_name = 1",
+        "anti-xoxb-marker-label-1234567890",
+        "non-AKIABCDEFGHIJKLMNOPQ identifier",
+        "prefix_sk-abcdef123456 tail",
+    )
+    for sample in prose:
+        assert redact_secrets(sample) == sample, sample
+        assert search_redaction.redact_secrets(sample) == sample, sample
+
+    fake_sk = "sk-" + "fakesecret" + "1" * 20
+    fake_ghp = "ghp_" + "FakeToken" + "2" * 24
+    fake_pat = "github_pat_" + "FakePat" + "3" * 20
+    fake_xox = "xoxb-" + "1234567890-" + "4" * 20
+    delimited = (
+        f"{fake_sk}",
+        f"key: {fake_sk}",
+        f'OPENAI_API_KEY="{fake_sk}"',
+        f"--token={fake_ghp}",
+        f"({fake_pat})",
+        f"['{fake_xox}']",
+        f'{{"pat":"{fake_pat}"}}',
+        f"https://user:{fake_ghp}@example.invalid/repo",
+        f"https://api.example.invalid/v1?api_key={fake_sk}&ok=1",
+        f"Authorization: Bearer {fake_sk}",
+    )
+    for sample in delimited:
+        red = redact_secrets(sample)
+        sred = search_redaction.redact_secrets(sample)
+        assert "[REDACTED]" in red, sample
+        assert "[REDACTED]" in sred, sample
+        for fake in (fake_sk, fake_ghp, fake_pat, fake_xox):
+            if fake in sample:
+                assert fake not in red, sample
+                assert fake not in sred, sample
 
 
 def test_clip_preview_redacts_before_slicing_at_cut_boundary() -> None:
