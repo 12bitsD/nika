@@ -23,6 +23,7 @@ import {
   isPreviewablePath,
   kindForPath,
 } from './file_kinds.js';
+import { resolveBrowseTarget } from './workspace_api.js';
 
 export { isImagePath, isPreviewablePath, kindForPath };
 
@@ -638,8 +639,7 @@ export class ArtifactPreviewController {
     const gen = ++this._gen;
     const tk = this.api?.threadKey || '';
     const kind = kindForPath(clean);
-    const effTarget =
-      target !== undefined ? String(target || '') : String(this.api?.browseTarget || '');
+    const effTarget = resolveBrowseTarget(target, this.api?.browseTarget);
     this._releaseImgBlob();
     this.state = {
       kind,
@@ -1891,46 +1891,27 @@ export class ArtifactPreviewController {
     );
   }
 
-  async openPopoutPath(path, { allowScripts = false, target } = {}) {
-    const clean = String(path || '').trim();
-    if (!clean || typeof this.api?.fetchRaw !== 'function') {
-      return;
-    }
-    const effTarget =
-      target !== undefined ? String(target || '') : String(this.api?.browseTarget || '');
-    const kind = kindForPath(clean);
-    let text = '';
-    let mime = '';
+  async _buildPopoutContent(source, { allowScripts = false } = {}) {
+    const { kind, path = '', target = '' } = source;
     if (kind === 'image') {
-      const res = await this.api.fetchRaw(clean, { as: 'blob', target: effTarget });
-      if (!res?.ok || !res.blob) {
-        this.onNotify?.('无法读取该图片。');
-        return;
-      }
-      mime = res.blob.type || 'image/png';
-      const b64 = await blobToBase64(res.blob);
-      const dataUri = 'data:' + mime + ';base64,' + b64;
-      const inner = buildSandboxedHtml(
-        '<body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#12100d">' +
-          '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="' +
-          escapeAttr(dataUri) +
-          '"></body>',
-        { allowScripts: false },
-      );
-      this._openPopoutWindow(inner, false, clean.split('/').pop() || clean);
-      return;
+      const dataUri = await this._imageDataUri(source);
+      return {
+        allowScripts: false,
+        inner: buildSandboxedHtml(
+          '<body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#12100d">' +
+            '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="' +
+            escapeAttr(dataUri) +
+            '"></body>',
+          { allowScripts: false },
+        ),
+      };
     }
-    const res = await this.api.fetchRaw(clean, { as: 'text', target: effTarget });
-    if (!res?.ok) {
-      this.onNotify?.('无法读取该文件。');
-      return;
-    }
-    text = String(res.text ?? '');
-    let inner = '';
+    const text = String(source.text ?? '');
     const scriptsOn = kind === 'html' && Boolean(allowScripts);
+    let inner = '';
     if (kind === 'html') {
       inner = buildSandboxedHtml(text, { allowScripts: scriptsOn });
-    } else if (kind === 'svg' && !hasXmlEntity(text)) {
+    } else if (kind === 'svg' && !source.unsafeSvg && !hasXmlEntity(text)) {
       inner = buildSandboxedHtml(
         '<body style="margin:0;display:grid;place-items:center;min-height:100vh">' +
           '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="data:image/svg+xml;base64,' +
@@ -1939,10 +1920,7 @@ export class ArtifactPreviewController {
         { allowScripts: false },
       );
     } else if (kind === 'markdown') {
-      inner = await this._buildMarkdownPopoutHtml(text, {
-        path: clean,
-        target: effTarget,
-      });
+      inner = await this._buildMarkdownPopoutHtml(text, { path, target });
     } else if (kind === 'mermaid') {
       inner = await this._buildMermaidPopoutHtml(text);
     } else {
@@ -1953,7 +1931,37 @@ export class ArtifactPreviewController {
         { allowScripts: false },
       );
     }
-    this._openPopoutWindow(inner, scriptsOn, clean.split('/').pop() || clean);
+    return { inner, allowScripts: scriptsOn };
+  }
+
+  async openPopoutPath(path, { allowScripts = false, target } = {}) {
+    const clean = String(path || '').trim();
+    if (!clean || typeof this.api?.fetchRaw !== 'function') {
+      return;
+    }
+    const effTarget = resolveBrowseTarget(target, this.api?.browseTarget);
+    const kind = kindForPath(clean);
+    const source = { kind, path: clean, target: effTarget, isFile: true, text: '' };
+    if (kind !== 'image') {
+      const res = await this.api.fetchRaw(clean, { as: 'text', target: effTarget });
+      if (!res?.ok) {
+        this.onNotify?.('无法读取该文件。');
+        return;
+      }
+      source.text = String(res.text ?? '');
+    }
+    let built;
+    try {
+      built = await this._buildPopoutContent(source, { allowScripts });
+    } catch {
+      this.onNotify?.(kind === 'image' ? '无法读取该图片。' : '无法在新窗口打开。');
+      return;
+    }
+    this._openPopoutWindow(
+      built.inner,
+      built.allowScripts,
+      clean.split('/').pop() || clean,
+    );
   }
 
   _openPopoutWindow(inner, allowScripts, title) {
@@ -1991,75 +1999,31 @@ export class ArtifactPreviewController {
     if (!st || st.error || typeof Blob !== 'function') {
       return;
     }
-    let inner = '';
-    let allowScripts = false;
-    if (st.kind === 'html') {
-      allowScripts = Boolean(st.allowScripts);
-      inner = buildSandboxedHtml(st.text, { allowScripts });
-    } else if (st.kind === 'svg' && !st.unsafeSvg) {
-      inner = buildSandboxedHtml(
-        '<body style="margin:0;display:grid;place-items:center;min-height:100vh">' +
-          '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="data:image/svg+xml;base64,' +
-          utf8ToBase64(st.text) +
-          '"></body>',
-        { allowScripts: false },
+    let built;
+    try {
+      built = await this._buildPopoutContent(
+        {
+          kind: st.kind,
+          path: st.isFile ? st.path : '',
+          target: st.target || '',
+          isFile: st.isFile,
+          url: st.url,
+          mime: st.mime,
+          text: st.text,
+          unsafeSvg: st.unsafeSvg,
+        },
+        { allowScripts: st.allowScripts },
       );
-    } else if (st.kind === 'image') {
-      try {
-        const dataUri = await this._imageDataUri(st);
-        if (this.state !== st) {
-          return;
-        }
-        inner = buildSandboxedHtml(
-          '<body style="margin:0;display:grid;place-items:center;min-height:100vh;background:#12100d">' +
-            '<img referrerpolicy="no-referrer" alt="" style="max-width:100%;max-height:100vh" src="' +
-            escapeAttr(dataUri) +
-            '"></body>',
-          { allowScripts: false },
-        );
-      } catch {
-        this.onNotify?.('无法在新窗口打开该图片。');
-        return;
-      }
-    } else if (st.kind === 'markdown') {
-      inner = await this._buildMarkdownPopoutHtml(st.text, {
-        path: st.isFile ? st.path : '',
-        target: st.target || '',
-      });
-    } else if (st.kind === 'mermaid') {
-      inner = await this._buildMermaidPopoutHtml(st.text);
-    } else {
-      inner = buildSandboxedHtml(
-        '<body style="margin:16px"><pre style="white-space:pre-wrap;font:13px/1.6 monospace">' +
-          escapeText(st.text) +
-          '</pre></body>',
-        { allowScripts: false },
+    } catch {
+      this.onNotify?.(
+        st.kind === 'image' ? '无法在新窗口打开该图片。' : '无法在新窗口打开。',
       );
-    }
-    const shell = buildPopoutShellHtml({
-      srcdoc: inner,
-      allowScripts,
-      title: st.name || 'Nika Preview',
-    });
-    this._prunePopouts();
-    const url = this._createBlob(
-      new Blob([shell], { type: 'text/html' }),
-      0,
-    );
-    if (!url) {
       return;
     }
-    const win = globalThis.window?.open?.(
-      url,
-      '_blank',
-      'noopener,noreferrer',
-    );
-    if (!win) {
-      this._revokeBlob(url);
-      this.onNotify?.('浏览器拦截了新窗口，请允许弹出窗口后重试。');
+    if (this.state !== st) {
       return;
     }
-    this._popouts.set(url, win);
+    this._openPopoutWindow(built.inner, built.allowScripts, st.name || 'Nika Preview');
   }
 
   _scrollToHeading(target) {

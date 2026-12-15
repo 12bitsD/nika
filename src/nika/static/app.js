@@ -112,7 +112,7 @@ class NikaApp {
       codeActions: {
         onOpenInDrawer: (target) => this.openCodeInDrawer(target),
         onOpenAttachment: (att) => this.wsDrawer?.openAttachment(att),
-        onSendToAgent: ({ text }) => this.composer.appendDraft(text),
+        onSendToAgent: ({ text }) => this.composer.insertTextAtCursor(text),
       },
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),

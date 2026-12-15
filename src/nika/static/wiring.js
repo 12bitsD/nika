@@ -153,7 +153,7 @@ export function createPaletteActions(app) {
       app.wsFilePaletteItems ? app.wsFilePaletteItems() : Promise.resolve([]),
     openFile: (path) => app.wsDrawer?.openFile(path),
     quoteFile: (path) => {
-      app.composer?.appendDraft('`' + path + '`');
+      app.composer?.insertTextAtCursor('`' + path + '`');
     },
     refreshThreads: (q) => app.nav.refreshPalette(q),
     searchMessages: (q, opt) => app.searchMessagesGlobal(q, opt),

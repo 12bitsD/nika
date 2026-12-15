@@ -1,4 +1,4 @@
-import { isPreviewablePath } from './artifact_preview.js';
+import { isPreviewablePath } from './file_kinds.js';
 import { isImeComposing } from './controls.js';
 import {
   DiffAnnotationStore,

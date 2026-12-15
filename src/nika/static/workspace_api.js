@@ -2,6 +2,23 @@ import { threadApiUrl } from './store.js';
 
 const MAX_CACHE_ENTRIES = 60;
 
+export function resolveBrowseTarget(target, browseTarget = '') {
+  return target !== undefined
+    ? String(target || '')
+    : String(browseTarget || '');
+}
+
+export function withTargetQuery(params = {}, { target, browseTarget = '' } = {}) {
+  const qs = new URLSearchParams(params);
+  const effTarget = resolveBrowseTarget(target, browseTarget);
+  if (effTarget) {
+    qs.set('target', effTarget);
+  } else {
+    qs.delete('target');
+  }
+  return qs;
+}
+
 export class WorkspaceApiClient {
   constructor(fetchImpl) {
     this.fetch = fetchImpl || ((...args) => fetch(...args));
@@ -87,13 +104,10 @@ export class WorkspaceApiClient {
     if (!this._ctrl && typeof AbortController === 'function') {
       this._ctrl = new AbortController();
     }
-    const qs = new URLSearchParams(params);
-    const effTarget = target !== undefined ? String(target || '') : this.browseTarget;
-    if (effTarget) {
-      qs.set('target', effTarget);
-    } else {
-      qs.delete('target');
-    }
+    const qs = withTargetQuery(params, {
+      target,
+      browseTarget: this.browseTarget,
+    });
     const url = threadApiUrl(this.threadKey, suffix) +
       (qs.toString() ? '?' + qs.toString() : '');
     const cacheKey = this.threadKey + ' ' + url;
@@ -177,13 +191,10 @@ export class WorkspaceApiClient {
     if (!this.threadKey) {
       return '';
     }
-    const qs = new URLSearchParams({ path: String(path || '') });
-    const effTarget = target !== undefined ? String(target || '') : this.browseTarget;
-    if (effTarget) {
-      qs.set('target', effTarget);
-    } else {
-      qs.delete('target');
-    }
+    const qs = withTargetQuery(
+      { path: String(path || '') },
+      { target, browseTarget: this.browseTarget },
+    );
     return (
       threadApiUrl(this.threadKey, '/workspace/raw') + '?' + qs.toString()
     );

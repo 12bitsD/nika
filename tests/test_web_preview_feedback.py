@@ -110,7 +110,7 @@ def test_controller_picker_switch_and_draft_preservation() -> None:
         "let curThread = 'web:t1';\n"
         "const composer = {\n"
         "  input: { get value() { return drafts[curThread]; }, selectionStart: drafts[curThread].length, selectionEnd: drafts[curThread].length, setRangeText(t, s, e) { drafts[curThread] = drafts[curThread].slice(0, s) + t + drafts[curThread].slice(e); } },\n"
-        "  appendDraft(snippet) {\n"
+        "  insertTextAtCursor(snippet) {\n"
         "    const el = this.input; const cur = el.value;\n"
         "    const pad = cur && !cur.endsWith(' ') && !cur.endsWith('\\n') ? ' ' : '';\n"
         "    el.setRangeText(pad + snippet, cur.length, cur.length);\n"
@@ -329,7 +329,7 @@ _MOUNT_HARNESS_JS = r"""(async () => {
   document.getElementById = (id) => local.get(id) || origGet(id);
   const composer = {
     input: document.createElement('textarea'),
-    appendDraft(snippet) {
+    insertTextAtCursor(snippet) {
       const el = this.input;
       const cur = el.value;
       const pad = cur && !cur.endsWith(' ') && !cur.endsWith('\n') ? ' ' : '';

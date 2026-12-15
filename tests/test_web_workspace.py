@@ -1264,5 +1264,8 @@ def test_turn_artifacts_requires_completed_current_turn_writes() -> None:
         "drawer.resetForLogout();\n"
         "process.stdout.write(JSON.stringify({ emitted, touchedCalls }));"
     )
-    assert out["emitted"] == [["turn1", ["a.html"]], ["turn4", ["d.md"]]]
+    assert out["emitted"] == [
+        ["turn1", [{"path": "a.html", "target": ""}]],
+        ["turn4", [{"path": "d.md", "target": ""}]],
+    ]
     assert out["touchedCalls"] == [9, 39]

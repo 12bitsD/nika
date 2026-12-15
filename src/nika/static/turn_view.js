@@ -7,6 +7,15 @@ import { shouldAutoCollapse } from './scroll_state.js';
 const LONG_REPLY_CHARS = 1500;
 const LONG_REPLY_BLOCKS = 16;
 
+export function normalizeTurnArtifact(item) {
+  const raw = typeof item === 'string' ? { path: item } : item || {};
+  const path = String(raw.path || '').trim();
+  if (!path) {
+    return null;
+  }
+  return { path, target: String(raw.target || '') };
+}
+
 function nodeContains(root, target) {
   let cur = target;
   while (cur) {
@@ -110,8 +119,10 @@ export class TurnView {
     this.dispatchCard?.update({ specialist });
   }
 
-  renderArtifacts(paths, { onPreview, onPopout } = {}) {
-    const list = Array.isArray(paths) ? paths.filter(Boolean) : [];
+  renderArtifacts(artifacts, { onPreview, onPopout } = {}) {
+    const list = (Array.isArray(artifacts) ? artifacts : [])
+      .map(normalizeTurnArtifact)
+      .filter(Boolean);
     if (!list.length || !this.slot) {
       return;
     }
@@ -133,13 +144,8 @@ export class TurnView {
       head.className = 'turn-artifacts-head';
       head.textContent = '本轮产物 (' + String(list.length) + ')';
       card.appendChild(head);
-      for (const item of list) {
-        const p = String(typeof item === 'string' ? item : item?.path || '');
-        if (!p) {
-          continue;
-        }
-        const target = String(typeof item === 'object' ? item?.target || '' : '');
-        const opts = target ? { target } : {};
+      for (const { path: p, target } of list) {
+        const opts = { target };
         const row = doc.createElement('div');
         row.className = 'turn-artifact-row';
         const open = doc.createElement('button');

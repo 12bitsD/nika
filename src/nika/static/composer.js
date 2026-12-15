@@ -199,10 +199,6 @@ export class ComposerController {
     this.focus();
   }
 
-  appendDraft(snippet) {
-    this.insertTextAtCursor(snippet);
-  }
-
   updateChrome() {
     const input = this.input;
     input.style.height = 'auto';

@@ -1,9 +1,9 @@
+import { ArtifactPreviewController } from './artifact_preview.js';
 import {
-  ArtifactPreviewController,
+  isDocArtifactPath,
   isImagePath,
   isPreviewablePath,
-} from './artifact_preview.js';
-import { isDocArtifactPath } from './file_kinds.js';
+} from './file_kinds.js';
 import { ChangesPanelController } from './changes_panel.js';
 import { DiffAnnotationStore } from './diff_annotations.js';
 import { CodeViewerController } from './code_viewer.js';
@@ -106,7 +106,7 @@ export class WorkspaceDrawerController {
     this._wasWide = this.isWide();
 
     const insertPrompt = (text) => {
-      this.composer?.appendDraft(text);
+      this.composer?.insertTextAtCursor(text);
     };
     this.fileTree = new FileTreeController(doc, doc.getElementById?.('wsFileTree'), {
       api,
@@ -1139,9 +1139,8 @@ export class WorkspaceDrawerController {
         resolved.set(p, curTarget);
       }
     }
-    // When browsing the main checkout, a file written inside this card's
-    // isolated worktree may be missing or stale in main; probe the card
-    // worktree too and attribute the artifact to the copy actually written.
+    // Fall back to this card's worktree only for candidates not written in
+    // the current browse root, so a stale same-named copy never shadows main.
     const wtPath = String(this._cardWorktree?.path || '').trim();
     if (!curTarget && wtPath) {
       let wtData = null;
@@ -1153,17 +1152,15 @@ export class WorkspaceDrawerController {
       if ((this.api?.threadKey || '') === tk) {
         for (const f of wtData?.files || []) {
           const p = String(f?.path || '');
-          if (isWrittenInTurn(f)) {
+          if (isWrittenInTurn(f) && !resolved.has(p)) {
             resolved.set(p, wtPath);
           }
         }
       }
     }
-    const paths = Array.from(resolved, ([path, target]) =>
-      target ? { path, target } : path,
-    );
-    if (paths.length) {
-      this.onTurnArtifacts?.(taskId, paths);
+    const artifacts = Array.from(resolved, ([path, target]) => ({ path, target }));
+    if (artifacts.length) {
+      this.onTurnArtifacts?.(taskId, artifacts);
     }
   }
 
@@ -1327,7 +1324,7 @@ export class WorkspaceDrawerController {
     if (!path) {
       return;
     }
-    this.composer?.appendDraft(
+    this.composer?.insertTextAtCursor(
       '请将 `' + path + '` 的未提交改动回滚到 HEAD，执行前先确认没有需要保留的修改。',
     );
   }
