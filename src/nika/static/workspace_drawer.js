@@ -118,7 +118,7 @@ export class WorkspaceDrawerController {
       api,
       onOpenFile: (path) => this.openFile(path),
       onOpenSearch: () => onOpenSearch?.(),
-      onPreviewFile: (path) => this.openPreviewPath(path),
+      onPreviewFile: (path, opt) => this.openPreviewPath(path, opt),
       onBindWorkspace: () => this.onFocusWorkspace?.(),
     });
     this.codeViewer = new CodeViewerController(
@@ -142,7 +142,7 @@ export class WorkspaceDrawerController {
         onQuote: (ref) => insertPrompt(ref),
         onSendToAgent: (text) => insertPrompt(text),
         onOpenFile: (path) => this.openFile(path),
-        onOpenPreviewPath: (path) => this.openPreviewPath(path),
+        onOpenPreviewPath: (path, opt) => this.openPreviewPath(path, opt),
         onNotify: (msg) => onNotify?.(msg),
       },
     );
@@ -152,7 +152,7 @@ export class WorkspaceDrawerController {
       {
         api,
         onOpenFile: (path) => this.openFile(path),
-        onPreviewFile: (path) => this.openPreviewPath(path),
+        onPreviewFile: (path, opt) => this.openPreviewPath(path, opt),
         onPromptAgent: (text) => insertPrompt(text),
         onConfirmRollback: (path) => this.openRollbackConfirm(path),
         onSummary: (sum) => this._syncBadges(sum),

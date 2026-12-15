@@ -516,15 +516,18 @@ def _scratch_hint_path(raw: str, sc_root: Path) -> str | None:
     redacted = redact_display_text(val)
     if redacted != val or "[REDACTED]" in redacted or "***" in redacted:
         return None
-    if not val.startswith("/"):
+    if not val.startswith("/") or ".." in Path(val).parts:
         return None
-    norm = Path(os.path.normpath(val))
-    if not _contained(sc_root, norm) or norm == sc_root:
+    try:
+        resolved = Path(val).resolve()
+    except OSError:
         return None
-    rel = norm.relative_to(sc_root).parts
-    if any(seg == ".." or is_denied_segment(seg) for seg in rel):
+    if not _contained(sc_root, resolved) or resolved == sc_root:
         return None
-    return str(norm)
+    rel = resolved.relative_to(sc_root).parts
+    if any(is_denied_segment(seg) for seg in rel):
+        return None
+    return str(resolved)
 
 
 def collect_thread_scratch_paths(
@@ -588,9 +591,12 @@ def authorized_scratch_dirs(
         return []
     out: list[Path] = []
     for raw in thread_paths:
-        if not raw or not Path(raw).is_absolute():
+        if not raw or not Path(raw).is_absolute() or ".." in Path(raw).parts:
             continue
-        norm = Path(os.path.normpath(raw))
+        try:
+            norm = Path(raw).resolve()
+        except OSError:
+            continue
         if not _contained(root, norm) or norm == root:
             continue
         rel = norm.relative_to(root).parts
