@@ -246,3 +246,118 @@ async def test_workspace_file_api_requires_auth_and_denies_escape(
                 assert esc.status_code in (400, 403, 404)
     finally:
         await ledger.close()
+
+
+def test_absolute_scratch_links_open_preview_with_single_request_target() -> None:
+    out = _run_node(
+        "globalThis.NodeFilter = { SHOW_TEXT: 4 };\n"
+        "fakeDoc.createTextNode = (text) => Object.assign(new FakeEl('#text'), { nodeType: 3, textContent: text, data: text });\n"
+        "fakeDoc.createTreeWalker = (root) => {\n"
+        "  const nodes = [];\n"
+        "  const visit = (el) => { for (const c of el.children || []) { if (c.nodeType === 3) nodes.push(c); else visit(c); } };\n"
+        "  visit(root); let i = -1;\n"
+        "  return { nextNode: () => (++i < nodes.length ? nodes[i] : null) };\n"
+        "};\n"
+        "const collectByAttr = (el, attr, out = []) => {\n"
+        "  if (el.getAttribute && el.getAttribute(attr) !== null) out.push(el);\n"
+        "  for (const c of el.children || []) collectByAttr(c, attr, out);\n"
+        "  return out;\n"
+        "};\n"
+        f"import {{ parseInlineCodePath, parseWorkspaceHref, linkifyWorkspaceAnchors, linkifyInlineCodePaths, bindWorkspacePathLinks }} from '{_STATIC}path_links.js';\n"
+        f"import {{ WorkspaceApiClient }} from '{_STATIC}workspace_api.js';\n"
+        f"import {{ ArtifactPreviewController }} from '{_STATIC}artifact_preview.js';\n"
+        "const abs = '/Users/user/.nika/scratch/pr124_review/nika-pr124-review.html';\n"
+        "const inlineParsed = parseInlineCodePath(abs);\n"
+        "const hrefParsed = parseWorkspaceHref(abs);\n"
+        "const rejected = [\n"
+        "  '/Users/user/.nika/secrets.env',\n"
+        "  '/Users/user/.ssh/id_rsa',\n"
+        "  '//evil.example/a.html',\n"
+        "  '/etc/passwd',\n"
+        "].map((s) => [parseInlineCodePath(s), parseWorkspaceHref(s)]);\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const a = fakeDoc.createElement('a');\n"
+        "a.setAttribute('href', abs);\n"
+        "a.textContent = 'HTML 报告';\n"
+        "host.appendChild(a);\n"
+        "linkifyWorkspaceAnchors(host, fakeDoc);\n"
+        "const codeHost = fakeDoc.createElement('div');\n"
+        "const codeEl = fakeDoc.createElement('code');\n"
+        "codeEl.appendChild(fakeDoc.createTextNode(abs));\n"
+        "codeHost.appendChild(codeEl);\n"
+        "linkifyInlineCodePaths(codeHost, fakeDoc);\n"
+        "const previews = [];\n"
+        "const opened = [];\n"
+        "const drawer = { browseTarget: '', setPreviewMax() {}, isPreviewMaximized() { return false; } };\n"
+        "bindWorkspacePathLinks(host, { onPreviewPath: (p, opt) => previews.push([p, opt]) });\n"
+        "bindWorkspacePathLinks(codeHost, { onOpenPath: (p, opt) => opened.push([p, opt]) });\n"
+        "host.listeners.click({ target: a, button: 0, preventDefault() {} });\n"
+        "const codeBtn = collectByAttr(codeHost, 'data-ws-path')[0];\n"
+        "codeHost.listeners.click({ target: codeBtn, button: 0, preventDefault() {} });\n"
+        "const urls = [];\n"
+        "const api = new WorkspaceApiClient(async (url) => {\n"
+        "  urls.push(url);\n"
+        "  const u = new URL(url, 'http://test.local');\n"
+        "  const tgt = u.searchParams.get('target') || '';\n"
+        "  let body = { error: 'file_not_found', reason: 'workspace_missing' };\n"
+        "  if (tgt === '/Users/user/.nika/scratch/pr124_review') {\n"
+        "    return { ok: true, status: 200, headers: { get: () => 'e1' }, text: async () => '<h1>report</h1>' };\n"
+        "  }\n"
+        "  if (tgt === '/Users/user/.nika/scratch/card-b') {\n"
+        "    body = { error: 'file_not_found', reason: 'workspace_outside_roots' };\n"
+        "  }\n"
+        "  return { ok: false, status: 404, headers: { get: () => null }, json: async () => body };\n"
+        "});\n"
+        "api.setThread('web:main-card');\n"
+        "const preview = new ArtifactPreviewController(fakeDoc, fakeDoc.createElement('div'), { api, drawer });\n"
+        "(async () => {\n"
+        "  const [p1, opt1] = previews[0];\n"
+        "  await preview.openPath(p1, opt1);\n"
+        "  const okText = preview.state?.text || '';\n"
+        "  const targetAfterOk = preview.state?.target || '';\n"
+        "  await preview.openPath('secret.html', { target: '/Users/user/.nika/scratch/card-b' });\n"
+        "  const deniedStatus = preview.state?.error || '';\n"
+        "  await preview.openPath('README.md');\n"
+        "  const clearedTarget = preview.state?.target;\n"
+        "  const missingStatus = preview.state?.error || '';\n"
+        "  process.stdout.write(JSON.stringify({\n"
+        "    inlineParsed, hrefParsed, rejected, previews, opened,\n"
+        "    browseTarget: api.browseTarget, urls, okText, targetAfterOk,\n"
+        "    deniedStatus, clearedTarget, missingStatus,\n"
+        "  }));\n"
+        "})();"
+    )
+    expected_target = "/Users/user/.nika/scratch/pr124_review"
+    assert out["inlineParsed"] == {
+        "path": "nika-pr124-review.html",
+        "target": expected_target,
+        "line": 1,
+        "endLine": 0,
+    }
+    assert out["hrefParsed"] == {
+        "path": "nika-pr124-review.html",
+        "target": expected_target,
+        "line": 1,
+        "endLine": 0,
+        "anchor": "",
+        "preview": True,
+    }
+    assert all(pair == [None, None] for pair in out["rejected"])
+    assert out["previews"] == [
+        ["nika-pr124-review.html", {"target": expected_target}],
+    ]
+    assert out["opened"] == [
+        [
+            "nika-pr124-review.html",
+            {"line": 1, "endLine": 0, "target": expected_target},
+        ],
+    ]
+    assert out["browseTarget"] == ""
+    assert out["okText"] == "<h1>report</h1>"
+    assert out["targetAfterOk"] == expected_target
+    assert out["clearedTarget"] == ""
+    assert "target=" + expected_target in out["urls"][0].replace("%2F", "/")
+    assert "文件不存在" not in out["deniedStatus"]
+    assert "不在当前卡片已授权" in out["deniedStatus"]
+    assert "文件不存在" not in out["missingStatus"]
+    assert "工作区目录不在已配置的工作区根下" in out["missingStatus"]
