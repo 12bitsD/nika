@@ -146,7 +146,7 @@ def test_verify_fast_runs_static_gates_and_selected_pytest(
     _write_executable(
         bits_stub,
         f'echo "bits $*" >> "{bits_log}"\n'
-        'cat <<\'EOF\'\n{"results": [], "scan_errors": []}\nEOF\n',
+        "echo '{\"results\": [], \"scan_errors\": []}'\n",
     )
     proc = _run_verify(
         venv_bin,
@@ -202,7 +202,9 @@ def test_verify_renders_localized_bits_baseline_when_present(
 def test_verify_full_mode_runs_hygiene_after_pytest(tmp_path: Path) -> None:
     venv_bin = _fake_venv(tmp_path, frozenset())
     log_path = tmp_path / "calls.log"
-    proc = _run_verify(venv_bin, log_path, extra_env={"BITS_BIN": _fake_bits_bin(tmp_path)})
+    proc = _run_verify(
+        venv_bin, log_path, extra_env={"BITS_BIN": _fake_bits_bin(tmp_path)}
+    )
     assert proc.returncode == 0, proc.stderr
     calls = log_path.read_text(encoding="utf-8").splitlines()
     assert "pytest" in calls
@@ -214,9 +216,7 @@ def _fake_bits_bin(root: Path) -> str:
     stub = root / "fake-bits"
     _write_executable(
         stub,
-        "cat <<'EOF'\n"
-        '{"results": [], "scan_errors": []}\n'
-        "EOF\nexit 0\n",
+        'cat <<\'EOF\'\n{"results": [], "scan_errors": []}\nEOF\nexit 0\n',
     )
     return str(stub)
 
@@ -339,11 +339,14 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "file": f"{amp_root}/src/a.py",
         "range": {"start": {"line": 42, "column": 81}},
     }
-    bits_out.write_text(json.dumps({"results": [shifted], "scan_errors": []}), encoding="utf-8")
+    bits_out.write_text(
+        json.dumps({"results": [shifted], "scan_errors": []}), encoding="utf-8"
+    )
     bits_stub = tmp_path / "bits-stub"
     _write_executable(
         bits_stub,
-        f'if [[ "$*" == *"--format json"* ]]; then cat "{bits_out}"; exit 1; fi\n'
+        f'if [[ "$*" == *"--format json"* ]]; then\n'
+        f'  cat "{bits_out}"; exit 1\nfi\n'
         "exit 0\n",
     )
     clean_env = {k: v for k, v in os.environ.items() if k != "VERIFY_FAST"}
