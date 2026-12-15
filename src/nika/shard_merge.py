@@ -45,6 +45,10 @@ _MAX_QUERY_CHARS = 200
 _MAX_LINE_SPAN = 128
 _MAX_CITED_LINES = 256
 _MAX_POSTINGS = 256
+_MAX_ERRORS = 20
+_MAX_ERRORS_PER_FILE = 5
+_MAX_ERROR_CHARS = 160
+_MAX_SEEN_ERRORS = 50_000
 _GENERATOR_MARKER = "nika-shard-merge"
 _SHARD_SUFFIXES = frozenset({".md", ".txt", ".jsonl", ".json"})
 _SKIP_NAMES = frozenset({".env", "secrets.env", "credentials.json"})
@@ -231,6 +235,41 @@ class EvidenceCluster:
     members: tuple[ShardItem, ...]
 
 
+class _ErrorCollector:
+    """Deduplicated error sink bounded per file and overall."""
+
+    def __init__(self) -> None:
+        self._items: list[dict[str, str]] = []
+        self._seen: set[tuple[str, str]] = set()
+        self._per_file: dict[str, int] = defaultdict(int)
+        self.total = 0
+
+    def append(self, entry: dict[str, str]) -> None:
+        file = str(entry.get("file", ""))[:200]
+        msg = str(entry.get("error", ""))[:_MAX_ERROR_CHARS]
+        key = (file, msg)
+        if key in self._seen:
+            return
+        if len(self._seen) < _MAX_SEEN_ERRORS:
+            self._seen.add(key)
+        self.total += 1
+        if len(self._items) >= _MAX_ERRORS or self._per_file[file] >= _MAX_ERRORS_PER_FILE:
+            return
+        self._per_file[file] += 1
+        self._items.append({"file": file, "error": msg})
+
+    @property
+    def items(self) -> tuple[dict[str, str], ...]:
+        return tuple(self._items)
+
+    @property
+    def truncated(self) -> bool:
+        return self.total > len(self._items)
+
+
+_ErrorSink = _ErrorCollector | list[dict[str, str]]
+
+
 @dataclass(frozen=True)
 class ShardAudit:
     """Deterministic audit result over a directory of shards."""
@@ -243,6 +282,8 @@ class ShardAudit:
     uncovered_sections: tuple[str, ...]
     target_count: int = 0
     errors: tuple[dict[str, str], ...] = ()
+    errors_total: int = 0
+    errors_truncated: bool = False
 
 
 def _normalize_text(text: str) -> str:
@@ -311,7 +352,7 @@ def _parse_json_document(raw: str) -> list[tuple[int, str, str]]:
     return records
 
 
-def _parse_jsonl_records(raw: str, errors: list[dict[str, str]], rel: str) -> list[tuple[int, str, str]]:
+def _parse_jsonl_records(raw: str, errors: _ErrorSink, rel: str) -> list[tuple[int, str, str]]:
     records: list[tuple[int, str, str]] = []
     for lineno, line in enumerate(raw.splitlines(), 1):
         stripped = line.strip().rstrip(",")
@@ -329,7 +370,7 @@ def _parse_jsonl_records(raw: str, errors: list[dict[str, str]], rel: str) -> li
 
 
 def parse_shard_text(
-    rel: str, raw: str, start_idx: int, errors: list[dict[str, str]] | None = None
+    rel: str, raw: str, start_idx: int, errors: _ErrorSink | None = None
 ) -> list[ShardItem]:
     """Extract candidate items with provenance from Markdown/text/JSON/JSONL."""
     items: list[ShardItem] = []
@@ -569,8 +610,16 @@ def _cited_lines(source_ref: str) -> list[int]:
     return sorted(out)
 
 
+def _try_cited_lines(source_ref: str) -> list[int]:
+    """Parse cited lines without recording errors (already captured at audit)."""
+    try:
+        return _cited_lines(source_ref)
+    except ValueError:
+        return []
+
+
 def _safe_cited_lines(
-    source_ref: str, rel: str, line: int, errors: list[dict[str, str]]
+    source_ref: str, rel: str, line: int, errors: _ErrorSink
 ) -> list[int]:
     try:
         return _cited_lines(source_ref)
@@ -582,21 +631,15 @@ def _safe_cited_lines(
 def _coverage_for(
     clusters: Sequence[EvidenceCluster],
     source_text: str,
-    errors: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     sections = _extract_sections(source_text)
     if not sections:
         return [], []
-    err_sink = errors if errors is not None else []
     coverage: list[dict[str, Any]] = []
     uncovered: list[str] = []
     blobs = [_normalize_text(c.canonical.text) for c in clusters]
     refs = [
-        [
-            _safe_cited_lines(m.source_ref, m.shard, m.line, err_sink)
-            for m in c.members
-            if m.source_ref
-        ]
+        [_try_cited_lines(m.source_ref) for m in c.members if m.source_ref]
         for c in clusters
     ]
     flat_refs = [[ln for group in g for ln in group] for g in refs]
@@ -635,7 +678,8 @@ def _find_symlink_component(root: Path, target: Path) -> Path | None:
     return None
 
 
-def _decode_shard_bytes(raw: bytes, rel: str, errors: list[dict[str, str]]) -> str | None:
+def _decode_text(raw: bytes) -> str | None:
+    """Decode UTF-8 (with optional BOM) or BOM-marked UTF-16 consistently."""
     for enc in ("utf-8-sig", "utf-16"):
         if enc == "utf-16" and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
             continue
@@ -643,8 +687,23 @@ def _decode_shard_bytes(raw: bytes, rel: str, errors: list[dict[str, str]]) -> s
             return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    errors.append({"file": rel, "error": "解码失败：文件不是有效的 UTF-8 文本，已跳过"})
     return None
+
+
+def _decode_shard_bytes(raw: bytes, rel: str, errors: _ErrorSink) -> str | None:
+    text = _decode_text(raw)
+    if text is None:
+        errors.append({"file": rel, "error": "解码失败：文件不是有效的 UTF-8 文本，已跳过"})
+    return text
+
+
+def _read_source_text(source_path: Path) -> str:
+    if source_path.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError(f"原文超过大小上限（{_MAX_FILE_BYTES} bytes）：{source_path.name}")
+    text = _decode_text(source_path.read_bytes())
+    if text is None:
+        raise ValueError(f"原文不是有效的 UTF-8/UTF-16 文本：{source_path.name}")
+    return text
 
 
 def _is_generated_report(path: Path) -> bool:
@@ -691,8 +750,7 @@ def audit_shards(
     excluded = {p.resolve() for p in exclude_paths}
     globs = (pattern,) if pattern else ("*.md", "*.txt", "*.jsonl", "*.json")
     paths: list[Path] = []
-    errors: list[dict[str, str]] = []
-    warned: set[str] = set()
+    errors = _ErrorCollector()
     scanned = 0
     for g in globs:
         for p in resolved_root.glob(g):
@@ -701,19 +759,13 @@ def audit_shards(
                 raise ValueError(f"glob 扫描条目数超过上限（{_MAX_GLOB_SCAN}），请缩小 pattern 范围")
             link = _find_symlink_component(resolved_root, p)
             if link is not None:
-                key = str(link)
-                if key not in warned:
-                    warned.add(key)
-                    errors.append({"file": key, "error": "跳过符号链接路径（不读取链接目标）"})
+                errors.append({"file": str(link), "error": "跳过符号链接路径（不读取链接目标）"})
                 continue
             rp = p.resolve()
             if (rp != resolved_root and resolved_root not in rp.parents) or (
                 rp != resolved_base and resolved_base not in rp.parents
             ):
-                key = str(p)
-                if key not in warned:
-                    warned.add(key)
-                    errors.append({"file": key, "error": "跳过越出分片目录的路径"})
+                errors.append({"file": str(p), "error": "跳过越出分片目录的路径"})
                 continue
             if rp in excluded or p.name in _SKIP_NAMES:
                 continue
@@ -763,7 +815,7 @@ def audit_shards(
         source_text = (
             _decode_shard_bytes(source_path.read_bytes(), source_path.name, errors) or ""
         )
-    coverage, uncovered = _coverage_for(clusters, source_text, errors)
+    coverage, uncovered = _coverage_for(clusters, source_text)
     return ShardAudit(
         files=tuple(files_meta),
         raw_count=len(all_items),
@@ -772,7 +824,9 @@ def audit_shards(
         coverage=tuple(coverage),
         uncovered_sections=tuple(uncovered),
         target_count=target_count,
-        errors=tuple(errors),
+        errors=errors.items,
+        errors_total=errors.total,
+        errors_truncated=errors.truncated,
     )
 
 
@@ -790,6 +844,8 @@ def audit_summary(audit: ShardAudit) -> dict[str, Any]:
         "coverage": list(audit.coverage),
         "uncovered_sections": list(audit.uncovered_sections),
         "errors": list(audit.errors),
+        "errors_total": audit.errors_total,
+        "errors_truncated": audit.errors_truncated,
         "citation_note": _CITATION_SEMANTICS_NOTE,
         "sample_items": [
             {
@@ -816,12 +872,9 @@ def _lookup_items(
     tokens = [t.strip().casefold() for t in query.split("|") if t.strip()] if query else []
     source_lines: list[str] = []
     if source_path is not None and source_path.is_file():
-        if source_path.stat().st_size > _MAX_FILE_BYTES:
-            raise ValueError(f"原文超过大小上限（{_MAX_FILE_BYTES} bytes）：{source_path.name}")
-        source_lines = source_path.read_text(encoding="utf-8-sig").splitlines()
+        source_lines = _read_source_text(source_path).splitlines()
     sections = _extract_sections("\n".join(source_lines)) if source_lines else []
     hits: list[dict[str, Any]] = []
-    lookup_errors: list[dict[str, str]] = []
     for c in audit.clusters:
         text = c.canonical.text
         if tokens and not any(tok in text.casefold() for tok in tokens):
@@ -831,7 +884,7 @@ def _lookup_items(
                 ln
                 for m in c.members
                 if m.source_ref
-                for ln in _safe_cited_lines(m.source_ref, m.shard, m.line, lookup_errors)
+                for ln in _try_cited_lines(m.source_ref)
             }
         )
         sec = _section_at(sections, lines[0]) if lines and sections else ""
@@ -851,7 +904,9 @@ def _lookup_items(
         "total_matches": len(hits),
         "offset": start,
         "returned": len(hits[start : start + size]),
-        "errors": [*audit.errors, *lookup_errors],
+        "errors": list(audit.errors),
+        "errors_total": audit.errors_total,
+        "errors_truncated": audit.errors_truncated,
         "citation_note": _CITATION_SEMANTICS_NOTE,
         "items": hits[start : start + size],
     }
@@ -865,9 +920,7 @@ def _resolve_selections(
 ) -> tuple[list[tuple[EvidenceCluster, str]], list[dict[str, Any]], str]:
     if not source_path.is_file():
         raise FileNotFoundError(f"source file not found: {source_path}")
-    if source_path.stat().st_size > _MAX_FILE_BYTES:
-        raise ValueError(f"原文超过大小上限（{_MAX_FILE_BYTES} bytes）：{source_path.name}")
-    source_lines = source_path.read_text(encoding="utf-8-sig").splitlines()
+    source_lines = _read_source_text(source_path).splitlines()
     sections = _extract_sections("\n".join(source_lines))
     by_id = {c.canonical.item_id: c for c in audit.clusters}
     if not selections:
@@ -991,7 +1044,11 @@ def _render_markdown(
         f"- 引用说明：{_CITATION_SEMANTICS_NOTE}",
     ]
     if audit.errors:
-        lines.append("- 读取告警：" + "；".join(f"{e['file']}: {e['error']}" for e in audit.errors))
+        head = f"- 读取告警：共 {audit.errors_total} 条"
+        if audit.errors_truncated:
+            head += f"（已截断，仅展示前 {len(audit.errors)} 条）"
+        lines.append(head + "：")
+        lines.extend(f"  - {e['file']}: {e['error']}" for e in audit.errors)
     if audit.uncovered_sections:
         lines.append("- 覆盖缺口：" + "、".join(audit.uncovered_sections))
     if resolved:
@@ -1063,10 +1120,13 @@ def _render_html(
         f"<br>{esc(_CITATION_SEMANTICS_NOTE)}</div>",
     ]
     if audit.errors:
+        head = f"读取告警：共 {audit.errors_total} 条"
+        if audit.errors_truncated:
+            head += f"（已截断，仅展示前 {len(audit.errors)} 条）"
         parts.append(
-            "<div class=\"gap\"><b>读取告警：</b>"
-            + esc("；".join(f"{e['file']}: {e['error']}" for e in audit.errors))
-            + "</div>"
+            f"<div class=\"gap\"><b>{esc(head)}</b><ul>"
+            + "".join(f"<li>{esc(e['file'])}: {esc(e['error'])}</li>" for e in audit.errors)
+            + "</ul></div>"
         )
     if audit.uncovered_sections:
         parts.append(

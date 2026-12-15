@@ -663,3 +663,117 @@ def test_p1_render_refuses_to_overwrite_existing_input_shards_or_user_files(
             write_roots=(tmp_path,),
         )
     assert (tmp_path / "reports" / "summary.html").is_file()
+
+
+def test_errors_are_deduplicated_and_bounded_across_audit_lookup_render(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "shards").mkdir()
+    (tmp_path / "draft.md").write_text(
+        "# 标题\n\n## 背景\n第四行背景\n\n## 失败簇\n- P1 故障\n",
+        encoding="utf-8",
+    )
+    for shard_idx in range(4):
+        body = "".join(
+            f"- 第 {shard_idx} 片第 {i} 条独立问题编号 {shard_idx * 1000 + i} [src:draft.md#L1-500]\n"
+            for i in range(300)
+        )
+        (tmp_path / "shards" / f"pool_{shard_idx}.md").write_text(body, encoding="utf-8")
+    (tmp_path / "shards" / "bad.jsonl").write_text(
+        "".join('{"broken": \n' for _ in range(30)), encoding="utf-8"
+    )
+
+    audit_res = run_shard_merge(
+        {"action": "audit", "dir": "shards", "source": "draft.md"},
+        read_roots=(tmp_path,),
+        write_roots=(tmp_path,),
+    )
+    assert len(str(audit_res.content)) < 50_000
+    summary = json.loads(str(audit_res.content))
+    assert summary["raw_items"] == 1200
+    assert summary["errors_total"] >= 1230
+    assert summary["errors_truncated"] is True
+    assert len(summary["errors"]) <= 20
+    keys = [(e["file"], e["error"]) for e in summary["errors"]]
+    assert len(keys) == len(set(keys))
+    per_file: dict[str, int] = {}
+    for e in summary["errors"]:
+        per_file[e["file"]] = per_file.get(e["file"], 0) + 1
+    assert all(v <= 5 for v in per_file.values())
+
+    lookup_res = run_shard_merge(
+        {"action": "lookup", "dir": "shards", "source": "draft.md", "query": "独立问题", "limit": 5},
+        read_roots=(tmp_path,),
+        write_roots=(tmp_path,),
+    )
+    assert len(str(lookup_res.content)) < 50_000
+    looked = json.loads(str(lookup_res.content))
+    assert looked["errors_total"] == summary["errors_total"]
+    assert len(looked["errors"]) <= 20
+
+    first_id = summary["sample_items"][0]["id"]
+    run_shard_merge(
+        {"action": "render", "dir": "shards", "source": "draft.md", "out_path": "reports/r.html", "top_ids": [first_id]},
+        read_roots=(tmp_path,),
+        write_roots=(tmp_path,),
+    )
+    md = (tmp_path / "reports" / "r.md").read_text(encoding="utf-8")
+    html_text = (tmp_path / "reports" / "r.html").read_text(encoding="utf-8")
+    assert "已截断" in md and "已截断" in html_text
+    assert md.count("行号区间过大") <= 20
+    assert html_text.count("行号区间过大") <= 20
+
+
+def test_utf16_bom_shards_and_source_work_across_audit_lookup_select(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "shards").mkdir()
+    (tmp_path / "draft.md").write_bytes(
+        "# 标题\n\n## 失败簇\n- P1：最终消息未发出\n".encode("utf-16")
+    )
+    (tmp_path / "shards" / "pool_u16.md").write_bytes(
+        "- P1 的最终投递状态机是否有持久化幂等键？ [src:draft.md#L4]\n"
+        "- 清理任务如何避免重复补发最终消息？ [src:draft.md#L4]\n".encode("utf-16")
+    )
+    audit = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "audit", "dir": "shards", "source": "draft.md"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert audit["raw_items"] == 2
+    assert audit["uncovered_sections"] == []
+
+    looked = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "lookup", "dir": "shards", "source": "draft.md", "query": "幂等"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert looked["total_matches"] == 1
+    assert looked["items"][0]["line"] == 4
+    assert looked["items"][0]["section"] == "失败簇"
+
+    selected = json.loads(
+        str(
+            run_shard_merge(
+                {
+                    "action": "select",
+                    "dir": "shards",
+                    "source": "draft.md",
+                    "out_path": "reports/u16.html",
+                    "selections": [{"id": "E0001", "merged_ids": ["E0002"]}],
+                },
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert "draft.md:4" in selected["top_markdown"]
+    assert selected["selections"][0]["section"] == "失败簇"
