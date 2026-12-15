@@ -328,7 +328,9 @@ def test_lookup_and_select_resolve_coordinates_and_reject_mismatches(
         )
 
 
-def test_p0_pattern_traversal_and_symlink_components_rejected(tmp_path: Path) -> None:
+def test_p0_pattern_traversal_rejected_and_symlinks_skipped_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _seed_shards(tmp_path)
     outside = tmp_path.parent / "outside_ctx"
     outside.mkdir(exist_ok=True)
@@ -348,47 +350,70 @@ def test_p0_pattern_traversal_and_symlink_components_rejected(tmp_path: Path) ->
             write_roots=(tmp_path,),
         )
 
-    # Intermediate symlink directory escaping the shard root
+    # Intermediate symlink directory and leaf symlink are skipped with a warning,
+    # never followed, and never crash the rest of the pool.
     (tmp_path / "shards" / "escape").symlink_to(outside, target_is_directory=True)
-    with pytest.raises(PermissionError):
-        run_shard_merge(
-            {"action": "audit", "dir": "shards", "pattern": "escape/*.md"},
-            read_roots=(tmp_path, tmp_path.parent),
-            write_roots=(tmp_path,),
-        )
-    # Leaf symlink file must also be rejected
     (tmp_path / "shards" / "leak.md").symlink_to(secret_md)
-    with pytest.raises(PermissionError):
-        run_shard_merge(
-            {"action": "audit", "dir": "shards"},
-            read_roots=(tmp_path, tmp_path.parent),
-            write_roots=(tmp_path,),
-        )
-
-
-def test_p1_lookup_uses_safe_literal_matching_and_rejects_nested_regex(
-    tmp_path: Path,
-) -> None:
-    import time
-
-    _seed_shards(tmp_path)
-    (tmp_path / "shards" / "pool_long.md").write_text(
-        "- " + ("a" * 2000) + "! 问题 [src:source.md#L3]\n"
-        "- 配额 403 是否需要重试？ [src:source.md#L3]\n",
-        encoding="utf-8",
-    )
-    t0 = time.perf_counter()
-    lit = json.loads(
+    (tmp_path / "shards" / "sub").mkdir()
+    (tmp_path / "shards" / "sub" / "nested.md").write_text("- 子目录递归问题 [src:source.md#L3]\n", encoding="utf-8")
+    scoped = json.loads(
         str(
             run_shard_merge(
-                {"action": "lookup", "dir": "shards", "query": "(a+)+$"},
-                read_roots=(tmp_path,),
+                {"action": "audit", "dir": "shards", "pattern": "escape/*.md"},
+                read_roots=(tmp_path, tmp_path.parent),
                 write_roots=(tmp_path,),
             ).content
         )
     )
-    assert time.perf_counter() - t0 < 1.0
-    assert lit["total_matches"] == 0
+    assert scoped["raw_items"] == 0
+    assert any("符号链接" in e["error"] for e in scoped["errors"])
+
+    # Prove _is_generated_report never full-reads files via Path.read_bytes.
+    orig_read_bytes = Path.read_bytes
+    def _guarded_read_bytes(self: Path) -> bytes:
+        if self.suffix == ".html":
+            raise AssertionError("must stream header instead of read_bytes")
+        return orig_read_bytes(self)
+    monkeypatch.setattr(Path, "read_bytes", _guarded_read_bytes)
+
+    rendered = run_shard_merge(
+        {
+            "action": "render",
+            "dir": "shards",
+            "pattern": "**/*.md",
+            "out_path": "reports/all.html",
+        },
+        read_roots=(tmp_path, tmp_path.parent),
+        write_roots=(tmp_path,),
+    )
+    meta = json.loads(str(rendered.content))
+    assert meta["raw_items"] == 4
+    assert any("符号链接" in e["error"] for e in meta["errors"])
+    assert "根外敏感" not in (tmp_path / "reports" / "all.html").read_text(encoding="utf-8")
+
+
+def test_p1_lookup_literal_only_and_regex_mode_removed(tmp_path: Path) -> None:
+    import time
+
+    _seed_shards(tmp_path)
+    (tmp_path / "shards" / "pool_long.md").write_text(
+        "- " + ("a" * 8000) + "! 问题 [src:source.md#L3]\n"
+        "- 配额 403 是否需要重试？ [src:source.md#L3]\n",
+        encoding="utf-8",
+    )
+    t0 = time.perf_counter()
+    for evil in ("(a+)+$", "(a|aa)+$", "(.*)*x"):
+        lit = json.loads(
+            str(
+                run_shard_merge(
+                    {"action": "lookup", "dir": "shards", "query": evil},
+                    read_roots=(tmp_path,),
+                    write_roots=(tmp_path,),
+                ).content
+            )
+        )
+        assert lit["total_matches"] == 0
+    assert time.perf_counter() - t0 < 0.5
 
     or_hits = json.loads(
         str(
@@ -401,9 +426,10 @@ def test_p1_lookup_uses_safe_literal_matching_and_rejects_nested_regex(
     )
     assert or_hits["total_matches"] >= 2
 
-    with pytest.raises(ValueError, match="嵌套量词"):
+    assert "query_mode" not in SHARD_MERGE_SPEC.parameters["properties"]
+    with pytest.raises(ValueError, match="不支持正则"):
         run_shard_merge(
-            {"action": "lookup", "dir": "shards", "query": "(a+)+$", "query_mode": "regex"},
+            {"action": "lookup", "dir": "shards", "query": "配额.*403", "query_mode": "regex"},
             read_roots=(tmp_path,),
             write_roots=(tmp_path,),
         )
@@ -413,16 +439,6 @@ def test_p1_lookup_uses_safe_literal_matching_and_rejects_nested_regex(
             read_roots=(tmp_path,),
             write_roots=(tmp_path,),
         )
-    safe_rx = json.loads(
-        str(
-            run_shard_merge(
-                {"action": "lookup", "dir": "shards", "query": r"配额\s+403", "query_mode": "regex"},
-                read_roots=(tmp_path,),
-                write_roots=(tmp_path,),
-            ).content
-        )
-    )
-    assert safe_rx["total_matches"] == 1
 
 
 def test_p1_non_contiguous_lines_render_as_comma_ranges(tmp_path: Path) -> None:
@@ -558,12 +574,26 @@ def test_p2_decode_errors_and_citation_and_file_size_limits(tmp_path: Path) -> N
     utf16_meta = next(f for f in res["files"] if f["file"] == "shards/utf16.md")
     assert utf16_meta["items"] == 1
 
-    # Huge repeated line-range citation must raise instead of expanding without bound
+    # Oversized line-range citation is recorded per item without aborting the pool
     (tmp_path / "shards" / "bad_ref.md").write_text(
         "- 超大行区间 [src:source.md#L1-500]\n", encoding="utf-8"
     )
-    with pytest.raises(ValueError, match="行号区间过大"):
-        audit_shards(tmp_path / "shards", base_root=tmp_path)
+    audit_bad = audit_shards(
+        tmp_path / "shards", base_root=tmp_path, source_path=tmp_path / "source.md"
+    )
+    assert audit_bad.raw_count == 7
+    assert any("行号区间过大" in e["error"] for e in audit_bad.errors)
+    looked = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "lookup", "dir": "shards", "source": "source.md", "query": "超大行区间"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert looked["total_matches"] == 1
+    assert looked["items"][0]["line"] is None
     (tmp_path / "shards" / "bad_ref.md").unlink()
 
     (tmp_path / "shards" / "huge.md").write_bytes(b"x" * (2 * 1024 * 1024 + 10))
@@ -597,3 +627,39 @@ def test_p2_near_duplicate_beyond_40_items_still_clusters_fast(tmp_path: Path) -
     assert elapsed < 3.0
     merged = [c for c in clusters if len(c.members) > 1]
     assert any({m.line for m in c.members} == {1, 302} for c in merged)
+
+
+def test_p1_render_refuses_to_overwrite_existing_input_shards_or_user_files(
+    tmp_path: Path,
+) -> None:
+    _seed_shards(tmp_path)
+    shard_path = tmp_path / "shards" / "pool_a.md"
+    original = shard_path.read_text(encoding="utf-8")
+
+    for out_name in ("shards/pool_a.html", "shards/pool_a"):
+        with pytest.raises(FileExistsError, match="拒绝覆盖已有文件"):
+            run_shard_merge(
+                {"action": "render", "dir": "shards", "out_path": out_name},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            )
+        assert shard_path.read_text(encoding="utf-8") == original
+
+    # User file outside shards/ is equally protected
+    (tmp_path / "notes.md").write_text("用户手写笔记\n", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="拒绝覆盖已有文件"):
+        run_shard_merge(
+            {"action": "render", "dir": "shards", "out_path": "notes.html"},
+            read_roots=(tmp_path,),
+            write_roots=(tmp_path,),
+        )
+    assert (tmp_path / "notes.md").read_text(encoding="utf-8") == "用户手写笔记\n"
+
+    # Re-rendering over shard_merge's own previous report remains allowed
+    for _ in range(2):
+        run_shard_merge(
+            {"action": "render", "dir": "shards", "out_path": "reports/summary.html"},
+            read_roots=(tmp_path,),
+            write_roots=(tmp_path,),
+        )
+    assert (tmp_path / "reports" / "summary.html").is_file()

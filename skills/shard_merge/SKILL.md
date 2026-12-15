@@ -32,7 +32,8 @@ min_nextloop: 1.3.2
 
 ## 4. 只选 ID，由工具解析行号并渲染（严禁手填或凭记忆改写坐标）
 - 选出 Top-N 后调用 `select`，**只传条目 ID 与同小节的合并 ID，不要自己写来源行号**：
-  `shard_merge(action="select", dir="shards", source="<原文路径>", out_path="evidence_report.html", title="...", selections=[{"id":"E0010","merged_ids":["E0011"],"note":"没有分母和修复后数据，无法证明已改善"}])`
+  `shard_merge(action="select", dir="shards", source="<原文路径>", out_path="reports/evidence_report.html", title="...", selections=[{"id":"E0010","merged_ids":["E0011"],"note":"没有分母和修复后数据，无法证明已改善"}])`
+- 输出写到 `reports/` 等独立目录的新文件名；工具会拒绝覆盖任何已有的输入分片或用户文件。
 - 工具会从冻结分片确定性解析真实行号与小节；**未知 ID、`expected_line` 不符或跨小节错配会被拒绝**，按报错里的真实行号修正选择即可。
 - 注意：来源行号只是机械坐标定位（话题挂靠），不要在正文声称「原文已证实该论断」。
 

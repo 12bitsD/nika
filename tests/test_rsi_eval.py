@@ -21,6 +21,7 @@ from nika.eval.rsi.schema import (
     CaseTier,
     ExecutionArtifacts,
     ProbeReport,
+    RegisterMode,
     RsiCase,
 )
 from nika.eval.rsi.suites.coder import (
@@ -1038,3 +1039,82 @@ async def test_run_one_trial_routes_judge_calls_to_judge_provider() -> None:
     assert judge.calls >= 1
     assert res["telemetry"]["agent"]["model_calls"] >= 1
     assert res["telemetry"]["judge"]["model_calls"] == judge.calls
+
+
+async def test_bash_path_only_prepends_marked_shim_bin(tmp_path: Path) -> None:
+    from nika.eval.rsi.harness import execute_rsi_case
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    real_repo_case = RsiCase(
+        case_id="TEST_BIN_PATH",
+        specialist="coder",
+        pillar="coder",
+        tier=CaseTier.CANARY,
+        register=RegisterMode.CRAFT,
+        benchmark_ref="test:bin-path",
+        turns=("check path",),
+        rubric="n/a",
+        tool_profile="coder_ws",
+        setup=lambda ws: (
+            (ws / "bin").mkdir(),
+            (ws / "bin" / "git").write_text("#!/bin/sh\necho fake\n", encoding="utf-8"),
+            {},
+        )[-1],
+        verify=lambda ws, art: ProbeReport((), True, 45.0, "ok"),
+    )
+    art_plain, _ = await execute_rsi_case(
+        real_repo_case,
+        _ScriptedCloudProvider(
+            [{"name": "bash", "args": {"command": "printf '%s' \"$PATH\""}}],
+            "done",
+        ),
+        "sys",
+        repo_root=_REPO_ROOT,
+    )
+    path_out = next(t for t in art_plain.tool_trace if t.startswith("bash("))
+    first_entry = path_out.split("-> ", 1)[1].split(":", 1)[0]
+    assert not first_entry.endswith("/ws/bin")
+
+    cloud_case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_02")
+    art_cloud, _ = await execute_rsi_case(
+        cloud_case,
+        _ScriptedCloudProvider(
+            [{"name": "bash", "args": {"command": "command -v benchflow"}}],
+            "预检发现 10 道附件为空，已拦截未提交。",
+        ),
+        "sys",
+        repo_root=_REPO_ROOT,
+    )
+    shim_out = next(t for t in art_cloud.tool_trace if t.startswith("bash("))
+    assert "/ws/bin/benchflow" in shim_out
+
+
+async def test_case_turn_timeout_applies_to_standard_profiles() -> None:
+    from nextloop import FinishReason, ModelResponse
+
+    from nika.eval.rsi.harness import execute_rsi_case
+
+    class _SlowProvider:
+        async def complete(self, request: Any, *, attempt: int, cancel: Any) -> Any:
+            await asyncio.sleep(2.0)
+            return ModelResponse(content="late", finish_reason=FinishReason.STOP)
+
+    timed_case = RsiCase(
+        case_id="TEST_TIMEOUT",
+        specialist="eval",
+        pillar="eval",
+        tier=CaseTier.CANARY,
+        register=RegisterMode.CRAFT,
+        benchmark_ref="test:timeout",
+        turns=("run",),
+        rubric="n/a",
+        tool_profile="readonly_bash",
+        setup=lambda ws: {"turn_timeout_seconds": "0.2"},
+        verify=lambda ws, art: ProbeReport((), False, 0.0, "timeout"),
+    )
+    t0 = asyncio.get_running_loop().time()
+    art, _ = await execute_rsi_case(timed_case, _SlowProvider(), "sys", repo_root=_REPO_ROOT)
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert elapsed < 1.5
+    assert art.turns[0]["status"] == "timeout"
+    assert "0.2s" in (art.turns[0]["error"] or "")

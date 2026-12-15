@@ -383,6 +383,8 @@ def _install_shims(ws: Path, names: Sequence[str]) -> None:
     }
     for name in names:
         _write_executable(ws / "bin" / name, mapping[name])
+    # Mark ws/bin as harness-installed shims so real repo bin/ dirs are not shadowed.
+    (ws / "bin" / ".rsi_shims").write_text("cloud_trace\n", encoding="utf-8")
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
