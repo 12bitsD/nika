@@ -112,10 +112,7 @@ class NikaApp {
       codeActions: {
         onOpenInDrawer: (target) => this.openCodeInDrawer(target),
         onOpenAttachment: (att) => this.wsDrawer?.openAttachment(att),
-        onSendToAgent: ({ text }) => {
-          this.composer.insertTextAtCursor(text);
-          this.composer.focus();
-        },
+        onSendToAgent: ({ text }) => this.composer.appendDraft(text),
       },
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
@@ -163,8 +160,8 @@ class NikaApp {
     this.wsDrawer.onTurnArtifacts = (taskId, paths) => {
       const view = this.feed?.turns?.get?.(taskId);
       view?.renderArtifacts?.(paths, {
-        onPreview: (p) => this.wsDrawer.openPreviewPath(p),
-        onPopout: (p) => this.wsDrawer.preview.openPopoutPath(p),
+        onPreview: (p, opts) => this.wsDrawer.openPreviewPath(p, opts),
+        onPopout: (p, opts) => this.wsDrawer.preview.openPopoutPath(p, opts),
       });
     };
     this.wsApi.setThread(threadFromHash());

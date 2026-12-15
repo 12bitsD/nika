@@ -17,12 +17,14 @@ import {
   newPreviewChannel,
   parsePreviewBridgeMessage,
 } from './preview_feedback.js';
+import {
+  extOf,
+  isImagePath,
+  isPreviewablePath,
+  kindForPath,
+} from './file_kinds.js';
 
-const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp']);
-const DOC_EXTS = new Set([
-  '.html', '.htm', '.svg', '.md', '.markdown', '.mmd', '.mermaid',
-]);
-const PREVIEW_EXTS = new Set([...IMAGE_EXTS, ...DOC_EXTS]);
+export { isImagePath, isPreviewablePath, kindForPath };
 
 const BASE_CSP =
   "default-src 'none'; connect-src 'none'; frame-src 'none'; " +
@@ -59,40 +61,6 @@ const ERROR_TEXT = Object.freeze({
   invalid_path: '路径不合法。',
   unauthorized: '登录已失效，请重新登录。',
 });
-
-function extOf(path) {
-  const name = String(path || '').toLowerCase();
-  const dot = name.lastIndexOf('.');
-  return dot >= 0 ? name.slice(dot) : '';
-}
-
-export function isImagePath(path) {
-  return IMAGE_EXTS.has(extOf(path));
-}
-
-export function isPreviewablePath(path) {
-  return PREVIEW_EXTS.has(extOf(path));
-}
-
-function kindForPath(path) {
-  const ext = extOf(path);
-  if (IMAGE_EXTS.has(ext)) {
-    return 'image';
-  }
-  if (ext === '.html' || ext === '.htm') {
-    return 'html';
-  }
-  if (ext === '.md' || ext === '.markdown') {
-    return 'markdown';
-  }
-  if (ext === '.svg') {
-    return 'svg';
-  }
-  if (ext === '.mmd' || ext === '.mermaid') {
-    return 'mermaid';
-  }
-  return 'snippet';
-}
 
 function kindForLang(lang, name) {
   const norm = String(lang || '').trim().toLowerCase();
@@ -660,7 +628,7 @@ export class ArtifactPreviewController {
     this._syncVisibility();
   }
 
-  openPath(path, { anchor = '' } = {}) {
+  openPath(path, { anchor = '', target } = {}) {
     const clean = String(path || '').trim();
     if (!clean) {
       return Promise.resolve();
@@ -670,10 +638,13 @@ export class ArtifactPreviewController {
     const gen = ++this._gen;
     const tk = this.api?.threadKey || '';
     const kind = kindForPath(clean);
+    const effTarget =
+      target !== undefined ? String(target || '') : String(this.api?.browseTarget || '');
     this._releaseImgBlob();
     this.state = {
       kind,
       path: clean,
+      target: effTarget,
       name: clean.split('/').pop() || clean,
       isFile: true,
       ownerThread: tk,
@@ -713,6 +684,7 @@ export class ArtifactPreviewController {
     try {
       res = await this.api.fetchRaw(st.path, {
         ifNoneMatch: !initial && !force ? st.etag : '',
+        target: st.target || '',
       });
     } catch {
       if (this._isCurrent(gen, tk)) {
@@ -793,6 +765,7 @@ export class ArtifactPreviewController {
       res = await this.api.fetchRaw(st.path, {
         as: 'blob',
         ifNoneMatch: st.etag,
+        target: st.target || '',
       });
     } catch {
       return;
@@ -1241,6 +1214,7 @@ export class ArtifactPreviewController {
         name: st.name,
         isFile: st.isFile,
         sourceText: st.isFile ? st.text : '',
+        worktreePath: String(st.target || '').trim(),
       });
       this.onSendToAgent?.(snippet);
       this._pickNote =
@@ -1281,6 +1255,7 @@ export class ArtifactPreviewController {
       path: st.path,
       name: st.name,
       isFile: st.isFile,
+      worktreePath: String(st.target || '').trim(),
     });
     if (!text) {
       return;
@@ -1446,7 +1421,8 @@ export class ArtifactPreviewController {
     img.setAttribute('referrerpolicy', 'no-referrer');
     img.alt = st.name || 'image';
     if (st.isFile) {
-      img.src = this._imgBlobUrl || this.api?.rawUrl?.(st.path) || '';
+      img.src =
+        this._imgBlobUrl || this.api?.rawUrl?.(st.path, { target: st.target || '' }) || '';
     } else {
       img.src = st.url;
     }
@@ -1502,9 +1478,8 @@ export class ArtifactPreviewController {
     this._renderToolbar();
   }
 
-  _resolveRelative(raw) {
-    const st = this.state;
-    if (!st?.isFile || !st.path) {
+  _resolveRelative(raw, source = this.state) {
+    if (!source?.isFile || !source.path) {
       return null;
     }
     const clean = String(raw || '').split('#')[0].split('?')[0].trim();
@@ -1518,7 +1493,7 @@ export class ArtifactPreviewController {
     ) {
       return null;
     }
-    const parts = st.path.split('/').slice(0, -1);
+    const parts = source.path.split('/').slice(0, -1);
     for (const seg of clean.split('/')) {
       if (!seg) {
         return null;
@@ -1541,7 +1516,7 @@ export class ArtifactPreviewController {
     return parts.length ? parts.join('/') : null;
   }
 
-  _hardenMarkdown(box) {
+  _hardenMarkdown(box, source = this.state) {
     const images = box.querySelectorAll?.('img') || [];
     for (const img of Array.from(images)) {
       img.setAttribute('referrerpolicy', 'no-referrer');
@@ -1568,11 +1543,11 @@ export class ArtifactPreviewController {
       } else if (SCHEME_RE.test(src)) {
         img.removeAttribute('src');
       } else {
-        const resolved = this._resolveRelative(src);
+        const resolved = this._resolveRelative(src, source);
         const isLocalImg =
           resolved && (isImagePath(resolved) || /\.svg$/i.test(resolved));
         if (isLocalImg && this.api?.rawUrl) {
-          const raw = this.api.rawUrl(resolved);
+          const raw = this.api.rawUrl(resolved, { target: source?.target || '' });
           const bust = this._assetRev > 0 ? '&_v=' + String(this._assetRev) : '';
           img.setAttribute('src', raw + bust);
           img.setAttribute('data-ap-local-src', resolved);
@@ -1606,7 +1581,7 @@ export class ArtifactPreviewController {
         continue;
       } else {
         a.removeAttribute('href');
-        const resolved = this._resolveRelative(href);
+        const resolved = this._resolveRelative(href, source);
         if (resolved && /\.(?:md|markdown)$/i.test(resolved)) {
           a.setAttribute('data-ap-md-link', resolved);
           a.classList.add('ap-md-link');
@@ -1686,7 +1661,10 @@ export class ArtifactPreviewController {
     if (st.kind === 'image') {
       try {
         if (st.isFile) {
-          const res = await this.api?.fetchRaw?.(st.path, { as: 'blob' });
+          const res = await this.api?.fetchRaw?.(st.path, {
+            as: 'blob',
+            target: st.target || '',
+          });
           if (!res?.ok || !res.blob) {
             throw new Error('fetch_failed');
           }
@@ -1724,7 +1702,10 @@ export class ArtifactPreviewController {
     let blob;
     let mime = st.mime || 'image/png';
     if (st.isFile) {
-      const res = await this.api?.fetchRaw?.(st.path, { as: 'blob' });
+      const res = await this.api?.fetchRaw?.(st.path, {
+        as: 'blob',
+        target: st.target || '',
+      });
       if (!res?.ok || !res.blob) {
         throw new Error('fetch_failed');
       }
@@ -1748,16 +1729,180 @@ export class ArtifactPreviewController {
     return 'data:' + mime + ';base64,' + b64;
   }
 
-  async openPopoutPath(path, { allowScripts = false } = {}) {
+  _katexPopoutCss() {
+    if (!this._katexCssPromise) {
+      this._katexCssPromise = (async () => {
+        try {
+          const resp = await this.fetchImpl('/static/vendor/katex.min.css?v=20261213');
+          if (!resp?.ok) {
+            return '';
+          }
+          let css = await resp.text();
+          const fonts = Array.from(
+            new Set(css.match(/fonts\/KaTeX_[A-Za-z0-9_-]+\.woff2/g) || []),
+          );
+          const entries = await Promise.all(
+            fonts.map(async (rel) => {
+              try {
+                const r = await this.fetchImpl('/static/vendor/' + rel + '?v=20261213');
+                if (!r?.ok) {
+                  return [rel, ''];
+                }
+                const b64 = await blobToBase64(await r.blob());
+                return [rel, 'data:font/woff2;base64,' + b64];
+              } catch {
+                return [rel, ''];
+              }
+            }),
+          );
+          const fontMap = new Map(entries);
+          for (const [rel, uri] of fontMap) {
+            if (uri) {
+              css = css.split('url(' + rel + ')').join('url("' + uri + '")');
+            }
+          }
+          return css;
+        } catch {
+          return '';
+        }
+      })().catch(() => '');
+    }
+    return this._katexCssPromise;
+  }
+
+  async _inlinePopoutImages(box, target) {
+    const images = Array.from(box.querySelectorAll?.('img[data-ap-local-src]') || []);
+    await Promise.all(
+      images.map(async (img) => {
+        const resolved = img.getAttribute('data-ap-local-src') || '';
+        img.removeAttribute('data-ap-local-src');
+        img.removeAttribute('src');
+        try {
+          const isSvg = /\.svg$/i.test(resolved);
+          const res = await this.api?.fetchRaw?.(resolved, {
+            as: isSvg ? 'text' : 'blob',
+            target,
+          });
+          if (!res?.ok) {
+            throw new Error('missing');
+          }
+          let uri = '';
+          if (isSvg) {
+            const svgText = String(res.text ?? '');
+            if (!svgText.trim() || hasXmlEntity(svgText)) {
+              throw new Error('unsafe_svg');
+            }
+            uri = 'data:image/svg+xml;base64,' + utf8ToBase64(svgText);
+          } else {
+            if (!res.blob) {
+              throw new Error('missing');
+            }
+            const ext = extOf(resolved);
+            const mime =
+              ext === '.png'
+                ? 'image/png'
+                : ext === '.jpg' || ext === '.jpeg'
+                  ? 'image/jpeg'
+                  : ext === '.gif'
+                    ? 'image/gif'
+                    : ext === '.webp'
+                      ? 'image/webp'
+                      : '';
+            if (!mime) {
+              throw new Error('bad_mime');
+            }
+            uri = 'data:' + mime + ';base64,' + (await blobToBase64(res.blob));
+          }
+          img.setAttribute('src', uri);
+        } catch {
+          const note = this.doc.createElement('span');
+          note.className = 'ap-missing-res';
+          note.setAttribute('role', 'note');
+          note.textContent = '图片缺失或无法读取：' + resolved;
+          img.replaceWith?.(note);
+        }
+      }),
+    );
+  }
+
+  async _buildMarkdownPopoutHtml(text, { path = '', target = '' } = {}) {
+    const doc = this.doc;
+    const source = { path, isFile: Boolean(path), target };
+    const { masked, items } = extractMathSegments(text);
+    const box = el(doc, 'div', 'ap-md agent-body');
+    box.innerHTML = renderMarkdown(masked);
+    this._hardenMarkdown(box, source);
+    await Promise.all([
+      hydrateMath(box, items, { doc }).catch(() => {}),
+      hydrateMermaidBlocks(box, { doc }).catch(() => {}),
+    ]);
+    await this._inlinePopoutImages(box, target);
+    for (const btn of Array.from(box.querySelectorAll?.('[data-ap-ext-load]') || [])) {
+      const note = doc.createElement('span');
+      note.className = 'ap-missing-res';
+      note.textContent = '外链图片已拦截';
+      btn.replaceWith?.(note);
+    }
+    for (const img of Array.from(box.querySelectorAll?.('img[data-ap-ext-src]') || [])) {
+      img.remove?.();
+    }
+    for (const a of Array.from(box.querySelectorAll?.('a') || [])) {
+      const href = a.getAttribute('href') || '';
+      a.removeAttribute('target');
+      if (!href.startsWith('#')) {
+        a.removeAttribute('href');
+      }
+      a.removeAttribute('data-ap-md-link');
+    }
+    const katexCss = await this._katexPopoutCss();
+    const baseCss =
+      'body{margin:24px auto;max-width:860px;padding:0 16px;font:15px/1.75 system-ui,sans-serif;' +
+      'color:#1f1c18;background:#fbf9f4;overflow-wrap:anywhere}' +
+      'img,svg{max-width:100%}pre{overflow-x:auto;padding:12px;border-radius:6px;background:#f0ebe1}' +
+      'code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.92em}' +
+      '.md-math-display{display:block;overflow-x:auto;margin:10px 0;text-align:center}' +
+      '.md-math-error,.md-mermaid-error{display:block;padding:8px 10px;margin:8px 0;' +
+      'border-radius:6px;border:1px solid #dcd4c4;font-size:12px}' +
+      '.md-mermaid-host{margin:12px 0;overflow-x:auto}.md-mermaid{display:flex;justify-content:center}' +
+      '.md-mermaid svg{max-width:100%;height:auto}' +
+      '.ap-missing-res{display:inline-block;padding:4px 8px;margin:4px 0;font-size:12px;' +
+      'border:1px dashed #c4b9a3;border-radius:4px;color:#6a6052}';
+    return buildSandboxedHtml(
+      '<head><style>' +
+        baseCss +
+        '\n' +
+        katexCss.replace(/<\/?style/gi, '') +
+        '</style></head><body class="ap-md agent-body">' +
+        box.innerHTML +
+        '</body>',
+      { allowScripts: false },
+    );
+  }
+
+  async _buildMermaidPopoutHtml(text) {
+    const doc = this.doc;
+    const host = el(doc, 'div', 'md-mermaid-host');
+    await renderMermaidDiagram(host, text, { doc }).catch(() => {});
+    return buildSandboxedHtml(
+      '<body style="margin:24px;font:15px/1.7 system-ui,sans-serif;color:#1f1c18">' +
+        host.innerHTML +
+        '</body>',
+      { allowScripts: false },
+    );
+  }
+
+  async openPopoutPath(path, { allowScripts = false, target } = {}) {
     const clean = String(path || '').trim();
     if (!clean || typeof this.api?.fetchRaw !== 'function') {
       return;
     }
+    const effTarget =
+      target !== undefined ? String(target || '') : String(this.api?.browseTarget || '');
     const kind = kindForPath(clean);
     let text = '';
     let mime = '';
     if (kind === 'image') {
-      const res = await this.api.fetchRaw(clean, { as: 'blob' });
+      const res = await this.api.fetchRaw(clean, { as: 'blob', target: effTarget });
       if (!res?.ok || !res.blob) {
         this.onNotify?.('无法读取该图片。');
         return;
@@ -1775,7 +1920,7 @@ export class ArtifactPreviewController {
       this._openPopoutWindow(inner, false, clean.split('/').pop() || clean);
       return;
     }
-    const res = await this.api.fetchRaw(clean, { as: 'text' });
+    const res = await this.api.fetchRaw(clean, { as: 'text', target: effTarget });
     if (!res?.ok) {
       this.onNotify?.('无法读取该文件。');
       return;
@@ -1794,12 +1939,12 @@ export class ArtifactPreviewController {
         { allowScripts: false },
       );
     } else if (kind === 'markdown') {
-      inner = buildSandboxedHtml(
-        '<body style="margin:24px;font:15px/1.7 system-ui,sans-serif;color:#1f1c18">' +
-          renderMarkdown(text) +
-          '</body>',
-        { allowScripts: false },
-      );
+      inner = await this._buildMarkdownPopoutHtml(text, {
+        path: clean,
+        target: effTarget,
+      });
+    } else if (kind === 'mermaid') {
+      inner = await this._buildMermaidPopoutHtml(text);
     } else {
       inner = buildSandboxedHtml(
         '<body style="margin:16px"><pre style="white-space:pre-wrap;font:13px/1.6 monospace">' +
@@ -1877,12 +2022,12 @@ export class ArtifactPreviewController {
         return;
       }
     } else if (st.kind === 'markdown') {
-      inner = buildSandboxedHtml(
-        '<body style="margin:24px;font:15px/1.7 system-ui,sans-serif;color:#1f1c18">' +
-          renderMarkdown(st.text) +
-          '</body>',
-        { allowScripts: false },
-      );
+      inner = await this._buildMarkdownPopoutHtml(st.text, {
+        path: st.isFile ? st.path : '',
+        target: st.target || '',
+      });
+    } else if (st.kind === 'mermaid') {
+      inner = await this._buildMermaidPopoutHtml(st.text);
     } else {
       inner = buildSandboxedHtml(
         '<body style="margin:16px"><pre style="white-space:pre-wrap;font:13px/1.6 monospace">' +

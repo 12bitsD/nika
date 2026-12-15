@@ -133,22 +133,31 @@ export class TurnView {
       head.className = 'turn-artifacts-head';
       head.textContent = '本轮产物 (' + String(list.length) + ')';
       card.appendChild(head);
-      for (const p of list) {
+      for (const item of list) {
+        const p = String(typeof item === 'string' ? item : item?.path || '');
+        if (!p) {
+          continue;
+        }
+        const target = String(typeof item === 'object' ? item?.target || '' : '');
+        const opts = target ? { target } : {};
         const row = doc.createElement('div');
         row.className = 'turn-artifact-row';
         const open = doc.createElement('button');
         open.type = 'button';
         open.className = 'turn-artifact-open';
         open.setAttribute('data-artifact-path', p);
-        open.title = '在预览面板打开 ' + p;
+        if (target) {
+          open.setAttribute('data-artifact-target', target);
+        }
+        open.title = '在预览面板打开 ' + p + (target ? '（本卡副本）' : '');
         open.textContent = p;
-        open.onclick = () => onPreview?.(p);
+        open.onclick = () => onPreview?.(p, opts);
         const pop = doc.createElement('button');
         pop.type = 'button';
         pop.className = 'btn subtle sm turn-artifact-pop';
         pop.setAttribute('data-artifact-popout', p);
         pop.textContent = '新窗口打开';
-        pop.onclick = () => onPopout?.(p);
+        pop.onclick = () => onPopout?.(p, opts);
         row.append(open, pop);
         card.appendChild(row);
       }

@@ -766,7 +766,9 @@ export class ChangesPanelController {
         this.render();
       } else if (hit('data-ann-send-all')) {
         const key = this._scopeKey();
-        const text = formatAnnotationsDraft(this.annotations.list(key));
+        const text = formatAnnotationsDraft(this.annotations.list(key), {
+          worktreePath: String(this.api?.browseTarget || '').trim(),
+        });
         if (text) {
           this.annotations.clear(key);
           this.annotations.clearDrafts?.(key);
