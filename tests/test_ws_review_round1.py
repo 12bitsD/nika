@@ -184,8 +184,8 @@ def test_workspace_switch_clears_stale_preview_and_meta_inflight() -> None:
     assert out["activeTab"] == "preview"
 
 
-def test_file_kind_tables_and_composer_append_draft_are_consistent() -> None:
-    """Item 6: shared file-kind table across preview/links/drawer + composer.appendDraft."""
+def test_file_kind_tables_and_composer_insert_text_are_consistent() -> None:
+    """Item 6: shared file-kind table across preview/links/drawer + composer.insertTextAtCursor."""
     out = _run_node(
         f"import {{ kindForPath, isPreviewablePath, isDocArtifactPath }} from '{_STATIC}file_kinds.js';\n"
         f"import {{ isPreviewablePath as previewExport }} from '{_STATIC}artifact_preview.js';\n"
@@ -208,7 +208,7 @@ def test_file_kind_tables_and_composer_append_draft_are_consistent() -> None:
         "const c = new ComposerController(fakeDoc, { input });\n"
         "c.input = input;\n"
         "c.updateChrome = () => {};\n"
-        "c.appendDraft('补充：`docs/d.mmd`');\n"
+        "c.insertTextAtCursor('补充：`docs/d.mmd`');\n"
         "process.stdout.write(JSON.stringify({ table, draft: input.value, focused }));"
     )
     by_path = {r["path"]: r for r in out["table"]}

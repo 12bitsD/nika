@@ -1,4 +1,5 @@
-import { buildSandboxedHtml, isPreviewablePath } from './artifact_preview.js';
+import { buildSandboxedHtml } from './artifact_preview.js';
+import { isPreviewablePath } from './file_kinds.js';
 import { setIconText } from './icons.js';
 import { parseInlineCodePath } from './path_links.js';
 
