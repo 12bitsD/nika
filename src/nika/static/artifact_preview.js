@@ -50,6 +50,11 @@ const SNAPSHOT_LIMITS = Object.freeze({
 
 const ERROR_TEXT = Object.freeze({
   file_not_found: '文件不存在或已被移动。',
+  workspace_not_set: '当前卡片尚未设置工作区目录，且未指定文件所在的授权目录。',
+  workspace_missing: '当前卡片的工作区目录不在已配置的工作区根下或不存在；本卡片生成的文件可从回复中的文件链接直接预览。',
+  workspace_outside_roots: '该目录不在当前卡片已授权的工作区或临时目录范围内，已拒绝访问。',
+  roots_not_configured: '服务端尚未配置可浏览的工作区根目录。',
+  thread_not_found: '当前会话不存在或已被清理。',
   file_too_large: '文件超过 10 MiB 预览上限，请用系统工具查看。',
   unsupported_media_type: '该格式不支持预览，或文件内容与扩展名不符。',
   path_denied: '该路径属于受保护位置，已拒绝读取。',
@@ -660,7 +665,7 @@ export class ArtifactPreviewController {
     this._syncVisibility();
   }
 
-  openPath(path, { anchor = '' } = {}) {
+  openPath(path, { anchor = '', target = '' } = {}) {
     const clean = String(path || '').trim();
     if (!clean) {
       return Promise.resolve();
@@ -674,6 +679,7 @@ export class ArtifactPreviewController {
     this.state = {
       kind,
       path: clean,
+      target: String(target || '').trim(),
       name: clean.split('/').pop() || clean,
       isFile: true,
       ownerThread: tk,
@@ -713,6 +719,7 @@ export class ArtifactPreviewController {
     try {
       res = await this.api.fetchRaw(st.path, {
         ifNoneMatch: !initial && !force ? st.etag : '',
+        target: st.target || '',
       });
     } catch {
       if (this._isCurrent(gen, tk)) {
@@ -793,6 +800,7 @@ export class ArtifactPreviewController {
       res = await this.api.fetchRaw(st.path, {
         as: 'blob',
         ifNoneMatch: st.etag,
+        target: st.target || '',
       });
     } catch {
       return;
@@ -1572,7 +1580,7 @@ export class ArtifactPreviewController {
         const isLocalImg =
           resolved && (isImagePath(resolved) || /\.svg$/i.test(resolved));
         if (isLocalImg && this.api?.rawUrl) {
-          const raw = this.api.rawUrl(resolved);
+          const raw = this.api.rawUrl(resolved, { target: this.state?.target || '' });
           const bust = this._assetRev > 0 ? '&_v=' + String(this._assetRev) : '';
           img.setAttribute('src', raw + bust);
           img.setAttribute('data-ap-local-src', resolved);
@@ -1686,7 +1694,10 @@ export class ArtifactPreviewController {
     if (st.kind === 'image') {
       try {
         if (st.isFile) {
-          const res = await this.api?.fetchRaw?.(st.path, { as: 'blob' });
+          const res = await this.api?.fetchRaw?.(st.path, {
+            as: 'blob',
+            target: st.target || '',
+          });
           if (!res?.ok || !res.blob) {
             throw new Error('fetch_failed');
           }
@@ -1724,7 +1735,10 @@ export class ArtifactPreviewController {
     let blob;
     let mime = st.mime || 'image/png';
     if (st.isFile) {
-      const res = await this.api?.fetchRaw?.(st.path, { as: 'blob' });
+      const res = await this.api?.fetchRaw?.(st.path, {
+        as: 'blob',
+        target: st.target || '',
+      });
       if (!res?.ok || !res.blob) {
         throw new Error('fetch_failed');
       }
@@ -1948,7 +1962,9 @@ export class ArtifactPreviewController {
       const mdLink = t?.closest?.('[data-ap-md-link]');
       if (mdLink) {
         ev.preventDefault();
-        this.onOpenPreviewPath?.(mdLink.getAttribute('data-ap-md-link'));
+        this.onOpenPreviewPath?.(mdLink.getAttribute('data-ap-md-link'), {
+          target: this.state?.target || '',
+        });
         return;
       }
       const tocHit = t?.closest?.('[data-toc-target]');

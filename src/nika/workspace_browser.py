@@ -473,6 +473,112 @@ def resolve_effective_root(
     )
 
 
+def _raw_tool_path_values(tool: Mapping[str, Any]) -> Iterator[str]:
+    """Yield raw path/cwd hints before _clean_ws_value drops ~/.nika segments."""
+    ws = tool.get("ws")
+    if isinstance(ws, Mapping):
+        for key in ("path", "cwd"):
+            val = ws.get(key)
+            if isinstance(val, str):
+                yield val
+    edit = tool.get("edit")
+    if isinstance(edit, Mapping) and isinstance(edit.get("path"), str):
+        yield str(edit["path"])
+    args = tool.get("args")
+    payload: Any = args
+    if isinstance(args, str):
+        try:
+            payload = json.loads(args) if args else None
+        except ValueError:
+            payload = None
+        if not isinstance(payload, Mapping):
+            for rex in (_STREAM_PATH_RE, _STREAM_CWD_RE):
+                m = rex.search(args[:4096])
+                if m:
+                    try:
+                        decoded = json.loads('"' + m.group(1) + '"')
+                    except ValueError:
+                        continue
+                    if isinstance(decoded, str):
+                        yield decoded
+    if isinstance(payload, Mapping):
+        for key in ("path", "cwd"):
+            val = payload.get(key)
+            if isinstance(val, str):
+                yield val
+
+
+def _scratch_hint_path(raw: str, sc_root: Path) -> str | None:
+    """Accept only clean absolute paths strictly inside scratch_root."""
+    val = raw.strip()
+    if not val or len(val) > 1024 or _has_control_or_bad_sep(val):
+        return None
+    redacted = redact_display_text(val)
+    if redacted != val or "[REDACTED]" in redacted or "***" in redacted:
+        return None
+    if not val.startswith("/") or ".." in Path(val).parts:
+        return None
+    try:
+        resolved = Path(val).resolve()
+    except OSError:
+        return None
+    if not _contained(sc_root, resolved) or resolved == sc_root:
+        return None
+    rel = resolved.relative_to(sc_root).parts
+    if any(is_denied_segment(seg) for seg in rel):
+        return None
+    return str(resolved)
+
+
+def collect_thread_scratch_paths(
+    conn: sqlite3.Connection,
+    *,
+    thread_key: str,
+    scratch_root: Path | None,
+    max_rows: int = 80,
+) -> list[str]:
+    """Extract scratch paths this thread touched from a bounded step window."""
+    if scratch_root is None or not thread_key:
+        return []
+    try:
+        sc_root = scratch_root.expanduser().resolve()
+    except OSError:
+        return []
+    step_cap = min(max(1, max_rows), 200)
+    rows = conn.execute(
+        "SELECT payload_json FROM (SELECT payload_json FROM output_events "
+        "WHERE thread_key = ? AND kind = 'step' "
+        "ORDER BY seq DESC LIMIT ?)",
+        (thread_key, step_cap),
+    ).fetchall()
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        try:
+            payload = json.loads(str(row["payload_json"]))
+        except ValueError:
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        candidates: list[str] = []
+        tools = payload.get("tools")
+        if isinstance(tools, list):
+            for tool in tools:
+                if isinstance(tool, Mapping) and not tool.get("is_error"):
+                    candidates.extend(_raw_tool_path_values(tool))
+        if payload.get("channel") == "tool_call":
+            delta = str(payload.get("args_delta") or "")
+            candidates.extend(_raw_tool_path_values({"args": delta}))
+        for raw in candidates:
+            cleaned = _scratch_hint_path(raw, sc_root)
+            if cleaned is not None and cleaned not in seen:
+                seen.add(cleaned)
+                out.append(cleaned)
+                if len(out) >= 64:
+                    return out
+    return out
+
+
 def authorized_scratch_dirs(
     scratch_root: Path | None, thread_paths: Sequence[str]
 ) -> list[Path]:
@@ -485,9 +591,12 @@ def authorized_scratch_dirs(
         return []
     out: list[Path] = []
     for raw in thread_paths:
-        if not raw or not Path(raw).is_absolute():
+        if not raw or not Path(raw).is_absolute() or ".." in Path(raw).parts:
             continue
-        norm = Path(os.path.normpath(raw))
+        try:
+            norm = Path(raw).resolve()
+        except OSError:
+            continue
         if not _contained(root, norm) or norm == root:
             continue
         rel = norm.relative_to(root).parts

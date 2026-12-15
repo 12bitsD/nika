@@ -80,7 +80,7 @@ export class WorkspaceApiClient {
     return { ok: resp.ok, status: resp.status, data };
   }
 
-  async _get(suffix, params = {}, { ttl = 0, refresh = false } = {}) {
+  async _get(suffix, params = {}, { ttl = 0, refresh = false, target = '' } = {}) {
     if (!this.threadKey) {
       return null;
     }
@@ -88,8 +88,9 @@ export class WorkspaceApiClient {
       this._ctrl = new AbortController();
     }
     const qs = new URLSearchParams(params);
-    if (this.browseTarget) {
-      qs.set('target', this.browseTarget);
+    const reqTarget = String(target || '').trim() || this.browseTarget;
+    if (reqTarget) {
+      qs.set('target', reqTarget);
     }
     const url = threadApiUrl(this.threadKey, suffix) +
       (qs.toString() ? '?' + qs.toString() : '');
@@ -126,7 +127,12 @@ export class WorkspaceApiClient {
         return null;
       }
       if (!resp.ok) {
-        return { available: false, error: data.error || String(resp.status), status: resp.status };
+        return {
+          available: false,
+          error: data.error || String(resp.status),
+          reason: data.reason || '',
+          status: resp.status,
+        };
       }
       if (ttl > 0) {
         this._cache.set(cacheKey, { at: Date.now(), data });
@@ -162,28 +168,29 @@ export class WorkspaceApiClient {
     );
   }
 
-  file(path, { offset = 1, limit = 500, refresh = false } = {}) {
+  file(path, { offset = 1, limit = 500, refresh = false, target = '' } = {}) {
     return this._get(
       '/workspace/file',
       { path, offset: String(offset), limit: String(limit) },
-      { ttl: 30000, refresh },
+      { ttl: 30000, refresh, target },
     );
   }
 
-  rawUrl(path) {
+  rawUrl(path, { target = '' } = {}) {
     if (!this.threadKey) {
       return '';
     }
     const qs = new URLSearchParams({ path: String(path || '') });
-    if (this.browseTarget) {
-      qs.set('target', this.browseTarget);
+    const reqTarget = String(target || '').trim() || this.browseTarget;
+    if (reqTarget) {
+      qs.set('target', reqTarget);
     }
     return (
       threadApiUrl(this.threadKey, '/workspace/raw') + '?' + qs.toString()
     );
   }
 
-  async fetchRaw(path, { as = 'text', ifNoneMatch = '' } = {}) {
+  async fetchRaw(path, { as = 'text', ifNoneMatch = '', target = '' } = {}) {
     if (!this.threadKey) {
       return null;
     }
@@ -200,7 +207,7 @@ export class WorkspaceApiClient {
     }
     let resp;
     try {
-      resp = await this.fetch(this.rawUrl(path), opt);
+      resp = await this.fetch(this.rawUrl(path, { target }), opt);
     } catch (err) {
       if (gen !== this._gen) {
         return null;
@@ -219,7 +226,7 @@ export class WorkspaceApiClient {
         ? {
             ok: false,
             status: resp.status,
-            error: data.error || String(resp.status),
+            error: data.reason || data.error || String(resp.status),
           }
         : null;
     }
