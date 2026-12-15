@@ -1,10 +1,10 @@
 import { isPreviewablePath } from './file_kinds.js';
 
 const PATH_TOKEN_RE =
-  /(?:\.\/[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9}|(?:[\w.@+-]{1,255}\/)+[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9})(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?/g;
+  /(?:\/(?:[\w.@+-]{1,255}\/)+[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9}|\.\/[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9}|(?:[\w.@+-]{1,255}\/)+[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9})(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?/g;
 const EXT_RE = /^[\w.@+-]+\.[A-Za-z][A-Za-z0-9]{0,9}$/;
 const DENIED_SEGMENTS = new Set([
-  '.git', '.ssh', '.nika', 'node_modules', '__pycache__', '.hg', '.svn',
+  '.git', '.ssh', 'node_modules', '__pycache__', '.hg', '.svn',
   '.aws', '.kube', '.gnupg', '.netrc', '.npmrc', '.envrc', '.s3cfg', '.dockercfg',
 ]);
 
@@ -52,10 +52,11 @@ export function parseInlineCodePath(raw) {
   while (pathPart.startsWith('./')) {
     pathPart = pathPart.slice(2);
   }
-  if (!pathPart || pathPart.startsWith('/') || pathPart.endsWith('/')) {
+  const isAbs = pathPart.startsWith('/') && !pathPart.startsWith('//');
+  if (!pathPart || pathPart.endsWith('/') || (pathPart.startsWith('/') && !isAbs)) {
     return null;
   }
-  const segs = pathPart.split('/');
+  const segs = (isAbs ? pathPart.slice(1) : pathPart).split('/');
   if (segs.length < 2 && !explicitDot) {
     return null;
   }
@@ -64,8 +65,17 @@ export function parseInlineCodePath(raw) {
       return null;
     }
   }
-  if (!EXT_RE.test(segs[segs.length - 1])) {
+  const name = segs[segs.length - 1];
+  if (!EXT_RE.test(name)) {
     return null;
+  }
+  if (isAbs) {
+    return {
+      path: name,
+      target: '/' + segs.slice(0, -1).join('/'),
+      line,
+      endLine,
+    };
   }
   return { path: segs.join('/'), line, endLine };
 }
@@ -114,6 +124,9 @@ function linkifyTextNode(node, doc) {
       btn.type = 'button';
       btn.className = 'ws-path-link';
       btn.setAttribute('data-ws-path', parsed.path);
+      if (parsed.target) {
+        btn.setAttribute('data-ws-target', parsed.target);
+      }
       btn.setAttribute('data-ws-line', String(parsed.line));
       if (parsed.endLine) {
         btn.setAttribute('data-ws-end-line', String(parsed.endLine));
@@ -204,11 +217,16 @@ export function bindWorkspacePathLinks(
     );
     const expect = btn.getAttribute?.('data-ws-expect') || '';
     const anchor = btn.getAttribute?.('data-ws-anchor') || '';
+    const target = btn.getAttribute?.('data-ws-target') || '';
     if (btn.getAttribute?.('data-ws-preview') === '1' && onPreviewPath) {
-      onPreviewPath(path, anchor ? { anchor } : {});
+      const opt = anchor ? { anchor } : {};
+      if (target) opt.target = target;
+      onPreviewPath(path, opt);
       return;
     }
-    onOpenPath?.(path, expect ? { line, endLine, expect } : { line, endLine });
+    const opt = expect ? { line, endLine, expect } : { line, endLine };
+    if (target) opt.target = target;
+    onOpenPath?.(path, opt);
   });
 }
 
@@ -222,7 +240,7 @@ export function parseWorkspaceHref(rawHref) {
   }
   if (
     raw.startsWith('#') ||
-    raw.startsWith('/') ||
+    raw.startsWith('//') ||
     raw.startsWith('~') ||
     raw.includes('%') ||
     SCHEME_PREFIX_RE.test(raw)
@@ -260,11 +278,12 @@ export function parseWorkspaceHref(rawHref) {
   while (pathPart.startsWith('./')) {
     pathPart = pathPart.slice(2);
   }
-  if (!pathPart || pathPart.endsWith('/')) {
+  const isAbs = pathPart.startsWith('/') && !pathPart.startsWith('//');
+  if (!pathPart || pathPart.endsWith('/') || (pathPart.startsWith('/') && !isAbs)) {
     return null;
   }
-  const segs = pathPart.split('/');
-  if (segs.length > 32) {
+  const segs = (isAbs ? pathPart.slice(1) : pathPart).split('/');
+  if (segs.length > 32 || (isAbs && segs.length < 2)) {
     return null;
   }
   for (const seg of segs) {
@@ -282,15 +301,19 @@ export function parseWorkspaceHref(rawHref) {
   if (!HREF_NAME_RE.test(name)) {
     return null;
   }
-  const path = segs.join('/');
+  const path = isAbs ? name : segs.join('/');
   const noLine = !hashLine && !colonLine;
-  return {
+  const out = {
     path,
     line,
     endLine,
     anchor,
     preview: noLine && isPreviewablePath(path),
   };
+  if (isAbs) {
+    out.target = '/' + segs.slice(0, -1).join('/');
+  }
+  return out;
 }
 
 export function linkifyWorkspaceAnchors(rootEl, doc) {
@@ -307,6 +330,9 @@ export function linkifyWorkspaceAnchors(rootEl, doc) {
       continue;
     }
     a.setAttribute('data-ws-path', parsed.path);
+    if (parsed.target) {
+      a.setAttribute('data-ws-target', parsed.target);
+    }
     a.setAttribute('data-ws-line', String(parsed.line));
     if (parsed.endLine) {
       a.setAttribute('data-ws-end-line', String(parsed.endLine));
@@ -319,7 +345,7 @@ export function linkifyWorkspaceAnchors(rootEl, doc) {
     }
     if (!a.getAttribute('title')) {
       const verb = parsed.preview ? '在工作区预览打开 ' : '在侧栏打开 ';
-      a.setAttribute('title', verb + parsed.path);
+      a.setAttribute('title', verb + (parsed.target ? parsed.target + '/' + parsed.path : parsed.path));
     }
   }
 }
