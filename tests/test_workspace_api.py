@@ -2151,6 +2151,112 @@ async def test_raw_authorizes_thread_touched_scratch_dir_and_reports_workspace_r
         await ledger.close()
 
 
+async def test_scratch_symlink_alias_authorized_and_escape_rejected(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from nika.workspace_browser import (
+        authorized_scratch_dirs,
+        collect_thread_scratch_paths,
+    )
+
+    real_home = tmp_path / "real_home"
+    real_scratch = real_home / "scratch"
+    card_sym = real_scratch / "card-sym"
+    card_other = real_scratch / "card-other"
+    card_sym.mkdir(parents=True)
+    card_other.mkdir(parents=True)
+    (card_sym / "report.html").write_text("<h1>alias-ok</h1>", encoding="utf-8")
+    (card_other / "other.html").write_text("<h1>other</h1>", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.html").write_text("<h1>secret</h1>", encoding="utf-8")
+    # Mimic macOS /var -> /private/var: tools record the alias path while
+    # scratch_root resolves to the real directory.
+    alias = tmp_path / "var_alias"
+    alias.symlink_to(real_home, target_is_directory=True)
+    (card_sym / "escape").symlink_to(outside, target_is_directory=True)
+
+    alias_report = str(alias / "scratch" / "card-sym" / "report.html")
+    traversal_hint = str(alias / "scratch" / "card-sym" / ".." / "card-other" / "other.html")
+    escape_hint = str(card_sym / "escape" / "secret.html")
+
+    assert authorized_scratch_dirs(real_scratch, [alias_report]) == [
+        card_sym.resolve(),
+        (card_sym / "report.html").resolve(),
+    ]
+    assert authorized_scratch_dirs(real_scratch, [traversal_hint]) == []
+    assert authorized_scratch_dirs(real_scratch, [escape_hint]) == []
+
+    auth = SingleUserAuth.from_file(write_auth_hash(tmp_path / "auth.json", "pw"))
+    ledger = NikaLedger(tmp_path / "db" / "nika.db")
+    for idx, hint in enumerate((alias_report, traversal_hint, escape_hint)):
+        await ledger.append_output_event(
+            thread_key="web:sym-card",
+            task_id=f"task_{idx}",
+            session_id="sess_sym",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": idx + 1,
+                "tools": [{"name": "write", "done": True, "args": {"path": hint}}],
+            },
+        )
+    conn = sqlite3.connect(ledger.path)
+    conn.row_factory = sqlite3.Row
+    try:
+        hints = collect_thread_scratch_paths(
+            conn, thread_key="web:sym-card", scratch_root=real_scratch
+        )
+    finally:
+        conn.close()
+    assert hints == [str((card_sym / "report.html").resolve())]
+
+    await ledger.set_thread_workspace("web:sym-card", "main")
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(
+            scheduler=None,  # type: ignore[arg-type]
+            allowlist=frozenset(),
+        ),
+        auth=auth,
+        ledger=ledger,
+        workspace_roots=(tmp_path / "repos",),
+        scratch_root=real_scratch,
+    )
+    app = create_http_app(deps)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test.local"
+        ) as client:
+            r = await client.post("/auth/login", json={"password": "pw"})
+            assert r.status_code == 200
+            for target in (str(alias / "scratch" / "card-sym"), str(card_sym)):
+                ok = await client.get(
+                    "/api/threads/web:sym-card/workspace/raw",
+                    params={"path": "report.html", "target": target},
+                )
+                assert ok.status_code == 200, (target, ok.text)
+                assert "alias-ok" in ok.text
+
+            untouched = await client.get(
+                "/api/threads/web:sym-card/workspace/raw",
+                params={"path": "other.html", "target": str(card_other)},
+            )
+            assert untouched.status_code == 404
+            assert untouched.json()["reason"] == "workspace_outside_roots"
+
+            escaped = await client.get(
+                "/api/threads/web:sym-card/workspace/raw",
+                params={"path": "escape/secret.html", "target": str(card_sym)},
+            )
+            assert escaped.status_code == 403, escaped.text
+            assert "secret" not in escaped.text
+    finally:
+        await ledger.close()
+
+
 def test_browse_target_authorization_policy_scoped_to_own_card(
     tmp_path: Path,
 ) -> None:

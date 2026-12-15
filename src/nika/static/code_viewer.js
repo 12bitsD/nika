@@ -695,7 +695,8 @@ export class CodeViewerController {
       }
       if (target?.closest?.('[data-cv-preview]')) {
         if (this.state?.path) {
-          this.onPreviewPath?.(this.state.path);
+          const st = this.state;
+          this.onPreviewPath?.(st.path, st.target ? { target: st.target } : {});
         }
         return;
       }
