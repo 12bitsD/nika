@@ -14,9 +14,10 @@ from .error_view import redact_display_text
 from .http_auth import _require_web_auth
 from .ledger_records import TaskRecord, _row_to_output, _row_to_task
 from .timeline import (
-    build_task_timeline,
+    build_task_timeline_with_parts,
     build_thread_timeline,
-    find_turn_range_for_task,
+    find_turn_ranges_by_input_id,
+    now_iso,
     parse_ts_ms,
 )
 
@@ -70,16 +71,45 @@ class TimelineApi:
             )
         return None
 
-    async def _load_one(self, task: TaskRecord) -> dict[str, Any]:
-        ledger = self._deps.ledger
-        assert ledger is not None
+    async def _build_one(
+        self,
+        task: TaskRecord,
+        events: tuple[OutputEvent, ...],
+        children: list[TaskRecord],
+        turn_range: tuple[int, int] | None,
+        hi_ms: float,
+    ) -> tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]:
+        traces: tuple[Any, ...] = ()
+        store = _resolve_store(self._deps)
+        if store is not None and turn_range is not None and task.session_id:
+            raw_events = await store.load_turn_range(
+                task.session_id, turn_range[0], turn_range[1]
+            )
+            traces = project_traces(raw_events)
+        payload, parts = build_task_timeline_with_parts(
+            task,
+            traces=traces,
+            output_events=events,
+            children=children,
+            now_ms=hi_ms,
+        )
+        return _redact_timeline(payload), parts
+
+    @staticmethod
+    def _task_hi_ms(task: TaskRecord) -> float:
         terminal = task.status in TASK_TERMINAL_STATUSES
         hi_ms = parse_ts_ms(task.updated_at if terminal else "")
         if not terminal or hi_ms <= 0:
-            from .timeline import now_iso
-
             hi_ms = parse_ts_ms(now_iso())
-        lo_ms = parse_ts_ms(task.created_at)
+        return hi_ms
+
+    async def _load_one(
+        self,
+        task: TaskRecord,
+        turns_by_id: dict[str, tuple[int, int] | None] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]:
+        ledger = self._deps.ledger
+        assert ledger is not None
 
         def _snap(
             conn: Any, _seq: int
@@ -100,29 +130,18 @@ class TimelineApi:
                     (task.task_id,),
                 ).fetchall()
             ]
-            turns = find_turn_range_for_task(
-                conn, task.session_id, lo_ms, hi_ms
+            turns = (
+                turns_by_id.get(task.task_id)
+                if turns_by_id is not None
+                else find_turn_ranges_by_input_id(conn, [task]).get(task.task_id)
             )
             return events, children, turns
 
         _, (events, children, turn_range) = await ledger.read_snapshot_locked(
             _snap
         )
-        traces: tuple[Any, ...] = ()
-        store = _resolve_store(self._deps)
-        if store is not None and turn_range is not None and task.session_id:
-            raw_events = await store.load_turn_range(
-                task.session_id, turn_range[0], turn_range[1]
-            )
-            traces = project_traces(raw_events)
-        return _redact_timeline(
-            build_task_timeline(
-                task,
-                traces=traces,
-                output_events=events,
-                children=children,
-                now_ms=hi_ms,
-            )
+        return await self._build_one(
+            task, events, children, turn_range, self._task_hi_ms(task)
         )
 
     async def get_task_timeline(self, request: Request) -> Response:
@@ -135,7 +154,8 @@ class TimelineApi:
         task = await self._deps.ledger.get_task(task_id)
         if task is None or task.thread_key != tk:
             return JSONResponse({"error": "task_not_found"}, status_code=404)
-        return JSONResponse(await self._load_one(task))
+        payload, _parts = await self._load_one(task)
+        return JSONResponse(payload)
 
     async def get_thread_timeline(self, request: Request) -> Response:
         deny = self._guard(request)
@@ -149,8 +169,11 @@ class TimelineApi:
         if thread is None:
             return JSONResponse({"error": "thread_not_found"}, status_code=404)
         ph = ",".join("?" for _ in _VISIBLE_KINDS)
-        _, tasks = await self._deps.ledger.read_snapshot_locked(
-            lambda conn, _s: [
+
+        def _snap_thread(
+            conn: Any, _seq: int
+        ) -> tuple[list[TaskRecord], dict[str, tuple[int, int] | None]]:
+            tasks = [
                 _row_to_task(r)
                 for r in conn.execute(
                     "SELECT * FROM (SELECT rowid AS _rid, * FROM tasks "
@@ -160,8 +183,13 @@ class TimelineApi:
                     (tk, *_VISIBLE_KINDS, limit),
                 ).fetchall()
             ]
+            return tasks, find_turn_ranges_by_input_id(conn, tasks)
+
+        _, (tasks, turns_by_id) = await self._deps.ledger.read_snapshot_locked(
+            _snap_thread
         )
-        timelines = [await self._load_one(t) for t in tasks]
-        body = build_thread_timeline(timelines)
+        built = [await self._load_one(t, turns_by_id) for t in tasks]
+        timelines = [p for p, _ in built]
+        body = build_thread_timeline(timelines, task_parts=[pt for _, pt in built])
         body["thread_key"] = tk
         return JSONResponse(body)
