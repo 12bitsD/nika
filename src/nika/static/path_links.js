@@ -1,3 +1,5 @@
+import { isPreviewablePath } from './file_kinds.js';
+
 const PATH_TOKEN_RE =
   /(?:\.\/[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9}|(?:[\w.@+-]{1,255}\/)+[\w.@+-]{1,255}\.[A-Za-z][A-Za-z0-9]{0,9})(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+|-\d+)?)?/g;
 const EXT_RE = /^[\w.@+-]+\.[A-Za-z][A-Za-z0-9]{0,9}$/;
@@ -210,14 +212,8 @@ export function bindWorkspacePathLinks(
   });
 }
 
-const PREVIEW_DOC_RE =
-  /\.(?:md|markdown|html?|svg|png|jpe?g|webp|gif|pdf|csv|mmd|mermaid)$/i;
 const HREF_NAME_RE = /^[\p{L}\p{N}_@+.-]+\.[A-Za-z][A-Za-z0-9]{0,9}$/u;
 const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i;
-
-function isPreviewableWorkspacePath(path) {
-  return PREVIEW_DOC_RE.test(String(path || '').trim());
-}
 
 export function parseWorkspaceHref(rawHref) {
   const raw = String(rawHref || '').trim();
@@ -293,7 +289,7 @@ export function parseWorkspaceHref(rawHref) {
     line,
     endLine,
     anchor,
-    preview: noLine && isPreviewableWorkspacePath(path),
+    preview: noLine && isPreviewablePath(path),
   };
 }
 

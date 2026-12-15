@@ -3,6 +3,7 @@ import {
   isImagePath,
   isPreviewablePath,
 } from './artifact_preview.js';
+import { isDocArtifactPath } from './file_kinds.js';
 import { ChangesPanelController } from './changes_panel.js';
 import { DiffAnnotationStore } from './diff_annotations.js';
 import { CodeViewerController } from './code_viewer.js';
@@ -19,12 +20,6 @@ const DRAWER_MIN_WIDTH = 320;
 const DRAWER_MAX_WIDTH = 960;
 const DRAWER_FEED_MIN = 480;
 const VALID_TABS = new Set(['prompts', 'changes', 'files', 'preview']);
-const DOC_ARTIFACT_RE = /\.(?:html?|md|markdown|svg)$/i;
-
-
-function isDocArtifactPath(path) {
-  return DOC_ARTIFACT_RE.test(String(path || ''));
-}
 
 function clampDrawerWidth(raw, viewportWidth) {
   const vw = Number(viewportWidth) || 0;
@@ -111,8 +106,7 @@ export class WorkspaceDrawerController {
     this._wasWide = this.isWide();
 
     const insertPrompt = (text) => {
-      this.composer?.insertTextAtCursor(text);
-      this.composer?.focus();
+      this.composer?.appendDraft(text);
     };
     this.fileTree = new FileTreeController(doc, doc.getElementById?.('wsFileTree'), {
       api,
@@ -315,9 +309,14 @@ export class WorkspaceDrawerController {
     if (force) {
       this.api.invalidate?.();
     }
+    const epoch = this._metaEpoch || 0;
     const req = Promise.resolve(this.api.meta({ refresh: force }))
       .then((m) => {
-        if (m && (this.api?.threadKey || '') === tk) {
+        if (
+          m &&
+          epoch === (this._metaEpoch || 0) &&
+          (this.api?.threadKey || '') === tk
+        ) {
           this.applyWorkspaceMeta(m, { reload });
         }
         return m;
@@ -445,34 +444,58 @@ export class WorkspaceDrawerController {
     this._reloadBrowseTarget();
   }
 
-  _reloadBrowseTarget() {
+  _resetWorkspaceState() {
     if (this._metaProbeTimer) {
       clearTimeout(this._metaProbeTimer);
       this._metaProbeTimer = null;
     }
+    this._metaEpoch = (this._metaEpoch || 0) + 1;
+    this._metaInflight = null;
     this._metaFetchedAt = 0;
     this.api?.invalidate();
     this._loadedKey = '';
     this._wsAvailable = null;
     this._wsFollowed = false;
     this._wsWorkspace = '';
+    this._changeCount = 0;
+    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this.fileTree.reset();
     this.changes.clear();
     this.codeViewer.clear();
     this.preview.clear();
-    this._syncBrowseBar();
-    if (this.isOpen() && this.activeTab === 'files') {
-      this._loadedKey = String(this.api?.threadKey || '');
-      void this.fileTree.loadRoot({ refresh: true }).then(() => {
-        this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
-        this._syncActivityUi();
-      });
+    this.previewDot?.classList.add('hidden');
+    this._notifyActiveFile('');
+  }
+
+  _reloadOpenPane({ applyMeta = false } = {}) {
+    if (!this.isOpen()) {
       return;
     }
-    if (this.isOpen() && this.activeTab === 'changes') {
-      void this.changes.refresh({ force: true });
+    if (this.activeTab === 'files') {
+      this._loadedKey = String(this.api?.threadKey || '');
+      void this.fileTree.loadRoot({ refresh: true }).then(() => {
+        if (applyMeta && this.fileTree.meta) {
+          this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
+        }
+        this._syncActivityUi();
+      });
+    } else if (this.activeTab === 'changes') {
+      void this.changes.refresh({ force: true }).then(() => {
+        this._syncActivityUi();
+      });
+    } else if (this.activeTab === 'preview' && this.preview?.state) {
+      this._dirty.preview = true;
+      this._scheduleFlush(0);
     }
-    this._ensureMeta({ force: true, reload: false });
+  }
+
+  _reloadBrowseTarget() {
+    this._resetWorkspaceState();
+    this._syncBrowseBar();
+    this._reloadOpenPane({ applyMeta: true });
+    if (this.activeTab !== 'files' || !this.isOpen()) {
+      this._ensureMeta({ force: true, reload: false });
+    }
   }
 
   applyWorkspaceMeta(m, { reload = true } = {}) {
@@ -487,9 +510,12 @@ export class WorkspaceDrawerController {
       (this._browseMode === 'worktree' && Boolean(this._cardWorktree));
     this._syncBrowseBar();
     const available = Boolean(m.available);
+    const prevWs = this._wsWorkspace;
+    const hadKnownRoot = this._wsAvailable !== null && Boolean(prevWs);
     const nextWs = available ? String(m.workspace || '') : '';
     const becameAvailable = !this._wsAvailable && available;
-    const rootChanged = available && nextWs !== this._wsWorkspace;
+    const rootChanged = available && nextWs !== prevWs;
+    const switchedRoot = rootChanged && hadKnownRoot;
     this._wsAvailable = available;
     this._wsFollowed =
       available && Boolean(m.followed) && !browsingWorktree;
@@ -497,25 +523,14 @@ export class WorkspaceDrawerController {
     if (!browsingWorktree) {
       this.composer?.setFollowedWorkspace?.(this._wsFollowed ? nextWs : '');
     }
+    if (switchedRoot) {
+      this.preview.clear();
+      this.previewDot?.classList.add('hidden');
+    }
     this._syncPreviewEmpty();
     if (reload && (becameAvailable || rootChanged)) {
       this._loadedKey = '';
-      if (!this.isOpen()) {
-        return;
-      }
-      if (this.activeTab === 'files') {
-        this._loadedKey = String(this.api?.threadKey || '');
-        void this.fileTree.loadRoot({ refresh: true }).then(() => {
-          this._syncActivityUi();
-        });
-      } else if (this.activeTab === 'changes') {
-        void this.changes.refresh({ force: true }).then(() => {
-          this._syncActivityUi();
-        });
-      } else if (this.activeTab === 'preview' && this.preview?.state) {
-        this._dirty.preview = true;
-        this._scheduleFlush(0);
-      }
+      this._reloadOpenPane();
     }
   }
 
@@ -883,12 +898,6 @@ export class WorkspaceDrawerController {
   setThread(tk) {
     this._cancelActivitySync();
     this._lastNotifiedPath = null;
-    if (this._metaProbeTimer) {
-      clearTimeout(this._metaProbeTimer);
-      this._metaProbeTimer = null;
-    }
-    this._metaInflight = null;
-    this._metaFetchedAt = 0;
     if (this._activityTimer) {
       clearTimeout(this._activityTimer);
       this._activityTimer = null;
@@ -903,51 +912,27 @@ export class WorkspaceDrawerController {
     }
     this.api?.setBrowseTarget?.('');
     this._cardWorktree = null;
-    this._syncBrowseBar();
     this._turnArtifacts.clear();
     this.api?.setThread(tk);
     this.tracker.setThread(tk);
     this._userPinnedFile = false;
-    this._changeCount = 0;
-    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
-    this._loadedKey = '';
-    this._wsAvailable = null;
-    this._wsFollowed = false;
-    this._wsWorkspace = '';
-    this.fileTree.reset();
-    this.changes.clear();
-    this.codeViewer.clear();
-    this.preview.clear();
-    this.previewDot?.classList.add('hidden');
+    this._resetWorkspaceState();
+    this._syncBrowseBar();
     this._syncBadges({ changeCount: 0 });
-    this._notifyActiveFile('');
     this._syncActivityUi();
     const open = this.isWide() ? this.isDockedOpen() : this.isOverlayOpen();
     this._syncPreviewEmpty();
+    if (open) {
+      this._reloadOpenPane({ applyMeta: true });
+    }
     const tabLoadsSelf =
       open && (this.activeTab === 'files' || this.activeTab === 'changes');
     this._ensureMeta({ reload: !tabLoadsSelf });
-    if (open && this.activeTab === 'changes') {
-      void this.changes.refresh();
-    } else if (open && this.activeTab === 'files') {
-      this._loadedKey = String(tk || '');
-      void this.fileTree.loadRoot().then(() => {
-        if (this.fileTree.meta) {
-          this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
-        }
-      });
-    }
   }
 
   resetForLogout() {
     this._cancelActivitySync();
     this._lastNotifiedPath = null;
-    if (this._metaProbeTimer) {
-      clearTimeout(this._metaProbeTimer);
-      this._metaProbeTimer = null;
-    }
-    this._metaInflight = null;
-    this._metaFetchedAt = 0;
     this._endResize({ persist: false });
     if (this._previewMax) {
       this.setPreviewMax(false, { restoreFocus: false });
@@ -962,8 +947,6 @@ export class WorkspaceDrawerController {
     this._splitPinned = false;
     this.tracker.clear();
     this._userPinnedFile = false;
-    this._changeCount = 0;
-    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
     this.body?.classList.remove(
       'ws-drawer-open', 'prompt-nav-open', 'ws-drawer-split',
     );
@@ -976,18 +959,9 @@ export class WorkspaceDrawerController {
     this.annotations.clearAll();
     this._browseMode = 'auto';
     this._cardWorktree = null;
+    this._resetWorkspaceState();
     this._syncBrowseBar();
-    this._loadedKey = '';
-    this._wsAvailable = null;
-    this._wsFollowed = false;
-    this._wsWorkspace = '';
-    this.fileTree.reset();
-    this.changes.clear();
-    this.codeViewer.clear();
-    this.preview.clear();
     this._syncBadges({ changeCount: 0 });
-    this.previewDot?.classList.add('hidden');
-    this._notifyActiveFile('');
     this._activateTab('prompts');
     this._syncChrome();
   }
@@ -1023,12 +997,12 @@ export class WorkspaceDrawerController {
     void this.changes.refresh().then(() => this.changes.openDiff(path));
   }
 
-  openPreviewPath(path, { anchor = '' } = {}) {
+  openPreviewPath(path, { anchor = '', target } = {}) {
     if (!path) {
       return;
     }
     this.openTab('preview');
-    return this.preview.openPath(path, { anchor });
+    return this.preview.openPath(path, { anchor, target });
   }
 
   openSnippet({ name = 'snippet.txt', lang = '', text = '' } = {}) {
@@ -1132,36 +1106,62 @@ export class WorkspaceDrawerController {
     if (this._metaInflight) {
       await this._metaInflight;
     }
+    const afterSeq = Math.max(0, bucket.minSeq - 1);
+    const candidates = [...bucket.paths].slice(0, 20);
+    const candidateSet = new Set(candidates);
+    const curTarget = String(this.api.browseTarget || '');
+    const isWrittenInTurn = (f) => {
+      const wrote =
+        Number(f?.ops?.write || 0) + Number(f?.ops?.edit || 0);
+      const inTurn = Number(f?.last_seq || 0) >= bucket.minSeq;
+      const p = String(f?.path || '');
+      return (
+        f?.exists !== false &&
+        isDocArtifactPath(p) &&
+        wrote > 0 &&
+        inTurn &&
+        (candidateSet.has(p) || candidates.some((c) => c.endsWith('/' + p)))
+      );
+    };
     let data = null;
     try {
-      data = await this.api.touched(
-        Math.max(0, bucket.minSeq - 1),
-        [...bucket.paths].slice(0, 20),
-      );
+      data = await this.api.touched(afterSeq, candidates);
     } catch {
       return;
     }
     if ((this.api?.threadKey || '') !== tk) {
       return;
     }
-    const seen = new Set();
-    const paths = [];
+    const resolved = new Map();
     for (const f of data?.files || []) {
       const p = String(f?.path || '');
-      const wrote =
-        Number(f?.ops?.write || 0) + Number(f?.ops?.edit || 0);
-      const inTurn = Number(f?.last_seq || 0) >= bucket.minSeq;
-      if (
-        f?.exists !== false &&
-        isDocArtifactPath(p) &&
-        wrote > 0 &&
-        inTurn &&
-        !seen.has(p)
-      ) {
-        seen.add(p);
-        paths.push(p);
+      if (isWrittenInTurn(f) && !resolved.has(p)) {
+        resolved.set(p, curTarget);
       }
     }
+    // When browsing the main checkout, a file written inside this card's
+    // isolated worktree may be missing or stale in main; probe the card
+    // worktree too and attribute the artifact to the copy actually written.
+    const wtPath = String(this._cardWorktree?.path || '').trim();
+    if (!curTarget && wtPath) {
+      let wtData = null;
+      try {
+        wtData = await this.api.touched(afterSeq, candidates, { target: wtPath });
+      } catch {
+        wtData = null;
+      }
+      if ((this.api?.threadKey || '') === tk) {
+        for (const f of wtData?.files || []) {
+          const p = String(f?.path || '');
+          if (isWrittenInTurn(f)) {
+            resolved.set(p, wtPath);
+          }
+        }
+      }
+    }
+    const paths = Array.from(resolved, ([path, target]) =>
+      target ? { path, target } : path,
+    );
     if (paths.length) {
       this.onTurnArtifacts?.(taskId, paths);
     }
@@ -1193,33 +1193,14 @@ export class WorkspaceDrawerController {
       this._reloadBrowseTarget();
       return;
     }
-    if (this._metaProbeTimer) {
-      clearTimeout(this._metaProbeTimer);
-      this._metaProbeTimer = null;
-    }
-    this._metaFetchedAt = 0;
-    this.api?.invalidate();
-    this._loadedKey = '';
-    this._wsAvailable = null;
-    this._wsFollowed = false;
-    this._wsWorkspace = '';
-    this._changeCount = 0;
-    this._dirty = { changes: false, files: false, preview: false, paths: new Set() };
-    this.fileTree.reset();
-    this.changes.clear();
-    this.codeViewer.clear();
+    this._resetWorkspaceState();
+    this._syncBrowseBar();
     if (this.isOpen() && this.activeTab === 'files') {
-      this._loadedKey = String(this.api?.threadKey || '');
-      void this.fileTree.loadRoot({ refresh: true }).then(() => {
-        this.applyWorkspaceMeta(this.fileTree.meta, { reload: false });
-        this._syncActivityUi();
-      });
-    } else {
-      if (this.isOpen() && this.activeTab === 'changes') {
-        void this.changes.refresh({ force: true });
-      }
-      this._ensureMeta({ force: true });
+      this._reloadOpenPane({ applyMeta: true });
+      return;
     }
+    this._reloadOpenPane();
+    this._ensureMeta({ force: true, reload: !this.isOpen() || this.activeTab !== 'changes' });
   }
 
   onTurnActivity() {
@@ -1346,10 +1327,9 @@ export class WorkspaceDrawerController {
     if (!path) {
       return;
     }
-    this.composer?.insertTextAtCursor(
+    this.composer?.appendDraft(
       '请将 `' + path + '` 的未提交改动回滚到 HEAD，执行前先确认没有需要保留的修改。',
     );
-    this.composer?.focus();
   }
 
   _onResizeStart(ev) {

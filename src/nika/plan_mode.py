@@ -1561,22 +1561,6 @@ def classify_plan_bash(command: str) -> tuple[bool, str]:
     return True, ""
 
 
-def readonly_bash_roots(
-    runtime: NikaToolRuntime, session_id: str
-) -> tuple[Path, ...]:
-    """Resolve workspace roots allowed for read-only bash (cwd + operands)."""
-    mount = getattr(runtime, "workspace_mount", None)
-    if mount is None:
-        return ()
-    ident = runtime.get_identity(session_id)
-    if ident is not None and str(ident.specialist) == "top_talent":
-        return tuple(r.expanduser().resolve() for r in mount.scratch_roots)
-    return tuple(
-        r.expanduser().resolve()
-        for r in (*mount.roots, *mount.scratch_roots)
-    )
-
-
 def resolve_readonly_bash_cwd(
     raw_cwd: str, roots: Sequence[Path]
 ) -> Path:
@@ -1591,6 +1575,41 @@ def resolve_readonly_bash_cwd(
     raise PermissionError(f"Read-only cwd outside workspace roots: {raw_cwd}")
 
 
+async def resolve_session_readonly_bash_target(
+    runtime: NikaToolRuntime, session_id: str, raw_cwd: str = ""
+) -> tuple[Path, tuple[Path, ...]]:
+    """Resolve read-only bash cwd and allowed roots like normal bash.
+
+    Default cwd prefers the session's active worktree, then explicit /ws,
+    then the primary workspace root. Operand roots follow the same order
+    (top_talent stays scratch-only).
+    """
+    from .workspace import _session_explicit_workspace, _session_worktree
+
+    mount = getattr(runtime, "workspace_mount", None)
+    if mount is None:
+        roots: tuple[Path, ...] = ()
+        return resolve_readonly_bash_cwd(raw_cwd, roots), roots
+    ident = runtime.get_identity(session_id)
+    if ident is not None and str(ident.specialist) == "top_talent":
+        roots = tuple(r.expanduser().resolve() for r in mount.scratch_roots)
+        return resolve_readonly_bash_cwd(raw_cwd, roots), roots
+    ordered: list[Path] = []
+    wt = _session_worktree(runtime, session_id)
+    ws = await _session_explicit_workspace(runtime, session_id, mount.roots)
+    for candidate in (
+        wt.path if wt is not None else None,
+        ws,
+        *mount.roots,
+        *mount.scratch_roots,
+    ):
+        if candidate is not None:
+            ordered.append(candidate.expanduser().resolve())
+    roots = tuple(dict.fromkeys(ordered))
+    effective_cwd = raw_cwd or (str(roots[0]) if roots else "")
+    return resolve_readonly_bash_cwd(effective_cwd, roots), roots
+
+
 def validate_readonly_operands(
     argv: Sequence[str],
     cwd: Path,
@@ -1598,6 +1617,7 @@ def validate_readonly_operands(
     scratch_roots: Sequence[Path] = (),
 ) -> bool:
     """Ensure every path operand resolves inside roots and outside ~/.nika."""
+    dot_nika_allowed = (*roots, *scratch_roots)
     for raw in readonly_path_operands(argv):
         if not raw or raw == "-":
             continue
@@ -1611,7 +1631,7 @@ def validate_readonly_operands(
         ):
             return False
         if ".nika" in target.parts and not any(
-            target == s or s in target.parents for s in scratch_roots
+            target == s or s in target.parents for s in dot_nika_allowed
         ):
             return False
     return True
@@ -1630,10 +1650,11 @@ async def check_readonly_bash(
     allowed, reason = classify_plan_bash(command)
     if not allowed:
         return False, reason
-    roots = readonly_bash_roots(runtime, session_id)
     raw_cwd = str(arguments.get("cwd") or "").strip()
     try:
-        cwd = resolve_readonly_bash_cwd(raw_cwd, roots)
+        cwd, roots = await resolve_session_readonly_bash_target(
+            runtime, session_id, raw_cwd
+        )
     except (OSError, RuntimeError, PermissionError):
         return _deny(command)
     mount = getattr(runtime, "workspace_mount", None)
