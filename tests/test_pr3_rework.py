@@ -513,7 +513,11 @@ async def test_parallel_interleaved_tool_arg_fragments_coalesce_per_call(
     try:
         dec = await ledger.accept_ingress(
             IngressEnvelope(
-                "ev_par", "web", "web:par", "go", ReplyTarget(ReplyKind.WEB_ONLY)
+                "ev_par",
+                "web",
+                "web:par",
+                "go",
+                ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
         assert dec.task is not None
@@ -582,8 +586,9 @@ async def test_parallel_interleaved_tool_arg_fragments_coalesce_per_call(
         rows = await ledger.list_output_events(task.thread_key, limit=1000)
         tool_rows = [r for r in rows if r.kind == "step"]
         print("PARALLEL_TABLE", {"txs": len(txs), "rows": len(tool_rows)})
-        assert len(txs) <= 16, f"interleaved txs={len(txs)} (broke every 2 frags)"
-        for idx, name, ch, total in ((0, "read", "a", 480), (1, "grep", "b", 480)):
+        assert len(txs) <= 16, f"interleaved txs={len(txs)} (broke on index)"
+        specs = ((0, "read", "a", 480), (1, "grep", "b", 480))
+        for idx, name, ch, total in specs:
             call_rows = [
                 r
                 for r in tool_rows

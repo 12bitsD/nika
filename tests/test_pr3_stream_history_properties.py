@@ -48,7 +48,9 @@ async def _check_sse_cursors(
     return checked
 
 
-def _decode_sse_stream(chunks: list[bytes]) -> tuple[str, list[tuple[int, str]]]:
+def _decode_sse_stream(
+    chunks: list[bytes],
+) -> tuple[str, list[tuple[int, str]]]:
     """Return (concatenated text_delta string, non-delta (seq, kind) list)."""
     import json
 
@@ -107,7 +109,7 @@ async def _assert_one_cursor(
     ]
     assert seqs == sorted(set(seqs))
     assert all(s > after for s in seqs)
-    # Monotone resume: tail from state.seq must exactly match the remaining rows.
+    # Monotone resume: tail from state.seq must match the remaining rows.
     tail_state = _ReplayCursor(seq=state.seq)
     tail = [
         c
@@ -308,46 +310,70 @@ async def test_sse_paged_replay_matches_buffered_on_exhaustive_small_streams(
         await ledger.close()
 
 
+def _maybe_interleave_parallel(
+    rng: random.Random, seg_items: list[tuple[Any, Any]]
+) -> list[tuple[Any, Any]]:
+    if rng.random() >= 0.5:
+        return seg_items
+    frags = [
+        it for it in seg_items[:-1] if it[1].get("channel") == "tool_call"
+    ]
+    if not frags:
+        return seg_items
+    step = int(frags[0][1]["step"])
+    interleaved: list[tuple[Any, Any]] = []
+    for frag in frags:
+        parallel = (
+            "step",
+            {
+                "channel": "tool_call",
+                "step": step,
+                "index": 7,
+                "name": "grep",
+                "args_delta": "Z",
+            },
+        )
+        interleaved.extend((frag, parallel))
+    return interleaved + [seg_items[-1]]
+
+
+def _compacted_segment_maps(
+    compacted: list[tuple[Any, Any]],
+) -> list[dict[tuple[int, int], str]]:
+    out_segments: list[dict[tuple[int, int], str]] = []
+    current: dict[tuple[int, int], str] = {}
+    for k, p in compacted:
+        if k != "step" or p.get("channel") != "tool_call":
+            out_segments.append(current)
+            current = {}
+            continue
+        assert len(str(p["args_delta"]).encode("utf-8")) <= _DELTA_BYTES_MAX
+        key = (int(p["step"]), int(p["index"]))
+        assert key not in current, f"split segment across barrier: {key}"
+        current[key] = str(p["args_delta"])
+    out_segments.append(current)
+    if out_segments and not out_segments[-1]:
+        out_segments.pop()
+    return out_segments
+
+
 def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
-    """Randomized interleaved streams: per-(step, index) byte-exact, bounded,
-    and never crossing barrier events."""
+    """Interleaved streams: per-(step, index) byte-exact, bounded, no barrier
+    crossing."""
     rng = random.Random(20261213)
     for _ in range(120):
-        items: list[tuple[Any, dict[str, Any]]] = []
+        items: list[tuple[Any, Any]] = []
         segments: list[dict[tuple[int, int], list[str]]] = []
         barrier_count = 0
         for _seg in range(rng.randint(1, 12)):
             seg_raw, _seg_runs = _random_tool_segment(rng)
-            seg_items: list[tuple[Any, Any]] = list(seg_raw)
-            if rng.random() < 0.5:
-                # Interleave a parallel tool call inside the same step.
-                frags = [it for it in seg_items[:-1] if it[1].get("channel") == "tool_call"]
-                if frags:
-                    step = int(frags[0][1]["step"])
-                    other: list[tuple[Any, dict[str, Any]]] = [
-                        (
-                            "step",
-                            {
-                                "channel": "tool_call",
-                                "step": step,
-                                "index": 7,
-                                "name": "grep",
-                                "args_delta": "Z",
-                            },
-                        )
-                        for _ in frags
-                    ]
-                    interleaved: list[tuple[Any, Any]] = []
-                    for f0, f1 in zip(frags, other, strict=True):
-                        interleaved.extend((f0, f1))
-                    seg_items = interleaved + [seg_items[-1]]
+            seg_items = _maybe_interleave_parallel(rng, list(seg_raw))
             items.extend(seg_items)
             seg_map: dict[tuple[int, int], list[str]] = {}
             for k, p in seg_items:
                 if k == "step" and p.get("channel") == "tool_call":
-                    seg_map.setdefault((int(p["step"]), int(p["index"])), []).append(
-                        str(p["args_delta"])
-                    )
+                    key = (int(p["step"]), int(p["index"]))
+                    seg_map.setdefault(key, []).append(str(p["args_delta"]))
                 else:
                     barrier_count += 1
             segments.append(seg_map)
@@ -355,23 +381,7 @@ def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
         compacted = _compact_tool_arg_items(items)
         got_runs = _collect_tool_runs(compacted)
         assert sum(1 for r in got_runs if r[0] == "barrier") == barrier_count
-        # Verify segment bounds and per-segment per-(step, index) byte equality.
-        out_segments: list[dict[tuple[int, int], str]] = []
-        current: dict[tuple[int, int], str] = {}
-        for k, p in compacted:
-            if k != "step" or p.get("channel") != "tool_call":
-                out_segments.append(current)
-                current = {}
-                continue
-            assert len(str(p["args_delta"]).encode("utf-8")) <= _DELTA_BYTES_MAX
-            key = (int(p["step"]), int(p["index"]))
-            assert key not in current, (
-                f"same (step,index) split across non-adjacent segments: {key}"
-            )
-            current[key] = str(p["args_delta"])
-        out_segments.append(current)
-        if out_segments and not out_segments[-1]:
-            out_segments.pop()
+        out_segments = _compacted_segment_maps(compacted)
         assert len(out_segments) == len(segments)
         for got_seg, want_seg in zip(out_segments, segments, strict=True):
             assert got_seg == {k: "".join(v) for k, v in want_seg.items()}
