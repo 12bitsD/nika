@@ -867,7 +867,9 @@ async def test_queued_and_cancelled_tasks_do_not_inherit_other_turns(
     input_id, never inherit the running turn's model/tool spans."""
     storage = build_ledger_store(tmp_path / "queued_tl.db")
     provider = _GatedStreamProvider()
-    sched = NikaScheduler(make_scheduler_deps(storage, provider, NikaToolRuntime()))
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
     try:
         tk = "web:queued_tl"
         dec = await storage.ledger.accept_ingress(
@@ -916,9 +918,13 @@ async def test_queued_and_cancelled_tasks_do_not_inherit_other_turns(
             b3 = (
                 await client.get(f"/api/threads/{tk}/tasks/{t3}/timeline")
             ).json()
-        assert b1["explanation"]["coverage"]["model_calls"] == 1, b1["explanation"]
+        assert b1["explanation"]["coverage"]["model_calls"] == 1, b1[
+            "explanation"
+        ]
         assert b1["phases"]["queued"]["wall_ms"] < 60
-        assert b2["explanation"]["coverage"]["model_calls"] == 1, b2["explanation"]
+        assert b2["explanation"]["coverage"]["model_calls"] == 1, b2[
+            "explanation"
+        ]
         assert b2["phases"]["queued"]["wall_ms"] >= 40, b2["phases"]["queued"]
         assert b3["explanation"]["coverage"]["level"] == "task_row_only", b3
         assert b3["explanation"]["coverage"]["model_calls"] == 0, b3
@@ -928,7 +934,7 @@ async def test_queued_and_cancelled_tasks_do_not_inherit_other_turns(
         await storage.close()
 
 
-async def test_thread_timeline_locates_over_50_fast_turns_without_n_plus_1_scans(
+async def test_thread_timeline_locates_over_50_fast_turns_by_input_id(
     tmp_path: Path,
 ) -> None:
     """60 turns within a 1s window: thread timeline must locate each task's
@@ -955,22 +961,29 @@ async def test_thread_timeline_locates_over_50_fast_turns_without_n_plus_1_scans
             return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
 
     provider = _OneToolProvider()
-    sched = NikaScheduler(make_scheduler_deps(storage, provider, NikaToolRuntime()))
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
     try:
         tk = "web:fast60"
         ids: list[str] = []
         for i in range(60):
             tid = await sched.ingest(
                 IngressEnvelope(
-                    f"ev_f60_{i}", "web", tk, f"q{i}", ReplyTarget(ReplyKind.WEB_ONLY)
+                    f"ev_f60_{i}",
+                    "web",
+                    tk,
+                    f"q{i}",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
                 )
             )
             await sched.drain()
             ids.append(tid)
         await storage.ledger._run_write(
             lambda c: c.execute(
-                "UPDATE session_events SET occurred_at = "
-                "printf('2026-05-01T00:00:%02d.%03d+00:00', (seq / 120), (seq * 7) % 1000)"
+                "UPDATE session_events SET occurred_at = printf("
+                "'2026-05-01T00:00:%02d.%03d+00:00', "
+                "(seq / 120), (seq * 7) % 1000)"
             )
         )
         app = _app(storage, sched)
@@ -992,14 +1005,20 @@ async def test_thread_timeline_locates_over_50_fast_turns_without_n_plus_1_scans
                     await client.get(f"/api/threads/{tk}/timeline?limit=16")
                 ).json()
                 t45 = (
-                    await client.get(f"/api/threads/{tk}/tasks/{ids[45]}/timeline")
+                    await client.get(
+                        f"/api/threads/{tk}/tasks/{ids[45]}/timeline"
+                    )
                 ).json()
                 t44 = (
-                    await client.get(f"/api/threads/{tk}/tasks/{ids[44]}/timeline")
+                    await client.get(
+                        f"/api/threads/{tk}/tasks/{ids[44]}/timeline"
+                    )
                 ).json()
             finally:
                 snap.set_trace_callback(None)
-        assert 0 < len(queries) <= 8, f"N+1 session_events scans: {len(queries)}"
+        assert 0 < len(queries) <= 8, (
+            f"N+1 session_events scans: {len(queries)}"
+        )
         assert len(t45["tool_calls"]) == 1, t45["tool_calls"]
         assert len(t44["tool_calls"]) == 0, t44["tool_calls"]
         assert len(body["tasks"]) == 16
@@ -1040,10 +1059,14 @@ async def test_thread_timeline_aggregates_before_segment_truncation(
                     ),
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
-            return ModelResponse(content="done", finish_reason=FinishReason.STOP)
+            return ModelResponse(
+                content="done", finish_reason=FinishReason.STOP
+            )
 
     provider = _ManyToolSteps(212)
-    sched = NikaScheduler(make_scheduler_deps(storage, provider, NikaToolRuntime()))
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
     try:
         tk = "web:many_steps"
         tid = await sched.ingest(
