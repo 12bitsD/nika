@@ -39,8 +39,17 @@ from .workspace import (
 _MAX_SHARD_FILES = 64
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ITEMS = 20_000
+_MAX_QUERY_CHARS = 200
+_MAX_REGEX_CHARS = 120
+_MAX_REGEX_TEXT_CHARS = 4096
+_MAX_LINE_SPAN = 128
+_MAX_CITED_LINES = 256
+_MAX_POSTINGS = 256
+_GENERATOR_MARKER = "nika-shard-merge"
 _SHARD_SUFFIXES = frozenset({".md", ".txt", ".jsonl", ".json"})
 _SKIP_NAMES = frozenset({".env", "secrets.env", "credentials.json"})
+_JSON_RECORD_KEYS = ("question", "text", "item", "title", "content")
+_JSON_WRAPPER_KEYS = ("items", "questions", "shards", "entries", "records", "pool")
 _ITEM_LINE_RE = re.compile(
     r"^\s*(?:[-*•]|\d+[.)、:]|Q\d+[.)、: ]|[A-Za-z]+[-_]\d+[.)、: ])\s*(.+?)\s*$"
 )
@@ -114,7 +123,12 @@ SHARD_MERGE_SPEC = ToolSpec(
             },
             "query": {
                 "type": "string",
-                "description": "lookup 可选：正则过滤条目正文（如 '配额|403'）",
+                "description": "lookup 可选：按 '|' 分隔的字面子串过滤（如 '配额|403'）",
+            },
+            "query_mode": {
+                "type": "string",
+                "enum": ["literal", "regex"],
+                "description": "lookup 匹配模式：默认 literal（安全子串）；regex 限长并拒绝嵌套量词",
             },
             "section": {
                 "type": "string",
@@ -172,6 +186,7 @@ SHARD_MERGE_ACTIONS = ActionSchema(
                 "source": {"type": "string"},
                 "pattern": {"type": "string"},
                 "query": {"type": "string"},
+                "query_mode": {"type": "string", "enum": ["literal", "regex"]},
                 "section": {"type": "string"},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer"},
@@ -233,6 +248,7 @@ class ShardAudit:
     coverage: tuple[dict[str, Any], ...]
     uncovered_sections: tuple[str, ...]
     target_count: int = 0
+    errors: tuple[dict[str, str], ...] = ()
 
 
 def _normalize_text(text: str) -> str:
@@ -257,38 +273,79 @@ def _strip_provenance(text: str) -> tuple[str, str]:
     return text, ref
 
 
-def _parse_json_records(raw: str) -> list[tuple[int, str, str]]:
+def _extract_json_record(obj: Any) -> tuple[str, str] | None:
+    if isinstance(obj, str):
+        body = obj.strip()
+        return (body, "") if len(body) >= 4 else None
+    if not isinstance(obj, dict):
+        return None
+    body = next(
+        (str(obj[k]).strip() for k in _JSON_RECORD_KEYS if obj.get(k)),
+        "",
+    )
+    if not body:
+        return None
+    ref = str(obj.get("source") or obj.get("src") or obj.get("ref") or "").strip()
+    return body, ref
+
+
+def _parse_json_document(raw: str) -> list[tuple[int, str, str]]:
+    """Parse a full .json document (array, wrapper object, or single record)."""
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    doc = json.loads(stripped)
+    entries: list[Any]
+    if isinstance(doc, list):
+        entries = doc
+    elif isinstance(doc, dict):
+        if _extract_json_record(doc) is not None:
+            entries = [doc]
+        else:
+            wrapped = next(
+                (doc[k] for k in _JSON_WRAPPER_KEYS if isinstance(doc.get(k), list)),
+                None,
+            )
+            entries = wrapped if wrapped is not None else []
+    else:
+        raise ValueError("JSON 分片须为数组或对象")
+    records: list[tuple[int, str, str]] = []
+    for idx, entry in enumerate(entries, 1):
+        rec = _extract_json_record(entry)
+        if rec is not None:
+            records.append((idx, rec[0], rec[1]))
+    return records
+
+
+def _parse_jsonl_records(raw: str, errors: list[dict[str, str]], rel: str) -> list[tuple[int, str, str]]:
     records: list[tuple[int, str, str]] = []
     for lineno, line in enumerate(raw.splitlines(), 1):
         stripped = line.strip().rstrip(",")
         if not stripped or stripped in ("[", "]"):
             continue
-        if not stripped.startswith("{"):
-            continue
         try:
             obj = json.loads(stripped)
-        except ValueError:
+        except ValueError as exc:
+            errors.append({"file": rel, "error": f"JSONL 第 {lineno} 行解析失败：{exc}"})
             continue
-        if not isinstance(obj, dict):
-            continue
-        body = next(
-            (
-                str(obj[k]).strip()
-                for k in ("question", "text", "item", "title", "content")
-                if obj.get(k)
-            ),
-            "",
-        )
-        if body:
-            records.append((lineno, body, str(obj.get("source") or "").strip()))
+        rec = _extract_json_record(obj)
+        if rec is not None:
+            records.append((lineno, rec[0], rec[1]))
     return records
 
 
-def parse_shard_text(rel: str, raw: str, start_idx: int) -> list[ShardItem]:
-    """Extract candidate items with provenance from Markdown/text/JSONL."""
+def parse_shard_text(
+    rel: str, raw: str, start_idx: int, errors: list[dict[str, str]] | None = None
+) -> list[ShardItem]:
+    """Extract candidate items with provenance from Markdown/text/JSON/JSONL."""
     items: list[ShardItem] = []
-    json_recs = _parse_json_records(raw) if rel.endswith((".jsonl", ".json")) else []
-    if json_recs:
+    lower_rel = rel.lower()
+    json_recs: list[tuple[int, str, str]] | None = None
+    if lower_rel.endswith(".json"):
+        json_recs = _parse_json_document(raw)
+    elif lower_rel.endswith(".jsonl"):
+        json_recs = _parse_jsonl_records(raw, errors if errors is not None else [], rel)
+    if json_recs is not None:
         for offset, (lineno, body, ref) in enumerate(json_recs):
             items.append(
                 ShardItem(f"R{start_idx + offset:05d}", body, rel, lineno, ref)
@@ -319,6 +376,11 @@ def _cluster_items(items: Sequence[ShardItem]) -> list[EvidenceCluster]:
     grams = [_trigrams(nm) for nm in norms]
     seen_exact: dict[str, int] = {}
     inverted: dict[str, list[int]] = defaultdict(list)
+    df: dict[str, int] = {}
+    for gset in grams:
+        for g in gset:
+            df[g] = df.get(g, 0) + 1
+    df_cap = max(32, int(n * 0.08))
 
     def find(x: int) -> int:
         while parent[x] != x:
@@ -335,7 +397,9 @@ def _cluster_items(items: Sequence[ShardItem]) -> list[EvidenceCluster]:
         seen_exact[nm] = i
         candidates: set[int] = set()
         for g in grams[i]:
-            candidates.update(inverted[g][-40:])
+            postings = inverted.get(g)
+            if postings:
+                candidates.update(postings)
         for j in candidates:
             if j == i or not grams[j]:
                 continue
@@ -344,7 +408,14 @@ def _cluster_items(items: Sequence[ShardItem]) -> list[EvidenceCluster]:
             if union and inter / union >= 0.72:
                 parent[find(i)] = find(j)
         for g in grams[i]:
-            inverted[g].append(i)
+            if df[g] > df_cap:
+                continue
+            postings = inverted[g]
+            if len(postings) >= _MAX_POSTINGS:
+                df[g] = df_cap + 1
+                inverted.pop(g, None)
+                continue
+            postings.append(i)
 
     groups: dict[int, list[ShardItem]] = defaultdict(list)
     for i, it in enumerate(items):
@@ -379,6 +450,23 @@ class _SourceSection:
 
 
 _LINE_REF_RE = re.compile(r"(?:#L|:)(\d+)(?:[-–](?:L)?(\d+))?", re.IGNORECASE)
+
+
+def _format_line_ranges(lines: Sequence[int]) -> str:
+    """Format sorted unique line numbers, collapsing only contiguous runs."""
+    nums = sorted(set(lines))
+    if not nums:
+        return ""
+    parts: list[str] = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+        start = prev = n
+    parts.append(f"{start}" if start == prev else f"{start}-{prev}")
+    return ",".join(parts)
 
 
 def _extract_sections(source_text: str) -> list[_SourceSection]:
@@ -428,9 +516,7 @@ class _ResolvedItem:
     def coord_label(self) -> str:
         if not self.lines:
             return f"{self.source_file}（无行号）"
-        lo, hi = self.lines[0], self.lines[-1]
-        span = f"{lo}" if lo == hi else f"{lo}-{hi}"
-        return f"{self.source_file}:{span}"
+        return f"{self.source_file}:{_format_line_ranges(self.lines)}"
 
 
 def _resolve_cluster(
@@ -477,13 +563,16 @@ def _resolve_cluster(
 
 
 def _cited_lines(source_ref: str) -> list[int]:
-    out: list[int] = []
+    out: set[int] = set()
     for m in _LINE_REF_RE.finditer(source_ref):
         start = int(m.group(1))
         end = int(m.group(2)) if m.group(2) else start
-        if start <= end <= start + 500:
-            out.extend(range(start, end + 1))
-    return out
+        if end < start or end - start + 1 > _MAX_LINE_SPAN:
+            raise ValueError(f"引用行号区间过大或倒置：{source_ref[:80]}")
+        out.update(range(start, end + 1))
+        if len(out) > _MAX_CITED_LINES:
+            raise ValueError(f"单条引用行数超过上限（{_MAX_CITED_LINES}）：{source_ref[:80]}")
+    return sorted(out)
 
 
 def _coverage_for(
@@ -512,6 +601,47 @@ def _coverage_for(
     return coverage, uncovered
 
 
+def _validate_pattern(pattern: str) -> None:
+    norm = pattern.replace("\\", "/")
+    if norm.startswith(("/", "~")) or ".." in norm.split("/"):
+        raise ValueError("pattern 必须是分片目录内的相对 glob，禁止 '..' 或绝对路径")
+
+
+def _assert_no_symlink_between(root: Path, target: Path) -> None:
+    """Reject any symlink component from root down to target (inclusive)."""
+    try:
+        parts = target.relative_to(root).parts
+    except ValueError as exc:
+        raise PermissionError(f"路径越出分片目录：{target}") from exc
+    cur = root
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise PermissionError(f"拒绝读取符号链接路径：{target}")
+
+
+def _decode_shard_bytes(raw: bytes, rel: str, errors: list[dict[str, str]]) -> str | None:
+    for enc in ("utf-8-sig", "utf-16"):
+        if enc == "utf-16" and not raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            continue
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    errors.append({"file": rel, "error": "解码失败：文件不是有效的 UTF-8 文本，已跳过"})
+    return None
+
+
+def _is_generated_report(path: Path) -> bool:
+    if path.suffix.lower() not in (".md", ".html"):
+        return False
+    try:
+        head = path.read_bytes()[:512]
+    except OSError:
+        return False
+    return _GENERATOR_MARKER.encode("ascii") in head
+
+
 def audit_shards(
     shard_root: Path,
     *,
@@ -519,6 +649,7 @@ def audit_shards(
     pattern: str = "",
     source_path: Path | None = None,
     target_count: int = 0,
+    exclude_paths: Sequence[Path] = (),
 ) -> ShardAudit:
     """Scan shard files under shard_root (contained in base_root)."""
     resolved_root = shard_root.resolve()
@@ -527,41 +658,63 @@ def audit_shards(
         raise PermissionError("shard dir escapes permitted workspace")
     if not resolved_root.is_dir():
         raise FileNotFoundError(f"shard dir not found: {shard_root}")
+    if pattern:
+        _validate_pattern(pattern)
+    excluded = {p.resolve() for p in exclude_paths}
     globs = (pattern,) if pattern else ("*.md", "*.txt", "*.jsonl", "*.json")
     paths: list[Path] = []
     for g in globs:
         for p in sorted(resolved_root.glob(g)):
-            if not p.is_file() or p.is_symlink() or p.name in _SKIP_NAMES:
+            _assert_no_symlink_between(resolved_root, p)
+            rp = p.resolve()
+            if rp != resolved_root and resolved_root not in rp.parents:
+                raise PermissionError(f"分片路径越出目录：{p}")
+            if rp != resolved_base and resolved_base not in rp.parents:
+                raise PermissionError(f"分片路径越出工作区：{p}")
+            if rp in excluded or not p.is_file() or p.name in _SKIP_NAMES:
                 continue
             if p.suffix.lower() not in _SHARD_SUFFIXES:
                 continue
-            if p.name.endswith((".report.md", ".evidence.md")):
+            if p.name.endswith((".report.md", ".evidence.md")) or _is_generated_report(p):
                 continue
             if p not in paths:
                 paths.append(p)
+    if len(paths) > _MAX_SHARD_FILES:
+        raise ValueError(f"分片文件数超过上限（{_MAX_SHARD_FILES}）")
     files_meta: list[dict[str, Any]] = []
     all_items: list[ShardItem] = []
-    for p in paths[:_MAX_SHARD_FILES]:
-        if p.stat().st_size > _MAX_FILE_BYTES:
-            continue
+    errors: list[dict[str, str]] = []
+    for p in paths:
         rel = str(p.relative_to(resolved_base))
-        items = parse_shard_text(
-            rel, p.read_text(encoding="utf-8", errors="ignore"), len(all_items) + 1
-        )
+        size = p.stat().st_size
+        if size > _MAX_FILE_BYTES:
+            raise ValueError(f"分片文件超过大小上限（{_MAX_FILE_BYTES} bytes）：{rel}")
+        text = _decode_shard_bytes(p.read_bytes(), rel, errors)
+        if text is None:
+            continue
+        try:
+            items = parse_shard_text(rel, text, len(all_items) + 1, errors)
+        except ValueError as exc:
+            errors.append({"file": rel, "error": f"解析失败：{exc}"})
+            continue
+        for it in items:
+            if it.source_ref:
+                _cited_lines(it.source_ref)
+        if len(all_items) + len(items) > _MAX_ITEMS:
+            raise ValueError(f"分片条目总数超过上限（{_MAX_ITEMS}）")
         all_items.extend(items)
         files_meta.append({"file": rel, "items": len(items)})
-        if len(all_items) >= _MAX_ITEMS:
-            all_items = all_items[:_MAX_ITEMS]
-            break
     clusters = _cluster_items(all_items)
     dup_groups = [
         tuple(m.item_id for m in c.members) for c in clusters if len(c.members) > 1
     ]
-    source_text = (
-        source_path.read_text(encoding="utf-8", errors="ignore")
-        if source_path is not None and source_path.is_file()
-        else ""
-    )
+    source_text = ""
+    if source_path is not None and source_path.is_file():
+        if source_path.stat().st_size > _MAX_FILE_BYTES:
+            raise ValueError(f"原文超过大小上限（{_MAX_FILE_BYTES} bytes）：{source_path.name}")
+        source_text = (
+            _decode_shard_bytes(source_path.read_bytes(), source_path.name, errors) or ""
+        )
     coverage, uncovered = _coverage_for(clusters, source_text)
     return ShardAudit(
         files=tuple(files_meta),
@@ -571,6 +724,7 @@ def audit_shards(
         coverage=tuple(coverage),
         uncovered_sections=tuple(uncovered),
         target_count=target_count,
+        errors=tuple(errors),
     )
 
 
@@ -587,6 +741,7 @@ def audit_summary(audit: ShardAudit) -> dict[str, Any]:
         "shortfall": max(0, audit.target_count - unique) if audit.target_count else 0,
         "coverage": list(audit.coverage),
         "uncovered_sections": list(audit.uncovered_sections),
+        "errors": list(audit.errors),
         "citation_note": _CITATION_SEMANTICS_NOTE,
         "sample_items": [
             {
@@ -599,6 +754,39 @@ def audit_summary(audit: ShardAudit) -> dict[str, Any]:
     }
 
 
+def _compile_safe_regex(pattern: str) -> re.Pattern[str]:
+    if len(pattern) > _MAX_REGEX_CHARS:
+        raise ValueError(f"正则长度超过上限（{_MAX_REGEX_CHARS}）")
+    if re.search(r"\\[1-9]", pattern):
+        raise ValueError("正则禁止使用反向引用")
+    group_has_quant: list[bool] = []
+    escaped = False
+    in_class = False
+    for idx, ch in enumerate(pattern):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+        elif ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif not in_class:
+            if ch == "(":
+                group_has_quant.append(False)
+            elif ch == ")" and group_has_quant:
+                inner_quant = group_has_quant.pop()
+                if group_has_quant and inner_quant:
+                    group_has_quant[-1] = True
+                if inner_quant and idx + 1 < len(pattern) and pattern[idx + 1] in "+*?{":
+                    raise ValueError("拒绝含嵌套量词的正则（ReDoS 风险），请改用默认字面匹配")
+            elif ch in "+*{":
+                if group_has_quant:
+                    group_has_quant[-1] = True
+    return re.compile(pattern, re.IGNORECASE)
+
+
 def _lookup_items(
     audit: ShardAudit,
     *,
@@ -607,17 +795,31 @@ def _lookup_items(
     section: str,
     offset: int,
     limit: int,
+    query_mode: str = "literal",
 ) -> dict[str, Any]:
-    rx = re.compile(query, re.IGNORECASE) if query else None
-    source_lines = (
-        source_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        if source_path is not None and source_path.is_file()
-        else []
-    )
+    if len(query) > _MAX_QUERY_CHARS:
+        raise ValueError(f"query 长度超过上限（{_MAX_QUERY_CHARS}）")
+    rx: re.Pattern[str] | None = None
+    tokens: list[str] = []
+    if query:
+        if query_mode == "regex":
+            rx = _compile_safe_regex(query)
+        elif query_mode == "literal":
+            tokens = [t.strip().casefold() for t in query.split("|") if t.strip()]
+        else:
+            raise ValueError(f"unsupported query_mode: {query_mode}")
+    source_lines: list[str] = []
+    if source_path is not None and source_path.is_file():
+        if source_path.stat().st_size > _MAX_FILE_BYTES:
+            raise ValueError(f"原文超过大小上限（{_MAX_FILE_BYTES} bytes）：{source_path.name}")
+        source_lines = source_path.read_text(encoding="utf-8-sig").splitlines()
     sections = _extract_sections("\n".join(source_lines)) if source_lines else []
     hits: list[dict[str, Any]] = []
     for c in audit.clusters:
-        if rx is not None and not rx.search(c.canonical.text):
+        text = c.canonical.text
+        if rx is not None and not rx.search(text[:_MAX_REGEX_TEXT_CHARS]):
+            continue
+        if tokens and not any(tok in text.casefold() for tok in tokens):
             continue
         lines = sorted(
             {ln for m in c.members if m.source_ref for ln in _cited_lines(m.source_ref)}
@@ -652,7 +854,9 @@ def _resolve_selections(
 ) -> tuple[list[tuple[EvidenceCluster, str]], list[dict[str, Any]], str]:
     if not source_path.is_file():
         raise FileNotFoundError(f"source file not found: {source_path}")
-    source_lines = source_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    if source_path.stat().st_size > _MAX_FILE_BYTES:
+        raise ValueError(f"原文超过大小上限（{_MAX_FILE_BYTES} bytes）：{source_path.name}")
+    source_lines = source_path.read_text(encoding="utf-8-sig").splitlines()
     sections = _extract_sections("\n".join(source_lines))
     by_id = {c.canonical.item_id: c for c in audit.clusters}
     if not selections:
@@ -709,8 +913,7 @@ def _resolve_selections(
             member_items.append(mc)
         all_ids = [m.item_id for m in member_items]
         all_lines = sorted({ln for m in member_items for ln in m.lines})
-        lo, hi = all_lines[0], all_lines[-1]
-        span = f"{lo}" if lo == hi else f"{lo}-{hi}"
+        span = _format_line_ranges(all_lines)
         note = str(sel.get("note") or "").strip()
         selected.append((by_id[cid], note))
         resolved_out.append(
@@ -767,6 +970,7 @@ def _render_markdown(
 ) -> str:
     unique = len(audit.clusters)
     lines = [
+        f"<!-- generator: {_GENERATOR_MARKER} -->",
         f"# {title}",
         "",
         f"- 原始条目：{audit.raw_count} ｜ 去重后：{unique} ｜ "
@@ -775,16 +979,14 @@ def _render_markdown(
         f"{len(audit.coverage)}",
         f"- 引用说明：{_CITATION_SEMANTICS_NOTE}",
     ]
+    if audit.errors:
+        lines.append("- 读取告警：" + "；".join(f"{e['file']}: {e['error']}" for e in audit.errors))
     if audit.uncovered_sections:
         lines.append("- 覆盖缺口：" + "、".join(audit.uncovered_sections))
     if resolved:
         lines.extend(["", "## 精选收敛清单（坐标由冻结分片解析）", ""])
         for item in resolved:
-            span = (
-                f"{item['lines'][0]}"
-                if len(item["lines"]) == 1
-                else f"{item['lines'][0]}-{item['lines'][-1]}"
-            )
+            span = _format_line_ranges(item["lines"])
             ids = "/".join(item["member_ids"])
             suffix = f" — {item['note']}" if item["note"] else ""
             lines.append(
@@ -840,6 +1042,7 @@ def _render_html(
     unique = len(audit.clusters)
     parts = [
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+        f"<meta name=\"generator\" content=\"{_GENERATOR_MARKER}\">",
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">",
         f"<title>{esc(title)}</title><style>{_HTML_STYLE}</style></head><body>",
         f"<h1>{esc(title)}</h1>",
@@ -848,6 +1051,12 @@ def _render_html(
         f"<b>{len(audit.coverage) - len(audit.uncovered_sections)}/{len(audit.coverage)}</b>"
         f"<br>{esc(_CITATION_SEMANTICS_NOTE)}</div>",
     ]
+    if audit.errors:
+        parts.append(
+            "<div class=\"gap\"><b>读取告警：</b>"
+            + esc("；".join(f"{e['file']}: {e['error']}" for e in audit.errors))
+            + "</div>"
+        )
     if audit.uncovered_sections:
         parts.append(
             "<div class=\"gap\"><b>覆盖缺口（无分片条目命中）：</b>"
@@ -857,11 +1066,7 @@ def _render_html(
     if resolved:
         parts.append("<h2>精选收敛清单（坐标由冻结分片解析）</h2><ol>")
         for item in resolved:
-            span = (
-                f"{item['lines'][0]}"
-                if len(item["lines"]) == 1
-                else f"{item['lines'][0]}-{item['lines'][-1]}"
-            )
+            span = _format_line_ranges(item["lines"])
             ids = "/".join(item["member_ids"])
             note_html = f"<div class=\"meta\">{esc(str(item['note']))}</div>" if item["note"] else ""
             parts.append(
@@ -924,12 +1129,23 @@ def run_shard_merge(
     )
     if action not in ("audit", "lookup", "select", "render"):
         raise ValueError(f"unsupported shard_merge action: {action}")
+    exclude: list[Path] = []
+    out_html: Path | None = None
+    out_md: Path | None = None
+    if action in ("select", "render"):
+        out_html = resolve_write_path(str(args["out_path"]), write_roots, denied_write_roots)
+        if out_html.suffix.lower() != ".html":
+            out_html = out_html.with_suffix(".html")
+        out_md = out_html.with_suffix(".md")
+        resolve_write_path(str(out_md), write_roots, denied_write_roots)
+        exclude = [out_html, out_md]
     audit = audit_shards(
         shard_root,
         base_root=base_root,
         pattern=str(args.get("pattern") or "").strip(),
         source_path=source_path,
         target_count=int(args.get("target_count") or 0),
+        exclude_paths=exclude,
     )
     if action == "audit":
         return Completed(json.dumps(audit_summary(audit), ensure_ascii=False))
@@ -941,14 +1157,11 @@ def run_shard_merge(
             section=str(args.get("section") or "").strip(),
             offset=int(args.get("offset") or 0),
             limit=int(args.get("limit") or 40),
+            query_mode=str(args.get("query_mode") or "literal").strip(),
         )
         return Completed(json.dumps(result, ensure_ascii=False))
 
-    out_html = resolve_write_path(str(args["out_path"]), write_roots, denied_write_roots)
-    if out_html.suffix.lower() != ".html":
-        out_html = out_html.with_suffix(".html")
-    out_md = out_html.with_suffix(".md")
-    resolve_write_path(str(out_md), write_roots, denied_write_roots)
+    assert out_html is not None and out_md is not None
 
     resolved: list[dict[str, Any]] | None = None
     top_markdown = ""
