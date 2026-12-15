@@ -118,7 +118,7 @@ export class WorkspaceDrawerController {
       api,
       onOpenFile: (path) => this.openFile(path),
       onOpenSearch: () => onOpenSearch?.(),
-      onPreviewFile: (path) => this.openPreviewPath(path),
+      onPreviewFile: (path, opt) => this.openPreviewPath(path, opt),
       onBindWorkspace: () => this.onFocusWorkspace?.(),
     });
     this.codeViewer = new CodeViewerController(
@@ -128,7 +128,7 @@ export class WorkspaceDrawerController {
         api,
         onQuote: (ref) => insertPrompt(ref),
         onSendToAgent: (text) => insertPrompt(text),
-        onPreviewPath: (path) => this.openPreviewPath(path),
+        onPreviewPath: (path, opt) => this.openPreviewPath(path, opt),
         onBindWorkspace: () => this.onFocusWorkspace?.(),
         onOpenDiff: (path) => this.openDiffInChanges(path),
       },
@@ -142,7 +142,7 @@ export class WorkspaceDrawerController {
         onQuote: (ref) => insertPrompt(ref),
         onSendToAgent: (text) => insertPrompt(text),
         onOpenFile: (path) => this.openFile(path),
-        onOpenPreviewPath: (path) => this.openPreviewPath(path),
+        onOpenPreviewPath: (path, opt) => this.openPreviewPath(path, opt),
         onNotify: (msg) => onNotify?.(msg),
       },
     );
@@ -152,7 +152,7 @@ export class WorkspaceDrawerController {
       {
         api,
         onOpenFile: (path) => this.openFile(path),
-        onPreviewFile: (path) => this.openPreviewPath(path),
+        onPreviewFile: (path, opt) => this.openPreviewPath(path, opt),
         onPromptAgent: (text) => insertPrompt(text),
         onConfirmRollback: (path) => this.openRollbackConfirm(path),
         onSummary: (sum) => this._syncBadges(sum),
@@ -992,19 +992,21 @@ export class WorkspaceDrawerController {
     this._syncChrome();
   }
 
-  openFile(path, { line = 1, endLine = 0, expect = '' } = {}) {
+  openFile(path, { line = 1, endLine = 0, expect = '', target = '' } = {}) {
     if (!path) {
       return;
     }
     this._userPinnedFile = true;
     if (isImagePath(path)) {
       this._openWithOptionalSplit('preview');
-      void this.preview.openPath(path);
+      void this.preview.openPath(path, { target });
       return;
     }
     this._openWithOptionalSplit('files');
-    this.fileTree.setActivePath(path, { scroll: true });
-    void this.codeViewer.openPath(path, { line, endLine, expect });
+    if (!target) {
+      this.fileTree.setActivePath(path, { scroll: true });
+    }
+    void this.codeViewer.openPath(path, { line, endLine, expect, target });
     this._notifyActiveFile(path);
   }
 
@@ -1023,12 +1025,12 @@ export class WorkspaceDrawerController {
     void this.changes.refresh().then(() => this.changes.openDiff(path));
   }
 
-  openPreviewPath(path, { anchor = '' } = {}) {
+  openPreviewPath(path, { anchor = '', target = '' } = {}) {
     if (!path) {
       return;
     }
     this.openTab('preview');
-    return this.preview.openPath(path, { anchor });
+    return this.preview.openPath(path, { anchor, target });
   }
 
   openSnippet({ name = 'snippet.txt', lang = '', text = '' } = {}) {
