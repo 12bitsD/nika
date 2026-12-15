@@ -122,7 +122,11 @@ def test_verify_preflight_reports_missing_tool_before_pytest(
     missing = frozenset({missing_tool})
     venv_bin = _fake_venv(tmp_path, missing)
     log_path = tmp_path / "calls.log"
-    bits_bin = tmp_path / "missing-bits" if missing_tool == "bits" else "true"
+    bits_bin = (
+        tmp_path / "missing-bits"
+        if missing_tool == "bits"
+        else _fake_bits_bin(tmp_path)
+    )
     proc = _run_verify(
         venv_bin, log_path, extra_env={"BITS_BIN": str(bits_bin)}
     )
@@ -139,7 +143,11 @@ def test_verify_fast_runs_static_gates_and_selected_pytest(
     log_path = tmp_path / "calls.log"
     bits_log = tmp_path / "bits.log"
     bits_stub = tmp_path / "bits-stub"
-    _write_executable(bits_stub, f'echo "bits $*" >> "{bits_log}"\n')
+    _write_executable(
+        bits_stub,
+        f'echo "bits $*" >> "{bits_log}"\n'
+        "echo '{\"results\": [], \"scan_errors\": []}'\n",
+    )
     proc = _run_verify(
         venv_bin,
         log_path,
@@ -194,12 +202,23 @@ def test_verify_renders_localized_bits_baseline_when_present(
 def test_verify_full_mode_runs_hygiene_after_pytest(tmp_path: Path) -> None:
     venv_bin = _fake_venv(tmp_path, frozenset())
     log_path = tmp_path / "calls.log"
-    proc = _run_verify(venv_bin, log_path, extra_env={"BITS_BIN": "true"})
+    proc = _run_verify(
+        venv_bin, log_path, extra_env={"BITS_BIN": _fake_bits_bin(tmp_path)}
+    )
     assert proc.returncode == 0, proc.stderr
     calls = log_path.read_text(encoding="utf-8").splitlines()
     assert "pytest" in calls
     assert "python scripts/check_hygiene.py" in calls
     assert "VERIFY_ALL_GREEN" in proc.stdout
+
+
+def _fake_bits_bin(root: Path) -> str:
+    stub = root / "fake-bits"
+    _write_executable(
+        stub,
+        'cat <<\'EOF\'\n{"results": [], "scan_errors": []}\nEOF\nexit 0\n',
+    )
+    return str(stub)
 
 
 def _fake_mypy_venv(
@@ -233,7 +252,7 @@ def test_verify_mypy_runs_full_tree_and_fails_on_new_diagnostics(
     proc = _run_verify(
         venv_bin,
         log_path,
-        extra_env={"VERIFY_FAST": "1", "BITS_BIN": "true"},
+        extra_env={"VERIFY_FAST": "1", "BITS_BIN": _fake_bits_bin(tmp_path)},
     )
     calls = log_path.read_text(encoding="utf-8").splitlines()
     assert any(
@@ -267,7 +286,7 @@ def test_verify_mypy_tolerates_known_baseline_with_line_drift_honestly(
     proc = _run_verify(
         venv_bin,
         log_path,
-        extra_env={"VERIFY_FAST": "1", "BITS_BIN": "true"},
+        extra_env={"VERIFY_FAST": "1", "BITS_BIN": _fake_bits_bin(tmp_path)},
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     assert shifted in proc.stdout
@@ -320,11 +339,14 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "file": f"{amp_root}/src/a.py",
         "range": {"start": {"line": 42, "column": 81}},
     }
-    bits_out.write_text(json.dumps({"results": [shifted]}), encoding="utf-8")
+    bits_out.write_text(
+        json.dumps({"results": [shifted], "scan_errors": []}), encoding="utf-8"
+    )
     bits_stub = tmp_path / "bits-stub"
     _write_executable(
         bits_stub,
-        f'if [[ "$*" == *"--format json"* ]]; then cat "{bits_out}"; exit 1; fi\n'
+        f'if [[ "$*" == *"--format json"* ]]; then\n'
+        f'  cat "{bits_out}"; exit 1\nfi\n'
         "exit 0\n",
     )
     clean_env = {k: v for k, v in os.environ.items() if k != "VERIFY_FAST"}
@@ -502,3 +524,67 @@ def test_mypy_gate_normalizes_cwd_relative_diagnostics_outside_root(
     )
     assert proc.returncode == 0, proc.stderr
     assert "new mypy errors: 0" in proc.stdout
+
+
+def _run_bits_gate(
+    bits_bin: str,
+) -> subprocess.CompletedProcess[str]:
+
+    return subprocess.run(
+        [
+            "/usr/bin/env",
+            "python3",
+            str(REPO_ROOT / "scripts" / "check_bits_baseline.py"),
+            "--root",
+            str(REPO_ROOT),
+            "--bits-bin",
+            bits_bin,
+            "--baseline",
+            str(REPO_ROOT / "bits-baseline.json"),
+            "--",
+            "src",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_bits_gate_fails_closed_on_bin_false_and_empty_rc1(
+    tmp_path: Path,
+) -> None:
+    empty_rc1 = tmp_path / "bits_empty_rc1"
+    _write_executable(empty_rc1, "exit 1\n")
+    for binary in ("/bin/false", str(empty_rc1)):
+        proc = _run_bits_gate(binary)
+        assert proc.returncode != 0, (binary, proc.stdout, proc.stderr)
+
+
+def test_bits_gate_fails_when_scan_errors_present(tmp_path: Path) -> None:
+    import json
+
+    payload = json.dumps(
+        {
+            "results": [],
+            "scan_errors": ["src/nika/db.py: failed to parse"],
+        }
+    )
+    for rc in (0, 1):
+        stub = tmp_path / f"bits_scan_err_{rc}"
+        _write_executable(stub, f"cat <<'EOF'\n{payload}\nEOF\nexit {rc}\n")
+        proc = _run_bits_gate(str(stub))
+        assert proc.returncode != 0, (rc, proc.stdout, proc.stderr)
+        assert "SCAN_ERRORS" in (proc.stdout + proc.stderr)
+
+
+def test_bits_gate_passes_clean_json_and_fails_on_exit_gt1(
+    tmp_path: Path,
+) -> None:
+    clean = tmp_path / "bits_clean"
+    _write_executable(
+        clean, 'printf \'{"results": [], "scan_errors": []}\\n\'\nexit 0\n'
+    )
+    assert _run_bits_gate(str(clean)).returncode == 0
+    fatal = tmp_path / "bits_fatal"
+    _write_executable(fatal, "exit 2\n")
+    assert _run_bits_gate(str(fatal)).returncode == 2

@@ -30,6 +30,7 @@ from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
+    TaskKind,
     TaskStatus,
 )
 from nika.feishu import FeishuAdapter
@@ -857,3 +858,242 @@ def test_waiting_approval_and_final_failure_are_not_mislabeled() -> None:
     reasons = {s.get("reason") for s in tl["phases"]["unobserved"]["segments"]}
     assert "approval_wait" in reasons, reasons
     assert "retry_backoff" not in reasons, reasons
+
+
+async def test_queued_and_cancelled_tasks_do_not_inherit_other_turns(
+    tmp_path: Path,
+) -> None:
+    """Queued follow-up and queued-cancelled tasks must match turns by
+    input_id, never inherit the running turn's model/tool spans."""
+    storage = build_ledger_store(tmp_path / "queued_tl.db")
+    provider = _GatedStreamProvider()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
+    try:
+        tk = "web:queued_tl"
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_run1", "web", tk, "first", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        assert dec.task is not None
+        t1 = dec.task.task_id
+        sched._runs.ensure_task(dec.task)
+        await asyncio.wait_for(provider.entered.wait(), timeout=2.0)
+        task_ids = [t1]
+        for ev_id, prompt in (("ev_run2", "second"), ("ev_cancel3", "third")):
+            followup = await storage.ledger.enqueue_resident_followup(
+                ChildTaskSpec(
+                    parent_task_id=None,
+                    origin_event_id=ev_id,
+                    origin_call_id=None,
+                    thread_key=tk,
+                    kind=TaskKind.INGRESS,
+                    specialist="main",
+                    depth=0,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            task_ids.append(followup.task_id)
+            sched._runs.ensure_task(followup)
+        _t1, t2, t3 = task_ids
+        assert await storage.ledger.cancel_task_if_open(t3)
+        await asyncio.sleep(0.08)
+        provider.release.set()
+        await sched.drain()
+
+        app = _app(storage, sched)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            b1 = (
+                await client.get(f"/api/threads/{tk}/tasks/{t1}/timeline")
+            ).json()
+            b2 = (
+                await client.get(f"/api/threads/{tk}/tasks/{t2}/timeline")
+            ).json()
+            b3 = (
+                await client.get(f"/api/threads/{tk}/tasks/{t3}/timeline")
+            ).json()
+        assert b1["explanation"]["coverage"]["model_calls"] == 1, b1[
+            "explanation"
+        ]
+        assert b1["phases"]["queued"]["wall_ms"] < 60
+        assert b2["explanation"]["coverage"]["model_calls"] == 1, b2[
+            "explanation"
+        ]
+        assert b2["phases"]["queued"]["wall_ms"] >= 40, b2["phases"]["queued"]
+        assert b3["explanation"]["coverage"]["level"] == "task_row_only", b3
+        assert b3["explanation"]["coverage"]["model_calls"] == 0, b3
+        assert b3["phases"]["model_generating"]["wall_ms"] == 0, b3
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_thread_timeline_locates_over_50_fast_turns_by_input_id(
+    tmp_path: Path,
+) -> None:
+    """60 turns within a 1s window: thread timeline must locate each task's
+    own turn by input_id with a bounded number of indexed SQL queries."""
+    storage = build_ledger_store(tmp_path / "fast60.db")
+
+    class _OneToolProvider(StaticModelProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.n = 0
+
+        async def complete(
+            self, request: Any, *, attempt: int, cancel: asyncio.Event
+        ) -> ModelResponse:
+            self.n += 1
+            if self.n == 46:
+                return ModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall("c46", "team_ctl", '{"action":"roster"}'),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
+
+    provider = _OneToolProvider()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
+    try:
+        tk = "web:fast60"
+        ids: list[str] = []
+        for i in range(60):
+            tid = await sched.ingest(
+                IngressEnvelope(
+                    f"ev_f60_{i}",
+                    "web",
+                    tk,
+                    f"q{i}",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            await sched.drain()
+            ids.append(tid)
+        await storage.ledger._run_write(
+            lambda c: c.execute(
+                "UPDATE session_events SET occurred_at = printf("
+                "'2026-05-01T00:00:%02d.%03d+00:00', "
+                "(seq / 120), (seq * 7) % 1000)"
+            )
+        )
+        app = _app(storage, sched)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            queries: list[str] = []
+
+            def _trace(sql: str) -> None:
+                if "session_events" in sql:
+                    queries.append(sql)
+
+            snap = storage.ledger._snapshot_conn
+            assert snap is not None
+            snap.set_trace_callback(_trace)
+            try:
+                body = (
+                    await client.get(f"/api/threads/{tk}/timeline?limit=16")
+                ).json()
+                t45 = (
+                    await client.get(
+                        f"/api/threads/{tk}/tasks/{ids[45]}/timeline"
+                    )
+                ).json()
+                t44 = (
+                    await client.get(
+                        f"/api/threads/{tk}/tasks/{ids[44]}/timeline"
+                    )
+                ).json()
+            finally:
+                snap.set_trace_callback(None)
+        assert 0 < len(queries) <= 8, (
+            f"N+1 session_events scans: {len(queries)}"
+        )
+        assert len(t45["tool_calls"]) == 1, t45["tool_calls"]
+        assert len(t44["tool_calls"]) == 0, t44["tool_calls"]
+        assert len(body["tasks"]) == 16
+        for item in body["tasks"]:
+            assert item["explanation"]["coverage"]["level"] in (
+                "measured",
+                "partial_ttft",
+            ), item
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_thread_timeline_aggregates_before_segment_truncation(
+    tmp_path: Path,
+) -> None:
+    """A task with >200 segments must not have its early segments silently
+    reclassified as unobserved in the aggregated thread HTTP timeline."""
+    storage = build_ledger_store(tmp_path / "many_steps.db")
+
+    class _ManyToolSteps(StaticModelProvider):
+        def __init__(self, steps: int) -> None:
+            super().__init__()
+            self.left = steps
+
+        async def complete(
+            self, request: Any, *, attempt: int, cancel: asyncio.Event
+        ) -> ModelResponse:
+            if self.left > 0:
+                self.left -= 1
+                await asyncio.sleep(0.002)
+                return ModelResponse(
+                    content="",
+                    tool_calls=(
+                        ToolCall(
+                            f"c_{self.left}", "team_ctl", '{"action":"roster"}'
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                content="done", finish_reason=FinishReason.STOP
+            )
+
+    provider = _ManyToolSteps(212)
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
+    try:
+        tk = "web:many_steps"
+        tid = await sched.ingest(
+            IngressEnvelope(
+                "ev_many", "web", tk, "work", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        await sched.drain()
+        app = _app(storage, sched)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            task_tl = (
+                await client.get(f"/api/threads/{tk}/tasks/{tid}/timeline")
+            ).json()
+            thread_tl = (
+                await client.get(f"/api/threads/{tk}/timeline?limit=1")
+            ).json()
+        assert task_tl["phases"]["model_generating"]["segment_count"] > 200
+        assert len(task_tl["phases"]["model_generating"]["segments"]) == 200
+        task_unobserved_ms = task_tl["phases"]["unobserved"]["wall_ms"]
+        thread_unobserved_ms = thread_tl["phases"]["unobserved"]["wall_ms"]
+        assert abs(thread_unobserved_ms - task_unobserved_ms) <= 5.0, (
+            thread_unobserved_ms,
+            task_unobserved_ms,
+        )
+    finally:
+        await sched.close()
+        await storage.close()

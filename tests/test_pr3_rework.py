@@ -501,3 +501,104 @@ def test_feed_view_reset_clears_pagination_cursor() -> None:
     )
     assert out["before"] == "t_old"
     assert out["after"] == "", out
+
+
+async def test_parallel_interleaved_tool_arg_fragments_coalesce_per_call(
+    tmp_path: Path,
+) -> None:
+    """Interleaved parallel tool calls (index 0,1,0,1 at 5ms) must coalesce
+    within each 50ms window instead of breaking on every index switch."""
+    ledger = NikaLedger(tmp_path / "parallel_tools.db")
+    bus = OutputEventBus(ledger)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_par",
+                "web",
+                "web:par",
+                "go",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        task = dec.task
+        bridge = UnifiedPreviewBridge(
+            bus=bus,
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist="coder",
+        )
+        txs: list[int] = []
+        real_rw = ledger._run_write
+
+        async def _counted(fn: Any) -> Any:
+            txs.append(1)
+            return await real_rw(fn)
+
+        ledger._run_write = _counted  # type: ignore[method-assign]
+        try:
+            seq = 0
+            for i in range(40):
+                for idx, name, ch in ((0, "read", "a"), (1, "grep", "b")):
+                    seq += 1
+                    bridge.publish(
+                        PreviewEvent(
+                            stream_id="s1",
+                            seq=seq,
+                            session_id=task.session_id,
+                            turn=1,
+                            step=1,
+                            attempt=1,
+                            kind=PreviewKind.DELTA,
+                            delta={
+                                "channel": "tool_call",
+                                "index": idx,
+                                "name_delta": name if i == 0 else "",
+                                "arguments_delta": ch * 12,
+                            },
+                        )
+                    )
+                    await asyncio.sleep(0.005)
+            # Barrier: step 2 fragment must never merge into step 1 rows.
+            seq += 1
+            bridge.publish(
+                PreviewEvent(
+                    stream_id="s1",
+                    seq=seq,
+                    session_id=task.session_id,
+                    turn=1,
+                    step=2,
+                    attempt=1,
+                    kind=PreviewKind.DELTA,
+                    delta={
+                        "channel": "tool_call",
+                        "index": 0,
+                        "name_delta": "bash",
+                        "arguments_delta": "c" * 8,
+                    },
+                )
+            )
+            await bridge.flush()
+        finally:
+            ledger._run_write = real_rw  # type: ignore[method-assign]
+
+        rows = await ledger.list_output_events(task.thread_key, limit=1000)
+        tool_rows = [r for r in rows if r.kind == "step"]
+        print("PARALLEL_TABLE", {"txs": len(txs), "rows": len(tool_rows)})
+        assert len(txs) <= 16, f"interleaved txs={len(txs)} (broke on index)"
+        specs = ((0, "read", "a", 480), (1, "grep", "b", 480))
+        for idx, name, ch, total in specs:
+            call_rows = [
+                r
+                for r in tool_rows
+                if r.payload.get("step") == 1 and r.payload.get("name") == name
+            ]
+            joined = "".join(str(r.payload["args_delta"]) for r in call_rows)
+            assert joined == ch * total, (idx, len(joined))
+            assert call_rows and call_rows[0].payload.get("name") == name
+        step2 = [r for r in tool_rows if r.payload.get("step") == 2]
+        assert len(step2) == 1 and step2[0].payload["args_delta"] == "c" * 8
+        assert all(r.payload.get("step") in (1, 2) for r in tool_rows)
+    finally:
+        await ledger.close()

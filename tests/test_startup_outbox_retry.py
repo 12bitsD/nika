@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import Any
 
 from nextloop import (
     CandidateRequest,
@@ -373,3 +374,154 @@ async def test_v19_outbox_schema_migrates_to_allow_terminal_failed(
         assert after.text == "kept"
     finally:
         await ledger.close()
+
+
+async def test_v20_migration_recovers_orphan_outbox_v19_after_crash(
+    tmp_path: Path,
+) -> None:
+    """Crash after RENAME + CREATE v20 table but before COPY must not strand
+    pending rows in delivery_outbox_v19 on reopen."""
+    import sqlite3
+
+    from nika.db import _OUTBOX_TABLE_SQL
+
+    db = tmp_path / "v20_orphan.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA user_version = 19")
+        v19_ddl = (
+            "CREATE TABLE delivery_outbox_v19 ("
+            "outbox_id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, "
+            "task_id TEXT, kind TEXT NOT NULL CHECK ("
+            "kind IN ('final','need_decision','error')), "
+            "idempotency_key TEXT NOT NULL UNIQUE, reply_target_json TEXT, "
+            "chunk_index INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL, "
+            "footer TEXT NOT NULL DEFAULT '', "
+            "approval_brief_json TEXT NOT NULL DEFAULT '', "
+            "alert_reason TEXT NOT NULL DEFAULT '', "
+            "status TEXT NOT NULL DEFAULT 'pending' CHECK ("
+            "status IN ('pending','sent','acked','superseded')), "
+            "claimed_at TEXT NOT NULL DEFAULT '', "
+            "attempts INTEGER NOT NULL DEFAULT 0, "
+            "last_error TEXT NOT NULL DEFAULT '', "
+            "external_id TEXT NOT NULL DEFAULT '', "
+            "sent_at TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(v19_ddl)
+        conn.execute(
+            "INSERT INTO delivery_outbox_v19 (outbox_id, thread_key, task_id, "
+            "kind, idempotency_key, text, status, created_at, updated_at) "
+            "VALUES ('ob_orphan', 'web:t', 't1', 'final', 'k_orphan', "
+            "'do not lose me', 'pending', '2026-05-06', '2026-05-06')"
+        )
+        for stmt in _OUTBOX_TABLE_SQL.split(";"):
+            if stmt.strip():
+                conn.execute(stmt)
+        conn.commit()
+    finally:
+        conn.close()
+
+    ledger = NikaLedger(db)
+    try:
+        row = await ledger.get_outbox_intent("k_orphan")
+        assert row is not None, "pending outbox row stranded in v19 table!"
+        assert row.text == "do not lose me"
+        pending = await ledger.list_pending_outbox()
+        assert any(r.outbox_id == "ob_orphan" for r in pending)
+        names = {
+            r[0]
+            for r in ledger._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "delivery_outbox_v19" not in names
+    finally:
+        await ledger.close()
+
+
+def test_v20_migration_runs_ddl_and_copy_in_single_transaction(
+    tmp_path: Path,
+) -> None:
+    """Crash during v19->v20 copy rolls back RENAME+CREATE atomically."""
+    import sqlite3
+
+    db = tmp_path / "v20_tx.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("PRAGMA user_version = 19")
+        conn.execute(
+            "CREATE TABLE delivery_outbox ("
+            "outbox_id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, "
+            "task_id TEXT, kind TEXT NOT NULL CHECK ("
+            "kind IN ('final','need_decision','error')), "
+            "idempotency_key TEXT NOT NULL UNIQUE, reply_target_json TEXT, "
+            "chunk_index INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL, "
+            "footer TEXT NOT NULL DEFAULT '', "
+            "approval_brief_json TEXT NOT NULL DEFAULT '', "
+            "alert_reason TEXT NOT NULL DEFAULT '', "
+            "status TEXT NOT NULL DEFAULT 'pending' CHECK ("
+            "status IN ('pending','sent','acked','superseded')), "
+            "claimed_at TEXT NOT NULL DEFAULT '', "
+            "attempts INTEGER NOT NULL DEFAULT 0, "
+            "last_error TEXT NOT NULL DEFAULT '', "
+            "external_id TEXT NOT NULL DEFAULT '', "
+            "sent_at TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO delivery_outbox (outbox_id, thread_key, task_id, "
+            "kind, idempotency_key, text, status, created_at, updated_at) "
+            "VALUES ('ob_tx', 'web:t', 't1', 'final', 'k_tx', "
+            "'atomic', 'pending', '2026-05-06', '2026-05-06')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    rename_in_tx: list[bool] = []
+
+    class _CrashOnCopyConn(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            if "RENAME TO delivery_outbox_v19" in sql:
+                rename_in_tx.append(self.in_transaction)
+            if "FROM delivery_outbox_v19" in sql and "INSERT" in sql:
+                raise sqlite3.OperationalError("injected_copy_crash")
+            return super().execute(sql, parameters)
+
+    import pytest
+
+    probe = sqlite3.connect(db, isolation_level=None, factory=_CrashOnCopyConn)
+    try:
+        probe.row_factory = sqlite3.Row
+        ledger = object.__new__(NikaLedger)
+        ledger._conn = probe
+        with pytest.raises(
+            sqlite3.OperationalError, match="injected_copy_crash"
+        ):
+            ledger._init_or_migrate_locked()
+    finally:
+        probe.close()
+
+    assert rename_in_tx and all(rename_in_tx), (
+        "RENAME executed outside an explicit transaction!"
+    )
+    after = sqlite3.connect(db)
+    try:
+        ddl = after.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'delivery_outbox'"
+        ).fetchone()[0]
+        assert "'failed'" not in ddl, "partial v20 DDL was committed!"
+        names = {
+            r[0]
+            for r in after.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "delivery_outbox_v19" not in names
+        row = after.execute(
+            "SELECT text FROM delivery_outbox WHERE idempotency_key = 'k_tx'"
+        ).fetchone()
+        assert row == ("atomic",)
+    finally:
+        after.close()
