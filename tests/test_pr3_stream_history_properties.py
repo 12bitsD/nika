@@ -18,7 +18,7 @@ from nika.events import (
     _compact_tool_arg_items,
 )
 from nika.history_view import paginate_turn_window_sql, select_turn_window
-from nika.http_sse import _iter_replay_since, _replay_since, _ReplayCursor
+from nika.http_sse import _iter_replay_since, _ReplayCursor
 
 
 def _sym_item(sym: int) -> tuple[Any, dict[str, Any]]:
@@ -48,22 +48,85 @@ async def _check_sse_cursors(
     return checked
 
 
+def _decode_sse_stream(chunks: list[bytes]) -> tuple[str, list[tuple[int, str]]]:
+    """Return (concatenated text_delta string, non-delta (seq, kind) list)."""
+    import json
+
+    deltas: list[str] = []
+    others: list[tuple[int, str]] = []
+    for chunk in chunks:
+        lines = chunk.decode("utf-8").splitlines()
+        seq = int(lines[0][4:])
+        data = json.loads(lines[1][6:])
+        if data["kind"] == "text_delta":
+            deltas.append(str(data["payload"]["delta"]))
+        else:
+            others.append((seq, data["kind"]))
+    return "".join(deltas), others
+
+
 async def _assert_one_cursor(
     bus: OutputEventBus, tk: str, after: int, limit: int
 ) -> None:
-    want, want_cur, want_scanned = await _replay_since(
-        bus, tk, after_seq=after, remaining=limit
+    """Compare paged replay against raw SQLite rows without _replay_since."""
+    raw_rows = await bus._ledger._locked(
+        lambda: bus._ledger._conn.execute(
+            "SELECT seq, kind, payload_json FROM output_events "
+            "WHERE thread_key = ? AND seq > ? ORDER BY seq ASC",
+            (tk, after),
+        ).fetchall()
     )
+    consumed = raw_rows[:limit] if limit else raw_rows
+    import json
+
+    want_deltas = "".join(
+        str(json.loads(r["payload_json"])["delta"])
+        for r in consumed
+        if r["kind"] == "text_delta"
+    )
+    want_others = [
+        (int(r["seq"]), str(r["kind"]))
+        for r in consumed
+        if r["kind"] != "text_delta"
+    ]
     state = _ReplayCursor(seq=after)
     got = [
         c
         async for c in _iter_replay_since(bus, tk, state=state, remaining=limit)
     ]
-    assert got == want
-    assert (state.seq, state.scanned) == (want_cur, want_scanned)
-    seqs = [int(c.split(b"\n", 1)[0][4:]) for c in got if c.startswith(b"id: ")]
+    got_deltas, got_others = _decode_sse_stream(got)
+    assert got_deltas == want_deltas, (after, limit, got_deltas, want_deltas)
+    assert got_others == want_others, (after, limit, got_others, want_others)
+    expected_seq = int(consumed[-1]["seq"]) if consumed else after
+    assert state.seq == expected_seq, (state.seq, expected_seq)
+    assert state.scanned == len(consumed)
+    seqs = [
+        int(c.decode("utf-8").splitlines()[0][4:])
+        for c in got
+        if c.startswith(b"id: ")
+    ]
     assert seqs == sorted(set(seqs))
     assert all(s > after for s in seqs)
+    # Monotone resume: tail from state.seq must exactly match the remaining rows.
+    tail_state = _ReplayCursor(seq=state.seq)
+    tail = [
+        c
+        async for c in _iter_replay_since(
+            bus, tk, state=tail_state, remaining=0
+        )
+    ]
+    rest = raw_rows[len(consumed) :]
+    rest_deltas, rest_others = _decode_sse_stream(tail)
+    assert rest_deltas == "".join(
+        str(json.loads(r["payload_json"])["delta"])
+        for r in rest
+        if r["kind"] == "text_delta"
+    )
+    assert rest_others == [
+        (int(r["seq"]), str(r["kind"]))
+        for r in rest
+        if r["kind"] != "text_delta"
+    ]
 
 
 def _random_tool_segment(
@@ -246,31 +309,71 @@ async def test_sse_paged_replay_matches_buffered_on_exhaustive_small_streams(
 
 
 def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
-    """Randomized fragment streams: byte-identical per run, barrier-safe."""
+    """Randomized interleaved streams: per-(step, index) byte-exact, bounded,
+    and never crossing barrier events."""
     rng = random.Random(20261213)
     for _ in range(120):
         items: list[tuple[Any, dict[str, Any]]] = []
-        expected_runs: list[tuple[str, int, int, str, str]] = []
+        segments: list[dict[tuple[int, int], list[str]]] = []
+        barrier_count = 0
         for _seg in range(rng.randint(1, 12)):
-            seg_items, seg_runs = _random_tool_segment(rng)
+            seg_items, _seg_runs = _random_tool_segment(rng)
+            if rng.random() < 0.5:
+                # Interleave a parallel tool call inside the same step.
+                frags = [it for it in seg_items[:-1] if it[1].get("channel") == "tool_call"]
+                if frags:
+                    step = int(frags[0][1]["step"])
+                    other: list[tuple[Any, dict[str, Any]]] = [
+                        (
+                            "step",
+                            {
+                                "channel": "tool_call",
+                                "step": step,
+                                "index": 7,
+                                "name": "grep",
+                                "args_delta": "Z",
+                            },
+                        )
+                        for _ in frags
+                    ]
+                    interleaved: list[tuple[Any, dict[str, Any]]] = []
+                    for f0, f1 in zip(frags, other, strict=True):
+                        interleaved.extend((f0, f1))
+                    seg_items = interleaved + [seg_items[-1]]
             items.extend(seg_items)
-            expected_runs.extend(seg_runs)
+            seg_map: dict[tuple[int, int], list[str]] = {}
+            for k, p in seg_items:
+                if k == "step" and p.get("channel") == "tool_call":
+                    seg_map.setdefault((int(p["step"]), int(p["index"])), []).append(
+                        str(p["args_delta"])
+                    )
+                else:
+                    barrier_count += 1
+            segments.append(seg_map)
+
         compacted = _compact_tool_arg_items(items)
         got_runs = _collect_tool_runs(compacted)
-        tool_out = [r for r in got_runs if r[0] == "tool"]
-        tool_in = [r for r in expected_runs if r[0] == "tool"]
-        assert tool_out == tool_in
-        raw_in = "".join(
-            str(p["args_delta"])
-            for k, p in items
-            if k == "step" and p.get("channel") == "tool_call"
-        )
-        raw_out = "".join(
-            str(p["args_delta"])
-            for k, p in compacted
-            if k == "step" and p.get("channel") == "tool_call"
-        )
-        assert raw_out == raw_in
+        assert sum(1 for r in got_runs if r[0] == "barrier") == barrier_count
+        # Verify segment bounds and per-segment per-(step, index) byte equality.
+        out_segments: list[dict[tuple[int, int], str]] = []
+        current: dict[tuple[int, int], str] = {}
+        for k, p in compacted:
+            if k != "step" or p.get("channel") != "tool_call":
+                out_segments.append(current)
+                current = {}
+                continue
+            assert len(str(p["args_delta"]).encode("utf-8")) <= _DELTA_BYTES_MAX
+            key = (int(p["step"]), int(p["index"]))
+            assert key not in current, (
+                f"same (step,index) split across non-adjacent segments: {key}"
+            )
+            current[key] = str(p["args_delta"])
+        out_segments.append(current)
+        if out_segments and not out_segments[-1]:
+            out_segments.pop()
+        assert len(out_segments) == len(segments)
+        for got_seg, want_seg in zip(out_segments, segments, strict=True):
+            assert got_seg == {k: "".join(v) for k, v in want_seg.items()}
 
 
 async def test_history_sql_window_matches_python_and_paginates_without_gaps(
