@@ -1117,18 +1117,33 @@ class NikaLedger:
             with suppress(FileNotFoundError):
                 candidate.chmod(0o600)
 
-    def _run_migration_statements(self, statements: Sequence[str]) -> None:
+    @contextmanager
+    def _migration_tx(self) -> Iterator[None]:
+        if self._conn.in_transaction:
+            self._conn.execute("SAVEPOINT nika_migrate_stmt")
+            try:
+                yield
+                self._conn.execute("RELEASE SAVEPOINT nika_migrate_stmt")
+            except BaseException:
+                self._conn.execute("ROLLBACK TO SAVEPOINT nika_migrate_stmt")
+                self._conn.execute("RELEASE SAVEPOINT nika_migrate_stmt")
+                raise
+            return
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            for statement in statements:
-                cleaned = statement.strip()
-                if cleaned:
-                    self._conn.execute(cleaned)
+            yield
             self._conn.execute("COMMIT")
         except BaseException:
             if self._conn.in_transaction:
                 self._conn.execute("ROLLBACK")
             raise
+
+    def _run_migration_statements(self, statements: Sequence[str]) -> None:
+        with self._migration_tx():
+            for statement in statements:
+                cleaned = statement.strip()
+                if cleaned:
+                    self._conn.execute(cleaned)
 
     def _migrate_v3_locked(self) -> None:
         columns = {
@@ -1536,13 +1551,32 @@ class NikaLedger:
             "WHERE origin_call_id LIKE 'peer_reply_%'"
         )
 
+    def _copy_orphan_outbox_v19_locked(self) -> None:
+        """Recover rows from delivery_outbox_v19 left by an interrupted copy."""
+        cols = [
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(delivery_outbox)")
+        ]
+        col_list = ", ".join(cols)
+        self._conn.execute(
+            f"INSERT OR IGNORE INTO delivery_outbox ({col_list}) "
+            f"SELECT {col_list} FROM delivery_outbox_v19"
+        )
+        self._conn.execute("DROP TABLE delivery_outbox_v19")
+
     def _migrate_v20_locked(self) -> None:
         """Widen delivery_outbox.status CHECK to allow terminal 'failed'."""
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master "
             "WHERE type = 'table' AND name = 'delivery_outbox'"
         ).fetchone()
+        orphan = self._conn.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'delivery_outbox_v19'"
+        ).fetchone()
         if row is None or "'failed'" in str(row[0]):
+            if orphan is not None and row is not None:
+                self._copy_orphan_outbox_v19_locked()
             return
         for idx in (
             "idx_delivery_outbox_status",
@@ -1556,10 +1590,7 @@ class NikaLedger:
         for stmt in _OUTBOX_TABLE_SQL.split(";"):
             if stmt.strip():
                 self._conn.execute(stmt)
-        self._conn.execute(
-            "INSERT INTO delivery_outbox SELECT * FROM delivery_outbox_v19"
-        )
-        self._conn.execute("DROP TABLE delivery_outbox_v19")
+        self._copy_orphan_outbox_v19_locked()
 
     def _migrate_v19_locked(self) -> None:
         cols = {
@@ -1654,8 +1685,9 @@ class NikaLedger:
         if self._has_legacy_tasks_locked():
             self._run_legacy_migrations_locked(version)
         self._conn.executescript(SCHEMA_SQL)
-        self._migrate_v19_locked()
-        self._migrate_v20_locked()
+        with self._migration_tx():
+            self._migrate_v19_locked()
+            self._migrate_v20_locked()
         job_cols = {
             str(r["name"])
             for r in self._conn.execute("PRAGMA table_info(local_jobs)")
@@ -2684,12 +2716,26 @@ class NikaLedger:
             if seen is not None and str(seen["task_id"]):
                 return self._get_task_locked(str(seen["task_id"]))
             now = utc_now()
+            origin_call_id = str(row["origin_call_id"] or "")
+            parent_task_id = str(row["parent_task_id"] or "")
+            is_wake = origin_call_id.startswith("peer_reply_") and bool(
+                parent_task_id
+            )
+            retry_sql = "wake_retries = wake_retries + 1, " if is_wake else ""
             conn.execute(
                 "UPDATE tasks SET status = 'failed', "
+                f"{retry_sql}"
                 "waiting_approval_json = '', updated_at = ? "
                 "WHERE task_id = ? AND status = 'interrupted'",
                 (now, row["task_id"]),
             )
+            if is_wake:
+                conn.execute(
+                    "UPDATE tasks SET reply_delivered_at = "
+                    "COALESCE(reply_delivered_at, ?), reply_claimed_at = NULL "
+                    "WHERE task_id = ? AND async_wait = 1",
+                    (now, parent_task_id),
+                )
             conn.execute(
                 "UPDATE threads SET active_task_id = NULL, updated_at = ? "
                 "WHERE active_task_id = ?",

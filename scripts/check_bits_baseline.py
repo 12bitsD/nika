@@ -103,12 +103,26 @@ def main(argv: list[str] | None = None) -> int:
         cmd, cwd=root, capture_output=True, text=True, check=False
     )
     try:
-        scan = json.loads(proc.stdout) if proc.stdout.strip() else {}
-        results = scan.get("results", [])
+        scan = json.loads(proc.stdout)
     except json.JSONDecodeError:
         sys.stdout.write(proc.stdout)
         sys.stderr.write(proc.stderr)
-        return proc.returncode if proc.returncode != 0 else 2
+        if proc.returncode > 1:
+            return proc.returncode
+        sys.stderr.write("BITS_UNPARSED_OUTPUT: expected JSON scan results\n")
+        return 1
+    if not isinstance(scan, dict) or not isinstance(
+        scan.get("results"), list
+    ):
+        sys.stderr.write("BITS_INVALID_SCHEMA: missing results[]\n")
+        return proc.returncode if proc.returncode > 1 else 1
+    scan_errors = scan.get("scan_errors") or []
+    if scan_errors:
+        sys.stderr.write(f"BITS_SCAN_ERRORS ({len(scan_errors)}):\n")
+        for err in scan_errors:
+            sys.stderr.write(f"  {err}\n")
+        return proc.returncode if proc.returncode > 1 else 1
+    results = scan["results"]
 
     baseline_path = (
         args.baseline if args.baseline.is_absolute() else (root / args.baseline)
