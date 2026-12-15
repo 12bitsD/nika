@@ -438,3 +438,50 @@ async def test_concurrent_wake_retry_kicks_share_single_pump_and_wake(
     finally:
         await sched.close()
         await ledger.close()
+
+
+async def test_resume_interrupted_wake_marks_delivered_and_consumes_budget(
+    tmp_path: Path,
+) -> None:
+    """Clicking resume after an interrupted peer_reply_ wake must not leave
+    the retry pump eligible to double-run main or bypass wake_retries."""
+    db_path = tmp_path / "wake_resume.db"
+    ledger = NikaLedger(db_path)
+    try:
+        tk = "web:wake_resume"
+        _parent, child = await _seed_settled_async_child(ledger, tk)
+        wake = await ledger.create_async_reply_wake(
+            ChildTaskSpec(
+                parent_task_id=child.task_id,
+                origin_event_id="ev_parent",
+                origin_call_id=f"peer_reply_{child.task_id}",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="main",
+                depth=0,
+                prompt="wake main",
+            )
+        )
+        assert wake is not None
+        await ledger.mark_task_running(wake.task_id)
+        await ledger._run_write(
+            lambda c: c.execute(
+                "UPDATE tasks SET status = 'interrupted' WHERE task_id = ?",
+                (wake.task_id,),
+            )
+        )
+        before_child = await ledger.get_task(child.task_id)
+        assert before_child is not None
+
+        res = await ledger.resume_interrupted_task(tk)
+        assert res is not None
+
+        after_wake = await ledger.get_task(wake.task_id)
+        after_child = await ledger.get_task(child.task_id)
+        assert after_wake is not None and after_child is not None
+        assert after_wake.status.value == "failed"
+        assert after_wake.wake_retries == 1, after_wake.wake_retries
+        assert after_child.reply_delivered_at is not None
+        assert await ledger.list_unwoken_detached_children() == ()
+    finally:
+        await ledger.close()
