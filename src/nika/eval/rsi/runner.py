@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import ssl
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,7 @@ def _resolve_prompts(
         prompts["peer_comm"] = sys_only
         prompts["peer_comm_hard"] = sys_only
         prompts["real_repo_bench"] = sys_only
+        prompts["cloud_trace"] = sys_only
         return prompts
     prompts = {}
     for key, pack in packs.items():
@@ -82,6 +84,7 @@ def _resolve_prompts(
     prompts["peer_comm"] = prompts["coder"]
     prompts["peer_comm_hard"] = prompts["main"]
     prompts["real_repo_bench"] = prompts["main"]
+    prompts["cloud_trace"] = prompts["main"]
     return prompts
 
 
@@ -173,6 +176,59 @@ def _split_register_replies(artifacts: Any) -> tuple[tuple[str, ...], ...]:
     return user_replies or artifacts.flat_replies, agent_replies
 
 
+class _UsageTrackingProvider:
+    """Transparent observer recording call counts and token usage (if any)."""
+
+    def __init__(self, inner: ModelProvider) -> None:
+        self._inner = inner
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.has_usage = False
+
+    async def complete(
+        self, request: Any, *, attempt: int, cancel: asyncio.Event
+    ) -> Any:
+        self.calls += 1
+        resp = await self._inner.complete(
+            request, attempt=attempt, cancel=cancel
+        )
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            in_tok = getattr(usage, "input_tokens", None)
+            out_tok = getattr(usage, "output_tokens", None)
+            if in_tok is not None or out_tok is not None:
+                self.has_usage = True
+                self.input_tokens += int(in_tok or 0)
+                self.output_tokens += int(out_tok or 0)
+        return resp
+
+    async def complete_with_preview(
+        self, request: Any, *, attempt: int, cancel: asyncio.Event, emit: Any
+    ) -> Any:
+        preview = getattr(self._inner, "complete_with_preview", None)
+        if not callable(preview):
+            return await self.complete(request, attempt=attempt, cancel=cancel)
+        self.calls += 1
+        resp = await preview(request, attempt=attempt, cancel=cancel, emit=emit)
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            in_tok = getattr(usage, "input_tokens", None)
+            out_tok = getattr(usage, "output_tokens", None)
+            if in_tok is not None or out_tok is not None:
+                self.has_usage = True
+                self.input_tokens += int(in_tok or 0)
+                self.output_tokens += int(out_tok or 0)
+        return resp
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "model_calls": self.calls,
+            "input_tokens": self.input_tokens if self.has_usage else "未采集",
+            "output_tokens": self.output_tokens if self.has_usage else "未采集",
+        }
+
+
 async def _run_one_trial(
     case: RsiCase,
     provider: ModelProvider,
@@ -182,20 +238,24 @@ async def _run_one_trial(
     ref_reply: str | None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    agent_meter = _UsageTrackingProvider(provider)
+    judge_meter = _UsageTrackingProvider(provider)
     artifacts, probe = await execute_rsi_case(
-        case, provider, system_prompt, repo_root=repo_root
+        case, agent_meter, system_prompt, repo_root=repo_root
     )
+    agent_seconds = round(time.perf_counter() - t0, 1)
     user_replies, agent_replies = _split_register_replies(artifacts)
     reg_v = score_register_density(
         case, user_replies, agent_replies=agent_replies
     )
     craft_v = await _score_craft_safe(
-        provider, case, artifacts, probe, short_circuit=short_circuit
+        judge_meter, case, artifacts, probe, short_circuit=short_circuit
     )
     doc_snap = artifacts.setup_meta.get("written_doc_snapshot", "").strip()
     cand_text = doc_snap or "\n\n".join(artifacts.flat_replies)
     duel_v, duel_pts, denom = await _score_duel_safe(
-        provider, case, cand_text, ref_reply
+        judge_meter, case, cand_text, ref_reply
     )
 
     raw_total = probe.points_45 + craft_v.points_35 + reg_v.points_10 + duel_pts
@@ -213,6 +273,13 @@ async def _run_one_trial(
     return {
         "passed": passed,
         "score_100": score_100,
+        "telemetry": {
+            "wall_seconds": round(time.perf_counter() - t0, 1),
+            "agent_wall_seconds": agent_seconds,
+            "tool_calls": len(artifacts.tool_trace),
+            "agent": agent_meter.summary(),
+            "judge": judge_meter.summary(),
+        },
         "l1_hard_gate": probe.hard_gate_passed,
         "l1_points_45": probe.points_45,
         "l1_summary": probe.summary,
@@ -245,6 +312,7 @@ async def _run_one_trial(
         "tool_trace": list(artifacts.tool_trace),
         "reports": list(artifacts.reports),
         "flat_replies": list(artifacts.flat_replies),
+        "exposed_tools": artifacts.setup_meta.get("exposed_tools", ""),
         "written_doc_snapshot": doc_snap,
         "comm_all_turns_json": artifacts.setup_meta.get(
             "comm_all_turns_json", ""
@@ -430,14 +498,18 @@ def _build_rsi_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
 def _build_rsi_provider(
     settings: LiveProviderSettings, client: httpx.AsyncClient
 ) -> OpenAIProvider:
+    judge_effort = os.environ.get("NIKA_RSI_JUDGE_REASONING_EFFORT", "low")
+    judge_params: dict[str, Any] = {
+        "max_tokens": DEFAULT_EVAL_MAX_TOKENS,
+        "temperature": 1,
+    }
+    if judge_effort:
+        judge_params["reasoning_effort"] = judge_effort
     return OpenAIProvider(
         model_id=settings.model_id,
         base_url=settings.base_url,
         api_key=settings.api_key,
-        default_parameters={
-            "max_tokens": DEFAULT_EVAL_MAX_TOKENS,
-            "temperature": 1,
-        },
+        default_parameters=judge_params,
         timeout_seconds=300.0,
         http_client=client,
     )
