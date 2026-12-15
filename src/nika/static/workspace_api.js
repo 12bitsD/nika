@@ -143,7 +143,12 @@ export class WorkspaceApiClient {
         return null;
       }
       if (!resp.ok) {
-        return { available: false, error: data.error || String(resp.status), status: resp.status };
+        return {
+          available: false,
+          error: data.error || String(resp.status),
+          reason: data.reason || '',
+          status: resp.status,
+        };
       }
       if (ttl > 0) {
         this._cache.set(cacheKey, { at: Date.now(), data });
@@ -236,7 +241,7 @@ export class WorkspaceApiClient {
         ? {
             ok: false,
             status: resp.status,
-            error: data.error || String(resp.status),
+            error: data.reason || data.error || String(resp.status),
           }
         : null;
     }

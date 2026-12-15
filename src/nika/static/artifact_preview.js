@@ -53,6 +53,11 @@ const SNAPSHOT_LIMITS = Object.freeze({
 
 const ERROR_TEXT = Object.freeze({
   file_not_found: '文件不存在或已被移动。',
+  workspace_not_set: '当前卡片尚未设置工作区目录，且未指定文件所在的授权目录。',
+  workspace_missing: '当前卡片的工作区目录不在已配置的工作区根下或不存在；本卡片生成的文件可从回复中的文件链接直接预览。',
+  workspace_outside_roots: '该目录不在当前卡片已授权的工作区或临时目录范围内，已拒绝访问。',
+  roots_not_configured: '服务端尚未配置可浏览的工作区根目录。',
+  thread_not_found: '当前会话不存在或已被清理。',
   file_too_large: '文件超过 10 MiB 预览上限，请用系统工具查看。',
   unsupported_media_type: '该格式不支持预览，或文件内容与扩展名不符。',
   path_denied: '该路径属于受保护位置，已拒绝读取。',
@@ -2057,7 +2062,9 @@ export class ArtifactPreviewController {
       const mdLink = t?.closest?.('[data-ap-md-link]');
       if (mdLink) {
         ev.preventDefault();
-        this.onOpenPreviewPath?.(mdLink.getAttribute('data-ap-md-link'));
+        this.onOpenPreviewPath?.(mdLink.getAttribute('data-ap-md-link'), {
+          target: this.state?.target || '',
+        });
         return;
       }
       const tocHit = t?.closest?.('[data-toc-target]');
