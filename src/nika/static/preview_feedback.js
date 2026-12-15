@@ -1,3 +1,5 @@
+import { worktreeScopeNote } from './diff_annotations.js';
+
 // Controlled preview feedback bridge: explicit element picking and opt-in error-to-draft.
 // The bridge script is byte-for-byte constant so CSP can pin it by SHA-256 when
 // document scripts are disabled; no same-origin access is ever granted.
@@ -295,7 +297,7 @@ function quoteVisible(text) {
 
 export function formatElementPickDraft(
   pick,
-  { path = '', name = '', isFile = true, sourceText = '' } = {},
+  { path = '', name = '', isFile = true, sourceText = '', worktreePath = '' } = {},
 ) {
   let location = '';
   if (isFile && path) {
@@ -310,12 +312,12 @@ export function formatElementPickDraft(
   const elDesc =
     '`' + (pick.selector || pick.tag) + '`' +
     (pick.text ? quoteVisible(pick.text) : '');
-  return '修改 ' + location + ' 中的 ' + elDesc + '：';
+  return '修改 ' + location + ' 中的 ' + elDesc + worktreeScopeNote(worktreePath) + '：';
 }
 
 export function formatPreviewErrorsDraft(
   errors,
-  { path = '', name = '', isFile = true } = {},
+  { path = '', name = '', isFile = true, worktreePath = '' } = {},
 ) {
   const items = (Array.isArray(errors) ? errors : []).slice(0, MAX_PREVIEW_ERRORS);
   if (!items.length) {
@@ -324,7 +326,10 @@ export function formatPreviewErrorsDraft(
   const where = isFile && path
     ? '`' + path + '`'
     : '内联 HTML 片段' + (name ? ' `' + name + '`' : '');
-  const lines = ['请排查并修复以下预览报错（' + where + '）：', ''];
+  const lines = [
+    '请排查并修复以下预览报错（' + where + '）' + worktreeScopeNote(worktreePath) + '：',
+    '',
+  ];
   items.forEach((item, idx) => {
     if (typeof item === 'string') {
       lines.push(String(idx + 1) + '. ' + cleanInline(item, 300));

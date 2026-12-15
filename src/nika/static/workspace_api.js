@@ -2,6 +2,23 @@ import { threadApiUrl } from './store.js';
 
 const MAX_CACHE_ENTRIES = 60;
 
+export function resolveBrowseTarget(target, browseTarget = '') {
+  return target !== undefined
+    ? String(target || '')
+    : String(browseTarget || '');
+}
+
+export function withTargetQuery(params = {}, { target, browseTarget = '' } = {}) {
+  const qs = new URLSearchParams(params);
+  const effTarget = resolveBrowseTarget(target, browseTarget);
+  if (effTarget) {
+    qs.set('target', effTarget);
+  } else {
+    qs.delete('target');
+  }
+  return qs;
+}
+
 export class WorkspaceApiClient {
   constructor(fetchImpl) {
     this.fetch = fetchImpl || ((...args) => fetch(...args));
@@ -80,18 +97,17 @@ export class WorkspaceApiClient {
     return { ok: resp.ok, status: resp.status, data };
   }
 
-  async _get(suffix, params = {}, { ttl = 0, refresh = false, target = '' } = {}) {
+  async _get(suffix, params = {}, { ttl = 0, refresh = false, target } = {}) {
     if (!this.threadKey) {
       return null;
     }
     if (!this._ctrl && typeof AbortController === 'function') {
       this._ctrl = new AbortController();
     }
-    const qs = new URLSearchParams(params);
-    const reqTarget = String(target || '').trim() || this.browseTarget;
-    if (reqTarget) {
-      qs.set('target', reqTarget);
-    }
+    const qs = withTargetQuery(params, {
+      target,
+      browseTarget: this.browseTarget,
+    });
     const url = threadApiUrl(this.threadKey, suffix) +
       (qs.toString() ? '?' + qs.toString() : '');
     const cacheKey = this.threadKey + ' ' + url;
@@ -168,7 +184,7 @@ export class WorkspaceApiClient {
     );
   }
 
-  file(path, { offset = 1, limit = 500, refresh = false, target = '' } = {}) {
+  file(path, { offset = 1, limit = 500, refresh = false, target } = {}) {
     return this._get(
       '/workspace/file',
       { path, offset: String(offset), limit: String(limit) },
@@ -176,21 +192,20 @@ export class WorkspaceApiClient {
     );
   }
 
-  rawUrl(path, { target = '' } = {}) {
+  rawUrl(path, { target } = {}) {
     if (!this.threadKey) {
       return '';
     }
-    const qs = new URLSearchParams({ path: String(path || '') });
-    const reqTarget = String(target || '').trim() || this.browseTarget;
-    if (reqTarget) {
-      qs.set('target', reqTarget);
-    }
+    const qs = withTargetQuery(
+      { path: String(path || '') },
+      { target, browseTarget: this.browseTarget },
+    );
     return (
       threadApiUrl(this.threadKey, '/workspace/raw') + '?' + qs.toString()
     );
   }
 
-  async fetchRaw(path, { as = 'text', ifNoneMatch = '', target = '' } = {}) {
+  async fetchRaw(path, { as = 'text', ifNoneMatch = '', target } = {}) {
     if (!this.threadKey) {
       return null;
     }
@@ -238,12 +253,12 @@ export class WorkspaceApiClient {
     return { ok: true, status: resp.status, etag, [as]: body };
   }
 
-  touched(afterSeq = 0, checkPaths = []) {
+  touched(afterSeq = 0, checkPaths = [], { target } = {}) {
     const params = { after_seq: String(afterSeq) };
     if (Array.isArray(checkPaths) && checkPaths.length) {
       params.check_paths = checkPaths.slice(0, 200).join(',');
     }
-    return this._get('/workspace/touched', params);
+    return this._get('/workspace/touched', params, { target });
   }
 
   gitStatus({ refresh = false } = {}) {

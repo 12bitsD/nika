@@ -1269,27 +1269,22 @@ class _WorkspaceToolSet:
     ) -> ToolOutcome:
         from .plan_mode import (
             check_readonly_bash,
-            readonly_bash_roots,
-            resolve_readonly_bash_cwd,
+            resolve_session_readonly_bash_target,
         )
 
+        try:
+            cwd, roots = await resolve_session_readonly_bash_target(
+                self._runtime, ctx.session_id, raw_cwd
+            )
+        except (OSError, RuntimeError, PermissionError) as exc:
+            return Completed(str(exc), is_error=True)
+        if not cwd.is_dir():
+            return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         ok, reason = await check_readonly_bash(
             self._runtime, args, ctx.session_id
         )
         if not ok:
             return Completed(reason, is_error=True)
-        roots = readonly_bash_roots(self._runtime, ctx.session_id)
-        if not raw_cwd and _session_worktree(self._runtime, ctx.session_id) is None:
-            ws = await _session_explicit_workspace(
-                self._runtime, ctx.session_id, self._mount.roots
-            )
-            if ws is not None and ws.is_dir():
-                raw_cwd = str(ws)
-                if ws not in roots:
-                    roots = (ws, *roots)
-        cwd = resolve_readonly_bash_cwd(raw_cwd, roots)
-        if not cwd.is_dir():
-            return Completed(f"cwd is not a directory: {cwd}", is_error=True)
         timeout = _local_bash_timeout(args.get("timeout_seconds"))
         limit = _BashLimit(cancel=ctx.cancel, timeout=timeout)
         scratch = tuple(
