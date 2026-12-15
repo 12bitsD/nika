@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -531,7 +533,6 @@ def test_real_repo_bench_fail_closed_and_silent_regressions(
 
 
 def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
-    from types import SimpleNamespace
 
     from nextloop import EventType
 
@@ -577,7 +578,6 @@ def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
 async def test_comm_harness_timeout_collects_partial_artifacts(
     tmp_path: Path,
 ) -> None:
-    import asyncio
 
     from nextloop import CandidateRequest, ModelResponse
 
@@ -928,3 +928,113 @@ async def test_tool_schema_isolation_hides_shard_merge_when_disabled(
     exposed = set(art.setup_meta["exposed_tools"].split(","))
     assert "shard_merge" not in exposed
     assert "message_peer" in exposed
+
+
+def test_agent_provider_has_no_judge_reasoning_effort_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from nika.eval.rsi.runner import _build_rsi_provider
+    from nika.eval.runner import LiveProviderSettings
+
+    settings = LiveProviderSettings(
+        model_id="test-model",
+        base_url="https://api.example.com/v1",
+        api_key="dummy",
+        ca_bundle="",
+    )
+    monkeypatch.delenv("NIKA_RSI_JUDGE_REASONING_EFFORT", raising=False)
+    with httpx.Client() as client:
+        agent_p = _build_rsi_provider(settings, client)
+        judge_p = _build_rsi_provider(settings, client, judge=True)
+        assert "reasoning_effort" not in agent_p.default_parameters
+        assert judge_p.default_parameters.get("reasoning_effort") == "low"
+        monkeypatch.setenv("NIKA_RSI_JUDGE_REASONING_EFFORT", "")
+        judge_off = _build_rsi_provider(settings, client, judge=True)
+        assert "reasoning_effort" not in judge_off.default_parameters
+
+
+async def test_usage_tracking_provider_preserves_streaming_capability() -> None:
+
+    from nika.eval.rsi.runner import _UsageTrackingProvider
+
+    plain = _ScriptedCloudProvider([], "done")
+    meter_plain = _UsageTrackingProvider(plain)
+    assert not callable(getattr(meter_plain, "complete_with_preview", None))
+
+    class _StreamingMock:
+        def __init__(self) -> None:
+            self.preview_called = False
+
+        async def complete(self, request: Any, *, attempt: int, cancel: Any) -> Any:
+            raise AssertionError("should use preview")
+
+        async def complete_with_preview(
+            self, request: Any, *, attempt: int, cancel: Any, emit: Any
+        ) -> Any:
+            self.preview_called = True
+            return SimpleNamespace(
+                usage=SimpleNamespace(input_tokens=11, output_tokens=7)
+            )
+
+    stream = _StreamingMock()
+    meter_stream = _UsageTrackingProvider(stream)
+    assert callable(getattr(meter_stream, "complete_with_preview", None))
+    await meter_stream.complete_with_preview(
+        SimpleNamespace(), attempt=1, cancel=asyncio.Event(), emit=lambda d: None
+    )
+    assert stream.preview_called
+    assert meter_stream.summary() == {
+        "model_calls": 1,
+        "input_tokens": 11,
+        "output_tokens": 7,
+    }
+
+
+async def test_run_one_trial_routes_judge_calls_to_judge_provider() -> None:
+
+    from nextloop import FinishReason, ModelResponse
+
+    from nika.eval.rsi.runner import _run_one_trial
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    class _JudgeRecorder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, request: Any, *, attempt: int, cancel: Any) -> Any:
+            self.calls += 1
+            payload = {
+                "bottleneck_5": 5.0,
+                "points_35": 35.0,
+                "axes": {
+                    "triage_discipline": 5,
+                    "payload_quality": 5,
+                    "review_bounce": 5,
+                    "risk_and_recall": 5,
+                },
+                "note": "ok",
+            }
+            return ModelResponse(
+                content=json.dumps(payload), finish_reason=FinishReason.STOP
+            )
+
+    case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_07")
+    agent = _ScriptedCloudProvider(
+        [{"name": "read", "args": {"path": "notes/tech_context.md"}}],
+        "是单独的。整理旧聊天只删旧思考，保留你定下的要求，第二轮就不会忘。",
+    )
+    judge = _JudgeRecorder()
+    res = await _run_one_trial(
+        case,
+        agent,
+        "sys",
+        short_circuit=False,
+        ref_reply=None,
+        repo_root=_REPO_ROOT,
+        judge_provider=judge,
+    )
+    assert judge.calls >= 1
+    assert res["telemetry"]["agent"]["model_calls"] >= 1
+    assert res["telemetry"]["judge"]["model_calls"] == judge.calls

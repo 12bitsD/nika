@@ -177,7 +177,13 @@ def _split_register_replies(artifacts: Any) -> tuple[tuple[str, ...], ...]:
 
 
 class _UsageTrackingProvider:
-    """Transparent observer recording call counts and token usage (if any)."""
+    """Transparent observer recording call counts and token usage (if any).
+
+    Only exposes ``complete_with_preview`` when the wrapped provider actually
+    supports streaming previews, so non-streaming providers are not misreported.
+    """
+
+    complete_with_preview: Any = None
 
     def __init__(self, inner: ModelProvider) -> None:
         self._inner = inner
@@ -185,40 +191,35 @@ class _UsageTrackingProvider:
         self.input_tokens = 0
         self.output_tokens = 0
         self.has_usage = False
+        if callable(getattr(inner, "complete_with_preview", None)):
+            self.complete_with_preview = self._complete_with_preview
+
+    def _record(self, resp: Any) -> None:
+        self.calls += 1
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            in_tok = getattr(usage, "input_tokens", None)
+            out_tok = getattr(usage, "output_tokens", None)
+            if in_tok is not None or out_tok is not None:
+                self.has_usage = True
+                self.input_tokens += int(in_tok or 0)
+                self.output_tokens += int(out_tok or 0)
 
     async def complete(
         self, request: Any, *, attempt: int, cancel: asyncio.Event
     ) -> Any:
-        self.calls += 1
         resp = await self._inner.complete(
             request, attempt=attempt, cancel=cancel
         )
-        usage = getattr(resp, "usage", None)
-        if usage is not None:
-            in_tok = getattr(usage, "input_tokens", None)
-            out_tok = getattr(usage, "output_tokens", None)
-            if in_tok is not None or out_tok is not None:
-                self.has_usage = True
-                self.input_tokens += int(in_tok or 0)
-                self.output_tokens += int(out_tok or 0)
+        self._record(resp)
         return resp
 
-    async def complete_with_preview(
+    async def _complete_with_preview(
         self, request: Any, *, attempt: int, cancel: asyncio.Event, emit: Any
     ) -> Any:
-        preview = getattr(self._inner, "complete_with_preview", None)
-        if not callable(preview):
-            return await self.complete(request, attempt=attempt, cancel=cancel)
-        self.calls += 1
+        preview = cast(Any, self._inner).complete_with_preview
         resp = await preview(request, attempt=attempt, cancel=cancel, emit=emit)
-        usage = getattr(resp, "usage", None)
-        if usage is not None:
-            in_tok = getattr(usage, "input_tokens", None)
-            out_tok = getattr(usage, "output_tokens", None)
-            if in_tok is not None or out_tok is not None:
-                self.has_usage = True
-                self.input_tokens += int(in_tok or 0)
-                self.output_tokens += int(out_tok or 0)
+        self._record(resp)
         return resp
 
     def summary(self) -> dict[str, Any]:
@@ -237,10 +238,11 @@ async def _run_one_trial(
     short_circuit: bool,
     ref_reply: str | None,
     repo_root: Path | None = None,
+    judge_provider: ModelProvider | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     agent_meter = _UsageTrackingProvider(provider)
-    judge_meter = _UsageTrackingProvider(provider)
+    judge_meter = _UsageTrackingProvider(judge_provider or provider)
     artifacts, probe = await execute_rsi_case(
         case, agent_meter, system_prompt, repo_root=repo_root
     )
@@ -359,6 +361,7 @@ async def _evaluate_case(
     out_dir: Path,
     sem: asyncio.Semaphore,
     compare_dir: Path | None,
+    judge_provider: ModelProvider | None = None,
 ) -> dict[str, Any]:
     cached = _load_cached(out_dir, case.case_id)
     if cached is not None:
@@ -377,6 +380,7 @@ async def _evaluate_case(
                     short_circuit=spec.short_circuit_judge,
                     ref_reply=ref_reply,
                     repo_root=spec.repo_root,
+                    judge_provider=judge_provider,
                 )
             )
         pass_count = sum(1 for t in trials if t["passed"])
@@ -496,20 +500,21 @@ def _build_rsi_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
 
 
 def _build_rsi_provider(
-    settings: LiveProviderSettings, client: httpx.AsyncClient
+    settings: LiveProviderSettings, client: httpx.AsyncClient, *, judge: bool = False
 ) -> OpenAIProvider:
-    judge_effort = os.environ.get("NIKA_RSI_JUDGE_REASONING_EFFORT", "low")
-    judge_params: dict[str, Any] = {
+    params: dict[str, Any] = {
         "max_tokens": DEFAULT_EVAL_MAX_TOKENS,
         "temperature": 1,
     }
-    if judge_effort:
-        judge_params["reasoning_effort"] = judge_effort
+    if judge:
+        judge_effort = os.environ.get("NIKA_RSI_JUDGE_REASONING_EFFORT", "low")
+        if judge_effort:
+            params["reasoning_effort"] = judge_effort
     return OpenAIProvider(
         model_id=settings.model_id,
         base_url=settings.base_url,
         api_key=settings.api_key,
-        default_parameters=judge_params,
+        default_parameters=params,
         timeout_seconds=300.0,
         http_client=client,
     )
@@ -527,21 +532,26 @@ async def run_rsi_suite(spec: RunSpec) -> tuple[Path, list[dict[str, Any]]]:
     )
     sem = asyncio.Semaphore(spec.concurrency)
     async with _build_rsi_client(settings) as client:
-        provider = cast(
+        agent_provider = cast(
             ModelProvider,
             RetryingProvider(_build_rsi_provider(settings, client)),
+        )
+        judge_provider = cast(
+            ModelProvider,
+            RetryingProvider(_build_rsi_provider(settings, client, judge=True)),
         )
         results = list(
             await asyncio.gather(
                 *(
                     _evaluate_case(
                         c,
-                        provider,
+                        agent_provider,
                         prompts[c.specialist],
                         spec,
                         out_dir,
                         sem,
                         compare_dir,
+                        judge_provider,
                     )
                     for c in cases
                 )

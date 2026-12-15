@@ -326,3 +326,274 @@ def test_lookup_and_select_resolve_coordinates_and_reject_mismatches(
             read_roots=(tmp_path,),
             write_roots=(tmp_path,),
         )
+
+
+def test_p0_pattern_traversal_and_symlink_components_rejected(tmp_path: Path) -> None:
+    _seed_shards(tmp_path)
+    outside = tmp_path.parent / "outside_ctx"
+    outside.mkdir(exist_ok=True)
+    secret_md = outside / "CONTEXT.md"
+    secret_md.write_text("- 根外敏感问题不应被读取 [src:source.md#L3]\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="pattern"):
+        run_shard_merge(
+            {"action": "audit", "dir": "shards", "pattern": "../*/CONTEXT.md"},
+            read_roots=(tmp_path, tmp_path.parent),
+            write_roots=(tmp_path,),
+        )
+    with pytest.raises(ValueError, match="pattern"):
+        run_shard_merge(
+            {"action": "audit", "dir": "shards", "pattern": "/etc/*.md"},
+            read_roots=(tmp_path,),
+            write_roots=(tmp_path,),
+        )
+
+    # Intermediate symlink directory escaping the shard root
+    (tmp_path / "shards" / "escape").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(PermissionError):
+        run_shard_merge(
+            {"action": "audit", "dir": "shards", "pattern": "escape/*.md"},
+            read_roots=(tmp_path, tmp_path.parent),
+            write_roots=(tmp_path,),
+        )
+    # Leaf symlink file must also be rejected
+    (tmp_path / "shards" / "leak.md").symlink_to(secret_md)
+    with pytest.raises(PermissionError):
+        run_shard_merge(
+            {"action": "audit", "dir": "shards"},
+            read_roots=(tmp_path, tmp_path.parent),
+            write_roots=(tmp_path,),
+        )
+
+
+def test_p1_lookup_uses_safe_literal_matching_and_rejects_nested_regex(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    _seed_shards(tmp_path)
+    (tmp_path / "shards" / "pool_long.md").write_text(
+        "- " + ("a" * 2000) + "! 问题 [src:source.md#L3]\n"
+        "- 配额 403 是否需要重试？ [src:source.md#L3]\n",
+        encoding="utf-8",
+    )
+    t0 = time.perf_counter()
+    lit = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "lookup", "dir": "shards", "query": "(a+)+$"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert time.perf_counter() - t0 < 1.0
+    assert lit["total_matches"] == 0
+
+    or_hits = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "lookup", "dir": "shards", "query": "配额|释放时机"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert or_hits["total_matches"] >= 2
+
+    with pytest.raises(ValueError, match="嵌套量词"):
+        run_shard_merge(
+            {"action": "lookup", "dir": "shards", "query": "(a+)+$", "query_mode": "regex"},
+            read_roots=(tmp_path,),
+            write_roots=(tmp_path,),
+        )
+    with pytest.raises(ValueError, match="长度超过上限"):
+        run_shard_merge(
+            {"action": "lookup", "dir": "shards", "query": "x" * 250},
+            read_roots=(tmp_path,),
+            write_roots=(tmp_path,),
+        )
+    safe_rx = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "lookup", "dir": "shards", "query": r"配额\s+403", "query_mode": "regex"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert safe_rx["total_matches"] == 1
+
+
+def test_p1_non_contiguous_lines_render_as_comma_ranges(tmp_path: Path) -> None:
+    (tmp_path / "shards").mkdir()
+    src_lines = ["# 标题", "", "## 背景", "第四行背景", "第五行背景"] + [
+        f"第{i}行正文" for i in range(6, 15)
+    ]
+    (tmp_path / "draft.md").write_text("\n".join(src_lines) + "\n", encoding="utf-8")
+    (tmp_path / "shards" / "pool_a.md").write_text(
+        "- 主条目引用第四行？ [src:draft.md#L4]\n"
+        "- 合并条目引用第十三行？ [src:draft.md#L13]\n"
+        "- 连续条目引用第五行？ [src:draft.md#L5]\n",
+        encoding="utf-8",
+    )
+    res = json.loads(
+        str(
+            run_shard_merge(
+                {
+                    "action": "select",
+                    "dir": "shards",
+                    "source": "draft.md",
+                    "out_path": "out/top.html",
+                    "selections": [
+                        {"id": "E0001", "merged_ids": ["E0002"]},
+                        {"id": "E0003", "merged_ids": ["E0001"]},
+                    ],
+                },
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    md = (tmp_path / "out" / "top.md").read_text(encoding="utf-8")
+    html_text = (tmp_path / "out" / "top.html").read_text(encoding="utf-8")
+    assert "draft.md:4,13" in res["top_markdown"]
+    assert "draft.md:4-13" not in res["top_markdown"]
+    assert "draft.md:4,13" in md and "draft.md:4,13" in html_text
+    assert "draft.md:4-5" in res["top_markdown"]
+
+
+def test_p1_pretty_json_documents_and_invalid_json_errors(tmp_path: Path) -> None:
+    _seed_shards(tmp_path)
+    (tmp_path / "shards" / "pretty.json").write_text(
+        json.dumps(
+            [
+                {"question": "JSON 数组里的第一个问题是否被解析？", "source": "source.md#L3"},
+                {"question": "JSON 数组里的第二个问题是否被解析？", "source": "source.md#L3"},
+            ],
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "shards" / "wrapped.json").write_text(
+        json.dumps(
+            {"questions": [{"text": "包装对象里的问题是否被解析？", "source": "source.md#L3"}]},
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "shards" / "meta.json").write_text('{"version": 3}\n', encoding="utf-8")
+    audit = audit_shards(tmp_path / "shards", base_root=tmp_path)
+    by_file = {f["file"]: f["items"] for f in audit.files}
+    assert by_file["shards/pretty.json"] == 2
+    assert by_file["shards/wrapped.json"] == 1
+    assert by_file["shards/meta.json"] == 0
+    assert audit.errors == ()
+
+    (tmp_path / "shards" / "broken.json").write_text('{"items": [\n  {"question": "半截"\n', encoding="utf-8")
+    res = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "audit", "dir": "shards"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert any("broken.json" in e["file"] and "解析失败" in e["error"] for e in res["errors"])
+
+
+def test_p2_render_inside_shard_dir_does_not_self_ingest_or_drift_ids(
+    tmp_path: Path,
+) -> None:
+    _seed_shards(tmp_path)
+    before = audit_shards(tmp_path / "shards", base_root=tmp_path, source_path=tmp_path / "source.md")
+    run_shard_merge(
+        {
+            "action": "render",
+            "dir": "shards",
+            "source": "source.md",
+            "out_path": "shards/top10.html",
+            "top_ids": [before.clusters[0].canonical.item_id],
+        },
+        read_roots=(tmp_path,),
+        write_roots=(tmp_path,),
+    )
+    assert (tmp_path / "shards" / "top10.html").is_file()
+    assert (tmp_path / "shards" / "top10.md").is_file()
+    for _ in range(2):
+        after = json.loads(
+            str(
+                run_shard_merge(
+                    {"action": "audit", "dir": "shards", "source": "source.md"},
+                    read_roots=(tmp_path,),
+                    write_roots=(tmp_path,),
+                ).content
+            )
+        )
+        assert after["raw_items"] == before.raw_count
+        assert after["unique_items"] == len(before.clusters)
+        assert [s["id"] for s in after["sample_items"]] == [
+            c.canonical.item_id for c in before.clusters[:12]
+        ]
+        assert [f["file"] for f in after["files"]] == [f["file"] for f in before.files]
+
+
+def test_p2_decode_errors_and_citation_and_file_size_limits(tmp_path: Path) -> None:
+    _seed_shards(tmp_path)
+    (tmp_path / "shards" / "gbk.md").write_bytes("- GBK 编码的问题不应静默乱码 [src:source.md#L3]\n".encode("gbk"))
+    (tmp_path / "shards" / "utf16.md").write_bytes("- UTF-16 编码的问题可以正常解码 [src:source.md#L3]\n".encode("utf-16"))
+    res = json.loads(
+        str(
+            run_shard_merge(
+                {"action": "audit", "dir": "shards"},
+                read_roots=(tmp_path,),
+                write_roots=(tmp_path,),
+            ).content
+        )
+    )
+    assert any("gbk.md" in e["file"] and "解码失败" in e["error"] for e in res["errors"])
+    utf16_meta = next(f for f in res["files"] if f["file"] == "shards/utf16.md")
+    assert utf16_meta["items"] == 1
+
+    # Huge repeated line-range citation must raise instead of expanding without bound
+    (tmp_path / "shards" / "bad_ref.md").write_text(
+        "- 超大行区间 [src:source.md#L1-500]\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="行号区间过大"):
+        audit_shards(tmp_path / "shards", base_root=tmp_path)
+    (tmp_path / "shards" / "bad_ref.md").unlink()
+
+    (tmp_path / "shards" / "huge.md").write_bytes(b"x" * (2 * 1024 * 1024 + 10))
+    with pytest.raises(ValueError, match="大小上限"):
+        audit_shards(tmp_path / "shards", base_root=tmp_path)
+
+
+def test_p2_near_duplicate_beyond_40_items_still_clusters_fast(tmp_path: Path) -> None:
+    import time
+
+    from nika.shard_merge import ShardItem, _cluster_items
+
+    anchor = "会话锁释放时机是否与最终消息发送存在跨会话并发竞态条件"
+    near_dup = "会话锁释放时机是否与最终消息发送存在跨会话并发竞态条件？"
+    vocab = [
+        "数据库索引", "缓存淘汰", "消息队列", "证书轮换", "灰度开关",
+        "限流阈值", "日志采样", "时钟漂移", "磁盘水位", "内存碎片",
+    ]
+    texts = [anchor]
+    for i in range(300):
+        w1, w2 = vocab[i % 10], vocab[(i // 10) % 10]
+        texts.append(f"如何保证{w1}在{w2}场景下的{i:04d}号配置项是否需要调整")
+    texts.append(near_dup)
+    items = [
+        ShardItem(f"R{idx:05d}", t, "shards/pool.md", idx, "source.md#L3")
+        for idx, t in enumerate(texts, 1)
+    ]
+    t0 = time.perf_counter()
+    clusters = _cluster_items(items)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 3.0
+    merged = [c for c in clusters if len(c.members) > 1]
+    assert any({m.line for m in c.members} == {1, 302} for c in merged)
