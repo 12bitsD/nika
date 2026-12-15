@@ -154,7 +154,6 @@ export function createPaletteActions(app) {
     openFile: (path) => app.wsDrawer?.openFile(path),
     quoteFile: (path) => {
       app.composer?.insertTextAtCursor('`' + path + '`');
-      app.composer?.focus();
     },
     refreshThreads: (q) => app.nav.refreshPalette(q),
     searchMessages: (q, opt) => app.searchMessagesGlobal(q, opt),

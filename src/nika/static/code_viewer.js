@@ -1,4 +1,4 @@
-import { isPreviewablePath } from './artifact_preview.js';
+import { isPreviewablePath } from './file_kinds.js';
 import { highlightCode, loadLanguage } from './highlight.js';
 import { icon } from './icons.js';
 
@@ -89,7 +89,7 @@ export class CodeViewerController {
     if (data?.error === 'binary_file' && isPreviewablePath(path)) {
       this.state = null;
       this._renderStatus('已切换到预览面板查看 ' + path);
-      this.onPreviewPath?.(path, { target: reqTarget });
+      this.onPreviewPath?.(path, reqTarget ? { target: reqTarget } : {});
       return;
     }
     if (!data || data.available === false || data.error) {

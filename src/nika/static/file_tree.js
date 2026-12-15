@@ -1,4 +1,4 @@
-import { isPreviewablePath } from './artifact_preview.js';
+import { isPreviewablePath } from './file_kinds.js';
 
 export class FileTreeController {
   constructor(doc, root, { api, onOpenFile, onOpenSearch, onRefresh, onPreviewFile, onBindWorkspace } = {}) {
