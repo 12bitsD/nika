@@ -318,7 +318,7 @@ def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
     py_bin = str(Path(sys.executable).parent)
     base_path = os.environ.get("PATH", "/usr/bin:/bin")
     ws_bin = ws / "bin"
-    path_prefix = f"{ws_bin}:" if ws_bin.is_dir() else ""
+    path_prefix = f"{ws_bin}:" if (ws_bin / ".rsi_shims").is_file() else ""
     env = {
         "PATH": f"{path_prefix}{py_bin}:{base_path}",
         "HOME": str(ws),
@@ -529,7 +529,7 @@ async def execute_rsi_case(
                 ws,
                 base_td,
                 setup_meta,
-                turn_timeout=turn_timeout,
+                turn_timeout=case_timeout,
             )
             return artifacts, case.verify(ws, artifacts)
         store = SQLiteEventStore(str(base_td / "eval_events.db"))
@@ -569,13 +569,13 @@ async def execute_rsi_case(
                                 delivery=collector,
                             )
                         ),
-                        timeout=turn_timeout,
+                        timeout=case_timeout,
                     )
                     status_str = str(outcome.status)
                     err_str = outcome.error
                 except TimeoutError:
                     status_str = "timeout"
-                    err_str = f"turn timed out after {turn_timeout:.0f}s"
+                    err_str = f"turn timed out after {case_timeout:g}s"
                 texts = [m.content for m in collector.messages[before_msg:]]
                 if not texts and len(reports) > before_rep:
                     texts = [r["summary"] for r in reports[before_rep:]]

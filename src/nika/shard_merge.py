@@ -12,6 +12,7 @@ import html
 import json
 import os
 import re
+import stat
 import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -37,11 +38,10 @@ from .workspace import (
 )
 
 _MAX_SHARD_FILES = 64
+_MAX_GLOB_SCAN = 4096
 _MAX_FILE_BYTES = 2 * 1024 * 1024
 _MAX_ITEMS = 20_000
 _MAX_QUERY_CHARS = 200
-_MAX_REGEX_CHARS = 120
-_MAX_REGEX_TEXT_CHARS = 4096
 _MAX_LINE_SPAN = 128
 _MAX_CITED_LINES = 256
 _MAX_POSTINGS = 256
@@ -123,12 +123,7 @@ SHARD_MERGE_SPEC = ToolSpec(
             },
             "query": {
                 "type": "string",
-                "description": "lookup 可选：按 '|' 分隔的字面子串过滤（如 '配额|403'）",
-            },
-            "query_mode": {
-                "type": "string",
-                "enum": ["literal", "regex"],
-                "description": "lookup 匹配模式：默认 literal（安全子串）；regex 限长并拒绝嵌套量词",
+                "description": "lookup 可选：按 '|' 分隔的多个字面子串过滤（任一命中即返回，如 '配额|403'）",
             },
             "section": {
                 "type": "string",
@@ -186,7 +181,6 @@ SHARD_MERGE_ACTIONS = ActionSchema(
                 "source": {"type": "string"},
                 "pattern": {"type": "string"},
                 "query": {"type": "string"},
-                "query_mode": {"type": "string", "enum": ["literal", "regex"]},
                 "section": {"type": "string"},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer"},
@@ -575,16 +569,36 @@ def _cited_lines(source_ref: str) -> list[int]:
     return sorted(out)
 
 
+def _safe_cited_lines(
+    source_ref: str, rel: str, line: int, errors: list[dict[str, str]]
+) -> list[int]:
+    try:
+        return _cited_lines(source_ref)
+    except ValueError as exc:
+        errors.append({"file": rel, "error": f"第 {line} 行引用已跳过：{exc}"})
+        return []
+
+
 def _coverage_for(
-    clusters: Sequence[EvidenceCluster], source_text: str
+    clusters: Sequence[EvidenceCluster],
+    source_text: str,
+    errors: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     sections = _extract_sections(source_text)
     if not sections:
         return [], []
+    err_sink = errors if errors is not None else []
     coverage: list[dict[str, Any]] = []
     uncovered: list[str] = []
     blobs = [_normalize_text(c.canonical.text) for c in clusters]
-    refs = [[_cited_lines(m.source_ref) for m in c.members] for c in clusters]
+    refs = [
+        [
+            _safe_cited_lines(m.source_ref, m.shard, m.line, err_sink)
+            for m in c.members
+            if m.source_ref
+        ]
+        for c in clusters
+    ]
     flat_refs = [[ln for group in g for ln in group] for g in refs]
     for sec in sections:
         hit_ids: list[str] = []
@@ -607,17 +621,18 @@ def _validate_pattern(pattern: str) -> None:
         raise ValueError("pattern 必须是分片目录内的相对 glob，禁止 '..' 或绝对路径")
 
 
-def _assert_no_symlink_between(root: Path, target: Path) -> None:
-    """Reject any symlink component from root down to target (inclusive)."""
+def _find_symlink_component(root: Path, target: Path) -> Path | None:
+    """Return the first symlink component between root and target, if any."""
     try:
         parts = target.relative_to(root).parts
-    except ValueError as exc:
-        raise PermissionError(f"路径越出分片目录：{target}") from exc
+    except ValueError:
+        return target
     cur = root
     for part in parts:
         cur = cur / part
         if cur.is_symlink():
-            raise PermissionError(f"拒绝读取符号链接路径：{target}")
+            return cur
+    return None
 
 
 def _decode_shard_bytes(raw: bytes, rel: str, errors: list[dict[str, str]]) -> str | None:
@@ -636,10 +651,23 @@ def _is_generated_report(path: Path) -> bool:
     if path.suffix.lower() not in (".md", ".html"):
         return False
     try:
-        head = path.read_bytes()[:512]
+        st = path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES:
+            return False
+        with path.open("rb") as fp:
+            head = fp.read(4096)
     except OSError:
         return False
     return _GENERATOR_MARKER.encode("ascii") in head
+
+
+def _assert_safe_output_target(path: Path) -> None:
+    if path.is_symlink():
+        raise PermissionError(f"拒绝覆盖符号链接：{path}，请换一个输出路径")
+    if path.exists() and not _is_generated_report(path):
+        raise FileExistsError(
+            f"拒绝覆盖已有文件（非 shard_merge 生成）：{path}；请改用 reports/ 下的新输出路径"
+        )
 
 
 def audit_shards(
@@ -663,32 +691,52 @@ def audit_shards(
     excluded = {p.resolve() for p in exclude_paths}
     globs = (pattern,) if pattern else ("*.md", "*.txt", "*.jsonl", "*.json")
     paths: list[Path] = []
+    errors: list[dict[str, str]] = []
+    warned: set[str] = set()
+    scanned = 0
     for g in globs:
-        for p in sorted(resolved_root.glob(g)):
-            _assert_no_symlink_between(resolved_root, p)
+        for p in resolved_root.glob(g):
+            scanned += 1
+            if scanned > _MAX_GLOB_SCAN:
+                raise ValueError(f"glob 扫描条目数超过上限（{_MAX_GLOB_SCAN}），请缩小 pattern 范围")
+            link = _find_symlink_component(resolved_root, p)
+            if link is not None:
+                key = str(link)
+                if key not in warned:
+                    warned.add(key)
+                    errors.append({"file": key, "error": "跳过符号链接路径（不读取链接目标）"})
+                continue
             rp = p.resolve()
-            if rp != resolved_root and resolved_root not in rp.parents:
-                raise PermissionError(f"分片路径越出目录：{p}")
-            if rp != resolved_base and resolved_base not in rp.parents:
-                raise PermissionError(f"分片路径越出工作区：{p}")
-            if rp in excluded or not p.is_file() or p.name in _SKIP_NAMES:
+            if (rp != resolved_root and resolved_root not in rp.parents) or (
+                rp != resolved_base and resolved_base not in rp.parents
+            ):
+                key = str(p)
+                if key not in warned:
+                    warned.add(key)
+                    errors.append({"file": key, "error": "跳过越出分片目录的路径"})
                 continue
-            if p.suffix.lower() not in _SHARD_SUFFIXES:
+            if rp in excluded or p.name in _SKIP_NAMES:
                 continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or p.suffix.lower() not in _SHARD_SUFFIXES:
+                continue
+            rel = str(p.relative_to(resolved_base))
+            if st.st_size > _MAX_FILE_BYTES:
+                raise ValueError(f"分片文件超过大小上限（{_MAX_FILE_BYTES} bytes）：{rel}")
             if p.name.endswith((".report.md", ".evidence.md")) or _is_generated_report(p):
                 continue
             if p not in paths:
                 paths.append(p)
-    if len(paths) > _MAX_SHARD_FILES:
-        raise ValueError(f"分片文件数超过上限（{_MAX_SHARD_FILES}）")
+                if len(paths) > _MAX_SHARD_FILES:
+                    raise ValueError(f"分片文件数超过上限（{_MAX_SHARD_FILES}）")
+    paths.sort()
     files_meta: list[dict[str, Any]] = []
     all_items: list[ShardItem] = []
-    errors: list[dict[str, str]] = []
     for p in paths:
         rel = str(p.relative_to(resolved_base))
-        size = p.stat().st_size
-        if size > _MAX_FILE_BYTES:
-            raise ValueError(f"分片文件超过大小上限（{_MAX_FILE_BYTES} bytes）：{rel}")
         text = _decode_shard_bytes(p.read_bytes(), rel, errors)
         if text is None:
             continue
@@ -699,7 +747,7 @@ def audit_shards(
             continue
         for it in items:
             if it.source_ref:
-                _cited_lines(it.source_ref)
+                _safe_cited_lines(it.source_ref, rel, it.line, errors)
         if len(all_items) + len(items) > _MAX_ITEMS:
             raise ValueError(f"分片条目总数超过上限（{_MAX_ITEMS}）")
         all_items.extend(items)
@@ -715,7 +763,7 @@ def audit_shards(
         source_text = (
             _decode_shard_bytes(source_path.read_bytes(), source_path.name, errors) or ""
         )
-    coverage, uncovered = _coverage_for(clusters, source_text)
+    coverage, uncovered = _coverage_for(clusters, source_text, errors)
     return ShardAudit(
         files=tuple(files_meta),
         raw_count=len(all_items),
@@ -754,39 +802,6 @@ def audit_summary(audit: ShardAudit) -> dict[str, Any]:
     }
 
 
-def _compile_safe_regex(pattern: str) -> re.Pattern[str]:
-    if len(pattern) > _MAX_REGEX_CHARS:
-        raise ValueError(f"正则长度超过上限（{_MAX_REGEX_CHARS}）")
-    if re.search(r"\\[1-9]", pattern):
-        raise ValueError("正则禁止使用反向引用")
-    group_has_quant: list[bool] = []
-    escaped = False
-    in_class = False
-    for idx, ch in enumerate(pattern):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\":
-            escaped = True
-        elif ch == "[":
-            in_class = True
-        elif ch == "]":
-            in_class = False
-        elif not in_class:
-            if ch == "(":
-                group_has_quant.append(False)
-            elif ch == ")" and group_has_quant:
-                inner_quant = group_has_quant.pop()
-                if group_has_quant and inner_quant:
-                    group_has_quant[-1] = True
-                if inner_quant and idx + 1 < len(pattern) and pattern[idx + 1] in "+*?{":
-                    raise ValueError("拒绝含嵌套量词的正则（ReDoS 风险），请改用默认字面匹配")
-            elif ch in "+*{":
-                if group_has_quant:
-                    group_has_quant[-1] = True
-    return re.compile(pattern, re.IGNORECASE)
-
-
 def _lookup_items(
     audit: ShardAudit,
     *,
@@ -795,19 +810,10 @@ def _lookup_items(
     section: str,
     offset: int,
     limit: int,
-    query_mode: str = "literal",
 ) -> dict[str, Any]:
     if len(query) > _MAX_QUERY_CHARS:
         raise ValueError(f"query 长度超过上限（{_MAX_QUERY_CHARS}）")
-    rx: re.Pattern[str] | None = None
-    tokens: list[str] = []
-    if query:
-        if query_mode == "regex":
-            rx = _compile_safe_regex(query)
-        elif query_mode == "literal":
-            tokens = [t.strip().casefold() for t in query.split("|") if t.strip()]
-        else:
-            raise ValueError(f"unsupported query_mode: {query_mode}")
+    tokens = [t.strip().casefold() for t in query.split("|") if t.strip()] if query else []
     source_lines: list[str] = []
     if source_path is not None and source_path.is_file():
         if source_path.stat().st_size > _MAX_FILE_BYTES:
@@ -815,14 +821,18 @@ def _lookup_items(
         source_lines = source_path.read_text(encoding="utf-8-sig").splitlines()
     sections = _extract_sections("\n".join(source_lines)) if source_lines else []
     hits: list[dict[str, Any]] = []
+    lookup_errors: list[dict[str, str]] = []
     for c in audit.clusters:
         text = c.canonical.text
-        if rx is not None and not rx.search(text[:_MAX_REGEX_TEXT_CHARS]):
-            continue
         if tokens and not any(tok in text.casefold() for tok in tokens):
             continue
         lines = sorted(
-            {ln for m in c.members if m.source_ref for ln in _cited_lines(m.source_ref)}
+            {
+                ln
+                for m in c.members
+                if m.source_ref
+                for ln in _safe_cited_lines(m.source_ref, m.shard, m.line, lookup_errors)
+            }
         )
         sec = _section_at(sections, lines[0]) if lines and sections else ""
         if section and sec != section:
@@ -841,6 +851,7 @@ def _lookup_items(
         "total_matches": len(hits),
         "offset": start,
         "returned": len(hits[start : start + size]),
+        "errors": [*audit.errors, *lookup_errors],
         "citation_note": _CITATION_SEMANTICS_NOTE,
         "items": hits[start : start + size],
     }
@@ -1129,6 +1140,9 @@ def run_shard_merge(
     )
     if action not in ("audit", "lookup", "select", "render"):
         raise ValueError(f"unsupported shard_merge action: {action}")
+    query_mode = str(args.get("query_mode") or "literal").strip()
+    if query_mode != "literal":
+        raise ValueError("不支持正则查询模式（已移除以避免 ReDoS），请使用以 | 分隔的字面关键词")
     exclude: list[Path] = []
     out_html: Path | None = None
     out_md: Path | None = None
@@ -1138,6 +1152,10 @@ def run_shard_merge(
             out_html = out_html.with_suffix(".html")
         out_md = out_html.with_suffix(".md")
         resolve_write_path(str(out_md), write_roots, denied_write_roots)
+        if out_html.resolve() == out_md.resolve():
+            raise ValueError("输出 HTML 与 Markdown 路径不能相同")
+        _assert_safe_output_target(out_html)
+        _assert_safe_output_target(out_md)
         exclude = [out_html, out_md]
     audit = audit_shards(
         shard_root,
@@ -1157,7 +1175,6 @@ def run_shard_merge(
             section=str(args.get("section") or "").strip(),
             offset=int(args.get("offset") or 0),
             limit=int(args.get("limit") or 40),
-            query_mode=str(args.get("query_mode") or "literal").strip(),
         )
         return Completed(json.dumps(result, ensure_ascii=False))
 
@@ -1187,8 +1204,12 @@ def run_shard_merge(
             selected.append((cluster, note))
 
     title = str(args.get("title") or "分片证据池审计与收敛清单").strip()
-    _atomic_write_text(out_html, _render_html(title, audit, selected, resolved))
-    _atomic_write_text(out_md, _render_markdown(title, audit, selected, resolved))
+    html_body = _render_html(title, audit, selected, resolved)
+    md_body = _render_markdown(title, audit, selected, resolved)
+    _assert_safe_output_target(out_html)
+    _assert_safe_output_target(out_md)
+    _atomic_write_text(out_html, html_body)
+    _atomic_write_text(out_md, md_body)
     summary = audit_summary(audit)
     summary.pop("sample_items", None)
     summary.update(
