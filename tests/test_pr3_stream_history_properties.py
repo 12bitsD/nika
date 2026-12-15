@@ -317,7 +317,8 @@ def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
         segments: list[dict[tuple[int, int], list[str]]] = []
         barrier_count = 0
         for _seg in range(rng.randint(1, 12)):
-            seg_items, _seg_runs = _random_tool_segment(rng)
+            seg_raw, _seg_runs = _random_tool_segment(rng)
+            seg_items: list[tuple[Any, Any]] = list(seg_raw)
             if rng.random() < 0.5:
                 # Interleave a parallel tool call inside the same step.
                 frags = [it for it in seg_items[:-1] if it[1].get("channel") == "tool_call"]
@@ -336,7 +337,7 @@ def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
                         )
                         for _ in frags
                     ]
-                    interleaved: list[tuple[Any, dict[str, Any]]] = []
+                    interleaved: list[tuple[Any, Any]] = []
                     for f0, f1 in zip(frags, other, strict=True):
                         interleaved.extend((f0, f1))
                     seg_items = interleaved + [seg_items[-1]]
