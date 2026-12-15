@@ -391,8 +391,9 @@ async def test_v20_migration_recovers_orphan_outbox_v19_after_crash(
         conn.execute("PRAGMA user_version = 19")
         v19_ddl = (
             "CREATE TABLE delivery_outbox_v19 ("
-            "outbox_id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, task_id TEXT, "
-            "kind TEXT NOT NULL CHECK (kind IN ('final','need_decision','error')), "
+            "outbox_id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, "
+            "task_id TEXT, kind TEXT NOT NULL CHECK ("
+            "kind IN ('final','need_decision','error')), "
             "idempotency_key TEXT NOT NULL UNIQUE, reply_target_json TEXT, "
             "chunk_index INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL, "
             "footer TEXT NOT NULL DEFAULT '', "
@@ -442,7 +443,7 @@ async def test_v20_migration_recovers_orphan_outbox_v19_after_crash(
 def test_v20_migration_runs_ddl_and_copy_in_single_transaction(
     tmp_path: Path,
 ) -> None:
-    """Crash during the v19->v20 copy must roll back RENAME+CREATE atomically."""
+    """Crash during v19->v20 copy rolls back RENAME+CREATE atomically."""
     import sqlite3
 
     db = tmp_path / "v20_tx.db"
@@ -451,8 +452,9 @@ def test_v20_migration_runs_ddl_and_copy_in_single_transaction(
         conn.execute("PRAGMA user_version = 19")
         conn.execute(
             "CREATE TABLE delivery_outbox ("
-            "outbox_id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, task_id TEXT, "
-            "kind TEXT NOT NULL CHECK (kind IN ('final','need_decision','error')), "
+            "outbox_id TEXT PRIMARY KEY, thread_key TEXT NOT NULL, "
+            "task_id TEXT, kind TEXT NOT NULL CHECK ("
+            "kind IN ('final','need_decision','error')), "
             "idempotency_key TEXT NOT NULL UNIQUE, reply_target_json TEXT, "
             "chunk_index INTEGER NOT NULL DEFAULT 0, text TEXT NOT NULL, "
             "footer TEXT NOT NULL DEFAULT '', "
@@ -489,14 +491,14 @@ def test_v20_migration_runs_ddl_and_copy_in_single_transaction(
 
     import pytest
 
-    probe = sqlite3.connect(
-        db, isolation_level=None, factory=_CrashOnCopyConn
-    )
+    probe = sqlite3.connect(db, isolation_level=None, factory=_CrashOnCopyConn)
     try:
         probe.row_factory = sqlite3.Row
         ledger = object.__new__(NikaLedger)
         ledger._conn = probe
-        with pytest.raises(sqlite3.OperationalError, match="injected_copy_crash"):
+        with pytest.raises(
+            sqlite3.OperationalError, match="injected_copy_crash"
+        ):
             ledger._init_or_migrate_locked()
     finally:
         probe.close()
