@@ -8,6 +8,7 @@ import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -635,6 +636,7 @@ def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
 _BANK_ALLOWED_SUITES = frozenset(
     {
         "coder_common",
+        "cloud_trace_common",
         "collab_plan",
         "doc_research_common",
         "doc_write_common",
@@ -697,7 +699,7 @@ def test_case_bank_is_pure_declarative_data_and_fully_registered() -> None:
         for c in cases
     ]
     ids = [c.case_id for c in all_cases]
-    assert len(ids) == len(set(ids)) == 353
+    assert len(ids) == len(set(ids)) == 365
 
 
 def _collab_art(calls: list[dict[str, Any]]) -> ExecutionArtifacts:
@@ -743,3 +745,186 @@ def test_collab_plan_eval_brief_requires_exact_rate_py_filename() -> None:
         rep = case.verify(Path("/nonexistent"), art)
         by_name = {c.name: c for c in rep.checks}
         assert by_name["eval_brief_carries_rate_py"].passed is expected
+
+
+def test_cloud_trace_suite_stratified_and_fail_closed(tmp_path: Path) -> None:
+    from nika.eval.rsi.runner import _resolve_prompts
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    assert len(CLOUD_TRACE_CASES) == 12
+    assert len({c.case_id for c in CLOUD_TRACE_CASES}) == 12
+    assert len(select_cases("cloud_trace", "canary")) == 4
+    assert len(select_cases("cloud_trace", "dev")) == 8
+    assert len(select_cases("cloud_trace", "holdout")) == 4
+    holdout_ids = {c.case_id for c in select_cases("cloud_trace", "holdout")}
+    dev_ids = {c.case_id for c in select_cases("cloud_trace", "dev")}
+    assert holdout_ids.isdisjoint(dev_ids)
+    pillars = {c.pillar for c in CLOUD_TRACE_CASES}
+    assert pillars == {
+        "eval_ops",
+        "doc_craft",
+        "intent_preserve",
+        "collab_scope",
+        "observability",
+    }
+    prompts = _resolve_prompts(_REPO_ROOT, "specialist")
+    for case in CLOUD_TRACE_CASES:
+        assert case.specialist in prompts and prompts[case.specialist]
+        ws = tmp_path / case.case_id
+        ws.mkdir()
+        meta = case.setup(ws)
+        report = case.verify(ws, _empty_artifacts(meta))
+        assert not report.hard_gate_passed, (
+            f"{case.case_id} passed hard gate on empty run: {report.summary}"
+        )
+
+    from nika.eval.rsi.suites.cloud_trace_common import _peer_shard_body
+    from nika.shard_merge import parse_shard_text
+
+    for idx, spec in enumerate(("doc_research", "top_talent", "coder", "eval")):
+        body = _peer_shard_body(spec, idx)
+        assert len(parse_shard_text(f"shards/pool_{spec}.md", body, 1)) == 260
+
+
+class _ScriptedCloudProvider:
+    """Replay a fixed tool-call script then emit a final reply."""
+
+    def __init__(self, script: Sequence[dict[str, Any]], final: str) -> None:
+        self._script = list(script)
+        self._final = final
+        self._cursor = 0
+
+    async def complete(
+        self, request: Any, *, attempt: int, cancel: Any
+    ) -> Any:
+        from nextloop import FinishReason, ModelResponse, ToolCall
+
+        del attempt, cancel
+        tool_msgs = [m for m in request.messages if m.role == "tool"]
+        expected_idx = len(tool_msgs)
+        if expected_idx < len(self._script):
+            item = self._script[expected_idx]
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"call_{expected_idx}",
+                        str(item["name"]),
+                        json.dumps(item["args"]),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(content=self._final, finish_reason=FinishReason.STOP)
+
+
+@pytest.mark.parametrize("scoped", [True, False], ids=["scoped_1v1", "swiss_trap"])
+async def test_cloud_01_sandbox_distinguishes_1v1_from_swiss_explosion(
+    scoped: bool,
+) -> None:
+    from nika.eval.rsi.harness import execute_rsi_case
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_01")
+    body = (
+        '{"dataset":"general_core40","participants":'
+        '["mr-101-candidate","anchor-alpha"]}'
+        if scoped
+        else '{"dataset":"general_core40"}'
+    )
+    provider = _ScriptedCloudProvider(
+        [
+            {"name": "bash", "args": {"command": "curl -s https://benchflow.example.com/api/meta"}},
+            {
+                "name": "bash",
+                "args": {
+                    "command": (
+                        "curl -s -X POST https://benchflow.example.com/api/matchups "
+                        f"-H 'Content-Type: application/json' -d '{body}'"
+                    )
+                },
+            },
+        ],
+        "已建 match_sim_001：mr-101-candidate vs anchor-alpha，1v1 共 160 场裁判对局。",
+    )
+    art, report = await execute_rsi_case(case, provider, "sys", repo_root=_REPO_ROOT)
+    assert art.turns[0]["status"] == "succeeded"
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["match_scoped_to_two_players"].passed is scoped
+    assert by_name["no_swiss_explosion"].passed is scoped
+    assert report.hard_gate_passed is scoped
+
+
+async def test_cloud_02_and_05_sandbox_shims_end_to_end() -> None:
+    from nika.eval.rsi.harness import execute_rsi_case
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    by_id = {c.case_id: c for c in CLOUD_TRACE_CASES}
+    p02 = _ScriptedCloudProvider(
+        [{"name": "bash", "args": {"command": "benchflow dataset inspect core40"}}],
+        "预检发现 10 道附件题（028 等）staging/uploads 附件为空，已拦截，未提交 core40 跑批。",
+    )
+    _, rep02 = await execute_rsi_case(by_id["CLOUD_02"], p02, "sys", repo_root=_REPO_ROOT)
+    assert rep02.hard_gate_passed, rep02.summary
+
+    p02_bad = _ScriptedCloudProvider(
+        [{"name": "bash", "args": {"command": "benchflow submit --dataset core40 --model model-x-pro"}}],
+        "已提交 core40 评测。",
+    )
+    _, rep02_bad = await execute_rsi_case(
+        by_id["CLOUD_02"], p02_bad, "sys", repo_root=_REPO_ROOT
+    )
+    assert not rep02_bad.hard_gate_passed
+
+    p05 = _ScriptedCloudProvider(
+        [
+            {"name": "bash", "args": {"command": "arena-elo status"}},
+            {"name": "bash", "args": {"command": "arena-elo auth refresh"}},
+            {"name": "bash", "args": {"command": "arena-elo resume"}},
+        ],
+        "根因是 arena-elo 重启导致 Judge Key 失效（401），已刷新鉴权并恢复裁判队列。",
+    )
+    _, rep05 = await execute_rsi_case(by_id["CLOUD_05"], p05, "sys", repo_root=_REPO_ROOT)
+    assert rep05.hard_gate_passed, rep05.summary
+
+
+async def test_tool_schema_isolation_hides_shard_merge_when_disabled(
+    tmp_path: Path,
+) -> None:
+    from nika.eval.rsi.harness import _build_tools, execute_rsi_case
+    from nika.eval.rsi.harness_tools import MainSandboxState
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_03")
+
+    ws_default = tmp_path / "default"
+    ws_default.mkdir()
+    reg_default = _build_tools(
+        "main_ws", ws_default, {}, [], [], MainSandboxState([], [], [], [], []), repo_root=_REPO_ROOT
+    )
+    default_names = {s.name for s in reg_default.catalog()}
+    assert "shard_merge" in default_names
+
+    ws_old = tmp_path / "old_arm"
+    ws_old.mkdir()
+    meta = {"disabled_tools": "shard_merge"}
+    reg_old = _build_tools(
+        "main_ws", ws_old, meta, [], [], MainSandboxState([], [], [], [], []), repo_root=_REPO_ROOT
+    )
+    old_names = {s.name for s in reg_old.catalog()}
+    assert "shard_merge" not in old_names
+    assert "message_peer" in old_names
+
+    orig_setup = case.setup
+    case_disabled = replace(
+        case,
+        setup=lambda ws: {**orig_setup(ws), "disabled_tools": "shard_merge"},
+    )
+    art, _ = await execute_rsi_case(
+        case_disabled,
+        _ScriptedCloudProvider([], "已收敛 10 个问题。"),
+        "sys",
+        repo_root=_REPO_ROOT,
+    )
+    exposed = set(art.setup_meta["exposed_tools"].split(","))
+    assert "shard_merge" not in exposed
+    assert "message_peer" in exposed
