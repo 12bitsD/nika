@@ -257,50 +257,67 @@ def _merge_tool_arg_payload(
     }
 
 
-def _can_extend_tool_run(
-    prev: tuple[OutputEventKind, Mapping[str, Any]],
+def _stream_window_barrier(
+    first: tuple[OutputEventKind, Mapping[str, Any]],
     nxt: tuple[OutputEventKind, Mapping[str, Any]],
-    run_count: int,
-    next_bytes: int,
 ) -> bool:
+    """Whether ``nxt`` must terminate the current coalescing window.
+
+    Parallel tool calls interleave fragments across indices within the same
+    step/attempt; only non-coalescable events, text-vs-tool switches, channel
+    changes, or step/attempt boundaries cut the window.
+    """
+    fk, fp = first
+    nk, np_ = nxt
+    if not _is_coalescable(nk, np_):
+        return True
+    if fk == "text_delta":
+        return nk != "text_delta" or fp.get("channel") != np_.get("channel")
     return (
-        0 < run_count < _DELTA_BATCH_MAX
-        and next_bytes <= _DELTA_BYTES_MAX
-        and _same_stream_item(prev, nxt)
+        not _is_tool_arg_step(nk, np_)
+        or fp.get("step") != np_.get("step")
+        or fp.get("attempt") != np_.get("attempt")
     )
+
+
+def _tool_segment_key(payload: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    return (payload.get("step"), payload.get("attempt"), payload.get("index"))
 
 
 def _compact_tool_arg_items(
     items: Sequence[tuple[OutputEventKind, Mapping[str, Any]]],
 ) -> list[tuple[OutputEventKind, Mapping[str, Any]]]:
-    """Coalesce adjacent same-(step, index) tool_call fragments in one batch.
+    """Coalesce same-(step, attempt, index) tool_call fragments per segment.
 
-    Text deltas and barrier events (attempt start/end, retry, settled tools,
-    final, close) are preserved verbatim and terminate any active tool-arg
-    run, so coalescing never crosses task/step/index/retry/cancel boundaries.
-    Each merged run is capped at _DELTA_BATCH_MAX events / _DELTA_BYTES_MAX.
+    Interleaved parallel tool calls merge into their own (step, attempt,
+    index) segment within a barrier-delimited batch. Text deltas and barrier
+    events (attempt start/end, retry, settled tools, final, close) are kept
+    verbatim in order and reset all open segments, so coalescing never
+    crosses task/step/index/retry/cancel boundaries. Each merged segment is
+    capped at _DELTA_BATCH_MAX events / _DELTA_BYTES_MAX.
     """
     out: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
-    run_count = 0
-    run_bytes = 0
+    runs: dict[tuple[Any, Any, Any], tuple[int, int, int]] = {}
     for kind, payload in items:
-        is_tool = _is_tool_arg_step(kind, payload)
-        nbytes = _stream_item_nbytes(kind, payload) if is_tool else 0
-        if (
-            out
-            and is_tool
-            and _can_extend_tool_run(
-                out[-1], (kind, payload), run_count, run_bytes + nbytes
-            )
-        ):
-            pk, pp = out[-1]
-            run_count += 1
-            run_bytes += nbytes
-            out[-1] = (pk, _merge_tool_arg_payload(pp, payload))
+        if not _is_tool_arg_step(kind, payload):
+            runs.clear()
+            out.append((kind, payload if kind == "text_delta" else dict(payload)))
             continue
-        out.append((kind, payload if kind == "text_delta" else dict(payload)))
-        run_count = 1 if is_tool else 0
-        run_bytes = nbytes
+        nbytes = _stream_item_nbytes(kind, payload)
+        key = _tool_segment_key(payload)
+        active = runs.get(key)
+        if (
+            active is not None
+            and active[1] < _DELTA_BATCH_MAX
+            and active[2] + nbytes <= _DELTA_BYTES_MAX
+        ):
+            idx, count, run_bytes = active
+            pk, pp = out[idx]
+            out[idx] = (pk, _merge_tool_arg_payload(pp, payload))
+            runs[key] = (idx, count + 1, run_bytes + nbytes)
+            continue
+        runs[key] = (len(out), 1, nbytes)
+        out.append((kind, dict(payload)))
     return out
 
 
@@ -723,6 +740,7 @@ class UnifiedPreviewBridge:
         deadline: float,
     ) -> bool:
         nbytes = initial_nbytes
+        first_item = batch[0]
         while len(batch) < _DELTA_BATCH_MAX and nbytes < _DELTA_BYTES_MAX:
             remaining = deadline - self._loop.time()
             if remaining <= 0:
@@ -735,12 +753,8 @@ class UnifiedPreviewBridge:
                 break
             if nxt is None:
                 return True
-            prev_item = batch[-1]
             batch.append(nxt)
-            if first_kind == "text_delta":
-                if nxt[0] != "text_delta":
-                    break
-            elif not _same_stream_item(prev_item, nxt):
+            if _stream_window_barrier(first_item, nxt):
                 break
             nbytes += _stream_item_nbytes(nxt[0], nxt[1])
         return False
