@@ -177,7 +177,7 @@ def test_authorize_url_reauth_and_force_consent(tmp_path: Path) -> None:
     assert q["login_hint"] == "boss@example.com"
     assert q["prompt"] == "consent"
     assert "agent_name_hint" not in q
-    assert "ext_agent_host_id" not in q
+    assert q["ext_agent_host_id"].startswith("urn:uuid:")
 
 
 async def test_loopback_login_exchange_and_jwt_verification(

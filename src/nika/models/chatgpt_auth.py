@@ -28,7 +28,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -37,11 +37,15 @@ import httpx
 import jwt
 from nextloop import (
     CandidateRequest,
+    FinishReason,
     ModelResponse,
     OpenAIResponsesProvider,
     ProviderError,
+    ToolSpec,
 )
 from nextloop.adapters._http import AsyncClientOwner
+from nextloop.adapters._parameters import build_wire_parameters
+from nextloop.adapters._sse import data_events, read_error_text
 
 from nika.error_view import redact_error_text
 
@@ -51,6 +55,8 @@ OPENAI_ISSUER = "https://auth.openai.com"
 AUTHORIZE_URL = f"{OPENAI_ISSUER}/api/accounts/authorize"
 TOKEN_URL = f"{OPENAI_ISSUER}/api/accounts/oauth/token"
 JWKS_URL = f"{OPENAI_ISSUER}/.well-known/jwks.json"
+OIDC_CONFIG_URL = f"{OPENAI_ISSUER}/.well-known/openid-configuration"
+DEFAULT_REVOCATION_URL = f"{OPENAI_ISSUER}/api/accounts/oauth/revoke"
 OPENAI_API_BASE_URL = "https://api.openai.com/v1"
 OPENAI_RESOURCE = "https://api.openai.com/v1"
 DYNAMIC_CLIENT_ID = "dynamic_agent_client"
@@ -70,6 +76,28 @@ LOGIN_TIMEOUT_SECONDS = 600.0
 JWKS_CACHE_TTL_SECONDS = 3600.0
 CODEX_DEFAULT_CONTEXT_WINDOW = 272_000
 DEFAULT_CALLBACK_TIMEOUT_SECONDS = 5.0
+
+# developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+CHATGPT_FORBIDDEN_PARAM_KEYS = frozenset(
+    {
+        "max_output_tokens",
+        "temperature",
+        "top_p",
+        "top_logprobs",
+        "truncation",
+        "metadata",
+        "user",
+        "background",
+        "conversation",
+        "max_tool_calls",
+        "moderation",
+        "multi_agent",
+        "prompt",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "previous_response_id",
+    }
+)
 
 _SUBSCRIPTION_ERRORS: dict[str, str] = {
     "subscription_sharing_usage_limit_exceeded": (
@@ -91,11 +119,17 @@ class ChatGPTAuthError(ValueError):
     """OAuth or credential failure safe to surface in the settings UI."""
 
     def __init__(
-        self, message: str, *, code: str = "", status_code: int = 400
+        self,
+        message: str,
+        *,
+        code: str = "",
+        status_code: int = 400,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.status_code = status_code
+        self.retryable = retryable
 
 
 def translate_chatgpt_error(status_code: int, detail: str) -> str:
@@ -130,6 +164,8 @@ def _atomic_write(path: Path, content: str, *, mode: int = 0o600) -> None:
         os.chmod(tmp_path, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
         os.replace(tmp_path, path)
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -319,6 +355,70 @@ class ChatGPTAuthStore:
         _guard_not_symlink(self.path)
         self.path.unlink(missing_ok=True)
 
+    async def _discover_revocation_endpoint(self) -> str:
+        try:
+            async with self._client_factory(timeout=10.0) as client:
+                resp = await client.get(OIDC_CONFIG_URL)
+            if resp.status_code < 400:
+                endpoint = str(
+                    resp.json().get("revocation_endpoint") or ""
+                ).strip()
+                if endpoint.startswith("https://"):
+                    return endpoint
+        except (httpx.HTTPError, ValueError):
+            pass
+        return DEFAULT_REVOCATION_URL
+
+    async def revoke_and_clear(self) -> dict[str, Any]:
+        """Best-effort remote refresh_token revocation under the auth lock,
+        always clearing local credentials afterwards."""
+        async with self._refresh_lock:
+            lock = _CrossProcessLock(self.path.with_suffix(".lock"))
+            await asyncio.to_thread(lock.acquire)
+            try:
+                creds = self.load()
+                confirmed = True
+                message = ""
+                if creds is not None and creds.refresh_token:
+                    confirmed = await self._revoke_remote(creds)
+                    if not confirmed:
+                        message = (
+                            "已清除本机登录凭据，但未能确认远端授权已吊销；"
+                            "如有需要可在 ChatGPT「设置 → 安全」中手动断开应用。"
+                        )
+                self.clear()
+                return {
+                    "revocation_confirmed": confirmed,
+                    "message": message,
+                }
+            finally:
+                await asyncio.to_thread(lock.release)
+
+    async def _revoke_remote(self, creds: ChatGPTCredentials) -> bool:
+        endpoint = await self._discover_revocation_endpoint()
+        try:
+            async with self._client_factory(timeout=15.0) as client:
+                resp = await client.post(
+                    endpoint,
+                    data={
+                        "token": creds.refresh_token,
+                        "token_type_hint": "refresh_token",
+                        "client_id": creds.client_id,
+                    },
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                )
+        except httpx.HTTPError as exc:
+            logger.warning("ChatGPT token revocation network error: %s", exc)
+            return False
+        if resp.status_code >= 400:
+            logger.warning(
+                "ChatGPT token revocation returned HTTP %s", resp.status_code
+            )
+            return False
+        return True
+
     def has_credentials(self) -> bool:
         try:
             return self.load() is not None
@@ -388,6 +488,31 @@ class ChatGPTAuthStore:
             finally:
                 await asyncio.to_thread(lock.release)
 
+    async def force_refresh_access_token(self) -> str:
+        """Force a token refresh after a 401, adopting any newer disk token."""
+        creds = self.load()
+        if creds is None or not creds.refresh_token:
+            raise ChatGPTAuthError(
+                "ChatGPT 登录已失效，请在模型设置中重新登录。",
+                code="refresh_missing",
+                status_code=401,
+            )
+        async with self._refresh_lock:
+            lock = _CrossProcessLock(self.path.with_suffix(".lock"))
+            await asyncio.to_thread(lock.acquire)
+            try:
+                disk = self.load() or creds
+                if (
+                    disk.access_token != creds.access_token
+                    and self._is_fresh(disk)
+                ):
+                    return disk.access_token
+                refreshed = await self._request_refresh(disk)
+                self.save(refreshed)
+                return refreshed.access_token
+            finally:
+                await asyncio.to_thread(lock.release)
+
     async def _request_refresh(
         self, creds: ChatGPTCredentials
     ) -> ChatGPTCredentials:
@@ -444,6 +569,7 @@ class ChatGPTAuthStore:
                 f"无法连接 OpenAI 授权服务：{exc}",
                 code="network_error",
                 status_code=502,
+                retryable=True,
             ) from exc
         if resp.status_code >= 400:
             detail = resp.text
@@ -454,6 +580,7 @@ class ChatGPTAuthStore:
                     code = str(
                         err_obj.get("code") or err_obj.get("type") or ""
                     )
+            transient = resp.status_code == 429 or resp.status_code >= 500
             if resp.status_code in (400, 401) and (
                 "refresh_token" in payload
             ):
@@ -466,6 +593,7 @@ class ChatGPTAuthStore:
                 translate_chatgpt_error(resp.status_code, detail),
                 code=code,
                 status_code=resp.status_code,
+                retryable=transient,
             )
         data: dict[str, Any] = resp.json()
         if not data.get("access_token"):
@@ -634,6 +762,7 @@ class ChatGPTLoginManager:
             "nonce": nonce,
             "code_challenge_method": "S256",
             "code_challenge": code_challenge,
+            "ext_agent_host_id": ensure_host_id(self._store.home_dir),
         }
         if saved is not None and saved.client_id:
             params["client_id"] = saved.client_id
@@ -644,7 +773,6 @@ class ChatGPTLoginManager:
         else:
             params["client_id"] = DYNAMIC_CLIENT_ID
             params["agent_name_hint"] = AGENT_NAME_HINT
-            params["ext_agent_host_id"] = ensure_host_id(self._store.home_dir)
         if force_consent:
             params["prompt"] = "consent"
         return f"{AUTHORIZE_URL}?{urlencode(params)}"
@@ -776,6 +904,14 @@ class ChatGPTLoginManager:
         nonce = self._nonce
         verifier = self._verifier
         redirect_uri = self._redirect_uri
+        got_state = params.get("state", "")
+        if not expected_state or not hmac.compare_digest(
+            got_state, expected_state
+        ):
+            raise ChatGPTAuthError(
+                "OAuth state 校验失败，请重新发起登录。",
+                code="state_mismatch",
+            )
         err = params.get("error", "")
         if err:
             desc = params.get("error_description", "")
@@ -785,14 +921,6 @@ class ChatGPTLoginManager:
                 )
             raise ChatGPTAuthError(
                 f"ChatGPT 授权失败：{err} {desc}".strip(), code=err
-            )
-        got_state = params.get("state", "")
-        if not expected_state or not hmac.compare_digest(
-            got_state, expected_state
-        ):
-            raise ChatGPTAuthError(
-                "OAuth state 校验失败，请重新发起登录。",
-                code="state_mismatch",
             )
         code = params.get("code", "").strip()
         if not code:
@@ -821,6 +949,18 @@ class ChatGPTLoginManager:
         claims = await self._store.verify_id_token(
             id_token, audience=issued_client_id, nonce=nonce
         )
+        new_subject = str(claims.get("sub") or "")
+        if (
+            saved is not None
+            and saved.subject
+            and new_subject
+            and not hmac.compare_digest(new_subject, saved.subject)
+        ):
+            raise ChatGPTAuthError(
+                "本次登录的 ChatGPT 账号与当前已连接账号不一致；"
+                "如需切换账号，请先断开当前连接后再登录。",
+                code="account_mismatch",
+            )
         scopes = (
             _parse_scopes(token_data.get("scope"))
             or _parse_scopes(params.get("scope"))
@@ -877,10 +1017,21 @@ class ChatGPTLoginManager:
                     parsed = urlsplit(parts[1])
                     if parsed.path == "/auth/callback":
                         params = dict(parse_qsl(parsed.query))
-                        self._deliver_params(params)
-                        if params.get("error"):
-                            title = "ChatGPT 授权未完成"
-                            body = "授权被取消或失败，请返回 Nika 查看详情。"
+                        got_state = params.get("state", "")
+                        if not self._state or not hmac.compare_digest(
+                            got_state, self._state
+                        ):
+                            status_line = "400 Bad Request"
+                            title = "OAuth state 校验失败"
+                            body = (
+                                "链接缺少或带有过期的 state 参数，请返回 Nika "
+                                "重新发起登录（当前等待中的授权未被中断）。"
+                            )
+                        else:
+                            self._deliver_params(params)
+                            if params.get("error"):
+                                title = "ChatGPT 授权未完成"
+                                body = "授权被取消或失败，请返回 Nika 查看详情。"
                     else:
                         status_line = "404 Not Found"
                         title = "页面不存在"
@@ -1038,6 +1189,273 @@ class _StoreClientOwner(AsyncClientOwner):
         return self._owned
 
 
+def strip_chatgpt_forbidden_params(
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Drop parameters rejected by the ChatGPT plan-sharing Responses route."""
+    return {
+        k: v for k, v in params.items() if k not in CHATGPT_FORBIDDEN_PARAM_KEYS
+    }
+
+
+def _system_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, Mapping) and part.get("text"):
+                parts.append(str(part["text"]))
+        return "\n".join(parts)
+    return ""
+
+
+def prepare_chatgpt_body(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Move system input items to top-level instructions and strip limits."""
+    out = strip_chatgpt_forbidden_params(body)
+    raw_input = out.get("input")
+    if isinstance(raw_input, list):
+        kept: list[Any] = []
+        sys_texts: list[str] = []
+        existing = str(out.get("instructions") or "").strip()
+        if existing:
+            sys_texts.append(existing)
+        for item in raw_input:
+            if isinstance(item, Mapping) and item.get("role") == "system":
+                text = _system_text(item.get("content")).strip()
+                if text:
+                    sys_texts.append(text)
+                continue
+            kept.append(item)
+        out["input"] = kept
+        if sys_texts:
+            out["instructions"] = "\n\n".join(sys_texts)
+    out["store"] = False
+    out["stream"] = True
+    return out
+
+
+async def stream_responses_body(
+    client: httpx.AsyncClient,
+    url: str,
+    body: Mapping[str, Any],
+    headers: Mapping[str, str],
+    *,
+    cancel: asyncio.Event,
+    emit: Callable[[Mapping[str, Any]], None] | None = None,
+    allow_json_fallback: bool = False,
+) -> ModelResponse:
+    """Stream an OpenAI Responses request body, reconciling deltas + final."""
+    content_parts: list[str] = []
+    refusal_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    calls: dict[str, dict[str, Any]] = {}
+    index_map: dict[int, str] = {}
+    finish_reason: FinishReason | None = None
+    usage: Any = None
+    done = False
+
+    def has_partial() -> bool:
+        return bool(
+            content_parts
+            or refusal_parts
+            or calls
+            or reasoning_parts
+        )
+
+    try:
+        async with client.stream(
+            "POST", url, json=dict(body), headers=dict(headers)
+        ) as response:
+            if response.status_code >= 400:
+                error_text = await read_error_text(response)
+                raise ProviderError(
+                    f"OpenAI HTTP {response.status_code}: {error_text}",
+                    retryable=response.status_code in (408, 409, 429)
+                    or response.status_code >= 500,
+                    code=str(response.status_code),
+                    retry_after_seconds=(
+                        OpenAIResponsesProvider.parse_retry_after(
+                            response.headers
+                        )
+                    ),
+                )
+            ctype = response.headers.get("content-type", "").lower()
+            if allow_json_fallback and "text/event-stream" not in ctype:
+                from nika.models.models import _parse_responses_vision
+
+                raw_json = json.loads((await response.aread()).decode("utf-8"))
+                parsed = _parse_responses_vision(raw_json)
+                if emit is not None and parsed.content:
+                    emit({"channel": "content", "delta": parsed.content})
+                return parsed
+            async for event, data in data_events(response):
+                if cancel.is_set():
+                    return ModelResponse(
+                        content="".join(content_parts),
+                        refusal="".join(refusal_parts) or None,
+                        tool_calls=OpenAIResponsesProvider._tool_calls(calls),
+                        finish_reason=FinishReason.CANCELLED,
+                    )
+                if event in ("error", "response.failed"):
+                    raise ProviderError(
+                        f"OpenAI Responses stream error: {data}",
+                        retryable=not has_partial(),
+                        partial_output=has_partial(),
+                    )
+                if data == "[DONE]":
+                    break
+                if not event.startswith("response."):
+                    continue
+                payload = json.loads(data)
+                if not isinstance(payload, Mapping):
+                    raise ValueError(
+                        f"unexpected Responses event payload: {type(payload).__name__}"
+                    )
+                usage = OpenAIResponsesProvider._usage_from_event(payload) or usage
+                out_idx = OpenAIResponsesProvider._output_index(payload)
+                if event == "response.output_item.added":
+                    item = payload.get("item")
+                    if (
+                        isinstance(item, Mapping)
+                        and item.get("type") == "function_call"
+                    ):
+                        call = OpenAIResponsesProvider._ensure_call(
+                            calls, index_map, out_idx, item
+                        )
+                        if emit is not None and call["name"]:
+                            emit(
+                                {
+                                    "channel": "tool_call",
+                                    "index": call["index"],
+                                    "call_id": call["id"],
+                                    "name_delta": call["name"],
+                                }
+                            )
+                elif event == "response.output_text.delta":
+                    text = str(payload.get("delta") or "")
+                    if text:
+                        content_parts.append(text)
+                        if emit is not None:
+                            emit({"channel": "content", "delta": text})
+                elif event == "response.refusal.delta":
+                    text = str(payload.get("delta") or "")
+                    if text:
+                        refusal_parts.append(text)
+                        if emit is not None:
+                            emit({"channel": "refusal", "delta": text})
+                elif event == "response.function_call_arguments.delta":
+                    call = OpenAIResponsesProvider._ensure_call(
+                        calls, index_map, out_idx, payload
+                    )
+                    text = str(payload.get("delta") or "")
+                    if text:
+                        call["arg_parts"].append(text)
+                    if emit is not None:
+                        preview: dict[str, Any] = {
+                            "channel": "tool_call",
+                            "index": call["index"],
+                            "call_id": call["id"],
+                        }
+                        if text:
+                            preview["arguments_delta"] = text
+                        emit(preview)
+                elif event == "response.function_call_arguments.done":
+                    call = OpenAIResponsesProvider._ensure_call(
+                        calls, index_map, out_idx, payload
+                    )
+                    if "arguments" in payload:
+                        call["args_done"] = str(payload["arguments"] or "")
+                elif event in (
+                    "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.delta",
+                ):
+                    text = str(payload.get("delta") or "")
+                    if text:
+                        reasoning_parts.append(text)
+                        if emit is not None:
+                            emit({"channel": "reasoning", "delta": text})
+                elif event in ("response.completed", "response.incomplete"):
+                    done = True
+                    final = payload.get("response") or {}
+                    OpenAIResponsesProvider._reconcile_output(
+                        final.get("output") or [],
+                        content_parts,
+                        refusal_parts,
+                        reasoning_parts,
+                        calls,
+                    )
+                    if event == "response.incomplete":
+                        details = final.get("incomplete_details") or {}
+                        finish_reason = (
+                            FinishReason.CONTENT_FILTER
+                            if details.get("reason") == "content_filter"
+                            else FinishReason.LENGTH
+                        )
+                    else:
+                        finish_reason = (
+                            FinishReason.TOOL_CALLS
+                            if calls
+                            else FinishReason.STOP
+                        )
+        if not done or finish_reason is None:
+            raise ProviderError(
+                "OpenAI Responses stream ended before a terminal event",
+                retryable=not has_partial(),
+                partial_output=has_partial(),
+            )
+        provider_data: dict[str, Any] = {}
+        if reasoning_parts:
+            provider_data["reasoning_summary"] = "".join(reasoning_parts)
+        return ModelResponse(
+            content="".join(content_parts),
+            refusal="".join(refusal_parts) or None,
+            tool_calls=OpenAIResponsesProvider._tool_calls(calls),
+            finish_reason=finish_reason,
+            usage=usage,
+            provider_data=provider_data,
+        )
+    except ProviderError:
+        raise
+    except (
+        TimeoutError,
+        httpx.HTTPError,
+        json.JSONDecodeError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise ProviderError(
+            f"OpenAI Responses stream failed: {exc}",
+            retryable=not has_partial(),
+            partial_output=has_partial(),
+        ) from exc
+
+
+def _responses_tools_wire(tools: tuple[ToolSpec, ...]) -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "function",
+            "name": tool.name,
+            "description": tool.description,
+            "parameters": dict(tool.parameters),
+        }
+        for tool in tools
+    ]
+
+
+def _format_chatgpt_provider_error(exc: ProviderError) -> str:
+    """Append friendly plan hints while preserving machine-readable details."""
+    raw = str(exc)
+    low = raw.lower()
+    for marker, hint in _SUBSCRIPTION_ERRORS.items():
+        if marker in low:
+            return f"{raw}\n{hint}"
+    raw_code = exc.code or ""
+    if raw_code == "401":
+        return f"{raw}\nChatGPT 登录凭证已失效，请在模型设置中重新登录 ChatGPT。"
+    return raw
+
+
 class ChatGPTResponsesProvider(OpenAIResponsesProvider):
     """OpenAI Responses provider backed by auto-refreshing ChatGPT OAuth."""
 
@@ -1053,7 +1471,9 @@ class ChatGPTResponsesProvider(OpenAIResponsesProvider):
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.auth_store = auth_store
-        params = {"store": False, **(default_parameters or {})}
+        params = strip_chatgpt_forbidden_params(
+            {"store": False, **(default_parameters or {})}
+        )
         params["store"] = False
         super().__init__(
             model_id=model_id,
@@ -1066,16 +1486,84 @@ class ChatGPTResponsesProvider(OpenAIResponsesProvider):
         if http_client is None:
             self._clients = _StoreClientOwner(auth_store, timeout_seconds)
 
-    async def prepare_auth(
-        self, request: CandidateRequest
-    ) -> tuple[str, dict[str, Any]]:
-        """Resolve a fresh Bearer token and ChatGPT-required wire params."""
-        token = await self.auth_store.get_valid_access_token()
+    def endpoint_url(self) -> str:
+        return (
+            self.base_url
+            if self.base_url.endswith("/responses")
+            else self.base_url + "/responses"
+        )
+
+    def prepare_body(
+        self, body: Mapping[str, Any], request: CandidateRequest
+    ) -> dict[str, Any]:
+        out = prepare_chatgpt_body(body)
+        if request.session_id and not out.get("prompt_cache_key"):
+            out["prompt_cache_key"] = f"nika:{request.session_id}"
+        return out
+
+    async def _token_or_provider_error(self, *, force: bool = False) -> str:
+        try:
+            if force:
+                token = await self.auth_store.force_refresh_access_token()
+            else:
+                token = await self.auth_store.get_valid_access_token()
+        except ChatGPTAuthError as exc:
+            raise ProviderError(
+                str(exc),
+                retryable=exc.retryable,
+                code=str(exc.status_code),
+            ) from exc
         self.api_key = token
-        params: dict[str, Any] = {"store": False}
-        if request.session_id:
-            params["prompt_cache_key"] = f"nika:{request.session_id}"
-        return token, params
+        return token
+
+    async def send_with_refresh(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        body: Mapping[str, Any],
+        request: CandidateRequest,
+        *,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> ModelResponse:
+        prepared = self.prepare_body(body, request)
+        token = await self._token_or_provider_error()
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        try:
+            return await stream_responses_body(
+                client, url, prepared, headers, cancel=cancel, emit=emit
+            )
+        except ProviderError as exc:
+            if (exc.code or "") == "401" and not exc.partial_output:
+                fresh = await self._token_or_provider_error(force=True)
+                headers["Authorization"] = f"Bearer {fresh}"
+                try:
+                    return await stream_responses_body(
+                        client,
+                        url,
+                        prepared,
+                        headers,
+                        cancel=cancel,
+                        emit=emit,
+                    )
+                except ProviderError as retry_exc:
+                    raise ProviderError(
+                        _format_chatgpt_provider_error(retry_exc),
+                        retryable=retry_exc.retryable,
+                        code=retry_exc.code,
+                        partial_output=retry_exc.partial_output,
+                        retry_after_seconds=retry_exc.retry_after_seconds,
+                    ) from retry_exc
+            raise ProviderError(
+                _format_chatgpt_provider_error(exc),
+                retryable=exc.retryable,
+                code=exc.code,
+                partial_output=exc.partial_output,
+                retry_after_seconds=exc.retry_after_seconds,
+            ) from exc
 
     async def _complete(
         self,
@@ -1085,30 +1573,24 @@ class ChatGPTResponsesProvider(OpenAIResponsesProvider):
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None = None,
     ) -> ModelResponse:
-        try:
-            _, auth_params = await self.prepare_auth(request)
-        except ChatGPTAuthError as exc:
-            raise ProviderError(
-                str(exc), retryable=False, code=str(exc.status_code)
-            ) from exc
-        merged_params = {**auth_params, **request.parameters, "store": False}
-        adapted = replace(request, parameters=merged_params)
-        try:
-            return await super()._complete(
-                adapted, attempt=attempt, cancel=cancel, emit=emit
-            )
-        except ProviderError as exc:
-            raw_code = exc.code or ""
-            status = int(raw_code) if raw_code.isdigit() else 0
-            low = str(exc).lower()
-            if status == 401 or any(
-                marker in low for marker in _SUBSCRIPTION_ERRORS
-            ):
-                raise ProviderError(
-                    translate_chatgpt_error(status, str(exc)),
-                    retryable=exc.retryable,
-                    code=exc.code,
-                    partial_output=exc.partial_output,
-                    retry_after_seconds=exc.retry_after_seconds,
-                ) from exc
-            raise
+        del attempt
+        parameters = build_wire_parameters(
+            self.default_parameters, request.parameters
+        )
+        body: dict[str, Any] = {
+            **parameters,
+            "model": self.model_id,
+            "input": self._input_items(request.messages),
+            "stream": True,
+        }
+        if request.tools:
+            body["tools"] = _responses_tools_wire(request.tools)
+        client = await self._clients.client()
+        return await self.send_with_refresh(
+            client,
+            self.endpoint_url(),
+            body,
+            request,
+            cancel=cancel,
+            emit=emit,
+        )

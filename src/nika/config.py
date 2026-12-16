@@ -357,6 +357,8 @@ def upsert_secret_env(secrets_path: Path, key: str, value: str) -> None:
         os.chmod(tmp_path, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
             fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
         os.replace(tmp_path, target)
     finally:
         tmp_path.unlink(missing_ok=True)
