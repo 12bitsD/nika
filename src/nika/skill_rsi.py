@@ -29,6 +29,7 @@ from .eval.rsi.schema import RsiCase
 from .eval.rsi.suites.coder import select_cases as _select_rsi_cases
 from .memory_store import atomic_write_text
 from .packs import load_specialist_packs
+from .rsi_sandbox import SandboxProfile, resolve_proposal_sandbox
 from .skill_admin import SkillConfigStore
 from .skill_proposals import (
     _mutate_raw,
@@ -204,6 +205,7 @@ async def _evaluate_pair(
     pack_skills: Mapping[str, tuple[str, ...]],
     base_skills: Path,
     cand_skills: Path,
+    sandbox: SandboxProfile,
 ) -> dict[str, Any]:
     case_role = pack_role_for_specialist(case.specialist)
     base_allowed = set(pack_skills.get(case_role, ())) | _user_enabled_skills(
@@ -222,6 +224,7 @@ async def _evaluate_pair(
         judge_provider=judge,
         skills_dir=base_skills,
         allowed_skills=sorted(base_allowed),
+        sandbox=sandbox,
     )
     cand_trial = await _run_one_trial(
         case,
@@ -233,6 +236,7 @@ async def _evaluate_pair(
         judge_provider=judge,
         skills_dir=cand_skills,
         allowed_skills=sorted(cand_allowed),
+        sandbox=sandbox,
     )
     cand_text = _reply_text(cand_trial)
     base_text = _reply_text(base_trial)
@@ -331,6 +335,7 @@ async def run_proposal_rsi_ab(
         Path(memory_dir) / "proposals" / "rsi_runs" / proposal_id / eval_id
     )
     results: list[dict[str, Any]] = []
+    sandbox = resolve_proposal_sandbox()
     with tempfile.TemporaryDirectory(prefix=f"skill-rsi-{proposal_id}-") as td:
         base_skills, cand_skills = _build_arm_skill_dirs(
             Path(td),
@@ -352,6 +357,7 @@ async def run_proposal_rsi_ab(
                 pack_skills=pack_skills,
                 base_skills=base_skills,
                 cand_skills=cand_skills,
+                sandbox=sandbox,
             )
             results.append(pair)
             atomic_write_text(
@@ -368,6 +374,7 @@ async def run_proposal_rsi_ab(
         tier=tier,
         draft_sha=draft_sha,
         out_dir=out_dir,
+        sandbox=sandbox,
     )
     atomic_write_text(
         out_dir / "summary.json",
@@ -394,6 +401,7 @@ def _summarize_results(
     tier: str,
     draft_sha: str,
     out_dir: Path,
+    sandbox: SandboxProfile,
 ) -> dict[str, Any]:
     n = len(results)
     b_mean = round(sum(float(r["baseline_score"]) for r in results) / n, 1)
@@ -405,6 +413,11 @@ def _summarize_results(
         "specialist": role,
         "tier": tier,
         "draft_sha256": draft_sha,
+        "isolation": {
+            "mode": sandbox.mode,
+            "disabled_tools": list(sandbox.disabled_tools),
+            "detail": sandbox.detail,
+        },
         "status": "completed",
         "case_count": n,
         "baseline_score": b_mean,
@@ -441,6 +454,9 @@ def _attach_evaluation(
 ) -> None:
     items, idx = _mutate_raw(memory_dir, proposal_id)
     rec = items[idx]
+    if "base_skill_sha256" not in rec:
+        rec["base_skill_sha256"] = summary.get("base_skill_sha256", "")
+        rec["base_skill_origin"] = summary.get("base_skill_origin", "")
     if rec.get("draft_sha256") == summary["draft_sha256"]:
         rec["evaluation"] = summary
     else:

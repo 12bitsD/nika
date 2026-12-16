@@ -1687,9 +1687,10 @@ export class DashboardController {
       const delta = Number(ev.delta || 0);
       const sign = delta >= 0 ? '+' : '';
       const match = p.evaluation_matches_draft ? '匹配当前草稿' : '草稿已修改，旧评测已失效';
+      const isoMode = ev.isolation?.mode === 'os_sandbox' ? 'OS 沙箱隔离' : '只读受限档位（无 bash/write/edit）';
       text =
         `RSI A/B（${ev.case_count || 0} 例）：基线 ${ev.baseline_score} → 候选 ${ev.candidate_score}` +
-        `（Δ ${sign}${delta}）· 硬门禁 ${ev.hard_gate_all ? '全部通过' : '未全部通过'} · ${match}`;
+        `（Δ ${sign}${delta}）· 硬门禁 ${ev.hard_gate_all ? '全部通过' : '未全部通过'} · ${match} · ${isoMode}`;
     }
     wrap.appendChild(this.el('div', 'dash-watch-receipt sp-eval-summary', text));
     if (p.cli_command) {

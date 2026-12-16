@@ -19,6 +19,7 @@ from nextloop import ModelProvider, OpenAIProvider
 from ...config import DEFAULT_EVAL_MAX_TOKENS
 from ...daemon.assembly import ALL_DECLARED_TOOLS
 from ...packs import load_specialist_packs
+from ...rsi_sandbox import SandboxProfile
 from ..runner import LiveProviderSettings, load_provider_settings
 from .harness import (
     RetryingProvider,
@@ -247,6 +248,7 @@ async def _run_one_trial(
     judge_provider: ModelProvider | None = None,
     skills_dir: Path | None = None,
     allowed_skills: Sequence[str] | None = None,
+    sandbox: SandboxProfile | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     agent_meter = _UsageTrackingProvider(provider)
@@ -258,6 +260,7 @@ async def _run_one_trial(
         repo_root=repo_root,
         skills_dir=skills_dir,
         allowed_skills=allowed_skills,
+        sandbox=sandbox,
     )
     agent_seconds = round(time.perf_counter() - t0, 1)
     user_replies, agent_replies = _split_register_replies(artifacts)
