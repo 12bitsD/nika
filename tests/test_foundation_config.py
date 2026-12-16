@@ -35,7 +35,6 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.auth import SingleUserAuth
 from nika.cli import run_cli
 from nika.config import (
     ModelEntry,
@@ -63,13 +62,12 @@ from nika.contracts import (
     TaskStatus,
     verify_nextloop_version,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
     _build_routing_provider_graph,
 )
 from nika.daemon.lifecycle import _remove_owned_pid
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
 from nika.eval.runner import (
     EvalOutcomeKind,
     LiveProviderSettings,
@@ -78,14 +76,16 @@ from nika.eval.runner import (
     load_provider_settings,
     parse_judge_verdict,
 )
-from nika.events import OutputEventBus, UnifiedPreviewBridge
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.http_app import HttpDaemonDeps, NikaHttpServer
-from nika.ledger_records import SCHEMA_VERSION, IngressAction
-from nika.models import RoutingModelProvider, UsageEvent
-from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.models.models import RoutingModelProvider, UsageEvent
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, IngressAction
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
 from tests.support import (
     REPO_ROOT,
     chat_message_payload,
@@ -925,7 +925,7 @@ def test_output_event_bus_logs_when_full_queue_drops_event(
         )
 
     queue: asyncio.Queue[OutputEvent] = asyncio.Queue(maxsize=1)
-    with caplog.at_level(logging.WARNING, logger="nika.events"):
+    with caplog.at_level(logging.WARNING, logger="nika.runtime.events"):
         OutputEventBus._offer(queue, _event(1))
         OutputEventBus._offer(queue, _event(2))
     assert queue.get_nowait().seq == 2

@@ -303,7 +303,10 @@ def test_main_report_suite_26_cases_non_tautological(tmp_path: Path) -> None:
 def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
     tmp_path: Path,
 ) -> None:
-    from nika.doc_lint import format_doc_lint_notice, lint_document_markdown
+    from nika.core.doc_lint import (
+        format_doc_lint_notice,
+        lint_document_markdown,
+    )
 
     clean_md = (
         "# 网关规范\n\n"
@@ -548,7 +551,7 @@ def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
 
     from nika.contracts import TaskKind, TaskStatus
     from nika.eval.rsi.comm_harness import _turn_number_by_task
-    from nika.ledger_records import TaskRecord
+    from nika.storage.ledger_records import TaskRecord
 
     def _task(tid: str, call_id: str, created: str) -> TaskRecord:
         return TaskRecord(
@@ -789,7 +792,7 @@ def test_cloud_trace_suite_stratified_and_fail_closed(tmp_path: Path) -> None:
         )
 
     from nika.eval.rsi.suites.cloud_trace_common import _peer_shard_body
-    from nika.shard_merge import parse_shard_text
+    from nika.skills.shard_merge import parse_shard_text
 
     for idx, spec in enumerate(("doc_research", "top_talent", "coder", "eval")):
         body = _peer_shard_body(spec, idx)

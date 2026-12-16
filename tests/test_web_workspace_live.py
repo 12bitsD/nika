@@ -48,7 +48,7 @@ def test_activity_tracker_lru_sensitive_and_thread_isolation() -> None:
         "];\n"
         "const refs = extractToolFileRefs({\n"
         "  name: 'edit', done: true,\n"
-        "  ws: { op: 'write', path: 'src/nika/db.py' },\n"
+        "  ws: { op: 'write', path: 'src/nika/storage/db.py' },\n"
         "});\n"
         "const t = new SessionActivityTracker({ maxThreads: 2, maxFiles: 5 });\n"
         "t.setThread('web:t1');\n"
@@ -75,7 +75,7 @@ def test_activity_tracker_lru_sensitive_and_thread_isolation() -> None:
     )
     assert out["safe"] == [True, False, False, False, False, False]
     assert out["refs"] == [
-        {"path": "src/nika/db.py", "op": "write", "line": 1, "endLine": 0, "tool": "edit"}
+        {"path": "src/nika/storage/db.py", "op": "write", "line": 1, "endLine": 0, "tool": "edit"}
     ]
     assert out["t1Recent"] == [
         ["src/sub/b.py", "write", ["coder"]],
@@ -365,7 +365,7 @@ def test_tool_card_sibling_open_btn_and_markdown_external_image_gate() -> None:
 def test_styles_css_braces_balanced_and_split_rules_not_swallowed() -> None:
     from tests.support import REPO_ROOT
 
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     assert css.count("{") == css.count("}"), (
         css.count("{"),
         css.count("}"),

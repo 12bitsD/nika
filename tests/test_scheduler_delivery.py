@@ -41,7 +41,6 @@ from nextloop import (
     TurnStatus,
 )
 
-from nika.attachments import AttachmentStore
 from nika.config import WikiRepoConfig
 from nika.contracts import (
     ControlAction,
@@ -57,29 +56,37 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.delivery import TaskDeliveryOwner
-from nika.events import OutputEventBus
-from nika.export import _export_async
-from nika.feishu import (
+from nika.core.attachments import AttachmentStore
+from nika.core.tools import NikaToolRuntime, OutermostToolRuntime
+from nika.daemon.export import _export_async
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     LiveStatusCardSession,
     PreviewProgressBridge,
     RecordedFeishuTransport,
 )
-from nika.feishu_live import FeishuStateSyncListener
-from nika.lark_tools import CliResult, register_lark_cli_tools
-from nika.ledger_records import SCHEMA_VERSION, ChildTaskSpec, TaskRecord
-from nika.orchestration import CONSULT_FORBIDDEN_TOOLS, _require_consult_args
-from nika.packs import SpecialistPack
-from nika.pocket import (
+from nika.im.feishu_live import FeishuStateSyncListener
+from nika.im.lark_tools import CliResult, register_lark_cli_tools
+from nika.im.pocket import (
     PocketCallbackNotice,
 )
-from nika.scheduler import NikaScheduler, SchedulerDeps
-from nika.tools import NikaToolRuntime, OutermostToolRuntime
-from nika.trace_tools import purge_eligible_threads
-from nika.wiki_registry import WikiRegistry
+from nika.memory.wiki_registry import WikiRegistry
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.events import OutputEventBus
+from nika.runtime.orchestration import (
+    CONSULT_FORBIDDEN_TOOLS,
+    _require_consult_args,
+)
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.skills.packs import SpecialistPack
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import (
+    SCHEMA_VERSION,
+    ChildTaskSpec,
+    TaskRecord,
+)
 from tests.support import (
     LocalPocketContractServer,
     build_ledger_store,
@@ -104,7 +111,7 @@ class _stage3_Harness:
 async def _stage3_harness(
     tmp_path: Path, provider: ModelProvider
 ) -> AsyncIterator[_stage3_Harness]:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     ledger = storage.ledger
     store = storage.store
     try:
@@ -306,7 +313,7 @@ async def test_drain_surfaces_background_runner_failure(
 async def test_all_five_specialist_packs_load_and_enforce_scopes(
     tmp_path: Path,
 ) -> None:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     runtime = NikaToolRuntime()
     srv = LocalPocketContractServer(agent_token="tok")
     async with pocket_http_client(srv) as client:
@@ -394,7 +401,7 @@ async def test_stage3_blind_review_regressions(tmp_path: Path) -> None:
 
 
 async def test_atomic_handoff_child_and_null_origin_cap(tmp_path: Path) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     try:
         root = await ledger.create_child_task(
             ChildTaskSpec(
@@ -1175,7 +1182,7 @@ async def test_post_commit_chmod_failure_does_not_fail_committed_write(
     try:
         with monkeypatch.context() as patches:
             patches.setattr(Path, "chmod", _fail_chmod)
-            with caplog.at_level(logging.WARNING, logger="nika.db"):
+            with caplog.at_level(logging.WARNING, logger="nika.storage.db"):
                 decision = await ledger.accept_ingress(
                     IngressEnvelope(
                         event_id="web:chmod_1",
@@ -1403,8 +1410,8 @@ class _DefaultAsyncDispatchProvider:
 async def test_message_peer_defaults_to_async_and_wakes_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import nika.scheduler as scheduler_mod
-    from nika.scheduler import MESSAGE_PEER_SPEC
+    import nika.runtime.scheduler as scheduler_mod
+    from nika.runtime.scheduler import MESSAGE_PEER_SPEC
 
     wait_schema = MESSAGE_PEER_SPEC.parameters["properties"]["wait"]
     assert "false（默认）" in str(wait_schema["description"])
@@ -1782,7 +1789,7 @@ async def test_orchestrate_stop_cascades_to_running_child_and_resets_focus(
 async def test_orchestrate_multiturn_resident_session_exports_single_record(
     tmp_path: Path,
 ) -> None:
-    db_path = tmp_path / "nika.db"
+    db_path = tmp_path / "nika.storage.db"
     provider = _OrchestrateReviewProvider()
     async with _stage3_harness(tmp_path, provider) as h:
         await h.sched.ingest(
@@ -2851,7 +2858,7 @@ async def test_run_session_continues_after_single_turn_failure(
 ) -> None:
     from nextloop import AgentLoop
 
-    from nika.run_queue import RunQueue
+    from nika.runtime.run_queue import RunQueue
 
     ledger = NikaLedger(tmp_path / "rq_fail.db")
     ran: list[str] = []
@@ -3024,7 +3031,7 @@ async def test_wait_settled_does_not_busy_loop_after_wake_all(
 ) -> None:
     from nextloop import AgentLoop
 
-    from nika.run_queue import RunQueue
+    from nika.runtime.run_queue import RunQueue
 
     ledger = NikaLedger(tmp_path / "wake.db")
     calls = [0]
@@ -3255,7 +3262,7 @@ async def test_session_queue_serializes_within_card_and_runs_parallel_across_car
 ) -> None:
     from nextloop import AgentLoop
 
-    from nika.run_queue import RunQueue
+    from nika.runtime.run_queue import RunQueue
 
     ledger = NikaLedger(tmp_path / "spec_queue.db")
 
@@ -3642,7 +3649,7 @@ async def test_turn_crash_flushes_tail_deltas_before_error_event(
     """PR #90 R1 P2: crash path must flush bridge before emitting error."""
     from nextloop import PreviewEvent, PreviewKind
 
-    from nika.events import UnifiedPreviewBridge
+    from nika.runtime.events import UnifiedPreviewBridge
 
     async with _round10b_stack(tmp_path) as st:
         task = await _round10b_ingress(st.ledger)

@@ -13,14 +13,14 @@ from typing import Any
 import pytest
 from nextloop import SQLiteEventStore
 
-from nika.attachments import AttachmentStore
 from nika.config import load_nika_config
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.core.attachments import AttachmentStore
 from nika.daemon.lifecycle import ServeSpec, _ServeHooks, serve_async
 from nika.daemon.maintenance import _ServeMaintenance
-from nika.db import NikaLedger
-from nika.http_app import NikaHttpServer
-from nika.watches import WatchRunner
+from nika.storage.db import NikaLedger
+from nika.watch.watches import WatchRunner
+from nika.web.http_app import NikaHttpServer
 from tests.support import (
     RecordedFeishuTransport,
     StaticModelProvider,

@@ -22,10 +22,8 @@ from nextloop import (
     SurfaceOp,
 )
 
-from nika.auth import SingleUserAuth
 from nika.config import DreamingConfig, load_nika_config
-from nika.db import NikaLedger
-from nika.dreaming import (
+from nika.daemon.dreaming import (
     CONSOLIDATION_BATCH_SIZE,
     CandidateAtom,
     DreamingEngine,
@@ -39,10 +37,8 @@ from nika.dreaming import (
     run_conflict_lint,
     slim_trace,
 )
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_dashboard import _read_memory_files
-from nika.memory_prefix import FrozenPrefixAssembler
-from nika.memory_store import (
+from nika.memory.memory_prefix import FrozenPrefixAssembler
+from nika.memory.memory_store import (
     L0_MAX_BYTES,
     MAX_PREFERENCES_PER_DOMAIN,
     anchors_of,
@@ -52,7 +48,11 @@ from nika.memory_store import (
     render_l0,
 )
 from nika.model_routes import ModelRouteStore
-from nika.models import RoutingModelProvider, configured_model_alias
+from nika.models.models import RoutingModelProvider, configured_model_alias
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_dashboard import _read_memory_files
 from tests.support import REPO_ROOT, build_ledger_store, run_web_module
 from tests.support import STATIC_URI as _STATIC
 
@@ -935,7 +935,7 @@ async def test_migrate_memory_dry_run_zero_side_effects_and_apply_backup(
         {
             "MEMORY.md": (
                 "# Nika Memory\n"
-                "- 严禁修改 /opt/nika、/root/.nika/nika.db\n"
+                "- 严禁修改 /opt/nika、/root/.nika/nika.storage.db\n"
                 "- 换卡 once schedule 延迟固定为当前 UTC +20 秒\n"
                 "- {'status': 'running', 'as_of': 'yesterday'}\n"
             ),
@@ -1006,7 +1006,7 @@ def _seed_rich_memory(mem: Path) -> None:
             {
                 "op": "ADD",
                 "kind": "preference",
-                "text": "严禁修改 /opt/nika、/root/.nika/nika.db 或重启 daemon",
+                "text": "严禁修改 /opt/nika、/root/.nika/nika.storage.db 或重启 daemon",
             },
             {
                 "op": "ADD",
@@ -1332,7 +1332,7 @@ async def test_conflict_lint_payload_includes_updated_and_no_200_cutoff(
 
 
 def test_sanitize_l0_preserves_env_names_and_redacts_private_ipv4() -> None:
-    from nika.memory_store import sanitize_l0_text
+    from nika.memory.memory_store import sanitize_l0_text
 
     raw = (
         "严禁把 OPENAI_API_KEY 与 GITHUB_TOKEN 写入公开仓；"
@@ -1408,8 +1408,8 @@ def test_frozen_prefix_cache_stable_and_refreshes_on_memory_change(
 def test_dashboard_memory_signature_cache_and_git_failure_nonblocking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import nika.dreaming as dm
-    import nika.http_dashboard as hd
+    import nika.daemon.dreaming as dm
+    import nika.web.http_dashboard as hd
 
     mem = tmp_path / "dash_mem"
     (mem / "domains").mkdir(parents=True)

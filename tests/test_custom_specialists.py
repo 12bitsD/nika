@@ -18,11 +18,11 @@ from nika.contracts import (
     TaskKind,
     parse_specialist,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS, _load_serve_packs
-from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
 from tests.support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 _FRONTEND_TOML = """schema = "nika.specialist/v1"
@@ -121,7 +121,7 @@ def test_serve_packs_load_home_specialists(tmp_path: Path) -> None:
     )
     cfg = load_nika_config(cfg_file)
     runtime = NikaToolRuntime()
-    from nika.workspace import register_workspace_tools as reg_ws
+    from nika.workspace.workspace import register_workspace_tools as reg_ws
 
     reg_ws(runtime, WorkspaceMount(roots=(tmp_path,)))
     packs = _load_serve_packs(REPO_ROOT, runtime, cfg)
@@ -242,7 +242,7 @@ async def test_reload_rebuilds_peer_schema_without_mutating_live_schema(
     from nextloop import SQLiteEventStore
 
     from nika.daemon.assembly import build_configured_serve_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
 
     home = tmp_path / "home"
     cfg_file = tmp_path / "config.toml"
@@ -310,7 +310,7 @@ async def test_reload_rebuilds_peer_schema_without_mutating_live_schema(
 async def test_bash_blocks_writes_to_home_and_repo_specialists_dirs(
     tmp_path: Path,
 ) -> None:
-    from nika.bash_guard import register_bash_guard
+    from nika.workspace.bash_guard import register_bash_guard
 
     ws = tmp_path / "ws"
     home = tmp_path / "custom_home"
@@ -378,7 +378,7 @@ async def test_custom_specialist_cannot_invoke_tool_manage_end_to_end(
     import httpx
 
     from nika.daemon.assembly import build_configured_serve_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
 
     home = tmp_path / "home"
     _make_user_pack(
@@ -491,7 +491,7 @@ async def test_route_tools_override_cannot_restore_custom_admin_tools(
     from nextloop import SQLiteEventStore
 
     from nika.daemon.assembly import build_configured_serve_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
 
     home = tmp_path / ".nika"
     ws = tmp_path / "ws"

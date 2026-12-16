@@ -17,10 +17,10 @@ import pytest
 import uvicorn
 import websockets
 
-from nika.auth import SingleUserAuth
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import STATIC_URI as _STATIC
 from tests.support import init_git_repo
 from tests.support.browser import chromium_bin
@@ -51,7 +51,7 @@ async def _login(client: httpx.AsyncClient) -> None:
 
 
 def test_studio_removes_starters_and_cron_pocket_source_tabs() -> None:
-    root = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
+    root = Path(__file__).resolve().parents[1] / "src" / "nika" / "web" / "static"
     html = (root / "index.html").read_text(encoding="utf-8")
     assert 'id="guideFocusBtn"' not in html
     assert 'id="mStarterList"' not in html

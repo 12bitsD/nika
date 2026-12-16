@@ -12,16 +12,16 @@ from typing import Any
 import pytest
 from nextloop import Cancelled, Completed, ToolCall, UncertainSettled
 
-from nika.doc_lint import lint_document_markdown
-from nika.feishu_doc import (
+from nika.core.doc_lint import lint_document_markdown
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu_doc import (
     LarkCliFeishuDocTransport,
     _DocEdit,
     _mutate_doc_locked,
     register_feishu_doc_tools,
 )
-from nika.lark_tools import CliResult
-from nika.tools import NikaToolRuntime
-from nika.wiki import (
+from nika.im.lark_tools import CliResult
+from nika.memory.wiki import (
     WikiMount,
     WikiUpsertSpec,
     _revert_sync,
@@ -81,7 +81,7 @@ def test_wiki_upsert_post_commit_error_never_rolls_back(
     def _boom(_md: str) -> Any:
         raise RuntimeError("lint exploded after commit")
 
-    monkeypatch.setattr("nika.wiki.lint_document_markdown", _boom)
+    monkeypatch.setattr("nika.memory.wiki.lint_document_markdown", _boom)
     with pytest.raises(RuntimeError, match="lint exploded"):
         _upsert_sync(repo, WikiUpsertSpec("work", "note.md", "# New\n", "update"))
 
@@ -105,14 +105,14 @@ def test_wiki_upsert_pre_commit_failure_restores_preexisting_index(
     page.write_text("v1 staged\n", encoding="utf-8")
     subprocess.run(["git", "add", "staged.md"], cwd=repo, check=True)
 
-    orig_git_run = __import__("nika.wiki", fromlist=["_git_run"])._git_run
+    orig_git_run = __import__("nika.memory.wiki", fromlist=["_git_run"])._git_run
 
     def _fail_commit(cwd: Path, args: Sequence[str]) -> str:
         if args and args[0] == "commit":
             raise RuntimeError("commit hook rejected")
         return str(orig_git_run(cwd, args))
 
-    monkeypatch.setattr("nika.wiki._git_run", _fail_commit)
+    monkeypatch.setattr("nika.memory.wiki._git_run", _fail_commit)
     with pytest.raises(RuntimeError, match="commit hook rejected"):
         _upsert_sync(
             repo, WikiUpsertSpec("work", "staged.md", "v2 draft\n", "upd")
@@ -196,7 +196,7 @@ async def test_wiki_cancel_holds_lock_until_write_and_receipt_settle(
         finally:
             active -= 1
 
-    monkeypatch.setattr("nika.wiki._run_wiki_write", _slow_write)
+    monkeypatch.setattr("nika.memory.wiki._run_wiki_write", _slow_write)
 
     args1 = {
         "action": "upsert",

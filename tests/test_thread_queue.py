@@ -15,8 +15,6 @@ from nextloop import (
     ModelResponse,
 )
 
-from nika.attachments import AttachmentStore
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -28,12 +26,14 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.feishu_commands import handle_feishu_slash_command
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.attachments import AttachmentStore
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.feishu_commands import handle_feishu_slash_command
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import LedgerStore, build_ledger_store, make_scheduler_deps
 
 
@@ -938,7 +938,7 @@ async def test_queue_tombstones_use_failed_and_never_hijack_resume_or_retry(
     tmp_path: Path,
 ) -> None:
     from nika.contracts import QUEUE_DELETED_MARKER, QUEUE_STEERED_MARKER
-    from nika.http_client_api import _turn_wire_dict
+    from nika.web.http_client_api import _turn_wire_dict
 
     storage = build_ledger_store(tmp_path / "tomb.db")
     deps = make_scheduler_deps(storage, _GateProvider(), NikaToolRuntime())

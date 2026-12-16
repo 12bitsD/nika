@@ -38,8 +38,6 @@ from nextloop.events.project import (
 )
 from nextloop.execute.result_read import _read_handler
 
-from nika.attachments import AttachmentStore, format_attachments_block
-from nika.auth import SingleUserAuth
 from nika.cli import run_cli
 from nika.contracts import (
     IngressEnvelope,
@@ -51,23 +49,25 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import ChildTaskSpec, NikaLedger
-from nika.events import OutputEventBus
-from nika.fork_ops import commit_fork, fork_thread, prepare_fork
-from nika.history_boundary import (
+from nika.core.attachments import AttachmentStore, format_attachments_block
+from nika.core.history_boundary import (
     ForkBoundaryError,
     ForkBusyError,
     ForkNotFoundError,
 )
-from nika.history_view import HISTORY_CACHE, compact_history_events
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.sessions import (
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.events import OutputEventBus
+from nika.runtime.fork_ops import commit_fork, fork_thread, prepare_fork
+from nika.runtime.history_view import HISTORY_CACHE, compact_history_events
+from nika.runtime.sessions import (
     SESSION_CTL_SPEC,
     _refine_session_spec,
     register_session_tools,
 )
-from nika.tools import NikaToolRuntime
-from nika.trace_tools import purge_eligible_threads
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import ChildTaskSpec, NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import STATIC_URI as _STATIC
 from tests.support import build_ledger_store, run_web_module
 
@@ -892,8 +892,8 @@ async def test_child_replay_dom_equals_parent_prefix_cold_and_hot_cache(
             [e for e in raw_parent if e.seq <= max_seq and e.task_id in kept_ids],
             kept_task_ids=frozenset(kept_ids),
         )
-        from nika.http_client_api import _turn_wire_dict
-        from nika.http_sse import _event_wire_dict
+        from nika.web.http_client_api import _turn_wire_dict
+        from nika.web.http_sse import _event_wire_dict
 
         def _write_payload(
             path: Path, tasks: Sequence[Any], evs: list[dict[str, Any]]
@@ -936,7 +936,7 @@ async def test_child_replay_dom_equals_parent_prefix_cold_and_hot_cache(
           coldEq: a === b, hotEq: a === c, len: a.length,
         }}));
         """
-        from nika.history_view import load_windowed_events
+        from nika.runtime.history_view import load_windowed_events
 
         for label, warm in (("cold", False), ("hot", True)):
             if warm:
@@ -1165,7 +1165,7 @@ async def test_session_ctl_fork_mid_turn_uses_latest_settled_anchor(
 
 
 def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> None:
-    from nika.ledger_records import SCHEMA_VERSION
+    from nika.storage.ledger_records import SCHEMA_VERSION
 
     assert SCHEMA_VERSION == 18
     db_path = tmp_path / "legacy_v8.db"
@@ -1459,9 +1459,9 @@ class _RealDispatchProvider:
 async def _run_real_dispatch_thread(
     tmp_path: Path, *, turns: int = 2
 ) -> tuple[_Env, str, list[Any]]:
-    from nika.delivery import SchedulerDeps
-    from nika.feishu import RecordedFeishuTransport
-    from nika.scheduler import NikaScheduler
+    from nika.im.feishu import RecordedFeishuTransport
+    from nika.runtime.delivery import SchedulerDeps
+    from nika.runtime.scheduler import NikaScheduler
     from tests.support import load_integration_packs
 
     env = _make_env(tmp_path)
@@ -1581,9 +1581,9 @@ async def test_child_card_anchor_rejected_and_never_slices_parent(
     """Regression: child consult anchors must not slice the parent turn."""
     from nextloop import FinishReason, ModelResponse
 
-    from nika.delivery import SchedulerDeps
-    from nika.feishu import RecordedFeishuTransport
-    from nika.scheduler import NikaScheduler
+    from nika.im.feishu import RecordedFeishuTransport
+    from nika.runtime.delivery import SchedulerDeps
+    from nika.runtime.scheduler import NikaScheduler
     from tests.support import load_integration_packs
 
     class _ConsultProvider:
@@ -1912,7 +1912,7 @@ async def test_daemon_assembly_injects_attachment_store_into_session_ctl(
     """Production _assemble_serve_tool_runtime wires AttachmentStore into session_ctl."""
     from nika.config import WorkspaceConfig, load_nika_config
     from nika.daemon.assembly import _assemble_serve_tool_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
     from tests.support import write_minimal_config
 
     env = _make_env(tmp_path)
@@ -2125,7 +2125,7 @@ async def test_concurrent_same_key_attachment_fork_leaves_no_orphan_dirs(
     """Regression: loser of same-key race must clean up its staged attachment dir."""
     import threading
 
-    import nika.fork_ops as fork_mod
+    import nika.runtime.fork_ops as fork_mod
 
     env = _make_env(tmp_path)
     tk = "web:att_race"

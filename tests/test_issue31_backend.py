@@ -19,7 +19,6 @@ from nextloop import (
     SurfaceOp,
 )
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     IngressEnvelope,
     IngressSource,
@@ -27,14 +26,15 @@ from nika.contracts import (
     ReplyTarget,
     TaskStatus,
 )
-from nika.db import SCHEMA_SQL, NikaLedger
-from nika.delivery import TaskDeliveryOwner
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.fork_ops import fork_thread
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_sse import _global_sse_event_stream
-from nika.ledger_records import SCHEMA_VERSION, TaskRecord
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.events import OutputEventBus
+from nika.runtime.fork_ops import fork_thread
+from nika.storage.db import SCHEMA_SQL, NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, TaskRecord
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_sse import _global_sse_event_stream
 from tests.support import build_ledger_store
 
 
@@ -48,7 +48,7 @@ def _fast_auth() -> SingleUserAuth:
 
 @asynccontextmanager
 async def _http_env(tmp_path: Path):
-    db_file = tmp_path / "nika.db"
+    db_file = tmp_path / "nika.storage.db"
     ledger = NikaLedger(db_file)
     store = SQLiteEventStore(str(db_file))
     bus = OutputEventBus(ledger)
@@ -862,7 +862,7 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
     tmp_path: Path,
 ) -> None:
     async def _run() -> None:
-        from nika.history_view import HISTORY_CACHE
+        from nika.runtime.history_view import HISTORY_CACHE
 
         async with _http_env(tmp_path) as (_anon, authed, ledger, bus, store):
             await ledger.accept_ingress(

@@ -22,8 +22,8 @@ from nextloop import (
 )
 
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus, UnifiedPreviewBridge
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
+from nika.storage.db import NikaLedger
 from tests.support import build_ledger_store
 from tests.support.wait import wait_until
 
@@ -397,8 +397,8 @@ import asyncio
 import sys
 from nextloop import PreviewEvent, PreviewKind
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus, UnifiedPreviewBridge
+from nika.storage.db import NikaLedger
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
 
 async def main() -> None:
     ledger = NikaLedger(sys.argv[1])

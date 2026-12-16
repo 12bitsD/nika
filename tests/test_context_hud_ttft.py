@@ -31,22 +31,22 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 
-from nika.auth import SingleUserAuth
 from nika.config import ModelEntry
-from nika.context_meter import (
+from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.core.context_meter import (
     CONTEXT_METERS,
     ContextMeterRegistry,
     cache_hit_rate,
     empty_snapshot,
 )
-from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.events import OutputEventBus, UnifiedPreviewBridge
-from nika.feishu import FeishuAdapter
-from nika.history_view import compact_history_events
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.models import RoutingModelProvider
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.models.models import RoutingModelProvider
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
+from nika.runtime.history_view import compact_history_events
+from nika.runtime.scheduler import NikaScheduler
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import build_ledger_store, make_scheduler_deps
 
 

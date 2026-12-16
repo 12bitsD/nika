@@ -48,14 +48,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from nika.auth import SingleUserAuth
+from nika.web.auth import SingleUserAuth
 from nika.contracts import (
     IngressEnvelope, IngressSource, ReplyKind, ReplyTarget,
 )
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.storage.db import NikaLedger
+from nika.runtime.events import OutputEventBus
+from nika.im.feishu import FeishuAdapter
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 async def main() -> None:

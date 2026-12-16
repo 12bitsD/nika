@@ -31,8 +31,6 @@ from nextloop.events.approval import (
 from nextloop.events.codec import message_to_data
 from nextloop.events.repair import repair_events
 
-from nika.compact_ops import compact_lock_for, preflight_compact_surface
-from nika.context_meter import CONTEXT_METERS
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -41,9 +39,11 @@ from nika.contracts import (
     ReplyTarget,
     TaskStatus,
 )
-from nika.feishu_commands import handle_feishu_slash_command
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.context_meter import CONTEXT_METERS
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.compact_ops import compact_lock_for, preflight_compact_surface
+from nika.runtime.feishu_commands import handle_feishu_slash_command
+from nika.runtime.scheduler import NikaScheduler
 from tests.support import (
     StaticModelProvider,
     build_ledger_store,
@@ -886,7 +886,7 @@ async def test_compact_overhead_includes_presented_tool_catalog(
     from nextloop import Completed, ToolSpec
 
     from nika.contracts import SpecialistId
-    from nika.packs import SpecialistPack
+    from nika.skills.packs import SpecialistPack
 
     class _TurnProvider(ModelProvider):
         def __init__(self) -> None:
@@ -994,7 +994,7 @@ async def test_stop_while_waiting_compact_lock_skips_specialist_turn(
     tmp_path: Path,
 ) -> None:
     from nika.contracts import SpecialistId
-    from nika.packs import SpecialistPack
+    from nika.skills.packs import SpecialistPack
 
     class _CountingProvider:
         def __init__(self) -> None:
@@ -1117,9 +1117,12 @@ async def test_stop_while_waiting_compact_lock_skips_specialist_turn(
 async def test_resident_tool_specs_do_not_pollute_session_cache_in_plan_mode(
     tmp_path: Path,
 ) -> None:
-    from nika.compact_ops import _resident_tool_specs
-    from nika.plan_mode import register_plan_tools
-    from nika.workspace import WorkspaceMount, register_workspace_tools
+    from nika.runtime.compact_ops import _resident_tool_specs
+    from nika.workspace.plan_mode import register_plan_tools
+    from nika.workspace.workspace import (
+        WorkspaceMount,
+        register_workspace_tools,
+    )
 
     ls = build_ledger_store(tmp_path / "specs_cache.db")
     rt = NikaToolRuntime()

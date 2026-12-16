@@ -13,7 +13,6 @@ from typing import Any
 import pytest
 from nextloop import Completed, ToolEffect, ToolExecutionMode, ToolSpec
 
-from nika import extensions as ext_mod
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
@@ -22,9 +21,10 @@ from nika.contracts import (
     SpecialistId,
     TaskKind,
 )
-from nika.extensions import FilesystemExtensionEngine
-from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.core.tools import NikaToolRuntime
+from nika.workspace import extensions as ext_mod
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
 from tests.support import StaticModelProvider, scheduler_stack
 
 

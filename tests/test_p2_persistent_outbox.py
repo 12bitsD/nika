@@ -42,24 +42,24 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger
-from nika.delivery import TaskDeliveryOwner
-from nika.feishu import (
+from nika.core.progress import approval_brief_from_snapshot
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import (
     CardMeta,
     IdempotentCardTransport,
     LarkApiFeishuTransport,
     RecordedFeishuTransport,
 )
-from nika.ledger_records import SettlePolicy
-from nika.plan_mode import (
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.scheduler import NikaScheduler
+from nika.runtime.sessions import register_session_tools
+from nika.storage.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger
+from nika.storage.ledger_records import SettlePolicy
+from nika.workspace.plan_mode import (
     _submit_plan_impl,
     invalidate_plan_cache,
     register_plan_tools,
 )
-from nika.progress import approval_brief_from_snapshot
-from nika.scheduler import NikaScheduler
-from nika.sessions import register_session_tools
-from nika.tools import NikaToolRuntime
 from tests.support import (
     StaticModelProvider,
     build_ledger_store,
@@ -133,7 +133,7 @@ class _FlakyTransport(RecordedFeishuTransport):
 
 
 def _make_deps(home: Path, provider: Any, transport: Any) -> tuple[Any, Any]:
-    storage = build_ledger_store(home / "nika.db")
+    storage = build_ledger_store(home / "nika.storage.db")
     runtime = NikaToolRuntime()
     register_plan_tools(runtime, storage.ledger)
     register_session_tools(runtime, storage.store, storage.ledger)
@@ -1079,7 +1079,7 @@ def test_sigkill_approval_windows(tmp_path: Path, mode: str) -> None:
             await storage.close()
 
     asyncio.run(_verify())
-    snap = _read_db(home / "nika.db", f"feishu_dm:{mode}")
+    snap = _read_db(home / "nika.storage.db", f"feishu_dm:{mode}")
     task = snap["tasks"][0]
     kinds = [e["kind"] for e in snap["events"]]
     if mode.endswith("before_final"):
@@ -1114,7 +1114,7 @@ def test_sigkill_approval_windows(tmp_path: Path, mode: str) -> None:
         return tx2
 
     tx2 = asyncio.run(_recover_again())
-    snap2 = _read_db(home / "nika.db", f"feishu_dm:{mode}")
+    snap2 = _read_db(home / "nika.storage.db", f"feishu_dm:{mode}")
     terminal_kinds2 = [
         e["kind"]
         for e in snap2["events"]
@@ -1221,7 +1221,7 @@ def test_sigkill_mid_send_uses_stable_uuid_and_never_duplicates_chunks(
     asyncio.run(_recover())
     creates = [r for r in _jsonl_read(server_log) if r.get("op") == "create"]
     assert len(creates) == 2, "server uuid must dedupe retried chunk card"
-    snap = _read_db(home / "nika.db", "feishu_dm:chunk_uuid")
+    snap = _read_db(home / "nika.storage.db", "feishu_dm:chunk_uuid")
     assert snap["tasks"][0]["status"] == "done"
     kinds = [e["kind"] for e in snap["events"]]
     assert kinds.count("final") == 1
@@ -1251,7 +1251,7 @@ def test_sigkill_offline_recover_then_online_drains_outbox(
 
     hits = asyncio.run(_offline())
     assert hits == 0, "recover_offline must never call external transport"
-    mid = _read_db(home / "nika.db", f"feishu_dm:off_{mode}")
+    mid = _read_db(home / "nika.storage.db", f"feishu_dm:off_{mode}")
     assert "delivery/unknown" not in mid["session_events"]
     assert len(mid["outbox"]) >= 1
     assert all(r["status"] == "pending" for r in mid["outbox"])
@@ -1270,7 +1270,7 @@ def test_sigkill_offline_recover_then_online_drains_outbox(
 
     tx = asyncio.run(_online())
     assert len(tx.final_card_texts) == 1
-    final = _read_db(home / "nika.db", f"feishu_dm:off_{mode}")
+    final = _read_db(home / "nika.storage.db", f"feishu_dm:off_{mode}")
     expected_status = "need_decision" if mode == "nd" else "done"
     assert final["tasks"][0]["status"] == expected_status
     if mode == "nd":
@@ -1301,7 +1301,7 @@ def test_sigkill_cross_turn_ghost_redelivery_never_poisons_new_task(
 
     tx = asyncio.run(_recover())
     tk = f"feishu_dm:ghost_{mode}"
-    snap = _read_db(home / "nika.db", tk)
+    snap = _read_db(home / "nika.storage.db", tk)
     assert len(snap["tasks"]) == 2
     task1, task2 = snap["tasks"]
     assert task1["status"] == "done"
@@ -1472,7 +1472,7 @@ def test_sigkill_async_reply_wakes_interrupted_parent_once(
     home = tmp_path / "async_c5"
     home.mkdir()
     _spawn_and_kill(_child_async_parent_running, (str(home),))
-    before = _read_db(home / "nika.db", "feishu_dm:async_c5")
+    before = _read_db(home / "nika.storage.db", "feishu_dm:async_c5")
     main_before = next(
         t for t in before["tasks"] if t["specialist"] == "main"
     )
@@ -1924,8 +1924,8 @@ async def test_multichunk_transient_error_persists_all_intents_and_recovers(
 ) -> None:
     from nextloop import FinalMessage
 
-    from nika.feishu import LiveStatusCardSession, PreviewProgressBridge
-    from nika.feishu_markdown import chunk_feishu_text
+    from nika.im.feishu import LiveStatusCardSession, PreviewProgressBridge
+    from nika.im.feishu_markdown import chunk_feishu_text
 
     long_text = "\n\n".join(
         f"Para {i:03d} " + ("alpha-beta-gamma-" * 18) for i in range(30)
@@ -2486,7 +2486,7 @@ async def test_recover_native_approval_backfills_outbox_when_web_event_exists(
         )
         await ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
         # Simulate SIGKILL after Web event commit, before outbox insert.
-        from nika.events import OutputEventBus
+        from nika.runtime.events import OutputEventBus
 
         bus = OutputEventBus(ledger)
         await bus.emit(
@@ -2994,7 +2994,7 @@ async def test_outbox_drain_lock_serializes_and_supersedes_orphans(
 async def test_fork_session_clears_copied_peer_reply_call_id(
     tmp_path: Path,
 ) -> None:
-    from nika.fork_ops import fork_thread
+    from nika.runtime.fork_ops import fork_thread
 
     storage = build_ledger_store(tmp_path / "fork_wake.db")
     ledger = storage.ledger
@@ -3320,7 +3320,7 @@ async def test_pocket_callback_outbox_retry_settles_blocked_task(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: deferred Pocket retry must close BLOCKED -> DONE."""
-    from nika.pocket import PocketCallbackNotice
+    from nika.im.pocket import PocketCallbackNotice
 
     storage = build_ledger_store(tmp_path / "pocket_retry.db")
     fail_first = True
@@ -3377,7 +3377,7 @@ async def test_outbox_atomic_claim_prevents_concurrent_double_send(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: claim_outbox_intent serializes online vs drain sends."""
-    from nika.pocket import PocketCallbackNotice
+    from nika.im.pocket import PocketCallbackNotice
 
     storage = build_ledger_store(tmp_path / "claim_race.db")
     sends: list[str] = []
@@ -3458,7 +3458,7 @@ async def test_approval_snapshot_redacts_secrets_before_truncation(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: approval items/snapshots redact secrets before slicing."""
-    from nika.progress import (
+    from nika.core.progress import (
         ApprovalBrief,
         _format_approval_call,
         encode_waiting_approval,
@@ -3550,8 +3550,8 @@ async def test_outbox_gc_retains_recent_and_prunes_old_acked_superseded(
     """PR #99 R1 P2: bounded 7d GC via ledger and maintenance housekeeping."""
     from datetime import UTC, datetime, timedelta
 
-    from nika.attachments import AttachmentStore
     from nika.config import load_nika_config
+    from nika.core.attachments import AttachmentStore
     from nika.daemon.maintenance import _ServeMaintenance
 
     storage = build_ledger_store(tmp_path / "gc.db")
@@ -3641,7 +3641,7 @@ async def test_outbound_feishu_media_outbox_skips_already_sent_on_redeliver(
     """PR #99 R1 P2: media intents dedupe crash redelivery & drain retries."""
     from nextloop import FinalMessage
 
-    from nika.attachments import AttachmentStore
+    from nika.core.attachments import AttachmentStore
 
     out_dir = tmp_path / "out"
     out_dir.mkdir()

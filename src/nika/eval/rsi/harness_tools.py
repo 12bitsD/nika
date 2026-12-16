@@ -20,12 +20,12 @@ from nextloop import (
     skill_view,
 )
 
-from ...doc_lint import format_doc_lint_notice, lint_document_markdown
-from ...feishu_doc import FEISHU_DOC_SPEC
-from ...markdown_sections import find_h2_indices
-from ...scheduler import MESSAGE_PEER_SPEC, SKILL_VIEW_SPEC
-from ...team_ops import TEAM_CTL_SPEC
-from ...wiki import git_head_sha
+from nika.core.doc_lint import format_doc_lint_notice, lint_document_markdown
+from nika.core.markdown_sections import find_h2_indices
+from nika.im.feishu_doc import FEISHU_DOC_SPEC
+from nika.memory.wiki import git_head_sha
+from nika.runtime.scheduler import MESSAGE_PEER_SPEC, SKILL_VIEW_SPEC
+from nika.runtime.team_ops import TEAM_CTL_SPEC
 
 
 @dataclass

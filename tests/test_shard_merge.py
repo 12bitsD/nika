@@ -11,15 +11,15 @@ import pytest
 from nextloop import Completed, ToolCall
 
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.shard_merge import (
+from nika.skills.shard_merge import (
     SHARD_MERGE_SPEC,
     audit_shards,
     register_shard_merge_tool,
     run_shard_merge,
 )
-from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount
+from nika.workspace.workspace import WorkspaceMount
 
 
 class _StrictHtmlCheck(HTMLParser):
@@ -605,7 +605,7 @@ def test_p2_decode_errors_and_citation_and_file_size_limits(tmp_path: Path) -> N
 def test_p2_near_duplicate_beyond_40_items_still_clusters_fast(tmp_path: Path) -> None:
     import time
 
-    from nika.shard_merge import ShardItem, _cluster_items
+    from nika.skills.shard_merge import ShardItem, _cluster_items
 
     anchor = "会话锁释放时机是否与最终消息发送存在跨会话并发竞态条件"
     near_dup = "会话锁释放时机是否与最终消息发送存在跨会话并发竞态条件？"
