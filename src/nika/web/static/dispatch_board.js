@@ -65,14 +65,25 @@ function parseTime(v) {
   return Number.isFinite(t) ? t : 0;
 }
 
+function isWithin(root, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === root) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 export class DispatchBoard {
   constructor(doc, hooks = {}) {
     this.doc = doc;
     this.hooks = hooks;
     this.items = new Map();
     this.rows = new Map();
-    this.collapsed = false;
+    this.open = false;
+    this.settledExpanded = false;
     this.activeAgent = '';
+    this.dock = hooks.dock || doc.getElementById?.('dispatchBoardDock') || null;
     this._tick = (now) => this.renderTimers(now);
     this._fetchTimer = null;
     this.epoch = 0;
@@ -82,30 +93,85 @@ export class DispatchBoard {
 
     this.head = el(doc, 'button', 'dispatch-board-head');
     this.head.type = 'button';
-    this.head.setAttribute('aria-expanded', 'true');
+    this.head.setAttribute('aria-expanded', 'false');
+    this.head.setAttribute('aria-controls', 'dispatchBoardPopover');
+    this.head.setAttribute('aria-label', '任务列表');
+    this.head.title = '查看任务列表';
     this.headIcon = el(doc, 'span', 'dispatch-board-icon');
     this.headIcon.textContent = '☷';
     this.headIcon.setAttribute('aria-hidden', 'true');
-    this.headTitle = el(doc, 'span', 'dispatch-board-title', '任务列表');
+    this.headTitle = el(doc, 'span', 'dispatch-board-title dispatch-board-label', '任务');
     this.headStats = el(doc, 'span', 'dispatch-board-stats');
     this.headChev = el(doc, 'span', 'dispatch-board-chev');
-    this.headChev.textContent = '▸';
+    this.headChev.textContent = '▾';
     this.headChev.setAttribute('aria-hidden', 'true');
     this.head.append(this.headIcon, this.headTitle, this.headStats, this.headChev);
-    this.head.onclick = () => {
-      this.collapsed = !this.collapsed;
-      this.renderHead();
-    };
+    this.head.onclick = () => this.togglePopover();
 
+    this.popoverEl = el(doc, 'div', 'dispatch-board-popover hidden');
+    this.popoverEl.id = 'dispatchBoardPopover';
+    this.popoverEl.setAttribute('role', 'region');
+    this.popoverEl.setAttribute('aria-label', '任务列表面板');
     this.listEl = el(doc, 'div', 'dispatch-board-list');
+    this.activeListEl = el(doc, 'div', 'dispatch-board-active');
+    this.settledWrapEl = el(doc, 'div', 'dispatch-board-settled hidden');
+    this.settledToggleEl = el(doc, 'button', 'dispatch-board-settled-toggle');
+    this.settledToggleEl.type = 'button';
+    this.settledToggleEl.setAttribute('aria-expanded', 'false');
+    this.settledToggleEl.setAttribute('aria-controls', 'dispatchBoardSettledList');
+    this.settledToggleLabel = el(doc, 'span', 'dispatch-board-settled-label');
+    this.settledToggleChev = el(doc, 'span', 'dispatch-board-settled-chev', '▸');
+    this.settledToggleChev.setAttribute('aria-hidden', 'true');
+    this.settledToggleEl.append(this.settledToggleLabel, this.settledToggleChev);
+    this.settledToggleEl.onclick = () => {
+      if (this.settledWrapEl.classList.contains('hidden')) return;
+      this.settledExpanded = !this.settledExpanded;
+      this.syncSettledVisibility();
+    };
+    this.settledListEl = el(doc, 'div', 'dispatch-board-settled-list hidden');
+    this.settledListEl.id = 'dispatchBoardSettledList';
+    this.settledWrapEl.append(this.settledToggleEl, this.settledListEl);
     this.emptyEl = el(doc, 'div', 'dispatch-board-empty hidden');
-    this.listEl.appendChild(this.emptyEl);
-    this.root.append(this.head, this.listEl);
+    this.listEl.append(this.activeListEl, this.settledWrapEl, this.emptyEl);
+    this.popoverEl.appendChild(this.listEl);
+    this.root.append(this.head, this.popoverEl);
+
+    this._onDocPointerDown = (e) => {
+      if (!this.open) return;
+      if (isWithin(this.root, e?.target)) return;
+      this.closePopover();
+    };
+    this._onDocKeyDown = (e) => {
+      if (!this.open || e?.key !== 'Escape' || e?.isComposing) return;
+      e.preventDefault?.();
+      e.stopPropagation?.();
+      this.closePopover({ restoreFocus: true });
+    };
+    doc.addEventListener?.('pointerdown', this._onDocPointerDown);
+    doc.addEventListener?.('keydown', this._onDocKeyDown);
     this.disposed = false;
+  }
+
+  togglePopover() {
+    if (this.open) {
+      this.closePopover();
+      return;
+    }
+    this.open = true;
+    this.renderHead();
+  }
+
+  closePopover({ restoreFocus = false } = {}) {
+    if (!this.open) return;
+    this.open = false;
+    this.renderHead();
+    if (restoreFocus) this.head.focus?.();
   }
 
   reset() {
     this.epoch += 1;
+    this.open = false;
+    this.settledExpanded = false;
     this.items.clear();
     for (const row of this.rows.values()) row.root.remove();
     this.rows.clear();
@@ -113,7 +179,12 @@ export class DispatchBoard {
   }
 
   setAgent(agent) {
-    this.activeAgent = agent || '';
+    const next = agent || '';
+    if (next !== this.activeAgent) {
+      this.closePopover();
+      this.settledExpanded = false;
+    }
+    this.activeAgent = next;
     this.render();
   }
 
@@ -337,9 +408,15 @@ export class DispatchBoard {
       clearTimeout(this._fetchTimer);
       this._fetchTimer = null;
     }
+    this.doc.removeEventListener?.('pointerdown', this._onDocPointerDown);
+    this.doc.removeEventListener?.('keydown', this._onDocKeyDown);
     unregisterDispatchTicker(this._tick);
     this.items.clear();
     this.rows.clear();
+    this.root.remove();
+    if (this.dock && !this.dock.children.length) {
+      this.dock.classList.add('hidden');
+    }
   }
 
   visibleItems() {
@@ -366,9 +443,31 @@ export class DispatchBoard {
     if (this.headStats.textContent !== summary.summaryText) {
       this.headStats.textContent = summary.summaryText;
     }
-    this.head.setAttribute('aria-expanded', String(!this.collapsed));
-    this.root.classList.toggle('is-collapsed', this.collapsed);
-    this.listEl.classList.toggle('hidden', this.collapsed);
+    this.head.setAttribute('aria-expanded', String(this.open));
+    this.root.classList.toggle('is-open', this.open);
+    this.popoverEl.classList.toggle('hidden', !this.open);
+  }
+
+  syncSettledVisibility() {
+    this.settledToggleEl.setAttribute('aria-expanded', String(this.settledExpanded));
+    const chev = this.settledExpanded ? '▾' : '▸';
+    if (this.settledToggleChev.textContent !== chev) {
+      this.settledToggleChev.textContent = chev;
+    }
+    const empty = this.settledWrapEl.classList.contains('hidden');
+    this.settledListEl.classList.toggle('hidden', empty || !this.settledExpanded);
+  }
+
+  renderSettledToggle(items) {
+    const failed = items.filter((it) => it.status === 'failed').length;
+    const label = `已结束 · ${items.length} 条${failed ? `（含 ${failed} 条失败）` : ''}`;
+    if (this.settledToggleLabel.textContent !== label) {
+      this.settledToggleLabel.textContent = label;
+    }
+    this.settledToggleEl.classList.toggle('has-failed', failed > 0);
+    this.settledToggleEl.dataset.failedCount = String(failed);
+    this.settledWrapEl.classList.toggle('hidden', !items.length);
+    this.syncSettledVisibility();
   }
 
   ensureRow(item) {
@@ -407,7 +506,10 @@ export class DispatchBoard {
     };
     right.append(badge, dur, stopBtn);
     root.append(dot, spec, main, right);
-    const locate = () => this.hooks.onLocate?.(item.task_id);
+    const locate = () => {
+      this.closePopover();
+      this.hooks.onLocate?.(item.task_id);
+    };
     root.onclick = () => locate();
     root.onkeydown = (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
@@ -448,22 +550,81 @@ export class DispatchBoard {
     else unregisterDispatchTicker(this._tick);
   }
 
+  renderRow(row, item) {
+    if (row.root.dataset.status !== item.status) {
+      row.root.dataset.status = item.status;
+      row.root.className = `dispatch-board-row status-${item.status}`;
+    }
+    row.spec.textContent = item.specialist;
+    row.spec.dataset.specialist = item.specialist;
+    row.spec.setAttribute('aria-label', `切换到 ${item.specialist}`);
+    row.title.textContent = item.title || '（未命名派单任务）';
+    row.badge.textContent = ROW_LABELS[item.status] || item.status;
+    const stoppable = canStopTask(item.status);
+    row.stopBtn.classList.toggle('hidden', !stoppable);
+    row.stopBtn.dataset.stopTask = item.task_id;
+    row.stopBtn.setAttribute('data-stop-task', item.task_id);
+    row.stopBtn.setAttribute('aria-label', `停止 ${item.specialist} 的该任务`);
+
+    let meta = '';
+    if (item.status === 'running') {
+      meta = item.activity || '正在执行…';
+    } else if (item.status === 'queued') {
+      if (item.ahead_count > 0) {
+        const pos = Math.max(1, item.ahead_count - (item.running_preview ? 1 : 0));
+        meta =
+          item.ahead_count === 1
+            ? '排队第 1 位 · 前面 1 个任务执行中'
+            : `排队第 ${pos} 位 · 前面还有 ${item.ahead_count} 个任务`;
+        if (item.busy_elsewhere) meta += ` · ${item.specialist} 正忙其他会话`;
+      } else {
+        meta = `等待 ${item.specialist} 接单…`;
+      }
+    } else if (item.status === 'need_decision') {
+      meta = '等待牢大拍板后继续';
+    } else if (item.status === 'blocked') {
+      meta = '执行受阻，等待处理';
+    } else if (SETTLED_BOARD_STATUSES.has(item.status)) {
+      const sum = String(item.summary || '').replace(/\s+/g, ' ').trim();
+      meta = sum.length > 80 ? sum.slice(0, 80) + '…' : sum;
+    }
+    if (row.meta.textContent !== meta) {
+      row.meta.textContent = meta;
+    }
+  }
+
+  placeRows(container, items) {
+    items.forEach((item, idx) => {
+      const row = this.ensureRow(item);
+      this.renderRow(row, item);
+      if (container.children[idx] !== row.root) {
+        row.root.remove();
+        container.insertBefore(row.root, container.children[idx] || null);
+      }
+    });
+  }
+
   render() {
     const list = this.visibleItems();
+    const activeItems = list.filter((it) => !SETTLED_BOARD_STATUSES.has(it.status));
+    const settledItems = list.filter((it) => SETTLED_BOARD_STATUSES.has(it.status));
     const hasAny = this.items.size > 0;
+    if (!hasAny) this.open = false;
     this.root.classList.toggle('hidden', !hasAny);
-    this.renderHead();
-    if (this.emptyEl) {
-      const showEmpty = hasAny && !list.length;
-      const who = this.activeAgent && this.activeAgent !== 'main' ? this.activeAgent : '当前视角';
-      const emptyText = showEmpty
-        ? `${who} 暂无任务${this.headStats.textContent ? ' · 全卡 ' + this.headStats.textContent : ''}`
-        : '';
-      if (this.emptyEl.textContent !== emptyText) {
-        this.emptyEl.textContent = emptyText;
-      }
-      this.emptyEl.classList.toggle('hidden', !showEmpty);
+    if (this.dock && this.root.parentNode === this.dock) {
+      this.dock.classList.toggle('hidden', !hasAny);
     }
+    this.renderHead();
+    this.renderSettledToggle(settledItems);
+    const showEmpty = hasAny && !list.length;
+    const who = this.activeAgent && this.activeAgent !== 'main' ? this.activeAgent : '当前视角';
+    const emptyText = showEmpty
+      ? `${who} 暂无任务${this.headStats.textContent ? ' · 全卡 ' + this.headStats.textContent : ''}`
+      : '';
+    if (this.emptyEl.textContent !== emptyText) {
+      this.emptyEl.textContent = emptyText;
+    }
+    this.emptyEl.classList.toggle('hidden', !showEmpty);
     if (!list.length) {
       for (const row of this.rows.values()) row.root.remove();
       this.rows.clear();
@@ -478,59 +639,8 @@ export class DispatchBoard {
         this.rows.delete(id);
       }
     }
-    let prev = null;
-    for (const item of list) {
-      const row = this.ensureRow(item);
-      if (row.root.dataset.status !== item.status) {
-        row.root.dataset.status = item.status;
-        row.root.className = `dispatch-board-row status-${item.status}`;
-      }
-      row.spec.textContent = item.specialist;
-      row.spec.dataset.specialist = item.specialist;
-      row.spec.setAttribute('aria-label', `切换到 ${item.specialist}`);
-      row.title.textContent = item.title || '（未命名派单任务）';
-      row.badge.textContent = ROW_LABELS[item.status] || item.status;
-      const stoppable = canStopTask(item.status);
-      row.stopBtn.classList.toggle('hidden', !stoppable);
-      row.stopBtn.dataset.stopTask = item.task_id;
-      row.stopBtn.setAttribute('data-stop-task', item.task_id);
-      row.stopBtn.setAttribute('aria-label', `停止 ${item.specialist} 的该任务`);
-
-      let meta = '';
-      if (item.status === 'running') {
-        meta = item.activity || '正在执行…';
-      } else if (item.status === 'queued') {
-        if (item.ahead_count > 0) {
-          const pos = Math.max(1, item.ahead_count - (item.running_preview ? 1 : 0));
-          meta =
-            item.ahead_count === 1
-              ? '排队第 1 位 · 前面 1 个任务执行中'
-              : `排队第 ${pos} 位 · 前面还有 ${item.ahead_count} 个任务`;
-          if (item.busy_elsewhere) meta += ` · ${item.specialist} 正忙其他会话`;
-        } else {
-          meta = `等待 ${item.specialist} 接单…`;
-        }
-      } else if (item.status === 'need_decision') {
-        meta = '等待牢大拍板后继续';
-      } else if (item.status === 'blocked') {
-        meta = '执行受阻，等待处理';
-      } else if (SETTLED_BOARD_STATUSES.has(item.status)) {
-        const sum = String(item.summary || '').replace(/\s+/g, ' ').trim();
-        meta = sum.length > 80 ? sum.slice(0, 80) + '…' : sum;
-      }
-      if (row.meta.textContent !== meta) {
-        row.meta.textContent = meta;
-      }
-
-      if (prev) {
-        if (prev.root.nextSibling !== row.root) {
-          this.listEl.insertBefore(row.root, prev.root.nextSibling);
-        }
-      } else if (this.listEl.firstChild !== row.root) {
-        this.listEl.insertBefore(row.root, this.listEl.firstChild);
-      }
-      prev = row;
-    }
+    this.placeRows(this.activeListEl, activeItems);
+    this.placeRows(this.settledListEl, settledItems);
     this.renderTimers();
   }
 }

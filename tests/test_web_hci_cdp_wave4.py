@@ -621,6 +621,11 @@ def test_hci_round21_n5_summary_mobile_picker_and_missing_hash(tmp_path: Path) -
                     cdp,
                     "document.querySelector('#agentBar .agent-tab.active')?.dataset.agent === 'doc_research'",
                 )
+                await cdp.eval("document.querySelector('.dispatch-board-head')?.click(); true")
+                await _wait_expr(
+                    cdp,
+                    "document.querySelector('.dispatch-board-head')?.getAttribute('aria-expanded') === 'true'",
+                )
                 out["emptyAgentTab"] = await cdp.eval(
                     """(() => ({
                       boardHidden: document.querySelector('.dispatch-board')?.classList.contains('hidden'),

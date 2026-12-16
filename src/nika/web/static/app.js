@@ -1442,6 +1442,8 @@ class NikaApp {
       this.promptNav.closeOverlay();
     } else if (this.findBar?.isOpen()) {
       this.findBar.close();
+    } else if (this.feed?.board?.open) {
+      this.feed.board.closePopover({ restoreFocus: true });
     } else {
       const stopConfirm = byId(this.doc, 'stopConfirmBar');
       if (stopConfirm && !stopConfirm.classList.contains('hidden')) {

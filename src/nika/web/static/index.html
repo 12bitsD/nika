@@ -113,7 +113,10 @@ try {
       </header>
       <div id="connBanner" class="conn-banner hidden" role="status" aria-live="polite">连接中断，正在重连…</div>
       <div id="routeNotice" class="route-notice hidden" role="status">未找到指定会话，已回到最近会话</div>
-      <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
+      <div id="agentStrip" class="agent-strip">
+        <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
+        <div id="dispatchBoardDock" class="dispatch-board-dock hidden"></div>
+      </div>
 
       <div id="findBar" class="find-bar hidden" role="search" aria-label="会话内搜索">
         <span class="find-icon" data-icon="search" aria-hidden="true"></span>
