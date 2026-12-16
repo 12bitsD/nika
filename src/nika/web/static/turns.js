@@ -102,6 +102,9 @@ function progIsNotTerminal(prog) {
   return prog?.phase !== 'terminal' && prog?.phase !== 'approval';
 }
 
+const EAGER_HISTORY_TURNS = 6;
+const DEFERRED_TURN_HEIGHT_PX = 180;
+
 export class FeedView {
   constructor(doc, feedEl, hooks) {
     this.doc = doc;
@@ -387,6 +390,7 @@ export class FeedView {
     this.domReady = false;
     this.setHistoryLoading(false);
     this.historyMeta = {};
+    this._teardownHydration();
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -840,6 +844,18 @@ export class FeedView {
     if (view.placed && !shouldRepositionTurn(prevSeq, view.firstSeq)) {
       return;
     }
+    if (this.replaying && !view.placed && this.inner) {
+      const kids = this.inner.children;
+      const last = kids && kids.length ? kids[kids.length - 1] : null;
+      const lastView = last && last !== this.loadMoreBtn ? this.turns.get(last.dataset?.taskId || '') : null;
+      if (!last || last === this.loadMoreBtn || !lastView || !lastView.placed || lastView.firstSeq <= view.firstSeq) {
+        if (view.root.parentNode !== this.inner || last !== view.root) {
+          this.inner.appendChild(view.root);
+        }
+        view.placed = true;
+        return;
+      }
+    }
     const comesAfter = (other) =>
       other !== view && other.placed && other.firstSeq > view.firstSeq;
     const next = [...this.turns.values()].find(comesAfter);
@@ -921,8 +937,27 @@ export class FeedView {
           onFilterChanged: nil,
         }
       : { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
+    const canDefer =
+      !historicalOnly &&
+      Array.isArray(turns) &&
+      turns.length > EAGER_HISTORY_TURNS &&
+      typeof globalThis.IntersectionObserver === 'function';
+    const deferIds = canDefer
+      ? new Set(turns.slice(0, turns.length - EAGER_HISTORY_TURNS).map((t) => t?.task_id).filter(Boolean))
+      : null;
     try {
       this.loadTurns(turns);
+      if (deferIds) {
+        for (const id of deferIds) {
+          const view = this.turns.get(id);
+          if (view && !view.terminal) {
+            view.deferRender = true;
+            if (view.root?.style) {
+              view.root.style.containIntrinsicSize = 'auto ' + String(DEFERRED_TURN_HEIGHT_PX) + 'px';
+            }
+          }
+        }
+      }
       for (const ev of events || []) {
         this.applyEvent(ev);
       }
@@ -952,15 +987,20 @@ export class FeedView {
   ) {
     const placed = new Set(this.turns.values());
     const cards = [];
+    const eagerViews = [];
     for (const view of placed) {
       view.steps.flush();
       if (!view.placed) {
         this.placeTurn(view, Number.POSITIVE_INFINITY);
       }
+      if (!view.deferRender) {
+        eagerViews.push(view);
+      }
       if (view.dispatchCard && !historicalOnly) {
         cards.push(view.dispatchCard);
       }
     }
+    this._batchMeasureLongReplies(eagerViews);
     if (!historicalOnly) {
       this.board?.seedFromCards(cards);
       if (Array.isArray(dispatchTasks)) {
@@ -990,6 +1030,169 @@ export class FeedView {
         this.hooks.onHistoryPinned?.();
       }
     }
+    this.hooks.onPromptIndex?.();
+    this._setupDeferredHydration();
+  }
+
+  _batchMeasureLongReplies(views) {
+    if (!views.length || typeof this.feedEl?.getBoundingClientRect !== 'function') {
+      return;
+    }
+    const feedRect = this.feedEl.getBoundingClientRect();
+    if (!feedRect) {
+      return;
+    }
+    // Single feed rect read, then all turn rect reads, then all class writes.
+    const candidates = [];
+    for (const view of views) {
+      if (view.needsLongLayout?.() && view.root?.isConnected && typeof view.root.getBoundingClientRect === 'function') {
+        candidates.push(view);
+      }
+    }
+    for (const view of candidates) {
+      const r = view.root.getBoundingClientRect();
+      view._frameIntersecting = !view.root.classList.contains('hidden')
+        && r.bottom > feedRect.top && r.top < feedRect.bottom;
+      view._skipSyncMeasure = true;
+    }
+    try {
+      for (const view of candidates) {
+        view.syncLongReply(view.composeText(), false, { measured: true });
+      }
+    } finally {
+      for (const view of candidates) {
+        view._skipSyncMeasure = false;
+        view._frameIntersecting = null;
+      }
+    }
+  }
+
+  _teardownHydration() {
+    if (this._turnObserver) {
+      this._turnObserver.disconnect();
+      this._turnObserver = null;
+    }
+    const win = this.doc?.defaultView || globalThis;
+    if (this._hydrateIdleId != null) {
+      (win.cancelIdleCallback || win.clearTimeout)?.(this._hydrateIdleId);
+      this._hydrateIdleId = null;
+    }
+    this._hydrateQueue = [];
+  }
+
+  flushDeferredRenders() {
+    this._teardownHydration();
+    for (const view of new Set(this.turns.values())) {
+      if (view.deferRender) {
+        view.flushDeferredBody();
+      }
+    }
+  }
+
+  _hydrateTurn(view) {
+    if (!view || !view.deferRender) {
+      return;
+    }
+    let feedRect = null;
+    let beforeRect = null;
+    if (
+      this.domReady &&
+      !this.scroller?.pinned &&
+      typeof view.root?.getBoundingClientRect === 'function' &&
+      typeof this.feedEl?.getBoundingClientRect === 'function'
+    ) {
+      feedRect = this.feedEl.getBoundingClientRect();
+      beforeRect = view.root.getBoundingClientRect();
+    }
+    view.flushDeferredBody();
+    if (view.root?.style) {
+      view.root.style.containIntrinsicSize = '';
+    }
+    if (beforeRect && feedRect && beforeRect.bottom < feedRect.top) {
+      const afterRect = view.root.getBoundingClientRect();
+      const dh = (afterRect.height || 0) - (beforeRect.height || 0);
+      if (dh) {
+        this.scroller?.compensateDelta?.(dh);
+      }
+    }
+  }
+
+  _setupDeferredHydration() {
+    const pending = [...new Set(this.turns.values())].filter((v) => v.deferRender);
+    if (!pending.length || typeof globalThis.IntersectionObserver !== 'function') {
+      return;
+    }
+    this._teardownHydration();
+    this._hydrateQueue = pending.slice().reverse();
+    this._turnObserver = new globalThis.IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const el = entry.target;
+          this._turnObserver?.unobserve(el);
+          const view = [...new Set(this.turns.values())].find((v) => v.root === el);
+          if (view) this._hydrateTurn(view);
+        }
+      },
+      { root: this.feedEl, rootMargin: '900px 0px 900px 0px' },
+    );
+    for (const view of pending) {
+      if (view.root) this._turnObserver.observe(view.root);
+    }
+    const win = this.doc?.defaultView || globalThis;
+    const schedule = win.requestIdleCallback
+      ? (fn) => win.requestIdleCallback(fn, { timeout: 400 })
+      : (fn) => (win.setTimeout || globalThis.setTimeout)(fn, 80);
+    const pump = () => {
+      this._hydrateIdleId = null;
+      const batch = (this._hydrateQueue || []).splice(0, 4);
+      for (const view of batch) {
+        if (!view.deferRender) continue;
+        this._turnObserver?.unobserve(view.root);
+        this._hydrateTurn(view);
+      }
+      if (this._hydrateQueue?.length) {
+        this._hydrateIdleId = schedule(pump);
+    this._hydrateIdleId?.unref?.();
+      } else if (this._turnObserver) {
+        this._turnObserver.disconnect();
+        this._turnObserver = null;
+      }
+    };
+    this._hydrateIdleId = schedule(pump);
+  }
+
+  applySyncDelta(data, { baseSeq = 0, appliedFloor = 0 } = {}) {
+    const replace = data?.replace_events && typeof data.replace_events === 'object'
+      ? data.replace_events
+      : {};
+    const replacedIds = new Set(Object.keys(replace));
+    for (const turn of data?.turns || []) {
+      if (!turn?.task_id) continue;
+      this.loadHistoryTurn(turn);
+    }
+    for (const tid of replacedIds) {
+      const view = this.turns.get(tid);
+      if (!view) continue;
+      view._rawText = '';
+      view._finalText = '';
+      view._segments = [];
+      view._pendingBodyRender = null;
+      view.deferRender = false;
+      for (const ev of replace[tid] || []) {
+        this.applyEvent(ev);
+      }
+    }
+    for (const ev of data?.events || []) {
+      if (replacedIds.has(ev.task_id)) continue;
+      if ((Number(ev.seq) || 0) <= baseSeq) continue;
+      if (appliedFloor > (Number(data?.latest_seq) || 0) && (Number(ev.seq) || 0) <= appliedFloor) {
+        continue;
+      }
+      this.applyEvent(ev);
+    }
+    this.applyFilter();
+    this.syncRunning();
     this.hooks.onPromptIndex?.();
   }
 
@@ -2341,6 +2544,9 @@ export class FeedView {
 
   onStateSync(ev) {
     const p = ev.payload || {};
+    if (this.replaying && p.state === 'queue_updated') {
+      return;
+    }
     if (p.state === 'queue_updated' && p.op === 'dispatch_board') {
       if (this.historicalOnly) {
         return;
