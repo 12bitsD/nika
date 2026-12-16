@@ -686,3 +686,237 @@ console.log(JSON.stringify({{ url, cursor: ctrl.cursor, running: ctrl.state.card
     assert "after_seq=9000000" not in out["url"]
     assert out["cursor"] == 43
     assert out["running"] == 1
+
+
+async def test_close_with_queued_pending_reads_does_not_deadlock(
+    tmp_path: Path,
+) -> None:
+    import faulthandler
+
+    ledger = NikaLedger(tmp_path / "deadlock.db")
+    started = threading.Barrier(4)
+    release = threading.Event()
+
+    def _occupy(_conn: Any) -> int:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            started.wait(timeout=1.0)
+        release.wait(2.0)
+        return 1
+
+    workers = [
+        asyncio.create_task(ledger._read_fast(_occupy)) for _ in range(4)
+    ]
+    await asyncio.sleep(0.05)
+    queued = [
+        asyncio.create_task(ledger._read_fast(lambda _c: 2)) for _ in range(2)
+    ]
+    await asyncio.sleep(0.05)
+    assert len(ledger._pending_reads) >= 2
+    # If close() deadlocks on _pending_reads_lock, dump stacks and fail fast
+    # instead of hanging the entire CI job.
+    faulthandler.dump_traceback_later(5.0, exit=True)
+    try:
+        await asyncio.wait_for(ledger.close(), timeout=2.5)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        release.set()
+        started.abort()
+        await asyncio.gather(*workers, *queued, return_exceptions=True)
+
+
+async def test_pooled_readers_open_wal_descriptors_upfront(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+    ledger = NikaLedger(tmp_path / "fds.db")
+    try:
+        await ledger.ensure_thread("web:fd", "web")
+        before = len(os.listdir(fd_dir))
+        await asyncio.gather(*(ledger.get_thread("web:fd") for _ in range(24)))
+        after = len(os.listdir(fd_dir))
+        assert after - before <= 1, (
+            f"Pooled readers opened {after - before} fds lazily on first "
+            "concurrent read instead of at ledger init"
+        )
+    finally:
+        await ledger.close()
+
+
+async def test_history_bundle_uses_read_pool_and_concurrent_snapshots(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "hist_pool.db")
+    try:
+        from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+        from nika.im.feishu import FeishuAdapter
+        from nika.web.auth import SingleUserAuth
+        from nika.web.http_app import HttpDaemonDeps, create_http_app
+
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev-hp",
+                "web",
+                "web:hp",
+                "hello",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        seen_threads: set[str] = set()
+        barrier = threading.Barrier(3)
+
+        orig_pin = ledger._pin_snapshot
+
+        def _spy_pin(conn: Any, fn: Any) -> Any:
+            seen_threads.add(threading.current_thread().name)
+            return orig_pin(conn, fn)
+
+        # Concurrent read_snapshot calls must be able to run in parallel on
+        # separate pooled connections (no single _snapshot_lock).
+        async def _snap(i: int) -> int:
+            def _inside(conn: Any, seq: int) -> int:
+                seen_threads.add(threading.current_thread().name)
+                barrier.wait(timeout=2.0)
+                return seq
+
+            seq, out = await ledger.read_snapshot(_inside)
+            return out
+
+        await asyncio.gather(*(_snap(i) for i in range(3)))
+        assert all(t.startswith("nika-ledger-read") for t in seen_threads)
+        assert getattr(ledger, "_snapshot_conn", None) is None
+
+        # /history HTTP path must use the pooled read_snapshot, not
+        # read_snapshot_locked on a single serialized connection.
+        auth = SingleUserAuth.from_plaintext("pw")
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=cast(Any, SimpleNamespace()),
+                    allowlist=frozenset(),
+                ),
+                auth=auth,
+                ledger=ledger,
+            )
+        )
+        import httpx
+
+        orig_locked = getattr(ledger, "read_snapshot_locked", None)
+        called_locked = False
+
+        async def _fail_locked(*_a: Any, **_k: Any) -> Any:
+            nonlocal called_locked
+            called_locked = True
+            raise AssertionError("/history used serialized read_snapshot_locked")
+
+        if orig_locked is not None:
+            ledger.read_snapshot_locked = _fail_locked  # type: ignore[method-assign]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+        ) as client:
+            client.cookies.set(
+                "nika_session", auth.login("127.0.0.1", "pw").token
+            )
+            r = await client.get("/api/threads/web:hp/history")
+            assert r.status_code == 200
+        assert not called_locked
+    finally:
+        await ledger.close()
+
+
+async def test_has_output_event_unknown_task_returns_false_without_scan(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "unknown.db"
+    ledger = NikaLedger(db_path)
+    try:
+        _seed_raw_events(
+            db_path,
+            [
+                (
+                    "web:u",
+                    f"t_{i}",
+                    "s1",
+                    "main",
+                    "final",
+                    "{}",
+                    "2026-01-01T00:00:00+00:00",
+                )
+                for i in range(5000)
+            ],
+        )
+        steps = 0
+
+        def _count() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        conns = [*ledger._read_conns, ledger._conn]
+        for c in conns:
+            c.set_progress_handler(_count, 100)
+        try:
+            assert await ledger.has_output_event("missing_task", "final") is False
+            assert await ledger.has_output_event("", "final") is False
+        finally:
+            for c in conns:
+                c.set_progress_handler(None, 0)
+        assert steps < 100, f"Unknown task_id scanned output_events ({steps} steps)"
+    finally:
+        await ledger.close()
+
+
+def test_sse_reconnect_backs_off_exponentially_and_resets_on_open() -> None:
+    out = _run_node(
+        f"""
+import {{ ThreadSession }} from '{_STATIC}session.js';
+{_FAKE_TIMERS_JS}
+const realSet = globalThis.setTimeout;
+const scheduled = [];
+globalThis.setTimeout = (fn, ms = 0) => {{
+  scheduled.push({{ fn, ms }});
+  return scheduled.length;
+}};
+globalThis.clearTimeout = () => {{}};
+const sources = [];
+const session = new ThreadSession({{
+  fetchImpl: async () => ({{
+    ok: true,
+    json: async () => ({{ events: [], turns: [], latest_seq: 1 }}),
+  }}),
+  eventSourceFactory: () => {{
+    const s = {{ close() {{}} }};
+    sources.push(s);
+    return s;
+  }},
+}});
+session.open('web:backoff', {{
+  onConnState: () => {{}},
+  onLoadingChange: () => {{}},
+  onError: () => {{}},
+  onHistory: () => {{}},
+  onEvent: () => {{}},
+}});
+await Promise.resolve();
+await Promise.resolve();
+await Promise.resolve();
+const reconnectDelays = [];
+for (let i = 0; i < 6; i += 1) {{
+  const cur = sources[sources.length - 1];
+  cur.onerror?.();
+  const t = scheduled[scheduled.length - 1];
+  reconnectDelays.push(t.ms);
+  t.fn();
+}}
+// Now the 7th source opens; next error must restart from 1500ms.
+sources[sources.length - 1].onopen?.();
+sources[sources.length - 1].onerror?.();
+reconnectDelays.push(scheduled[scheduled.length - 1].ms);
+session.close();
+console.log(JSON.stringify({{ reconnectDelays }}));
+"""
+    )
+    assert out["reconnectDelays"] == [
+        1500, 3000, 6000, 12000, 15000, 15000, 1500,
+    ]
