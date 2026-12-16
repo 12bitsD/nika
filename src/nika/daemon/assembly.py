@@ -899,6 +899,7 @@ def _load_serve_packs(
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
         home_dir=cfg.runtime.home_dir if cfg is not None else None,
+        wiki_repos=sorted(cfg.wikis) if cfg is not None else (),
     )
     default_roles: dict[str, set[str]] = {}
     narrowed: dict[Any, SpecialistPack] = {}
