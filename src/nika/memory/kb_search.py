@@ -16,6 +16,7 @@ import base64
 import fnmatch
 import hashlib
 import importlib
+import io
 import json
 import logging
 import math
@@ -25,7 +26,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -483,13 +484,37 @@ def _scan_python_file(
         if fp.stat().st_size > MAX_LITERAL_FILE_BYTES:
             return []
         with fp.open("rb") as fh:
-            if b"\x00" in fh.read(8192):
-                return []
-            fh.seek(0)
             return _stream_scan_lines(src, fp, rel, fh, matcher, context)
-    except OSError as exc:
-        logger.debug("Skipping unreadable file %s: %s", fp, exc)
+    except (_BinaryFileDetected, OSError) as exc:
+        logger.debug("Skipping unreadable/binary file %s: %s", fp, exc)
         return []
+
+
+class _BinaryFileDetected(Exception):
+    """Raised when a NUL byte appears anywhere in a scanned file."""
+
+
+def _decoded_lines(fh: Any) -> Iterator[tuple[int, str]]:
+    """Yield 1-based LF-delimited lines, matching rg auto-encoding & binary rules."""
+    bom = fh.read(2)
+    fh.seek(0)
+    if bom in (b"\xff\xfe", b"\xfe\xff"):
+        wrapper = io.TextIOWrapper(
+            fh, encoding="utf-16", errors="replace", newline="\n"
+        )
+        for lno, line in enumerate(wrapper, start=1):
+            if "\x00" in line:
+                raise _BinaryFileDetected
+            yield lno, line.rstrip("\r\n")
+        wrapper.detach()
+        return
+    if b"\x00" in fh.read(8192):
+        raise _BinaryFileDetected
+    fh.seek(0)
+    for lno, raw_line in enumerate(fh, start=1):
+        if b"\x00" in raw_line:
+            raise _BinaryFileDetected
+        yield lno, raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
 def _stream_scan_lines(
@@ -503,8 +528,7 @@ def _stream_scan_lines(
     out: list[LiteralHit] = []
     before: deque[tuple[int, str]] = deque(maxlen=max(1, context))
     pending: deque[tuple[LiteralHit, int]] = deque()
-    for lno, raw_line in enumerate(fh, start=1):
-        text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+    for lno, text in _decoded_lines(fh):
         allowed = src.line_allowed is None or src.line_allowed(fp, lno, text)
         if not allowed:
             continue
