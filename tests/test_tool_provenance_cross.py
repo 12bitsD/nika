@@ -9,7 +9,6 @@ event_id header matching, store wiring, memory footprint, and vision pairing.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -1066,7 +1065,7 @@ async def test_attach_writer_checked_feeds_incrementally_and_evicts_on_epoch(
         )
         assert reg.get(sid) is not None
         assert pair_with_provenance(sid, msgs, registry=reg) is msgs
-        await store.attach_writer_checked(
+        ep, sq, _, _ = await store.attach_writer_checked(
             sid,
             lambda h: None,
             initial_events=[
@@ -1079,7 +1078,17 @@ async def test_attach_writer_checked_feeds_incrementally_and_evicts_on_epoch(
                 )
             ],
         )
-        assert reg.get(sid) is None
+        idx = reg.get(sid)
+        assert idx is not None and idx.results == []
+        # Subsequent appends in the same lease must still be indexed.
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events([(3, [("c3", "read", None, "post-bare-epoch r3")])]),
+        )
+        idx_after = reg.get(sid)
+        assert idx_after is not None and len(idx_after.results) == 1
     finally:
         await store.close()
 
@@ -1574,8 +1583,9 @@ async def test_index_stores_digest_instead_of_raw_content(
         entry = idx.results[0]
         assert not hasattr(entry, "raw_content")
         raw_bytes = big.encode()
-        assert entry.size == len(raw_bytes)
-        assert entry.digest == hashlib.sha256(raw_bytes).digest()
+        assert entry.char_len == len(big)
+        assert entry.str_hash == hash(big)
+        assert entry.head == big[:96]
         assert pair_with_provenance(sid, msgs, registry=reg) is msgs
         # Folded stub still matches via header event_id.
         surf = await store.load_surface(sid)
@@ -1687,3 +1697,378 @@ async def test_vision_run_skips_pairing_without_images_and_pairs_before_payload(
         assert isinstance(sent[-1]["content"], list)
         assert sent[-1]["role"] == "user"
         assert sent[3]["role"] == "tool"
+
+
+# 8. Round-4 review: reused call_0 across attempts / bootstrap, partial
+# EPOCH via attach_writer_checked, O(1) fingerprint, single turn-start seed.
+async def test_reused_call_id_across_attempt_retry_never_steals_real_result(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_attempt_reuse"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "attempt_reuse.db")), reg
+    )
+    try:
+        # T1 step 2 attempt 0 calls call_0 (no op_id); attempt 1 is text.
+        evs = _seed_events([(1, [("call_0", "read", None, None)])])[:-1]
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                attempt=1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "never mind"},
+                },
+            )
+        )
+        # T2 step 2 reuses call_0 and produces the real output.
+        evs.extend(
+            _seed_events([(2, [("call_0", "read", None, "b real body")])])
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 2
+        t1_block = out[asst_pos[0] + 1]
+        assert t1_block.content == INTERRUPTED_TOOL_RESULT
+        t2_block = out[asst_pos[1] + 1]
+        assert t2_block.content == "b real body"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_reused_bootstrap_call_id_never_steals_late_event_result(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_bootstrap_reuse"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "bootstrap_reuse.db")), reg
+    )
+    try:
+        # T1 leaves call_0 unresolved; T2 executes and returns call_0's real
+        # result late (after T1's assistant), so it is not adjacent to T1.
+        evs = _seed_events(
+            [
+                (1, [("call_0", "read", None, None)]),
+                (2, [("call_9", "read", None, "t2 other")]),
+            ]
+        )
+        evs.insert(
+            len(evs) - 1,
+            NewEvent(
+                EventType.TOOL_RESULT,
+                2,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "call_0",
+                    "origin_turn": 1,
+                    "origin_step": 2,
+                    "message": {
+                        "role": "tool",
+                        "content": "t1 late real body",
+                        "name": "read",
+                        "tool_call_id": "call_0",
+                    },
+                    "outcome": {
+                        "kind": "completed",
+                        "content": "t1 late real body",
+                    },
+                },
+            ),
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(
+                system_prompt="sys",
+                bootstrap_messages=(
+                    Message(
+                        role="assistant",
+                        tool_calls=(ToolCall("call_0", "read", "{}"),),
+                    ),
+                    Message(
+                        role="tool",
+                        tool_call_id="call_0",
+                        name="read",
+                        content="bootstrap few-shot body",
+                    ),
+                ),
+            ),
+            tools=(),
+            turn=3,
+        )
+        proj.seed(await store.load_surface(sid))
+        msgs = proj.project(turn=3, step=1).request.messages
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 3
+        boot_pos = asst_pos[0]
+        assert out[boot_pos + 1].content == "bootstrap few-shot body"
+        t1_pos = asst_pos[1]
+        assert out[t1_pos + 1].content == "t1 late real body"
+        t2_pos = asst_pos[2]
+        assert out[t2_pos + 1].content == "t2 other"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_checked_partial_compaction_keeps_retained_ownership(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_checked_partial"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "checked_partial.db")), reg
+    )
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events(
+                [
+                    (1, [("c_old", "read", None, "compacted old body")]),
+                    (2, [("call_0", "read", None, None)]),
+                ]
+            ),
+        )
+        pre_surface = await store.load_surface(sid)
+        retain_from = next(e.seq for e in pre_surface if e.turn == 2)
+        # Commit partial compaction via attach_writer_checked (same path as
+        # /compact), then keep executing in the same lease without load_surface.
+        ep, sq, _, _ = await store.attach_writer_checked(
+            sid,
+            lambda h: None,
+            initial_events=[
+                NewEvent(
+                    EventType.COMPACTION,
+                    3,
+                    1,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={
+                        "summary": "folded turn 1",
+                        "retained_from_seq": retain_from,
+                    },
+                )
+            ],
+        )
+        t3 = _seed_events([(3, [("call_0", "read", None, None)])])[:-1]
+        late_results = [
+            NewEvent(
+                EventType.TOOL_RESULT,
+                3,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "call_0",
+                    "origin_turn": origin_turn,
+                    "origin_step": 2,
+                    "message": {
+                        "role": "tool",
+                        "content": body,
+                        "name": "read",
+                        "tool_call_id": "call_0",
+                    },
+                    "outcome": {"kind": "completed", "content": body},
+                },
+            )
+            for origin_turn, body in (
+                (2, "retained turn-2 real body"),
+                (3, "turn-3 real body"),
+            )
+        ]
+        await store.append(sid, ep, sq + 1, [*t3, *late_results])
+        # Project the post-compaction surface directly from committed events
+        # (load_recovery is not provenance-wrapped, so the index is untouched).
+        all_events = await store.load_recovery(sid)
+        epoch_seq = sq
+        surface = [e for e in all_events if retain_from <= e.seq < epoch_seq]
+        epoch_ev = next(e for e in all_events if e.seq == epoch_seq)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=4,
+        )
+        proj.seed([epoch_ev, *surface])
+        proj.feed([e for e in all_events if e.seq > epoch_seq])
+        msgs = proj.project(turn=4, step=1).request.messages
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 2
+        pos2, pos3 = asst_pos
+        assert out[pos2 + 1].content == "retained turn-2 real body"
+        assert out[pos3 + 1].content == "turn-3 real body"
+    finally:
+        await store.close()
+
+
+async def test_resolve_uses_o1_str_fingerprint_without_re_encoding(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_fp_probe"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "fp_probe.db")), reg
+    )
+    encodes: list[int] = []
+
+    class _ProbeStr(str):
+        def encode(self, *args: Any, **kwargs: Any) -> bytes:
+            encodes.append(1)
+            return super().encode(*args, **kwargs)
+
+    try:
+        big = "payload-" + "x" * 40_000
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events(
+                [(t, [("c1", "read", None, f"{big}-{t}")]) for t in range(1, 5)]
+            ),
+        )
+        base = _project(sid, await store.load_surface(sid), turn=5)
+        probed = tuple(
+            Message(
+                role=m.role,
+                content=_ProbeStr(m.content) if m.role == "tool" else m.content,
+                tool_calls=m.tool_calls,
+                tool_call_id=m.tool_call_id,
+                name=m.name,
+            )
+            for m in base
+        )
+        encodes.clear()
+        for _ in range(5):
+            assert pair_with_provenance(sid, probed, registry=reg) is probed
+        assert encodes == []
+    finally:
+        await store.close()
+
+
+async def test_attach_session_writer_reuses_prior_load_session_state_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_single_seed"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "single_seed.db")), reg
+    )
+    feeds: list[int] = []
+    from nika.core.tool_provenance import _SessionToolIndex
+
+    orig = _SessionToolIndex.feed
+
+    def _spy(self: Any, events: Any) -> None:
+        feeds.append(len(events))
+        orig(self, events)
+
+    monkeypatch.setattr(_SessionToolIndex, "feed", _spy)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid, ep, sq + 1, _seed_events([(1, [("c1", "read", "op_1", "r1")])])
+        )
+        # Scheduler's _session_has_open_turns calls load_session_state first.
+        state = await store.load_session_state(sid)
+        assert state is not None
+        assert feeds == [len(state[1])]
+        feeds.clear()
+        attached = await store.attach_session_writer(
+            sid, input_id="in_2", content="q2"
+        )
+        assert attached is not None
+        # Only initial_committed (2 events) is fed, not the full surface again.
+        assert feeds == [len(attached.initial_committed)]
+        idx = reg.get(sid)
+        assert idx is not None and len(idx.results) == 1
+    finally:
+        await store.close()
+
+
+async def test_empty_call_id_late_result_falls_back_to_local_pairing(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_empty_cid_late"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "empty_cid_late.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (1, [("", "read", None, "t1 sync body")]),
+                (2, [("", "read", None, None)]),
+            ]
+        )
+        evs.insert(
+            len(evs) - 1,
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                2,
+                3,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "done"},
+                },
+            ),
+        )
+        evs.insert(
+            len(evs) - 1,
+            NewEvent(
+                EventType.TOOL_RESULT,
+                2,
+                3,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "",
+                    "origin_turn": 2,
+                    "origin_step": 2,
+                    "message": {
+                        "role": "tool",
+                        "content": "t2 late real body",
+                        "name": "read",
+                        "tool_call_id": "",
+                    },
+                    "outcome": {
+                        "kind": "completed",
+                        "content": "t2 late real body",
+                    },
+                },
+            ),
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        bodies = [
+            m.content
+            for m in out
+            if m.role == "tool" and m.content != INTERRUPTED_TOOL_RESULT
+        ]
+        assert bodies == ["t1 sync body", "t2 late real body"]
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert out[asst_pos[0] + 1].content == "t1 sync body"
+        assert out[asst_pos[1] + 1].content == "t2 late real body"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()

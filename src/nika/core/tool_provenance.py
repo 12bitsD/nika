@@ -10,7 +10,6 @@ emitter, with a storeless fallback using the exact same slot structure.
 
 from __future__ import annotations
 
-import hashlib
 import re
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
@@ -67,10 +66,11 @@ class _ResultEntry(NamedTuple):
     origin: tuple[
         int, int, int
     ]  # immutable (origin_turn, origin_step, call_idx)
+    owner_seq: int  # assistant event seq; 0 when unindexed
     call_id: str
     name: str | None
-    size: int
-    digest: bytes
+    char_len: int
+    str_hash: int
     head: str
 
 
@@ -89,10 +89,13 @@ def _header_event_id(content: str) -> str:
 
 
 def _same_fingerprint(content: str, p: _ResultEntry) -> bool:
-    if content[:96] != p.head:
-        return False
-    raw = content.encode("utf-8", errors="replace")
-    return len(raw) == p.size and hashlib.sha256(raw).digest() == p.digest
+    # ProjectionState reuses the same str object across steps, so hash() is
+    # cached by CPython (O(1)); no per-step UTF-8 encode or sha256.
+    return (
+        len(content) == p.char_len
+        and content[:96] == p.head
+        and hash(content) == p.str_hash
+    )
 
 
 def _matches_event(m: Message, p: _ResultEntry) -> bool:
@@ -123,28 +126,39 @@ class _SessionToolIndex:
 
     def __init__(self) -> None:
         self.results: list[_ResultEntry] = []
-        self._steps: list[_CallStep] = []
-        self._step_pos: dict[tuple[int, int], int] = {}
-        self._consumed: dict[tuple[int, int], set[int]] = {}
-        self._rejected: set[tuple[int, int]] = set()
+        # Every non-rejected ASSISTANT_MESSAGE(APPEND) with tool_calls, in the
+        # exact order ProjectionState projects them (including multi-attempt
+        # steps whose earlier attempts kept tool_calls).
+        self._attempts: list[_CallStep] = []
+        self._ord_by_seq: dict[int, int] = {}
+        self._by_origin: dict[tuple[int, int], list[_CallStep]] = {}
+        self._consumed: dict[int, set[int]] = {}
+        self._rejected: dict[tuple[int, int], int] = {}
 
-    def _drop_step(self, origin: tuple[int, int]) -> None:
-        self._rejected.add(origin)
-        self._consumed.pop(origin, None)
-        pos = self._step_pos.pop(origin, None)
-        if pos is not None:
-            self._steps.pop(pos)
-            self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
+    def _rebuild_attempts(self) -> None:
+        self._ord_by_seq = {s.seq: i for i, s in enumerate(self._attempts)}
+        live = set(self._ord_by_seq)
+        self._consumed = {
+            sq: c for sq, c in self._consumed.items() if sq in live
+        }
+        self._by_origin = {}
+        for s in self._attempts:
+            self._by_origin.setdefault(s.origin, []).append(s)
+
+    def _drop_step(self, origin: tuple[int, int], seq: int) -> None:
+        self._rejected[origin] = seq
+        if self._by_origin.pop(origin, None):
+            self._attempts = [s for s in self._attempts if s.origin != origin]
+            self._rebuild_attempts()
 
     def _apply_epoch(self, e: Event) -> None:
         cut = _epoch_cut(e)
         self.results = [r for r in self.results if r.seq >= cut]
-        self._steps = [s for s in self._steps if s.seq >= cut]
-        self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
-        live = set(self._step_pos)
-        self._consumed = {o: c for o, c in self._consumed.items() if o in live}
-        min_turn = self._steps[0].origin[0] if self._steps else 1 << 30
-        self._rejected = {o for o in self._rejected if o[0] >= min_turn}
+        self._attempts = [s for s in self._attempts if s.seq >= cut]
+        self._rebuild_attempts()
+        self._rejected = {
+            o: sq for o, sq in self._rejected.items() if sq >= cut
+        }
 
     @staticmethod
     def _take_call_slot(
@@ -165,83 +179,92 @@ class _SessionToolIndex:
 
     def _consume_step_slot(
         self, origin: tuple[int, int], cid: str, name: str | None
-    ) -> tuple[str, tuple[int, int, int]] | None:
-        calls = self._steps[self._step_pos[origin]].calls
-        used = self._consumed.setdefault(origin, set())
-        k = self._take_call_slot(calls, used, cid, name)
-        if k is not None:
-            used.add(k)
-            if calls[k][2]:
-                return (f"op:{calls[k][2]}", _UnknownOrigin)
-            return ("", (origin[0], origin[1], k))
-        if cid and any(c[0] == cid for c in calls):
-            return ("", (origin[0], origin[1], -1))  # duplicate for taken slot
+    ) -> tuple[str, tuple[int, int, int], int] | None:
+        duplicate = False
+        for step in self._by_origin.get(origin, ()):
+            calls = step.calls
+            used = self._consumed.setdefault(step.seq, set())
+            k = self._take_call_slot(calls, used, cid, name)
+            if k is not None:
+                used.add(k)
+                if calls[k][2]:
+                    return (f"op:{calls[k][2]}", _UnknownOrigin, step.seq)
+                return ("", (origin[0], origin[1], k), step.seq)
+            if cid and any(c[0] == cid for c in calls):
+                duplicate = True
+        if duplicate:
+            return ("", (origin[0], origin[1], -1), 0)  # taken slot
         return None
 
     def _owner_ref(
         self, e: Event, cid: str, name: str | None
-    ) -> tuple[str, tuple[int, int, int]]:
-        """Return (op_key, immutable_origin); (-1,-1,-1) = unknown metadata."""
+    ) -> tuple[str, tuple[int, int, int], int]:
+        """Return (op_key, immutable_origin, owner_seq); (-1,-1,-1) = unknown."""
         op = str(e.payload.get("operation_id") or "")
         if op:
-            return (f"op:{op}", _UnknownOrigin)
+            return (f"op:{op}", _UnknownOrigin, 0)
         raw_turn = e.payload.get("origin_turn")
         raw_step = e.payload.get("origin_step")
         origin = (_int_or(raw_turn, e.turn), _int_or(raw_step, e.step))
-        if origin in self._step_pos:
+        if origin in self._by_origin:
             return self._consume_step_slot(origin, cid, name) or (
                 "",
                 _UnknownOrigin,
+                0,
             )
         explicit = raw_turn is not None or raw_step is not None
-        compacted = bool(self._steps and origin[0] < self._steps[0].origin[0])
+        compacted = bool(
+            self._attempts and origin[0] < self._attempts[0].origin[0]
+        )
         if explicit or compacted or origin in self._rejected:
-            return ("", (origin[0], origin[1], -1))
-        return ("", _UnknownOrigin)
+            return ("", (origin[0], origin[1], -1), 0)
+        return ("", _UnknownOrigin, 0)
 
     def _record_assistant(
         self, seq: int, e: Event, msg: Mapping[str, object]
     ) -> None:
         origin = (e.turn, e.step)
-        self._drop_step(origin)
+        if origin in self._rejected:
+            return
         calls = msg.get("tool_calls")
         if not calls or not isinstance(calls, Sequence):
             return
-        self._rejected.discard(origin)
-        self._step_pos[origin] = len(self._steps)
-        self._steps.append(
-            _CallStep(
-                seq,
-                origin,
-                tuple(
-                    (
-                        str(c.get("call_id") or ""),
-                        str(c.get("name") or ""),
-                        str(c.get("operation_id") or ""),
-                    )
-                    for c in calls
-                    if isinstance(c, Mapping)
-                ),
-            )
+        step = _CallStep(
+            seq,
+            origin,
+            tuple(
+                (
+                    str(c.get("call_id") or ""),
+                    str(c.get("name") or ""),
+                    str(c.get("operation_id") or ""),
+                )
+                for c in calls
+                if isinstance(c, Mapping)
+            ),
         )
+        if not step.calls:
+            return
+        self._ord_by_seq[seq] = len(self._attempts)
+        self._attempts.append(step)
+        self._by_origin.setdefault(origin, []).append(step)
 
     def _record_result(self, e: Event, msg: Mapping[str, object]) -> None:
         content = str(msg.get("content") or "")
-        raw = content.encode("utf-8", errors="replace")
         raw_name = msg.get("name")
         name = str(raw_name) if raw_name else None
         cid = str(e.payload.get("call_id") or msg.get("tool_call_id") or "")
-        owner_key, origin = self._owner_ref(e, cid, name)
+        owner_key, origin, owner_seq = self._owner_ref(e, cid, name)
         self.results.append(
             _ResultEntry(
                 e.seq,
                 e.event_id,
                 owner_key,
                 origin,
+                owner_seq,
                 cid,
                 name,
-                len(raw),
-                hashlib.sha256(raw).digest(),
+                len(content),
+                hash(content),
                 content[:96],
             )
         )
@@ -266,19 +289,50 @@ class _SessionToolIndex:
             if e.surface_op == SurfaceOp.EPOCH:
                 self._apply_epoch(e)
             elif e.event_type == EventType.TOOL_BATCH_REJECTED:
-                self._drop_step((e.turn, e.step))
+                self._drop_step((e.turn, e.step), e.seq)
             elif e.surface_op == SurfaceOp.APPEND:
                 self._feed_surface(e)
 
-    def _resolve_key(self, p: _ResultEntry) -> str:
+    @staticmethod
+    def _attempt_matches(calls: tuple[ToolCall, ...], step: _CallStep) -> bool:
+        return len(calls) == len(step.calls) and all(
+            (not op or tc.operation_id == op) and (not cid or tc.call_id == cid)
+            for tc, (cid, _name, op) in zip(calls, step.calls, strict=True)
+        )
+
+    def _assistant_prefix(self, messages: Sequence[Message]) -> int | None:
+        """Count non-event assistant tool_call blocks (e.g. bootstrap prefix).
+
+        Returns None when messages no longer mirror the indexed surface, so
+        callers fall back to local pairing instead of misbinding coord: keys.
+        """
+        attempts = self._attempts
+        if not attempts:
+            return 0
+        blocks = [
+            m.tool_calls
+            for m in messages
+            if m.role == _ROLE_ASSISTANT and m.tool_calls
+        ]
+        prefix = len(blocks) - len(attempts)
+        if prefix < 0:
+            return None
+        if all(
+            self._attempt_matches(calls, step)
+            for calls, step in zip(blocks[prefix:], attempts, strict=True)
+        ):
+            return prefix
+        return None
+
+    def _resolve_key(self, p: _ResultEntry, prefix: int) -> str:
         if p.owner_key:
             return p.owner_key
         turn, step, k = p.origin
         if turn < 0:
             return ""
-        ord_n = self._step_pos.get((turn, step))
+        ord_n = self._ord_by_seq.get(p.owner_seq)
         if ord_n is not None and k >= 0:
-            return f"coord:{ord_n}:{k}"
+            return f"coord:{prefix + ord_n}:{k}"
         return f"raw:{turn}:{step}:{k}"
 
     def resolve(self, messages: Sequence[Message]) -> dict[int, str] | None:
@@ -286,13 +340,19 @@ class _SessionToolIndex:
         entries = self.results
         if not entries and any(m.role == _ROLE_TOOL for m in messages):
             return None
+        prefix = self._assistant_prefix(messages)
+        if prefix is None:
+            return None
         owners: dict[int, str] = {}
         j = 0
         for i, m in enumerate(messages):
-            if m.role == _ROLE_TOOL and j < len(entries):
-                if _matches_event(m, entries[j]):
-                    owners[i] = self._resolve_key(entries[j])
-                    j += 1
+            if (
+                m.role == _ROLE_TOOL
+                and j < len(entries)
+                and _matches_event(m, entries[j])
+            ):
+                owners[i] = self._resolve_key(entries[j], prefix)
+                j += 1
         return owners if j == len(entries) else None
 
 
@@ -310,6 +370,7 @@ class ToolProvenanceRegistry:
         self._by_session: OrderedDict[str, _SessionToolIndex] = OrderedDict()
         self._loads: dict[str, list[_LoadGuard]] = {}
         self._generations: dict[str, int] = {}
+        self._seeded: dict[str, tuple[int, int]] = {}
 
     def _bump(self, session_id: str) -> None:
         if session_id in self._loads:
@@ -337,6 +398,7 @@ class ToolProvenanceRegistry:
 
     def evict(self, session_id: str) -> None:
         self._by_session.pop(session_id, None)
+        self._seeded.pop(session_id, None)
         self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
             guard.pending.clear()
@@ -354,14 +416,20 @@ class ToolProvenanceRegistry:
                 del self._loads[session_id]
 
     def apply_load(
-        self, session_id: str, guard: _LoadGuard, events: Sequence[Event]
+        self,
+        session_id: str,
+        guard: _LoadGuard,
+        events: Sequence[Event],
+        *,
+        high_water: int | None = None,
     ) -> None:
         snapshot_seq = events[-1].seq if events else 0
         tail = [e for e in guard.pending if e.seq > snapshot_seq]
         epoch_ev = next(
             (e for e in reversed(tail) if e.surface_op == SurfaceOp.EPOCH), None
         )
-        stale = guard.generation != self._generations.get(session_id, 0)
+        gen = self._generations.get(session_id, 0)
+        stale = guard.generation != gen
         if stale and epoch_ev is None:
             return  # evicted/deleted during the read with no EPOCH to replay
         idx = self.reset(session_id)
@@ -372,31 +440,35 @@ class ToolProvenanceRegistry:
         )
         if tail:
             idx.feed(tail)
+        if high_water is not None:
+            self._seeded[session_id] = (
+                gen,
+                tail[-1].seq if tail else high_water,
+            )
+        else:
+            self._seeded.pop(session_id, None)
+
+    def consume_seed(self, session_id: str, last_seq: int) -> bool:
+        """Consume a full-load seed token matching (generation, last_seq)."""
+        if (
+            last_seq >= 0
+            and session_id in self._by_session
+            and self._seeded.get(session_id)
+            == (self._generations.get(session_id, 0), last_seq)
+        ):
+            del self._seeded[session_id]
+            return True
+        return False
 
     def notify_committed(
-        self,
-        session_id: str,
-        events: Sequence[Event],
-        *,
-        keep_index: bool = True,
+        self, session_id: str, events: Sequence[Event]
     ) -> None:
         """Single broadcast path for append / attach_writer_checked commits."""
-        has_epoch = any(e.surface_op == SurfaceOp.EPOCH for e in events)
-        if has_epoch:
+        self._seeded.pop(session_id, None)
+        if any(e.surface_op == SurfaceOp.EPOCH for e in events):
             self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
             guard.pending.extend(events)
-        if not keep_index and has_epoch:
-            self._by_session.pop(session_id, None)
-            last_epoch = max(
-                i
-                for i, e in enumerate(events)
-                if e.surface_op == SurfaceOp.EPOCH
-            )
-            post_epoch = events[last_epoch + 1 :]
-            if post_epoch:
-                self.reset(session_id).feed(post_epoch)
-            return
         idx = self._by_session.get(session_id)
         if idx is not None:
             idx.feed(events)
@@ -437,7 +509,9 @@ class ProvenanceEventStore(EventStoreWrapper):
         finally:
             self._prov.end_load(session_id, guard)
         if state is not None:
-            self._prov.apply_load(session_id, guard, state[1])
+            self._prov.apply_load(
+                session_id, guard, state[1], high_water=state[0].last_seq
+            )
         return cast("tuple[SessionSummary, tuple[Event, ...]] | None", state)
 
     async def load_turn_range(
@@ -470,7 +544,18 @@ class ProvenanceEventStore(EventStoreWrapper):
             and attached.replayed is None
             and not attached.approval_pending
         ):
-            self._prov.reset(session_id).feed(attached.surface)
+            last = (
+                attached.summary.last_seq
+                if attached.summary is not None
+                else -1
+            )
+            if not self._prov.consume_seed(session_id, last):
+                surface = (
+                    tuple(e for e in attached.surface if e.seq <= last)
+                    if last >= 0
+                    else attached.surface
+                )
+                self._prov.reset(session_id).feed(surface)
             if attached.initial_committed:
                 self._prov.notify_committed(
                     session_id, attached.initial_committed
@@ -548,7 +633,7 @@ class ProvenanceEventStore(EventStoreWrapper):
             committed = self._committed_initial_events(
                 session_id, epoch, last_seq, history, initial_events
             )
-            self._prov.notify_committed(session_id, committed, keep_index=False)
+            self._prov.notify_committed(session_id, committed)
         return epoch, last_seq, last_turn, history
 
     async def delete_session(self, session_id: str) -> None:
@@ -591,6 +676,11 @@ class _Pairing:
             keys.append(key)
             self.fifo_any.setdefault(cid, deque()).append(key)
             self.fifo_named.setdefault((cid, name), deque()).append(key)
+            if raw_cid != cid:
+                # Empty raw call_id: late real results also carry "", while
+                # cid was synthesized for wire validity.
+                self.fifo_any.setdefault(raw_cid, deque()).append(key)
+                self.fifo_named.setdefault((raw_cid, name), deque()).append(key)
         self.asst_keys[i] = keys
 
     def _pop_unfilled(self, queue: deque[str], before_idx: int) -> str | None:
@@ -640,8 +730,15 @@ class _Pairing:
 
     @staticmethod
     def _coord_compatible(m: Message, slot: _Slot) -> bool:
-        cid = m.tool_call_id or ""
-        return not (cid and slot.raw_call_id and cid != slot.raw_call_id)
+        # Both call_id (exact, including both-empty legacy IDs) and a
+        # non-empty tool name must agree on both sides; one-sided or missing
+        # names are ambiguous and fall back to local pairing.
+        name = m.name or ""
+        return (
+            (m.tool_call_id or "") == slot.raw_call_id
+            and bool(name)
+            and name == slot.name
+        )
 
     def _bind_indexed(self, provenance: dict[int, str]) -> None:
         for j, key in provenance.items():

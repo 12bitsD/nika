@@ -1009,3 +1009,196 @@ async def test_bounded_and_random_differential_against_exact_dp(
         f"\nDifferential check: {len(specs_list)} states "
         f"({healthy_hits} healthy identity hits) in {elapsed:.2f}s"
     )
+
+
+def _ab_user(turn: int, text: str) -> NewEvent:
+    return NewEvent(
+        EventType.USER_MESSAGE,
+        turn,
+        1,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "input_id": f"in_{turn}",
+            "message": {"role": "user", "content": text},
+        },
+    )
+
+
+def _ab_asst(
+    turn: int, attempt: int, tag: str | None, op: str | None
+) -> NewEvent:
+    calls = (
+        [
+            {
+                "call_id": "call_0",
+                "name": "read",
+                "arguments": f'{{"p":"{tag}"}}',
+                "operation_id": op,
+            }
+        ]
+        if tag is not None
+        else []
+    )
+    return NewEvent(
+        EventType.ASSISTANT_MESSAGE,
+        turn,
+        2,
+        attempt=attempt,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "finish_reason": "tool_calls" if calls else "stop",
+            "message": {
+                "role": "assistant",
+                "content": "" if calls else "plain retry",
+                "tool_calls": calls,
+            },
+        },
+    )
+
+
+def _ab_result(
+    commit_turn: int, origin_turn: int, tag: str, op: str | None
+) -> NewEvent:
+    body = f"out_{tag}"
+    return NewEvent(
+        EventType.TOOL_RESULT,
+        commit_turn,
+        3,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "call_id": "call_0",
+            "operation_id": op,
+            "origin_turn": origin_turn,
+            "origin_step": 2,
+            "message": {
+                "role": "tool",
+                "content": body,
+                "name": "read",
+                "tool_call_id": "call_0",
+            },
+            "outcome": {"kind": "completed", "content": body},
+        },
+    )
+
+
+def _ab_op(tag: str, op_mode: str) -> str | None:
+    return f"op_{tag}" if op_mode == "with_op" else None
+
+
+def _ab_retry(
+    retry_kind: str, op_mode: str, want: list[tuple[str, str]]
+) -> list[NewEvent]:
+    if retry_kind == "text":
+        return [_ab_asst(1, 1, None, None)]
+    if retry_kind != "tool_call":
+        return []
+    op_retry = _ab_op("retry", op_mode)
+    if op_retry is not None:
+        want.append(("att1", "out_att1"))
+    else:
+        # Without operation_id, one unannotated result in (1, 2) fills the
+        # first attempt FIFO.
+        want[0] = ("att0", "out_att1")
+        want.append(("att1", "lost"))
+    return [
+        _ab_asst(1, 1, "att1", op_retry),
+        _ab_result(1, 1, "att1", op_retry),
+    ]
+
+
+def _ab_scenario(
+    op_mode: str, retry_kind: str, f_att: str, f_t2: str
+) -> tuple[list[NewEvent], list[tuple[str, str]]]:
+    op_att = _ab_op("att", op_mode)
+    op_t2 = _ab_op("t2", op_mode)
+    want = [("att0", "lost" if f_att == "lost" else "out_att0")]
+    evs = [_ab_user(1, "q1"), _ab_asst(1, 0, "att0", op_att)]
+    if f_att == "sync":
+        evs.append(_ab_result(1, 1, "att0", op_att))
+    evs.extend(_ab_retry(retry_kind, op_mode, want))
+    evs.extend([_ab_user(2, "q2"), _ab_asst(2, 1, "t2", op_t2)])
+    want.append(("t2", "lost" if f_t2 == "lost" else "out_t2"))
+    if f_t2 == "sync":
+        evs.append(_ab_result(2, 2, "t2", op_t2))
+    if f_att == "late":
+        evs.append(_ab_result(3, 1, "att0", op_att))
+    if f_t2 == "late":
+        evs.append(_ab_result(3, 2, "t2", op_t2))
+    return evs, want
+
+
+def _ab_check(
+    out: tuple[Message, ...],
+    boot_want: list[tuple[str, str]],
+    want: list[tuple[str, str]],
+) -> None:
+    _validate_all_protocols(out)
+    expected = boot_want + [
+        (tag, INTERRUPTED_TOOL_RESULT if body == "lost" else body)
+        for tag, body in want
+    ]
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert len(asst_pos) == len(expected)
+    for pos, (tag, body) in zip(asst_pos, expected, strict=True):
+        am, tm = out[pos], out[pos + 1]
+        assert am.tool_calls[0].arguments == f'{{"p":"{tag}"}}'
+        assert tm.role == "tool"
+        assert tm.tool_call_id == am.tool_calls[0].call_id
+        assert tm.content == body
+
+
+async def test_multi_attempt_and_bootstrap_reused_call_id_differential(
+    tmp_path: Path,
+) -> None:
+    """Index attempt order and bootstrap offset must match ProjectionState 1:1."""
+    reg = ToolProvenanceRegistry()
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "attempt_boot.db")), reg
+    )
+    boot = (
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"boot"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="out_boot",
+        ),
+    )
+    cases = 0
+    try:
+        for op_mode, boot_want, retry_kind in itertools.product(
+            ("no_op", "with_op"),
+            ([], [("boot", "out_boot")]),
+            ("none", "text", "tool_call"),
+        ):
+            for f_att, f_t2 in itertools.product(
+                ("sync", "late", "lost"), repeat=2
+            ):
+                if retry_kind == "tool_call" and f_att != "lost":
+                    continue  # attempt 0 never dispatched tools
+                cases += 1
+                sid = f"s_ab_{cases}"
+                evs, want = _ab_scenario(op_mode, retry_kind, f_att, f_t2)
+                ep, sq, _ = await store.attach_writer(sid, force=True)
+                await store.append(sid, ep, sq + 1, evs)
+                proj = ProjectionState(
+                    session_id=sid,
+                    config=LoopConfig(
+                        system_prompt="sys",
+                        bootstrap_messages=boot if boot_want else (),
+                    ),
+                    tools=(),
+                    turn=3,
+                )
+                proj.seed(await store.load_surface(sid))
+                raw = proj.project(turn=3, step=1).request.messages
+                out = pair_with_provenance(sid, raw, registry=reg)
+                _ab_check(out, boot_want, want)
+                assert pair_with_provenance(sid, out, registry=reg) is out
+                reg.evict(sid)
+    finally:
+        await store.close()
+    assert cases == 84
