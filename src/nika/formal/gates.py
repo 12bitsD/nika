@@ -801,8 +801,10 @@ def run_prove_audit(
             raise ValueError("metrics must be an object")
         keeper.record_measurements(task_id, metrics)
         return {"ok": True, "task_id": task_id, "measurements": dict(metrics)}
-    sid = str(args.get("session_id") or session_id)
-    r = str(args.get("role") or role)
+    # Identity ALWAYS comes from trusted caller context (ToolContext/SessionIdentity),
+    # never from model-supplied tool arguments (prevents author spoofing role="eval").
+    sid = session_id.strip()
+    r = role.strip()
     reason = str(
         args.get("contract_change_reason") or args.get("reason") or ""
     ).strip()
