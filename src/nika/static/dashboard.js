@@ -1626,13 +1626,203 @@ export class DashboardController {
     return items;
   }
 
+  skillProposalAction(p, label, cls, path, body = {}, confirmMsg = '') {
+    const btn = this.el('button', cls, label);
+    btn.type = 'button';
+    btn.onclick = async () => {
+      if (confirmMsg) {
+        const confirmFn = this.doc.defaultView?.confirm || globalThis.confirm;
+        if (typeof confirmFn === 'function' && !confirmFn(confirmMsg)) {
+          return;
+        }
+      }
+      btn.disabled = true;
+      try {
+        const r = await this.hooks.api(
+          `/api/skill-proposals/${encodeURIComponent(p.id)}/${path}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(typeof body === 'function' ? body() : body),
+          },
+        );
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || data.ok === false) {
+          if (data.cli_command) {
+            this.hooks.notify?.(`请在终端运行评测命令：${data.cli_command}`);
+          }
+          throw new Error(data.error || `HTTP ${r.status}`);
+        }
+        if (path === 'evaluate' && r.status === 202) {
+          this.hooks.notify?.('RSI A/B 已在隔离环境启动，稍后自动刷新结果');
+        }
+        const listRes = await this.hooks.api('/api/skill-proposals');
+        const listData = listRes?.ok ? await listRes.json().catch(() => null) : null;
+        if (this.data?.memory && listData?.ok && Array.isArray(listData.proposals)) {
+          this.data.memory = {
+            ...this.data.memory,
+            skill_proposals: listData.proposals,
+            skill_proposal_count: listData.proposals.length,
+          };
+        }
+        this.renderBody({ quiet: true });
+      } catch (err) {
+        this.hooks.notify?.(`操作未完成：${err?.message || err}`);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    return btn;
+  }
+
+  renderSkillEvalBlock(p) {
+    const wrap = this.el('div', 'dash-skill-eval');
+    const ev = p.evaluation || {};
+    let text = '尚未运行 RSI A/B 评测（启用前需对当前草稿完成有效隔离评测）';
+    if (ev.status === 'running') {
+      text = 'RSI A/B 隔离评测运行中…';
+    } else if (ev.status === 'failed') {
+      text = `RSI A/B 评测失败：${ev.error || '请查看日志或用命令行重跑'}`;
+    } else if (ev.status === 'completed') {
+      const delta = Number(ev.delta || 0);
+      const sign = delta >= 0 ? '+' : '';
+      const match = p.evaluation_matches_draft ? '匹配当前草稿' : '草稿已修改，旧评测已失效';
+      const isoMode = ev.isolation?.mode === 'os_sandbox' ? 'OS 沙箱隔离' : '只读受限档位（无 bash/write/edit）';
+      text =
+        `RSI A/B（${ev.case_count || 0} 例）：基线 ${ev.baseline_score} → 候选 ${ev.candidate_score}` +
+        `（Δ ${sign}${delta}）· 硬门禁 ${ev.hard_gate_all ? '全部通过' : '未全部通过'} · ${match} · ${isoMode}`;
+    }
+    wrap.appendChild(this.el('div', 'dash-watch-receipt sp-eval-summary', text));
+    if (p.cli_command) {
+      const cli = this.el('div', 'dash-mem-item-sub', `独立评测命令：${p.cli_command}`);
+      wrap.appendChild(cli);
+    }
+    return wrap;
+  }
+
+  renderSkillProposalCard(p) {
+    const statusLabels = {
+      pending: '待审阅',
+      suggestion: '仅建议',
+      rejected: '已拒绝',
+      enabled: '已启用',
+      revoked: '已撤回',
+    };
+    const card = this.el('div', 'dash-card dash-skill-card');
+    card.dataset.proposalId = p.id || '';
+    const head = this.el('div', 'dash-card-head');
+    head.appendChild(this.el('div', 'dash-card-title', p.title || '未命名提案'));
+    const badges = this.el('div', 'dash-watch-meta');
+    badges.appendChild(
+      this.el('span', `dash-state-badge st-${p.status || 'pending'} sp-status`, statusLabels[p.status] || p.status || '待审阅'),
+    );
+    const kindLabel =
+      p.route === 'procedure'
+        ? p.proposal_action === 'improve'
+          ? '改进已有技能'
+          : '新增技能'
+        : p.route_label || '建议';
+    badges.appendChild(this.el('span', 'dash-mem-item-sub sp-route-label', kindLabel));
+    head.appendChild(badges);
+    card.appendChild(head);
+    card.appendChild(this.el('div', 'dash-mem-item-sub', `触发：${p.trigger || '-'}`));
+    const targetText =
+      p.route === 'procedure'
+        ? `目标：${p.skill_name || '-'} · 角色 ${p.role || 'main'}（SKILL.md）`
+        : `分流：${p.route_label || p.target}（仅建议，不自动写入）`;
+    card.appendChild(this.el('div', 'dash-mem-item-sub sp-target', targetText));
+    if (p.existing_skill?.name) {
+      const origin = p.existing_skill.origin === 'user' ? '用户技能' : '内置技能';
+      card.appendChild(
+        this.el('div', 'dash-mem-item-sub', `已有技能比对：命中${origin} ${p.existing_skill.name}，将作为改进审阅`),
+      );
+    } else if (Array.isArray(p.similar_skills) && p.similar_skills.length) {
+      const sim = p.similar_skills.map((s) => `${s.name} (${Math.round((s.overlap || 0) * 100)}%)`).join('，');
+      card.appendChild(this.el('div', 'dash-mem-item-sub', `已有技能比对：无同名技能；相近 ${sim}`));
+    }
+    const details = this.el('details', 'dash-watch-details');
+    details.appendChild(this.el('summary', '', '依据与来源'));
+    details.appendChild(this.el('div', 'dash-watch-receipt', p.evidence || p.do_instead || '-'));
+    if (Array.isArray(p.sources) && p.sources.length) {
+      const ul = this.el('ul', 'dash-skill-sources');
+      p.sources.forEach((s) => ul.appendChild(this.el('li', '', String(s))));
+      details.appendChild(ul);
+    }
+    card.appendChild(details);
+    if (p.route !== 'procedure') {
+      card.appendChild(this.el('div', 'dash-watch-receipt', p.do_instead || '-'));
+      if (p.status === 'suggestion') {
+        const advActions = this.el('div', 'dash-watch-actions');
+        advActions.appendChild(this.skillProposalAction(p, '忽略此建议', 'btn sm subtle sp-reject', 'reject'));
+        card.appendChild(advActions);
+      }
+      return card;
+    }
+    card.appendChild(this.el('label', 'dash-mem-item-sub', 'SKILL.md 草稿（修改保存后需重新评测）'));
+    const editor = this.el('textarea', 'dash-skill-editor sp-draft-editor');
+    editor.rows = 9;
+    editor.spellcheck = false;
+    editor.value = p.draft_skill_md || '';
+    card.appendChild(editor);
+    card.appendChild(this.renderSkillEvalBlock(p));
+    if (!p.can_enable && p.enable_block_reason) {
+      card.appendChild(this.el('div', 'dash-mem-item-sub sp-block-reason', `启用条件：${p.enable_block_reason}`));
+    }
+    const actions = this.el('div', 'dash-watch-actions');
+    if (p.status !== 'rejected') {
+      actions.appendChild(
+        this.skillProposalAction(p, '保存草稿', 'btn sm subtle sp-save-draft', 'draft', () => ({
+          draft_skill_md: editor.value,
+        })),
+      );
+      actions.appendChild(
+        this.skillProposalAction(p, '运行 RSI A/B', 'btn sm subtle sp-run-eval', 'evaluate', {
+          specialist: p.role || 'main',
+          tier: 'canary',
+          max_cases: 2,
+        }),
+      );
+    }
+    const enableBtn = this.skillProposalAction(
+      p,
+      '确认启用',
+      'btn sm primary sp-enable',
+      'enable',
+      { confirm: true, role: p.role || 'main' },
+      `确认将技能「${p.skill_name}」启用给角色 ${p.role || 'main'}？仅本次确认的版本生效，可随时撤回。`,
+    );
+    enableBtn.disabled = !p.can_enable;
+    if (p.enable_block_reason) {
+      enableBtn.title = p.enable_block_reason;
+    }
+    actions.appendChild(enableBtn);
+    if (p.status === 'enabled') {
+      actions.appendChild(
+        this.skillProposalAction(
+          p,
+          '撤回',
+          'btn sm subtle danger sp-revoke',
+          'revoke',
+          {},
+          `确认撤回技能「${p.skill_name}」？将移除本次启用或恢复启用前版本。`,
+        ),
+      );
+    }
+    if (p.status === 'pending' || p.status === 'revoked') {
+      actions.appendChild(this.skillProposalAction(p, '拒绝', 'btn sm subtle sp-reject', 'reject'));
+    }
+    card.appendChild(actions);
+    return card;
+  }
+
   renderMemoryTab(body) {
     const mem = this.data.memory || {};
     const items = this.memoryItems();
     const commits = mem.commits || [];
     if (
       !items.some((i) => i.kind === this.memorySel.kind && i.key === this.memorySel.key) &&
-      this.memorySel.kind !== 'commits'
+      this.memorySel.kind !== 'commits' &&
+      this.memorySel.kind !== 'skills'
     ) {
       this.memorySel = { kind: 'global', key: 'MEMORY.md' };
     }
@@ -1704,14 +1894,7 @@ export class DashboardController {
     } else if (this.memorySel.kind === 'skills' && proposals.length) {
       pane.appendChild(this.el('div', 'dash-mem-pane-title', `技能提案 (${proposals.length})`));
       proposals.forEach((p) => {
-        const card = this.el('div', 'dash-card');
-        card.appendChild(this.el('div', 'dash-mem-item-title', p.title || '未命名提案'));
-        card.appendChild(this.el('div', 'dash-mem-item-sub', `触发：${p.trigger || '-'}`));
-        card.appendChild(this.el('div', '', `建议：${p.do_instead || '-'}`));
-        if (p.target) {
-          card.appendChild(this.el('div', 'dash-mem-item-sub', `目标：${p.target}`));
-        }
-        pane.appendChild(card);
+        pane.appendChild(this.renderSkillProposalCard(p));
       });
     } else {
       const sel =

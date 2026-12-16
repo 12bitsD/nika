@@ -1,4 +1,4 @@
-import { isPreviewablePath } from './artifact_preview.js';
+import { isPreviewablePath } from './file_kinds.js';
 import { highlightCode, loadLanguage } from './highlight.js';
 import { icon } from './icons.js';
 
@@ -69,22 +69,27 @@ export class CodeViewerController {
     }
   }
 
-  async openPath(path, { line = 1, endLine = 0, expect = '' } = {}) {
+  async openPath(path, { line = 1, endLine = 0, expect = '', target: reqTarget = '' } = {}) {
     const gen = ++this._gen;
+    reqTarget = String(reqTarget || '').trim();
     this._winStart = 0;
     this._stale = false;
     this._notice = '';
     this._renderStatus('正在打开 ' + path + '…');
     const wanted = Math.max(1, Math.trunc(Number(line) || 1));
     let fetchOffset = wanted > 500 ? Math.max(1, wanted - 100) : 1;
-    let data = await this.api?.file(path, { offset: fetchOffset, limit: 500 });
+    let data = await this.api?.file(path, {
+      offset: fetchOffset,
+      limit: 500,
+      target: reqTarget,
+    });
     if (gen !== this._gen) {
       return;
     }
     if (data?.error === 'binary_file' && isPreviewablePath(path)) {
       this.state = null;
       this._renderStatus('已切换到预览面板查看 ' + path);
-      this.onPreviewPath?.(path);
+      this.onPreviewPath?.(path, reqTarget ? { target: reqTarget } : {});
       return;
     }
     if (!data || data.available === false || data.error) {
@@ -150,7 +155,11 @@ export class CodeViewerController {
 
     let { target, targetEnd, confirmed } = locate(data);
     if (!confirmed && fetchOffset > 1) {
-      const firstScreen = await this.api.file(path, { offset: 1, limit: 500 });
+      const firstScreen = await this.api.file(path, {
+        offset: 1,
+        limit: 500,
+        target: reqTarget,
+      });
       if (gen !== this._gen) {
         return;
       }
@@ -165,6 +174,7 @@ export class CodeViewerController {
     this.state = {
       kind: 'file',
       path,
+      target: reqTarget,
       firstLine: actualOffset,
       lang: data.lang || extToLang(path),
       lines: data.lines || [],
@@ -296,6 +306,7 @@ export class CodeViewerController {
         offset: fetchOffset + got,
         limit: Math.min(500, loadedCount - got),
         refresh: true,
+        target: st.target || '',
       });
       if (gen !== this._gen) {
         return;
@@ -684,7 +695,8 @@ export class CodeViewerController {
       }
       if (target?.closest?.('[data-cv-preview]')) {
         if (this.state?.path) {
-          this.onPreviewPath?.(this.state.path);
+          const st = this.state;
+          this.onPreviewPath?.(st.path, st.target ? { target: st.target } : {});
         }
         return;
       }

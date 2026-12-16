@@ -2029,6 +2029,238 @@ async def test_worktree_gitdir_browse_card_diff_and_anchor_clamp(
             await ledger.close()
 
 
+async def test_raw_authorizes_thread_touched_scratch_dir_and_reports_workspace_reason(
+    tmp_path: Path,
+) -> None:
+    repos = tmp_path / "repos"
+    repos.mkdir()
+    nika_home = tmp_path / ".nika"
+    scratch = nika_home / "scratch"
+    card_a = scratch / "card-a"
+    card_b = scratch / "card-b"
+    card_stream = scratch / "card-stream"
+    for d in (card_a, card_b, card_stream):
+        d.mkdir(parents=True)
+    (card_a / "report.html").write_text("<!doctype html><h1>ok</h1>", encoding="utf-8")
+    (card_b / "other.html").write_text("<h1>private</h1>", encoding="utf-8")
+    (card_stream / "streamed.html").write_text("<h1>streamed</h1>", encoding="utf-8")
+    (scratch / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (nika_home / "secrets.env").write_text("TOKEN=secret\n", encoding="utf-8")
+
+    auth = SingleUserAuth.from_file(write_auth_hash(tmp_path / "auth.json", "pw"))
+    ledger = NikaLedger(tmp_path / "db" / "nika.db")
+    # Persisted step event only (no in-memory OutputEventBus emit), mimicking
+    # a daemon restart after the agent wrote the HTML report.
+    await ledger.append_output_event(
+        thread_key="web:main-card",
+        task_id="task_a",
+        session_id="sess_a",
+        specialist="coder",
+        kind="step",
+        payload={
+            "step": 1,
+            "tools": [
+                {
+                    "name": "write",
+                    "done": True,
+                    "args": {"path": str(card_a / "report.html")},
+                }
+            ],
+        },
+    )
+    await ledger.append_output_event(
+        thread_key="web:stream-card",
+        task_id="task_s",
+        session_id="sess_s",
+        specialist="coder",
+        kind="step",
+        payload={
+            "step": 1,
+            "channel": "tool_call",
+            "args_delta": json.dumps({"path": str(card_stream / "streamed.html")}),
+        },
+    )
+    await ledger.set_thread_workspace("web:main-card", "main")
+    await ledger.set_thread_workspace("web:stream-card", "main")
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(
+            scheduler=None,  # type: ignore[arg-type]
+            allowlist=frozenset(),
+        ),
+        auth=auth,
+        ledger=ledger,
+        workspace_roots=(repos,),
+        scratch_root=scratch,
+    )
+    app = create_http_app(deps)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test.local"
+        ) as client:
+            r = await client.post("/auth/login", json={"password": "pw"})
+            assert r.status_code == 200
+
+            ok = await client.get(
+                "/api/threads/web:main-card/workspace/raw",
+                params={"path": "report.html", "target": str(card_a)},
+            )
+            assert ok.status_code == 200, ok.text
+            assert "<h1>ok</h1>" in ok.text
+
+            streamed = await client.get(
+                "/api/threads/web:stream-card/workspace/raw",
+                params={"path": "streamed.html", "target": str(card_stream)},
+            )
+            assert streamed.status_code == 200, streamed.text
+
+            # Untouched sibling scratch dirs (even another thread's), scratch_root,
+            # and ~/.nika itself remain unauthorized.
+            for tk, bad_target, rel in (
+                ("web:main-card", str(card_b), "other.html"),
+                ("web:main-card", str(card_stream), "streamed.html"),
+                ("web:main-card", str(scratch), "report.html"),
+                ("web:main-card", str(nika_home), "report.html"),
+            ):
+                resp = await client.get(
+                    f"/api/threads/{tk}/workspace/raw",
+                    params={"path": rel, "target": bad_target},
+                )
+                assert resp.status_code == 404, (bad_target, resp.text)
+                body = resp.json()
+                assert body["reason"] == "workspace_outside_roots", body
+
+            # Sensitive filenames are rejected outright even under scratch.
+            for bad_rel, tgt in (
+                ("../.env", str(card_a)),
+                ("secrets.env", str(nika_home)),
+            ):
+                denied = await client.get(
+                    "/api/threads/web:main-card/workspace/raw",
+                    params={"path": bad_rel, "target": tgt},
+                )
+                assert denied.status_code in (400, 403), (bad_rel, denied.text)
+
+            # Without target, workspace='main' is outside workspace_roots:
+            # reason must be workspace_missing, not file_not_found.
+            missing_ws = await client.get(
+                "/api/threads/web:main-card/workspace/raw",
+                params={"path": "report.html"},
+            )
+            assert missing_ws.status_code == 404
+            body = missing_ws.json()
+            assert body["reason"] == "workspace_missing", body
+            assert body["error"] == "file_not_found", body
+    finally:
+        await ledger.close()
+
+
+async def test_scratch_symlink_alias_authorized_and_escape_rejected(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from nika.workspace_browser import (
+        authorized_scratch_dirs,
+        collect_thread_scratch_paths,
+    )
+
+    real_home = tmp_path / "real_home"
+    real_scratch = real_home / "scratch"
+    card_sym = real_scratch / "card-sym"
+    card_other = real_scratch / "card-other"
+    card_sym.mkdir(parents=True)
+    card_other.mkdir(parents=True)
+    (card_sym / "report.html").write_text("<h1>alias-ok</h1>", encoding="utf-8")
+    (card_other / "other.html").write_text("<h1>other</h1>", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.html").write_text("<h1>secret</h1>", encoding="utf-8")
+    # Mimic macOS /var -> /private/var: tools record the alias path while
+    # scratch_root resolves to the real directory.
+    alias = tmp_path / "var_alias"
+    alias.symlink_to(real_home, target_is_directory=True)
+    (card_sym / "escape").symlink_to(outside, target_is_directory=True)
+
+    alias_report = str(alias / "scratch" / "card-sym" / "report.html")
+    traversal_hint = str(alias / "scratch" / "card-sym" / ".." / "card-other" / "other.html")
+    escape_hint = str(card_sym / "escape" / "secret.html")
+
+    assert authorized_scratch_dirs(real_scratch, [alias_report]) == [
+        card_sym.resolve(),
+        (card_sym / "report.html").resolve(),
+    ]
+    assert authorized_scratch_dirs(real_scratch, [traversal_hint]) == []
+    assert authorized_scratch_dirs(real_scratch, [escape_hint]) == []
+
+    auth = SingleUserAuth.from_file(write_auth_hash(tmp_path / "auth.json", "pw"))
+    ledger = NikaLedger(tmp_path / "db" / "nika.db")
+    for idx, hint in enumerate((alias_report, traversal_hint, escape_hint)):
+        await ledger.append_output_event(
+            thread_key="web:sym-card",
+            task_id=f"task_{idx}",
+            session_id="sess_sym",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": idx + 1,
+                "tools": [{"name": "write", "done": True, "args": {"path": hint}}],
+            },
+        )
+    conn = sqlite3.connect(ledger.path)
+    conn.row_factory = sqlite3.Row
+    try:
+        hints = collect_thread_scratch_paths(
+            conn, thread_key="web:sym-card", scratch_root=real_scratch
+        )
+    finally:
+        conn.close()
+    assert hints == [str((card_sym / "report.html").resolve())]
+
+    await ledger.set_thread_workspace("web:sym-card", "main")
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(
+            scheduler=None,  # type: ignore[arg-type]
+            allowlist=frozenset(),
+        ),
+        auth=auth,
+        ledger=ledger,
+        workspace_roots=(tmp_path / "repos",),
+        scratch_root=real_scratch,
+    )
+    app = create_http_app(deps)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test.local"
+        ) as client:
+            r = await client.post("/auth/login", json={"password": "pw"})
+            assert r.status_code == 200
+            for target in (str(alias / "scratch" / "card-sym"), str(card_sym)):
+                ok = await client.get(
+                    "/api/threads/web:sym-card/workspace/raw",
+                    params={"path": "report.html", "target": target},
+                )
+                assert ok.status_code == 200, (target, ok.text)
+                assert "alias-ok" in ok.text
+
+            untouched = await client.get(
+                "/api/threads/web:sym-card/workspace/raw",
+                params={"path": "other.html", "target": str(card_other)},
+            )
+            assert untouched.status_code == 404
+            assert untouched.json()["reason"] == "workspace_outside_roots"
+
+            escaped = await client.get(
+                "/api/threads/web:sym-card/workspace/raw",
+                params={"path": "escape/secret.html", "target": str(card_sym)},
+            )
+            assert escaped.status_code == 403, escaped.text
+            assert "secret" not in escaped.text
+    finally:
+        await ledger.close()
+
+
 def test_browse_target_authorization_policy_scoped_to_own_card(
     tmp_path: Path,
 ) -> None:
