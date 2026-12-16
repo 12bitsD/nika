@@ -893,23 +893,23 @@ def test_same_tool_multi_turn_interrupted_recovered_after_last_assistant(
                 role="tool",
                 tool_call_id="call_0",
                 name=t_name,
-                content="recovered turn 1: a.py",
+                content="[UNCERTAIN_EFFECT_HANGING]\nrecovered turn 1: a.py",
             ),
             Message(
                 role="tool",
                 tool_call_id="call_0",
                 name=t_name,
-                content="recovered turn 2: b.py",
+                content="[UNCERTAIN_EFFECT_HANGING]\nrecovered turn 2: b.py",
             ),
             Message(role="user", content="done?"),
         )
         out = _ensure_tool_response_pairing(msgs)
         _validate_all_protocols(out)
         assistants = [m for m in out if m.role == "assistant"]
-        assert out[out.index(assistants[0]) + 1].content == (
+        assert out[out.index(assistants[0]) + 1].content.endswith(
             "recovered turn 1: a.py"
         )
-        assert out[out.index(assistants[1]) + 1].content == (
+        assert out[out.index(assistants[1]) + 1].content.endswith(
             "recovered turn 2: b.py"
         )
 
@@ -929,7 +929,7 @@ def test_same_tool_multi_turn_interrupted_recovered_after_last_assistant(
                 role="tool",
                 tool_call_id="call_0",
                 name="read",
-                content=f"[UNCERTAIN_EFFECT_HANGING] r{n}",
+                content=f"[UNCERTAIN_EFFECT_HANGING]\nr{n}",
             )
         )
     out3 = _ensure_tool_response_pairing(tuple(triple))
@@ -1064,3 +1064,101 @@ def test_pairing_fuzz_protocol_idempotence_and_name_consistency() -> None:
                     assert t in raw
                     if t.name:
                         assert t.name == call.name
+
+
+_RECOVERED_PREFIX = "[UNCERTAIN_EFFECT_HANGING]\n"
+
+
+def test_hanging_marker_inside_real_file_content_stays_local() -> None:
+    """Real source mentioning UNCERTAIN_EFFECT_HANGING must stay local."""
+    source = '_HANGING_MARKER = "UNCERTAIN_EFFECT_HANGING"\nx = 1\n'
+    msgs = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"old"}'),),
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"models.py"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content=source,
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+    assert out[a_idx[0] + 1].content == _INTERRUPTED
+    assert out[a_idx[1] + 1].content == source
+    assert _ensure_tool_response_pairing(out) is out
+
+
+def test_single_recovered_placeholder_after_last_turn_stays_local() -> None:
+    """Recover filling only the latest failed turn keeps it in place."""
+    msgs = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content=_RECOVERED_PREFIX + "turn 2 hanging",
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+    assert out[a_idx[0] + 1].content == _INTERRUPTED
+    assert out[a_idx[1] + 1].content == (
+        _RECOVERED_PREFIX + "turn 2 hanging"
+    )
+    assert _ensure_tool_response_pairing(out) is out
+
+
+def test_overflow_head_real_output_stays_local_tail_recovered_goes_prior(
+) -> None:
+    """Timeline X: A2 real head stays; A1 recovered tail goes to A1."""
+    msgs = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"a.py"}'),),
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"b.py"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="t2 real output b.py",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content=_RECOVERED_PREFIX + "turn 1 hanging",
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+    assert out[a_idx[0] + 1].content == (
+        _RECOVERED_PREFIX + "turn 1 hanging"
+    )
+    assert out[a_idx[1] + 1].content == "t2 real output b.py"
