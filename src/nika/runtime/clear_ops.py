@@ -3,14 +3,15 @@
 Spec / Ownership:
 - Checks busy/approval/executing-runner state on the TARGET resident session
   only (never `thread.active_task_id`), so `main` can clear an idle peer while
-  `main` itself is running; turns wait on `clear_lock_for` before attaching.
-- Repairs orphaned unclosed turns and closes orphaned approvals/unconsumed
-  inputs from dead/cancelled tasks BEFORE the EPOCH so they never leak past
-  the boundary or permanently brick `/clear`.
+  `main` itself is running; turns wait on the resident per-session maintenance
+  lock before attaching a writer.
+- Normal path performs exactly ONE `load_recovery` and ONE conditional atomic
+  write: any orphan approval cancel, interrupted-turn repair events, log-only
+  orphan-input markers, and the `(TURN_START, COMPACTION(EPOCH), TURN_END)`
+  clear boundary are committed in a single `attach_writer_with_check` batch.
 - Calls `compaction_events(summary, (), ...)` with an empty surface tuple so
-  pre-clear session WorkingContext is not re-appended after the EPOCH.
-- Write path avoids projecting the doomed surface: reads cached meter tokens,
-  rechecks target idleness, then commits via `attach_writer_with_check` CAS.
+  pre-clear WorkingContext is never re-appended, and purges the resident
+  `SessionActor.inbox` so cancelled-turn steers never leak into the next turn.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 
 from nextloop import (
     Event,
-    EventStore,
     EventType,
     InvariantViolation,
     Message,
@@ -36,9 +36,8 @@ from nextloop.events.approval import approval_decision_event, pending_approval
 from nextloop.events.codec import message_to_data
 from nextloop.events.pending import pending_inputs
 from nextloop.events.project import compaction_events
-from nextloop.events.repair import repair_events
+from nextloop.events.repair import pending_final_messages, repair_events
 
-from nika.contracts import TaskStatus
 from nika.core.context_meter import CONTEXT_METERS, DEFAULT_OVERHEAD_BYTES
 from nika.skills.packs import is_hidden_specialist
 from nika.workspace.plan_mode import invalidate_plan_cache
@@ -64,6 +63,8 @@ CLEAR_ERROR_TEXT: dict[str, str] = {
     "concurrent_update": "会话已有新进展，已取消本次清空",
 }
 
+# Resident per-session locks: never pop on release, so a queued waiter waking
+# from `lock` can never race a subsequent /clear on a freshly created lock.
 _CLEAR_LOCKS: dict[str, asyncio.Lock] = {}
 _SUBSTANTIVE_TYPES = frozenset(
     {
@@ -76,7 +77,7 @@ _SUBSTANTIVE_TYPES = frozenset(
 
 
 def clear_lock_for(session_id: str) -> asyncio.Lock | None:
-    """Return the active per-session clear lock, if one exists."""
+    """Return the resident per-session maintenance lock, if one exists."""
     return _CLEAR_LOCKS.get(session_id)
 
 
@@ -103,7 +104,7 @@ def _has_substantive_surface(surface: Sequence[Event]) -> bool:
 
 
 async def _target_session_state_code(
-    scheduler: NikaScheduler, thread_key: str, sid: str
+    scheduler: NikaScheduler, sid: str
 ) -> str | None:
     """Inspect ONLY the target session's tasks (never `thread.active_task_id`)."""
     if sid in scheduler._bridges or scheduler._runs.is_session_executing(sid):
@@ -111,44 +112,9 @@ async def _target_session_state_code(
     ledger = scheduler._deps.ledger
     if await ledger.get_active_session_task(sid) is not None:
         return "session_busy"
-    for task in await ledger.list_open_card_tasks(thread_key):
-        if task.session_id == sid:
-            if task.status == TaskStatus.NEED_DECISION:
-                return "approval_pending"
-            return "session_busy"
+    if await ledger.get_waiting_session_task(sid) is not None:
+        return "approval_pending"
     return None
-
-
-async def _cancel_orphan_approval(
-    store: EventStore, sid: str, history: Sequence[Event]
-) -> bool:
-    """Cancel a native approval whose owning task is no longer awaiting decision."""
-    request = pending_approval(history)
-    if request is None:
-        return True
-    preflight_seq = history[-1].seq if history else 0
-    turn = history[-1].turn if history else 0
-    batch = [
-        NewEvent(
-            EventType.CANCELLATION_REQUESTED,
-            turn,
-            0,
-            payload={"cause": "clear"},
-        ),
-        approval_decision_event(
-            EventType.APPROVAL_CANCELLED, request, {}, turn=turn, step=0, cause="clear"
-        ),
-    ]
-
-    def _check(current: Sequence[Event]) -> None:
-        if (current[-1].seq if current else 0) != preflight_seq:
-            raise InvariantViolation("Session advanced during orphan cancel")
-
-    try:
-        await attach_writer_with_check(store, sid, _check, initial_events=batch)
-    except InvariantViolation:
-        return False
-    return True
 
 
 def _orphan_input_markers(
@@ -188,73 +154,79 @@ async def _execute_clear(
 ) -> dict[str, Any]:
     deps = scheduler._deps
     store = deps.store
-    busy = await _target_session_state_code(scheduler, thread_key, sid)
+    busy = await _target_session_state_code(scheduler, sid)
     if busy is not None:
         return _fail(busy, specialist=specialist)
 
     history = tuple(await store.load_recovery(sid))
-    if repair_events(history).interrupted_turns:
-        # Close orphaned crash/cancelled turns BEFORE inspecting orphan pending
-        # state and BEFORE writing the EPOCH.
+    if repair_events(history).interrupted_turns and pending_final_messages(history):
+        # Preserve undelivered-final recovery semantics via AgentLoop.recover;
+        # all other orphan states are folded into our single atomic batch below.
         await scheduler._repair_unclosed_turns_before_run(sid)
         history = tuple(await store.load_recovery(sid))
-        busy = await _target_session_state_code(scheduler, thread_key, sid)
+        busy = await _target_session_state_code(scheduler, sid)
         if busy is not None:
             return _fail(busy, specialist=specialist)
-        if repair_events(history).interrupted_turns:
-            return _fail("interrupted_turn", specialist=specialist)
 
-    # No running/queued/NEED_DECISION task owns this session: any remaining
-    # native approval or unconsumed INPUT_ACCEPTED is an orphan from a dead
-    # or cancelled turn (nextloop recovery scans full history past EPOCH).
-    if pending_approval(history) is not None:
-        if not await _cancel_orphan_approval(store, sid, history):
-            return _fail("concurrent_update", specialist=specialist)
-        history = tuple(await store.load_recovery(sid))
-        if pending_approval(history) is not None:
-            return _fail("approval_pending", specialist=specialist)
-
+    repair = repair_events(history)
+    request = pending_approval(history)
     orphan_inputs = pending_inputs(history)
     surface = tuple(await store.load_surface(sid))
     before_tokens = _cached_before_tokens(sid, specialist, surface)
 
-    if _has_substantive_surface(surface) or orphan_inputs:
+    committed_tail_from_turn = 0
+    committed_tail_to_turn = 0
+    if _has_substantive_surface(surface) or repair.events or request or orphan_inputs:
         preflight_seq = history[-1].seq if history else 0
-        turn = (history[-1].turn if history else 0) + 1
-        markers = _orphan_input_markers(orphan_inputs, turn=turn)
+        next_turn = (history[-1].turn if history else 0) + 1
+        committed_tail_from_turn = (
+            min(repair.interrupted_turns) if repair.interrupted_turns else next_turn
+        )
+        committed_tail_to_turn = next_turn
+        prefix_events: list[NewEvent] = []
+        if request is not None:
+            prefix_events.append(
+                approval_decision_event(
+                    EventType.APPROVAL_CANCELLED,
+                    request,
+                    {},
+                    turn=request.origin_turn,
+                    step=request.origin_step,
+                    cause="clear",
+                )
+            )
+        if repair.events:
+            prefix_events.extend(repair.events)
+        if orphan_inputs:
+            prefix_events.extend(_orphan_input_markers(orphan_inputs, turn=next_turn))
+
         # Empty surface tuple prevents nextloop from re-appending WorkingContext.
         # Tag trigger="clear" so ContextMeter does not count this as a compaction.
         epoch_events = tuple(
             replace(ev, payload={**ev.payload, "trigger": "clear"})
-            for ev in compaction_events(CLEAR_SUMMARY, (), turn=turn, step=1)
+            for ev in compaction_events(CLEAR_SUMMARY, (), turn=next_turn, step=1)
         )
         batch = [
+            *prefix_events,
             NewEvent(
-                EventType.TURN_START, turn, 0, payload={"trigger": "clear"}
+                EventType.TURN_START, next_turn, 0, payload={"trigger": "clear"}
             ),
-            *markers,
             *epoch_events,
             NewEvent(
-                EventType.TURN_END, turn, 1, payload={"status": "succeeded"}
+                EventType.TURN_END, next_turn, 1, payload={"status": "succeeded"}
             ),
         ]
 
         # Recheck right before CAS (while holding the session clear lock) so a
         # newly queued/running turn is never hijacked after preflight.
-        busy = await _target_session_state_code(scheduler, thread_key, sid)
+        busy = await _target_session_state_code(scheduler, sid)
         if busy is not None:
             return _fail(busy, specialist=specialist)
 
         def _check_unchanged(current: Sequence[Event]) -> None:
-            cur_seq = current[-1].seq if current else 0
-            if cur_seq != preflight_seq:
+            # Append-only log: identical tail seq implies byte-identical prefix.
+            if (current[-1].seq if current else 0) != preflight_seq:
                 raise InvariantViolation("Session advanced during clear")
-            if (
-                pending_approval(current) is not None
-                or repair_events(current).interrupted_turns
-                or pending_inputs(current) != orphan_inputs
-            ):
-                raise InvariantViolation("Session state changed during clear")
 
         try:
             await attach_writer_with_check(
@@ -263,8 +235,13 @@ async def _execute_clear(
         except InvariantViolation:
             return _fail("concurrent_update", specialist=specialist)
 
+    # Purge resident in-memory steer inbox while the session is idle + locked.
+    actor = scheduler._loop._actors.get(sid)
+    if actor is not None:
+        actor.inbox.clear()
     scheduler.release_session_caches([sid])
     invalidate_plan_cache(sid)
+
     from .scheduler import _lookup_pack, _with_provider_context_window
 
     pack = _lookup_pack(deps.packs, specialist) or _lookup_pack(deps.packs, "main")
@@ -276,13 +253,25 @@ async def _execute_clear(
         else deps.provider
     )
     loop_cfg = _with_provider_context_window(pack.loop_config, provider)
-    snapshot = await CONTEXT_METERS.snapshot_for(
-        store,
-        sid,
-        specialist=specialist,
+    tail: Sequence[Event] = ()
+    load_range = getattr(store, "load_turn_range", None)
+    if committed_tail_to_turn and callable(load_range):
+        preflight_seq = history[-1].seq if history else 0
+        tail = tuple(
+            ev
+            for ev in await load_range(
+                sid, committed_tail_from_turn, committed_tail_to_turn
+            )
+            if ev.seq > preflight_seq
+        )
+    CONTEXT_METERS.fold_events(sid, [*history, *tail])
+    meter = CONTEXT_METERS.meter_for(sid)
+    meter.set_config(
         context_window=loop_cfg.context_window,
         output_reserve=loop_cfg.output_reserve,
-        can_compact=True,
+    )
+    snapshot = meter.snapshot(
+        session_id=sid, specialist=specialist, can_compact=True
     )
     after_tokens = int(snapshot.get("used_tokens") or 0)
     if before_tokens <= after_tokens:
@@ -345,16 +334,14 @@ async def clear_resident_session(
         yield _fail("empty_session", specialist=role)
         return
     sid = agent_task.session_id
-    existing = _CLEAR_LOCKS.get(sid)
-    if existing is not None and existing.locked():
+    lock = _CLEAR_LOCKS.setdefault(sid, asyncio.Lock())
+    if lock.locked():
         yield _fail("clear_in_progress", specialist=role)
         return
     compact_lock = compact_lock_for(sid)
     if compact_lock is not None and compact_lock.locked():
         yield _fail("compact_in_progress", specialist=role)
         return
-    lock = asyncio.Lock()
-    _CLEAR_LOCKS[sid] = lock
     await lock.acquire()
     try:
         yield await _execute_clear(
@@ -362,8 +349,6 @@ async def clear_resident_session(
         )
     finally:
         lock.release()
-        if _CLEAR_LOCKS.get(sid) is lock:
-            _CLEAR_LOCKS.pop(sid, None)
 
 
 async def clear_for_session(

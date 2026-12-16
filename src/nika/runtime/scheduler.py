@@ -812,28 +812,42 @@ class NikaScheduler:
                     async_wait=not req.wait or detached_upfront,
                 )
             )
-        rendered = req.render_prompt()
-        mode = "async" if (not req.wait or detached_upfront) else "sync"
-        await self._emit_task_started(
-            child,
-            dispatch=dispatch_preview(
-                req,
-                mode=mode,
-                truncated=len(rendered) > 800,
-            ),
-            dispatch_full=dispatch_brief_from_request(req, mode=mode),
-        )
-        position = await self._emit_queued_if_waiting(child, source="dispatch")
-        await self._emit_dispatch_boards_for_specialist(
-            str(spec_id), extra_thread=parent.thread_key
-        )
-        self._active_dispatches.setdefault(parent.thread_key, set()).add(
-            str(spec_id)
-        )
-        await self._emit_focus_switch(
-            parent.thread_key, child, specialist=str(spec_id), source="dispatch"
-        )
-        self._runs.ensure_task(child)
+        handed_to_runner = precreated_child is None
+        try:
+            rendered = req.render_prompt()
+            mode = "async" if (not req.wait or detached_upfront) else "sync"
+            await self._emit_task_started(
+                child,
+                dispatch=dispatch_preview(
+                    req,
+                    mode=mode,
+                    truncated=len(rendered) > 800,
+                ),
+                dispatch_full=dispatch_brief_from_request(req, mode=mode),
+            )
+            position = await self._emit_queued_if_waiting(child, source="dispatch")
+            await self._emit_dispatch_boards_for_specialist(
+                str(spec_id), extra_thread=parent.thread_key
+            )
+            self._active_dispatches.setdefault(parent.thread_key, set()).add(
+                str(spec_id)
+            )
+            await self._emit_focus_switch(
+                parent.thread_key, child, specialist=str(spec_id), source="dispatch"
+            )
+            self._runs.ensure_task(child)
+            handed_to_runner = True
+        except BaseException:
+            if not handed_to_runner:
+                # precreated_child was committed during clear_resident_session;
+                # never leave it stranded QUEUED if main is cancelled/errors out
+                # before RunQueue takes ownership.
+                await asyncio.shield(
+                    self._deps.ledger.cancel_dispatch_tree(
+                        child.task_id, thread_key=parent.thread_key
+                    )
+                )
+            raise
         if not req.wait:
             self._track_async_watcher(parent, child)
             return Completed(
@@ -1145,6 +1159,17 @@ class NikaScheduler:
         if req.clear_context:
             from .clear_ops import clear_resident_session
 
+            if req.message and ctx.operation_id:
+                existing = await self._deps.ledger.get_child_by_call_id(
+                    parent.task_id, ctx.operation_id
+                )
+                if existing is not None:
+                    return Completed(
+                        f"{cancel_note}"
+                        f"[reused task_id={existing.task_id} | specialist={req.specialist} "
+                        f"| status={existing.status.value}]\n"
+                        "该工具调用已派发过子任务，复用原任务、未重复清空上下文。"
+                    )
             if req.cancel_task_id:
                 await self._runs.wait_exit(req.cancel_task_id, timeout_s=5.0)
             async with clear_resident_session(
