@@ -1389,7 +1389,6 @@ class NikaApp {
       this.syncInert();
       return;
     }
-    await this.navigateToThreadAnchor(hit.thread_key, hit, query);
     const targetTk = hit.thread_key || this.nav.curThread;
     if (targetTk && targetTk !== this.nav.curThread) {
       await this.nav.open(targetTk);

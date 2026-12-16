@@ -392,39 +392,6 @@ try {
     </div>
     <div id="modelCfgBody" class="model-cfg-body" role="tabpanel" aria-labelledby="settingsTabModel">
       <div id="modelCfgStatus" class="muted model-cfg-status" role="status"></div>
-<<<<<<< HEAD
-      <div class="model-cfg-grid">
-        <label class="field-label model-cfg-id-field">模型 ID
-          <input id="modelCfgId" class="text-input" placeholder="选择或输入模型 ID，如 kimi-k3" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="modelCfgSuggest" aria-autocomplete="list" />
-          <div id="modelCfgSuggest" class="model-cfg-suggest hidden" role="listbox" aria-label="网关可选模型"></div>
-        </label>
-        <label class="field-label">别名（/model 切换用）
-          <input id="modelCfgAlias" class="text-input" placeholder="如 k3" autocomplete="off" />
-        </label>
-        <label class="field-label">Provider
-          <select id="modelCfgProvider" class="text-input"></select>
-        </label>
-        <label class="field-label">失败降级到
-          <select id="modelCfgFallback" class="text-input"></select>
-        </label>
-        <label class="field-label">上下文窗口（tokens，默认 970K）
-          <input id="modelCfgContextWindow" class="text-input" type="number" min="1024" step="1000" value="970000" placeholder="970000" inputmode="numeric" />
-        </label>
-        <label class="field-label">输入单价（USD / 1M，留空不修改，填 0 清零）
-          <input id="modelCfgInputCost" class="text-input" type="number" min="0" step="any" placeholder="如 3.00（留空不修改）" inputmode="decimal" />
-        </label>
-        <label class="field-label">输出单价（USD / 1M，留空不修改，填 0 清零）
-          <input id="modelCfgOutputCost" class="text-input" type="number" min="0" step="any" placeholder="如 15.00（留空不修改）" inputmode="decimal" />
-        </label>
-        <label class="field-label">缓存输入单价（USD / 1M，可选）
-          <input id="modelCfgCachedCost" class="text-input" type="number" min="0" step="any" placeholder="留空按输入单价估算，填 0 清零" inputmode="decimal" />
-        </label>
-      </div>
-      <div class="model-cfg-foot">
-        <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>
-        <button type="button" id="modelCfgSaveBtn" class="btn primary sm">保存模型</button>
-      </div>
-=======
 
       <section class="mc-section" aria-labelledby="mcConnTitle">
         <div class="mc-section-head">
@@ -545,6 +512,15 @@ try {
                 <label class="field-label">上下文窗口（tokens）
                   <input id="modelCfgContextWindow" class="text-input" type="number" min="1024" step="1000" value="272000" inputmode="numeric" />
                 </label>
+                <label class="field-label">输入单价（USD / 1M，留空不修改，填 0 清零）
+                  <input id="modelCfgInputCost" class="text-input" type="number" min="0" step="any" placeholder="如 3.00（留空不修改）" inputmode="decimal" />
+                </label>
+                <label class="field-label">输出单价（USD / 1M，留空不修改，填 0 清零）
+                  <input id="modelCfgOutputCost" class="text-input" type="number" min="0" step="any" placeholder="如 15.00（留空不修改）" inputmode="decimal" />
+                </label>
+                <label class="field-label">缓存输入单价（USD / 1M，可选）
+                  <input id="modelCfgCachedCost" class="text-input" type="number" min="0" step="any" placeholder="留空按输入单价估算，填 0 清零" inputmode="decimal" />
+                </label>
               </div>
               <div class="model-cfg-foot">
                 <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>
@@ -581,7 +557,6 @@ try {
           <div id="mcRoutesGrid" class="mc-routing-grid"></div>
         </div>
       </section>
->>>>>>> origin/main
     </div>
     <div id="skillsCfgPanel" class="model-cfg-body hidden" role="tabpanel" aria-labelledby="settingsTabSkills">
       <div class="model-cfg-form">
