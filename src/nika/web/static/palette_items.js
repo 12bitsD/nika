@@ -301,25 +301,107 @@ export function buildSessionPaletteItems(
   });
 }
 
+export const SEARCH_CATEGORIES = [
+  { id: 'all', label: '全部' },
+  { id: 'message', label: '消息' },
+  { id: 'attachment', label: '附件与产物' },
+  { id: 'approval', label: '审批' },
+  { id: 'error', label: '报错' },
+];
+
 const SEARCH_KIND_LABELS = {
   user: '提问',
   assistant: '回复',
   final: '回复',
   tool_call: '工具调用',
   tool_result: '工具输出',
+  approval: '审批',
+  attachment: '附件',
+  artifact: '产物',
+  error: '报错',
+  event: '事件',
 };
+
+const MESSAGE_KINDS = new Set([
+  'user',
+  'assistant',
+  'final',
+  'tool_call',
+  'tool_result',
+]);
+
+export function filterHitsByCategory(hits, category = 'all') {
+  const list = Array.isArray(hits) ? hits : [];
+  if (!category || category === 'all') {
+    return list;
+  }
+  if (category === 'message') {
+    return list.filter((h) => !h.kind || MESSAGE_KINDS.has(h.kind));
+  }
+  if (category === 'attachment') {
+    return list.filter(
+      (h) =>
+        h.kind === 'attachment' ||
+        h.kind === 'artifact' ||
+        h.search_category === 'artifact' ||
+        h.search_category === 'attachment',
+    );
+  }
+  if (category === 'error' || category === 'artifact') {
+    return list.filter(
+      (h) => h.kind === category || h.search_category === category,
+    );
+  }
+  return list.filter((h) => h.kind === category);
+}
+
+function searchKindLabel(hit) {
+  const base = SEARCH_KIND_LABELS[hit?.kind] || hit?.kind || '消息';
+  if (hit?.kind === 'attachment') {
+    const raw = String(hit.attachment_type || hit.mime_type || '');
+    const sub = {
+      image: '图片',
+      pdf: 'PDF',
+      audio: '音频',
+      video: '视频',
+      code: '代码',
+      text: '文本',
+      file: '文件',
+    }[raw.split('/')[0]] || raw.split('/')[0];
+    return sub ? `${base}·${sub}` : base;
+  }
+  if (hit?.kind === 'approval' && hit.approval_action) {
+    const sub = {
+      granted: '已批准',
+      approved: '已批准',
+      rejected: '已拒绝',
+      requested: '待拍板',
+      cancelled: '已取消',
+    }[hit.approval_action] || hit.approval_action;
+    return `${base}·${sub}`;
+  }
+  return base;
+}
+
+function formatSearchMeta(hit) {
+  const time = formatTime(hit?.occurred_at);
+  const src = hit?.source ? sourceLabel(hit.source) : '';
+  const arch = hit?.archived ? ' · 已归档' : '';
+  return [time, src].filter(Boolean).join(' · ') + arch;
+}
 
 export function buildSearchPaletteItems(hits, query, onPick) {
   return (hits || []).map((hit) => {
-    const kindLabel = SEARCH_KIND_LABELS[hit.kind] || hit.kind || '消息';
+    const kindLabel = searchKindLabel(hit);
     const spec = hit.specialist || 'main';
-    const title = hit.thread_title || hit.thread_key || '';
+    const title = hit.thread_title || hit.title || hit.thread_key || '';
     return {
       label: `[${spec} · ${kindLabel}] ${title}`,
       snippet: hit.snippet || '',
       hl_start: hit.hl_start,
       hl_end: hit.hl_end,
-      hint: formatTime(hit.occurred_at),
+      hint: formatSearchMeta(hit),
+      kind: hit.kind || 'message',
       run: () => onPick(hit, query),
     };
   });

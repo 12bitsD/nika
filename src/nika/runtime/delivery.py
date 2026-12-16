@@ -107,6 +107,7 @@ class SchedulerDeps:
     worktrees: Any | None = None
     task_memory: Any | None = None
     skill_routing: Any | None = None
+    skills_config: Any | None = None
 
 
 @dataclass(frozen=True)

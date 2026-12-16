@@ -1970,7 +1970,7 @@ def test_feed_view_filters_turns_and_approvals_by_focused_session() -> None:
         "}));"
     )
     assert out["beforeSwitch"] == {"mainHidden": False, "coderHidden": True}
-    assert out["approvalsOnMain"] == 0
+    assert out["approvalsOnMain"] == 1
     assert out["afterSwitch"] == {"mainHidden": True, "coderHidden": False}
     assert out["approvals"] == [None, "ap_c"]
 
@@ -2392,6 +2392,8 @@ def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
         "};\n"
         "const ctl = new ModelSettingsController(fakeDoc, {}, { api });\n"
         "await ctl.open();\n"
+        "await ctl.openModelPicker('p');\n"
+        "ctl.els.advancedDetails.open = true;\n"
         "await ctl.loadRemote();\n"
         "const suggest = ctl.els.suggest;\n"
         "const openAfterLoad = !suggest.classList.contains('hidden');\n"
@@ -2489,7 +2491,7 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     assert out["rowCount"] == 2
     assert "30" not in out["btnLabel"] and "2" in out["btnLabel"]
     assert out["stillVisibleAfterSave"] is True
-    assert re.search(r"kimi-k3.*已配置", out["listTextAfterSave"])
+    assert re.search(r"kimi-k3.*已添加", out["listTextAfterSave"])
 
 
 def test_web_im_settings_scoped_panel_moved_out_of_global_modal() -> None:
@@ -2755,7 +2757,8 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "feed.applyEvent(ev);\n"
         "feed.applyEvent({ ...ev, seq: 2 });\n"
         "const view = feed.turns.get('c1');\n"
-        "const lines = view.root.querySelectorAll('.user-line');\n"
+        "const lines = view.root.querySelectorAll('.peer-input-line');\n"
+        "const userLines = view.root.querySelectorAll('.user-line');\n"
         "const sign = view.root.querySelector('.prompt-sign')?.textContent;\n"
         "feed.applyEvent({\n"
         "  kind: 'agent_report', task_id: 'c1', specialist: 'eval',\n"
@@ -2781,7 +2784,9 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "  },\n"
         "});\n"
         "const replySign = feed.turns.get('c4')\n"
-        "  .root.querySelector('.prompt-sign')?.textContent;\n"
+        "  .root.querySelector('.peer-receipt-agent')?.textContent;\n"
+        "const replyUserBubble = Boolean(feed.turns.get('c4')\n"
+        "  .root.querySelector('.user-line'));\n"
         "feed.applyEvent({\n"
         "  kind: 'state_sync', task_id: 'c3', specialist: 'coder',\n"
         "  session_id: 'sess_c', seq: 5,\n"
@@ -2790,7 +2795,8 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "const queuedNote = feed.sysLines.map((el) => el.textContent)\n"
         "  .find((t) => t.includes('排队')) || '';\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  lineCount: lines.length, sign, consultSign, replySign, queuedNote,\n"
+        "  lineCount: lines.length, userLineCount: userLines.length,\n"
+        "  sign, consultSign, replySign, replyUserBubble, queuedNote,\n"
         "  hasTurn: Boolean(view),\n"
         "  bodyText: view.body?.innerHTML || '',\n"
         "  running: feed.activeTasks.has('c1'),\n"
@@ -2798,9 +2804,11 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
     )
     assert out["hasTurn"] is True
     assert out["lineCount"] == 1
+    assert out["userLineCount"] == 0
     assert out["sign"] == "来自 main"
     assert out["consultSign"] == "来自 main · 盲审"
-    assert out["replySign"] == "来自 coder · 异步回包"
+    assert out["replySign"] == "[coder] 回执"
+    assert out["replyUserBubble"] is False
     assert out["queuedNote"] == "⏳ 排队 #2：等分身忙完手头的事"
     assert "API looks good" in out["bodyText"]
     assert out["running"] is False
