@@ -604,6 +604,19 @@ export class PromptNavigator {
     if (!this.items.length && !this.peerItems.length) {
       return;
     }
+    // Live follow at the bottom always wins over a remembered jump (e.g. a
+    // new message arrives after jumping in a short thread, or the user clicks
+    // the "↓ 新消息" pill after locating a callback).
+    if (this.feed?.scroller?.pinned) {
+      this._jumpAnchor = null;
+      if (this.items.length && this.activeIdx !== this.items.length - 1) {
+        this.setActive(this.items.length - 1);
+      }
+      if (this.activePeerIdx !== -1) {
+        this.setActivePeer(-1);
+      }
+      return;
+    }
     const jump = this._jumpAnchor;
     if (jump) {
       const moved = Math.abs(
@@ -633,15 +646,6 @@ export class PromptNavigator {
         }
         this._jumpAnchor = null;
       }
-    }
-    if (this.feed?.scroller?.pinned) {
-      if (this.items.length && this.activeIdx !== this.items.length - 1) {
-        this.setActive(this.items.length - 1);
-      }
-      if (this.activePeerIdx !== -1) {
-        this.setActivePeer(-1);
-      }
-      return;
     }
     if (typeof this.feedEl.getBoundingClientRect !== 'function') {
       return;
