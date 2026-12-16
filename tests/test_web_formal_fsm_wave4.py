@@ -655,3 +655,31 @@ process.stdout.write(JSON.stringify(res));
     assert out["violation"] is None, out["violation"]
     assert out["truncated"] is False
     assert out["states"] >= 4
+
+
+def test_n5_round21_board_title_strips_message_context_envelope() -> None:
+    from nika.runtime.dispatch_view import _board_title
+
+    raw = (
+        "[RuntimeContext: role=coder | source=web]\n"
+        "[MessageContext]\nfrom: main（分身协作 · Web 会话「HCI」）\n"
+        "reply_to: 做完这一条后调用 report_task 交回。\n"
+        "queue: 当前无排队，处理完这一条即可回复。\n\n"
+        "修复审批队列覆盖问题\n\n[Acceptance]\n测试全绿"
+    )
+    backend_title = _board_title(raw)
+    assert "[MessageContext]" not in backend_title
+    assert "[RuntimeContext" not in backend_title
+    assert backend_title.startswith("修复审批队列覆盖问题")
+
+    out = run_web_module(
+        f"import {{ DispatchBoard }} from '{STATIC_URI}dispatch_board.js';\n"
+        f"const title = {json.dumps(raw)};\n"
+        "const board = new DispatchBoard(fakeDoc, {});\n"
+        "board.applyTasks([{ task_id: 't_env', specialist: 'coder', status: 'running', title }]);\n"
+        "const shown = board.rows.get('t_env')?.title.textContent || '';\n"
+        "board.dispose();\n"
+        "process.stdout.write(JSON.stringify({ shown }));"
+    )
+    assert "[MessageContext]" not in out["shown"]
+    assert out["shown"].startswith("修复审批队列覆盖问题")

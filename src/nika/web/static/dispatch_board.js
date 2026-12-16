@@ -4,11 +4,20 @@ import {
   registerDispatchTicker,
   unregisterDispatchTicker,
 } from './dispatch_card.js';
+import { stripProtocolEnvelope } from './feed_provenance.js';
 import {
   boardVisibleForAgent,
   summarizeBoardTasks,
 } from './orchestration_state.js';
 import { canStopTask } from './task_stop_state.js';
+
+function cleanBoardTitle(raw) {
+  const text = String(raw || '');
+  if (!text.startsWith('[RuntimeContext:') && !text.includes('[MessageContext]')) {
+    return text.replace(/\s+/g, ' ').slice(0, 120);
+  }
+  return stripProtocolEnvelope(text, { channel: 'peer' }).cleanText.replace(/\s+/g, ' ').slice(0, 120);
+}
 
 const STATUS_ORDER = Object.freeze({
   running: 0,
@@ -183,7 +192,7 @@ export class DispatchBoard {
         status: key,
         report_status: raw.report_status || '',
         mode: raw.mode || '',
-        title: String(raw.title || '').replace(/\s+/g, ' ').slice(0, 120),
+        title: cleanBoardTitle(raw.title),
         started_at: raw.started_at || prior?.started_at || '',
         paused_ms: Number(prior?.paused_ms) || 0,
         paused_at: key === 'need_decision' ? prior?.paused_at || '' : '',
@@ -264,7 +273,7 @@ export class DispatchBoard {
       report_status: s.report_status || '',
       mode: s.mode || prior?.mode || '',
       title:
-        String(s.title || '').replace(/\s+/g, ' ').slice(0, 120) ||
+        cleanBoardTitle(s.title) ||
         prior?.title ||
         '',
       started_at: s.started_at || prior?.started_at || '',
