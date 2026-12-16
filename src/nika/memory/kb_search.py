@@ -124,7 +124,7 @@ class LiteralOptions:
     regex: bool = False
     ignore_case: bool = False
     context: int = 2
-    glob: str = "*.md"
+    glob: str = ""
 
 
 @dataclass
@@ -490,12 +490,13 @@ def _scan_python_file(
     ):
         return []
     try:
-        lines = _split_lf_lines(
-            fp.read_text(encoding="utf-8", errors="replace")
-        )
+        raw = fp.read_bytes()
     except OSError as exc:
         logger.debug("Skipping unreadable file %s: %s", fp, exc)
         return []
+    if b"\x00" in raw[:8192]:
+        return []
+    lines = _split_lf_lines(raw.decode("utf-8", errors="replace"))
     out: list[LiteralHit] = []
     for idx, text in enumerate(lines):
         lno = idx + 1
@@ -527,7 +528,9 @@ def _run_python(
     hits: list[LiteralHit] = []
     for src in sources:
         files = (
-            src.files if src.files is not None else tuple(_walk_md(src.root))
+            src.files
+            if src.files is not None
+            else tuple(_walk_text_files(src.root))
         )
         for fp in files:
             hits.extend(
@@ -557,6 +560,14 @@ def literal_search(
         if result is not None:
             return result, "rg"
     return _run_python(query, sources, opts), "python"
+
+
+def _walk_text_files(root: Path) -> list[Path]:
+    from nika.workspace.workspace import walk_safe_files
+
+    if not root.is_dir():
+        return []
+    return list(walk_safe_files(root))
 
 
 def _walk_md(root: Path) -> list[Path]:
