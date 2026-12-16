@@ -1084,10 +1084,7 @@ class NikaApp {
   }
 
   handleEscape() {
-    const stopConfirm = byId(this.doc, 'stopConfirmBar');
-    if (stopConfirm && !stopConfirm.classList.contains('hidden')) {
-      stopConfirm.classList.add('hidden');
-    } else if (this.wsDrawer?.isRollbackOpen()) {
+    if (this.wsDrawer?.isRollbackOpen()) {
       this.wsDrawer.closeOverlay();
     } else if (this.ctxHud?.popoverOpen) {
       this.ctxHud.closePopover();
@@ -1106,8 +1103,14 @@ class NikaApp {
       this.promptNav.closeOverlay();
     } else if (this.findBar?.isOpen()) {
       this.findBar.close();
-    } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
-      this.setMobilePage('chat');
+    } else {
+      const stopConfirm = byId(this.doc, 'stopConfirmBar');
+      if (stopConfirm && !stopConfirm.classList.contains('hidden')) {
+        this.feed?.cancelStopConfirm?.();
+        stopConfirm.classList.add('hidden');
+      } else if (byId(this.doc, IDS.appView).dataset.mobilePage !== 'chat') {
+        this.setMobilePage('chat');
+      }
     }
   }
 }
