@@ -35,6 +35,7 @@ from nika.core.doc_lint import format_doc_lint_notice, lint_document_markdown
 from nika.core.markdown_sections import h2_outline
 from nika.core.tool_actions import ActionSchema, ActionSpec
 from nika.core.tools import WIKI_GIT_LOCK, NikaToolRuntime
+from nika.memory.kb_search import _SCOPE_ATOM_RE
 from nika.workspace.workspace import (
     HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD,
 )
@@ -209,40 +210,107 @@ def _wiki_sources(mount: WikiMount, repo_filter: str) -> list[Any]:
     ]
 
 
-def _is_atom_block_boundary(line: str, prev_blank: bool) -> bool:
-    stripped = line.strip()
-    if not stripped:
-        return False
-    if stripped.startswith("#") or re.match(r"^[-*+]\s", line):
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HEADING_LINE_RE = re.compile(r"^(#{1,6})\s")
+_TOP_ITEM_RE = re.compile(r"^[-*+]\s")
+
+
+@dataclass
+class _MemoryScopeState:
+    sections: dict[int, str] = field(default_factory=dict)
+    atom: str = "global"
+    pending: str | None = None
+    fence: tuple[str, int] | None = None
+    prev_blank: bool = True
+
+    def section_scope(self) -> str:
+        if self.pending is not None:
+            return self.pending
+        if not self.sections:
+            return "global"
+        return self.sections[max(self.sections)]
+
+
+def _update_fence(state: _MemoryScopeState, stripped: str) -> bool:
+    if state.fence is not None:
+        char, length = state.fence
+        if re.match(rf"^ {{0,3}}{re.escape(char)}{{{length},}}\s*$", stripped):
+            state.fence = None
         return True
-    return prev_blank and not line[0].isspace()
+    m = _FENCE_OPEN_RE.match(stripped)
+    if m:
+        run = m.group(1)
+        state.fence = (run[0], len(run))
+        return True
+    return False
+
+
+def _apply_heading(line: str, level: int, state: _MemoryScopeState) -> str:
+    state.sections = {lv: sc for lv, sc in state.sections.items() if lv < level}
+    m = _SCOPE_ATOM_RE.search(line)
+    parent = state.section_scope()
+    scope = m.group(1).lower() if m else parent
+    state.sections[level] = scope
+    state.pending = scope
+    state.atom = scope
+    return scope
+
+
+def _step_memory_scope(line: str, state: _MemoryScopeState) -> str:
+    stripped = line.strip()
+    if _update_fence(state, stripped):
+        return state.atom
+    if not stripped:
+        state.prev_blank = True
+        return state.atom
+    head = _HEADING_LINE_RE.match(stripped)
+    if head:
+        scope = _apply_heading(line, len(head.group(1)), state)
+    elif stripped.startswith("<!--") and stripped.endswith("-->"):
+        m = _SCOPE_ATOM_RE.search(stripped)
+        if m:
+            state.pending = m.group(1).lower()
+            state.atom = state.pending
+        scope = state.atom
+    else:
+        scope = _apply_body_line(line, state)
+    state.prev_blank = False
+    return scope
+
+
+def _apply_body_line(line: str, state: _MemoryScopeState) -> str:
+    m = _SCOPE_ATOM_RE.search(line)
+    if m:
+        state.atom = m.group(1).lower()
+        state.pending = None
+    elif _TOP_ITEM_RE.match(line) or (
+        state.prev_blank and not line[0].isspace()
+    ):
+        state.atom = state.section_scope()
+        state.pending = None
+    return state.atom
 
 
 def _memory_file_scopes(fp: Path) -> dict[int, str]:
-    """Map 1-based line numbers to inherited atom scope (blocks, not lines)."""
-    from nika.memory.kb_search import _SCOPE_ATOM_RE
+    """Map 1-based LF line numbers to fence-aware inherited atom scope."""
+    from nika.memory.kb_search import _split_lf_lines
 
     try:
-        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = fp.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
-    scopes: dict[int, str] = {}
-    current = "global"
-    prev_blank = True
-    for idx, line in enumerate(lines, start=1):
-        m = _SCOPE_ATOM_RE.search(line)
-        if m:
-            current = m.group(1)
-        elif _is_atom_block_boundary(line, prev_blank):
-            current = "global"
-        scopes[idx] = current
-        prev_blank = not line.strip()
-    return scopes
+    state = _MemoryScopeState()
+    return {
+        idx: _step_memory_scope(line, state)
+        for idx, line in enumerate(_split_lf_lines(raw), start=1)
+    }
 
 
 def _memory_source(
     memory_dir: Path | None, role: str, workspace: str
 ) -> Any | None:
+    import hashlib
+
     from nika.memory.kb_search import SearchSource
     from nika.memory.memory_prefix import (
         _resolve_contained_file,
@@ -259,28 +327,41 @@ def _memory_source(
     for sub in ("MEMORY.md",):
         p = _resolve_contained_file(root, root / sub)
         if p is not None and p.is_file():
-            candidates.append(p)
+            candidates.append(p.resolve())
     for subdir in ("domains", "topics"):
         base = root / subdir
         if base.is_dir() and not base.is_symlink():
             for md in sorted(base.glob("*.md")):
                 p = _resolve_contained_file(root, md)
                 if p is not None and p.is_file():
-                    candidates.append(p)
+                    candidates.append(p.resolve())
     if role and re.fullmatch(r"[a-z0-9_-]+", role):
         rp = _resolve_contained_file(root, root / "roles" / f"{role}.md")
         if rp is not None and rp.is_file():
-            candidates.append(rp)
+            candidates.append(rp.resolve())
 
     allowed_scopes = {"global", role}
     ws_slug = _workspace_slug(workspace)
     if ws_slug:
         allowed_scopes.add(f"workspace:{ws_slug}")
-    hint_lower = f"{workspace} {ws_slug}".lower()
-    file_scopes = {fp: _memory_file_scopes(fp) for fp in candidates}
+    ws_resolved = (
+        str(Path(workspace).expanduser().resolve()) if workspace.strip() else ""
+    )
+    ws_hash = hashlib.sha256(ws_resolved.encode("utf-8")).hexdigest()[:16]
+    hint_lower = f"{ws_resolved} {ws_slug}".lower()
+    file_scopes = {fp.resolve(): _memory_file_scopes(fp) for fp in candidates}
 
     def _allowed(fp: Path, lno: int, _text: str) -> bool:
-        scope = file_scopes.get(fp, {}).get(lno, "global")
+        try:
+            resolved = fp.resolve()
+        except OSError:
+            return False
+        mapping = file_scopes.get(resolved)
+        if mapping is None:
+            return False
+        scope = mapping.get(lno)
+        if scope is None:
+            return False
         return _scope_allowed(scope, allowed_scopes, hint_lower)
 
     return SearchSource(
@@ -289,7 +370,7 @@ def _memory_source(
         root=root,
         files=tuple(candidates),
         line_allowed=_allowed,
-        cache_tag=f"role={role};ws={ws_slug}",
+        cache_tag=f"v2;role={role};ws={ws_hash}",
     )
 
 
