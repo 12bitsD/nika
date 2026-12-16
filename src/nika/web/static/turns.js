@@ -100,6 +100,7 @@ export class FeedView {
     this.hooks = hooks;
     this.turns = new Map();
     this.sysLines = [];
+    this._sysSeqs?.clear();
     this.lastTaskId = '';
     this.inner = null;
     this.bootBanner = null;
@@ -1267,8 +1268,25 @@ export class FeedView {
   }
 
   appendSystem(text, sessionId, specialist = '', seq = 0) {
+    const evSeq = Number(seq) || 0;
+    if (evSeq > 0) {
+      // Event-backed system lines (state_sync) can arrive once via /history
+      // revalidation and again via SSE replay (including thread-level events
+      // with task_id === ''). Dedupe by event seq; seq=0 keeps ad-hoc UI notes.
+      this._sysSeqs ??= new Set();
+      if (this._sysSeqs.has(evSeq)) {
+        return;
+      }
+      this._sysSeqs.add(evSeq);
+      if (this._sysSeqs.size > 4096) {
+        const it = this._sysSeqs.values();
+        for (let i = 0; i < 2048; i += 1) {
+          this._sysSeqs.delete(it.next().value);
+        }
+      }
+    }
     const el = this.doc.createElement('div');
-    el._seq = Number(seq) || 0;
+    el._seq = evSeq;
     el.className = 'sys-line';
     el.dataset.sessionId = sessionId || '';
     el.dataset.specialist =

@@ -102,9 +102,7 @@ async def test_versioned_static_headers_traversal_gzip_and_vendor(
             assert f'href="{prefix}styles.css"' in index.text
             assert f'src="{prefix}app.js"' in index.text
             assert f'href="{prefix}history_cache.js"' in index.text
-            assert not re.findall(
-                r'(?:href|src)="/static/(?!_v/)', index.text
-            )
+            assert not re.findall(r'(?:href|src)="/static/(?!_v/)', index.text)
 
             v_css = await client.get(
                 f"{prefix}styles.css", headers={"Accept-Encoding": "gzip"}
@@ -166,9 +164,7 @@ async def test_versioned_static_headers_traversal_gzip_and_vendor(
             plain = await client.get("/static/styles.css")
             assert plain.status_code == 200
             assert "no-cache" in plain.headers.get("cache-control", "")
-            vendor = await client.get(
-                "/static/vendor/purify.es.js?v=20261204"
-            )
+            vendor = await client.get("/static/vendor/purify.es.js?v=20261204")
             assert vendor.status_code == 200
             vcc = vendor.headers.get("cache-control", "")
             assert "max-age=" in vcc and "immutable" in vcc
@@ -214,9 +210,7 @@ async def test_history_endpoint_etag_roundtrip_304(tmp_path: Path) -> None:
         await ledger.close()
 
 
-@pytest.mark.parametrize(
-    "path", ["/", "/manifest.webmanifest", "/sw.js"]
-)
+@pytest.mark.parametrize("path", ["/", "/manifest.webmanifest", "/sw.js"])
 async def test_entrypoints_serve_etag_and_304(
     tmp_path: Path, path: str
 ) -> None:
@@ -1653,15 +1647,24 @@ def test_revalidate_after_sse_catchup_finishes_catchup_hold() -> None:
             hooks: {{ onHistoryRendered: () => {{}} }},
             setConnectionNotice: () => {{}},
           }};
-          const session = {{ lastSeq: 20, epoch: 'ep1', noteSeq() {{}}, close() {{}} }};
-          const nav = new ThreadNavigator('web:a', {{
-            feed, session,
-            agentBar: {{ threadKey: 'web:a' }},
-            model: {{ byKey: new Map(), select: () => {{}} }},
+          globalThis.history ??= {{ replaceState() {{}} }};
+          const session = {{
+            lastSeq: 20, epoch: 'ep1', threadKey: '', noteSeq() {{}}, close() {{}},
+            open(tk, h) {{ this.threadKey = tk; this.handlers = h; return Promise.resolve(); }},
+          }};
+          feed.reset = () => {{}};
+          feed.turns = new Map();
+          feed.setConnectionNotice = () => {{}};
+          const nav = new ThreadNavigator('web:init', {{
+            doc: fakeDoc, feed, session,
+            composer: {{ activateThread() {{}}, drafts: {{ saved: new Map(), failed: new Map() }} }},
+            agentBar: {{ threadKey: 'web:a', focus: 'main', reset() {{}} }},
+            model: {{ byKey: new Map(), select: () => {{}}, titleFor: () => 'web:a' }},
+            sidebar: {{ renderContainer() {{}} }},
             renderLists: () => {{}},
           }});
-          nav.curThread = 'web:a';
-          const handlers = nav.sessionHandlers();
+          await nav.open('web:a');
+          const handlers = session.handlers;
           handlers.onHistory({{
             epoch: 'ep1', latest_seq: 20, activity_seq: 20,
             last_read_seq: 5, turns: [], events: [],
@@ -1724,7 +1727,9 @@ def test_unread_does_not_autoread_during_cache_catchup_hold() -> None:
     assert out == {"autoReadDuringHold": False, "floorDuringHold": 0}
 
 
-async def test_history_etag_changes_when_db_epoch_changes(tmp_path: Path) -> None:
+async def test_history_etag_changes_when_db_epoch_changes(
+    tmp_path: Path,
+) -> None:
     app, ledger, _auth = _make_app(tmp_path / "ep1.db")
     deps = next(
         r.endpoint.__self__._deps
@@ -1758,7 +1763,7 @@ async def test_history_etag_changes_when_db_epoch_changes(tmp_path: Path) -> Non
             # gets a fresh DB epoch while latest_seq and updated_at are unchanged.
             ledger2 = NikaLedger(tmp_path / "ep1.db")
             assert ledger2.get_db_epoch() != ledger.get_db_epoch()
-            object.__setattr__(deps, 'ledger', ledger2)
+            object.__setattr__(deps, "ledger", ledger2)
             try:
                 r2 = await client.get(
                     "/api/threads/web:ep_chat/history",
@@ -1801,12 +1806,12 @@ async def test_static_range_not_gzipped_and_304_keeps_gzip_etag_variant(
 
             r_range = await client.get(
                 "/static/turns.js",
-                headers={"Range": "bytes=0-99", "Accept-Encoding": "gzip"},
+                headers={"Range": "bytes=0-999", "Accept-Encoding": "gzip"},
             )
             assert r_range.status_code == 206
             assert r_range.headers.get("content-encoding") is None
             assert "content-range" in r_range.headers
-            assert r_range.content == raw_turns[:100]
+            assert r_range.content == raw_turns[:1000]
     finally:
         await ledger.close()
 
@@ -1838,7 +1843,9 @@ def test_inplace_static_edit_refreshes_asset_rev_and_index_without_cache_clear(
         web_ui.load_web_asset.cache_clear()
 
 
-def test_history_cache_avoids_full_stringify_and_debounces_idb_persist() -> None:
+def test_history_cache_avoids_full_stringify_and_debounces_idb_persist() -> (
+    None
+):
     out = _run_node(
         f"""
         import {{ HistoryCache }} from '{_STATIC}history_cache.js';
@@ -1897,8 +1904,12 @@ def test_sse_merged_delta_run_includes_first_seq_for_overlap_trimming() -> None:
     from nika.web.http_sse import _merge_delta_run
 
     ev14 = OutputEvent(
-        seq=14, thread_key="web:a", task_id="t1", session_id="s1",
-        specialist="main", kind="text_delta",
+        seq=14,
+        thread_key="web:a",
+        task_id="t1",
+        session_id="s1",
+        specialist="main",
+        kind="text_delta",
         payload={"step": 1, "delta": "Hi "},
         created_at="2026-05-06T00:00:00+00:00",
     )
@@ -1907,3 +1918,178 @@ def test_sse_merged_delta_run_includes_first_seq_for_overlap_trimming() -> None:
     assert merged.seq == 15
     assert merged.payload["delta"] == "Hi world"
     assert merged.payload.get("first_seq") == 14, dict(merged.payload)
+
+
+def test_review_r3_state_sync_system_lines_deduped_across_history_and_sse() -> (
+    None
+):
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        (async () => {{
+          const feed = makeFeedView(FeedView, {{ currentThread: () => 'web:a' }});
+          const mkSync = (seq, taskId, state, extra = {{}}) => ({{
+            seq, kind: 'state_sync', task_id: taskId, specialist: 'main',
+            session_id: 's1',
+            payload: {{ state, ...extra }},
+          }});
+          const turn = {{
+            task_id: 't1', kind: 'ingress', specialist: 'main',
+            session_id: 's1', status: 'done', prompt: 'q',
+            first_seq: 18, last_seq: 21,
+          }};
+          const evStop = mkSync(20, 't1', 'stopped');
+          const evThreadNotice = mkSync(21, '', 'notice', {{ text: 'watch: heartbeat ok' }});
+          // 1) /history revalidation replays events already in the snapshot.
+          feed.applyHistory([turn], [
+            mkSync(18, 't1', 'task_started', {{ prompt: 'q' }}),
+            evStop,
+            evThreadNotice,
+          ], {{ historicalOnly: true, backfillOpen: true }});
+          // 2) SSE reconnect replays overlapping seq 20..21 plus new seq 22.
+          feed.applyEvent(evStop);
+          feed.applyEvent(evThreadNotice);
+          const evQueued = mkSync(22, 't2', 'queued', {{ queue_position: 2 }});
+          feed.applyEvent(evQueued);
+          feed.applyEvent(evQueued);
+          // 3) Manual UI notices (seq=0) must never be deduped away.
+          feed.appendSystem('manual note');
+          feed.appendSystem('manual note');
+          // 4) loadEarlier prepends an older state_sync (out-of-order seq).
+          feed.applyHistory([], [mkSync(5, '', 'notice', {{ text: 'older notice' }})], {{
+            historicalOnly: true,
+          }});
+          const bySeq = (s) => feed.sysLines.filter((el) => el._seq === s).length;
+          const manualCount = feed.sysLines.filter((el) => el.textContent === 'manual note').length;
+          process.stdout.write(JSON.stringify({{
+            seq20: bySeq(20), seq21: bySeq(21), seq22: bySeq(22),
+            seq5: bySeq(5), manualCount,
+          }}));
+        }})();
+        """
+    )
+    assert out == {
+        "seq20": 1,
+        "seq21": 1,
+        "seq22": 1,
+        "seq5": 1,
+        "manualCount": 2,
+    }, out
+
+
+def test_review_r3_load_earlier_guards_empty_cursor_and_stale_epoch() -> None:
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';
+        import {{ ThreadListModel }} from '{_STATIC}sidebar.js';
+        (async () => {{
+          const feed = makeFeedView(FeedView, {{ currentThread: () => 'web:a' }});
+          let applied = 0;
+          const origApply = feed.applyHistory.bind(feed);
+          feed.applyHistory = (t, e, m) => {{ applied += 1; return origApply(t, e, m); }};
+          let apiCalls = 0;
+          let respEpoch = 'ep1';
+          const prepends = [];
+          const session = {{
+            epoch: 'ep2', generation: 3, lastSeq: 10,
+            prependEarlier: (tk, d) => prepends.push({{ tk, n: (d.turns || []).length }}),
+          }};
+          const nav = new ThreadNavigator('web:a', {{
+            doc: fakeDoc, feed, session, agentBar: null,
+            model: new ThreadListModel(),
+            sidebar: {{ renderContainer() {{}} }},
+            api: async () => {{
+              apiCalls += 1;
+              return {{
+                ok: true, headers: {{ get: () => null }},
+                json: async () => ({{
+                  epoch: respEpoch,
+                  turns: [{{ task_id: 't_old', kind: 'ingress', specialist: 'main', status: 'done', prompt: 'old', first_seq: 1, last_seq: 2 }}],
+                  events: [], has_more_turns: false,
+                }}),
+              }};
+            }},
+            isMobile: () => false,
+          }});
+          // 1) Empty thread key or empty beforeTurn cursor must not fetch.
+          nav.curThread = '';
+          await nav.loadEarlier('t10');
+          nav.curThread = 'web:a';
+          await nav.loadEarlier('');
+          const callsAfterEmpty = apiCalls;
+          // 2) Stale epoch response (ep1) after session adopted ep2 must be dropped.
+          respEpoch = 'ep1';
+          await nav.loadEarlier('t10');
+          const appliedAfterStale = applied;
+          const prependsAfterStale = prepends.length;
+          // 3) Matching epoch applies normally.
+          respEpoch = 'ep2';
+          await nav.loadEarlier('t10');
+          process.stdout.write(JSON.stringify({{
+            callsAfterEmpty, appliedAfterStale, prependsAfterStale,
+            appliedFinal: applied, prependsFinal: prepends.length,
+          }}));
+        }})();
+        """
+    )
+    assert out == {
+        "callsAfterEmpty": 0,
+        "appliedAfterStale": 0,
+        "prependsAfterStale": 0,
+        "appliedFinal": 1,
+        "prependsFinal": 1,
+    }, out
+
+
+async def test_review_r3_versioned_static_single_walk_and_single_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, ledger, _auth = _make_app(tmp_path / "stat.db")
+    walks = 0
+    orig_walk = web_ui._static_tree_signature
+
+    def _counting_walk():
+        nonlocal walks
+        walks += 1
+        return orig_walk()
+
+    monkeypatch.setattr(web_ui, "_static_tree_signature", _counting_walk)
+    web_ui.static_asset_rev.cache_clear()
+    try:
+        rev = web_ui.static_asset_rev()
+        walks = 0
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r = await client.get(f"/static/_v/{rev}/turns.js")
+            assert r.status_code == 200
+            assert r.headers["cache-control"].startswith(
+                "public, max-age=31536000"
+            )
+            assert walks == 1, (
+                f"expected 1 tree walk per static request, got {walks}"
+            )
+    finally:
+        await ledger.close()
+        web_ui.static_asset_rev.cache_clear()
+
+    # Single stat + S_ISREG: no separate is_file() stat per directory entry.
+    dst = tmp_path / "mini-static"
+    (dst / "sub").mkdir(parents=True)
+    (dst / "a.js").write_text("a", encoding="utf-8")
+    (dst / "sub" / "b.js").write_text("bb", encoding="utf-8")
+    monkeypatch.setattr(web_ui, "_STATIC_DIR", dst)
+    orig_stat = Path.stat
+    stat_calls = 0
+
+    def _counting_stat(self: Path, *args, **kwargs):
+        nonlocal stat_calls
+        stat_calls += 1
+        return orig_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", _counting_stat)
+    sig = web_ui._static_tree_signature()
+    assert [s[0] for s in sig] == ["a.js", "sub/b.js"]
+    # 3 entries visited (a.js, sub, sub/b.js) -> at most 3 stat calls, not 5+.
+    assert stat_calls <= 3, stat_calls

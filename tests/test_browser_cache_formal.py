@@ -44,6 +44,7 @@ if (!_proto.replaceChildren) _proto.replaceChildren = function (...nodes) { this
 _TRACE_RUNNER_JS = f"""
 {_DOM_SHIM_JS}
 const OLD_TURN = {{ task_id: 't_old', kind: 'ingress', specialist: 'main', session_id: 's1', status: 'done', prompt: 'old', first_seq: 10, last_seq: 12 }};
+globalThis.history ??= {{ replaceState() {{}} }};
 const OLD_EVENTS = [
   {{ seq: 10, kind: 'task_started', task_id: 't_old', specialist: 'main', session_id: 's1', payload: {{ prompt: 'old', kind: 'ingress', status: 'done' }} }},
   {{ seq: 12, kind: 'final', task_id: 't_old', specialist: 'main', session_id: 's1', payload: {{ text: 'old reply' }} }},
@@ -53,6 +54,9 @@ const EV_13 = {{ seq: 13, kind: 'task_started', task_id: 't_new', specialist: 'm
 const EV_14 = {{ seq: 14, kind: 'text_delta', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ step: 1, delta: 'Hi ' }} }};
 const EV_15 = {{ seq: 15, kind: 'text_delta', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ step: 1, delta: 'world' }} }};
 const EV_16 = {{ seq: 16, kind: 'final', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ text: 'Hi world' }} }};
+const EV_17_SYNC = {{ seq: 17, kind: 'state_sync', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ state: 'stopped' }} }};
+const EV_18_THREAD_SYNC = {{ seq: 18, kind: 'state_sync', task_id: '', specialist: 'main', session_id: 's1', payload: {{ state: 'notice', text: 'thread sync notice' }} }};
+const SETTLED_TURN = {{ ...NEW_RUNNING_TURN, status: 'interrupted', last_seq: 17 }};
 const EARLIER_TURN = {{ task_id: 't_prev', kind: 'ingress', specialist: 'main', session_id: 's1', status: 'done', prompt: 'earlier', first_seq: 2, last_seq: 3 }};
 const EARLIER_EVENTS = [
   {{ seq: 2, kind: 'task_started', task_id: 't_prev', specialist: 'main', session_id: 's1', payload: {{ prompt: 'earlier', kind: 'ingress', status: 'done' }} }},
@@ -110,6 +114,8 @@ export async function runTrace(trace, staticBase) {{
     }}),
     model: new ThreadListModel(),
     sidebar: {{ renderContainer() {{}}, updateThreadTitle() {{}} }},
+    composer: {{ activateThread() {{}}, focus() {{}}, drafts: {{ saved: new Map(), failed: new Map() }} }},
+    onThreadChanged: (tk) => {{ curThread = tk; }},
     isMobile: () => false,
   }});
   const handlers = nav.sessionHandlers();
@@ -145,19 +151,11 @@ export async function runTrace(trace, staticBase) {{
   }};
 
   for (const step of trace) {{
-    if (step === 'open_A') {{
+    if (step === 'open_A' || step === 'switch_B') {{
       feed.cancelCacheCatchUp?.();
-      curThread = 'web:a';
-      nav.curThread = 'web:a';
-      feed.reset();
-      void session.open('web:a', handlers);
-      await tick();
-    }} else if (step === 'switch_B') {{
-      feed.cancelCacheCatchUp?.();
-      curThread = 'web:b';
-      nav.curThread = 'web:b';
-      feed.reset();
-      void session.open('web:b', handlers);
+      // Exercise the real ThreadNavigator.open path (resets feed, updates
+      // curThread via onThreadChanged, and opens the session stream).
+      void nav.open(step === 'open_A' ? 'web:a' : 'web:b');
       await tick();
     }} else if (step === 'net_200_running') {{
       if (!lastNet()) void session.open(curThread, handlers);
@@ -168,6 +166,18 @@ export async function runTrace(trace, staticBase) {{
           epoch: 'ep1', activity_seq: 14, latest_seq: 14, last_read_seq: 5, has_more_turns: true,
           turns: [OLD_TURN, NEW_RUNNING_TURN],
           events: [...OLD_EVENTS, EV_13, EV_14],
+        }}),
+      }});
+      await tick(); await tick();
+    }} else if (step === 'net_200_settled') {{
+      if (!lastNet()) void session.open(curThread, handlers);
+      await tick();
+      lastNet()?.resolve({{
+        ok: true, status: 200, headers: {{ get: () => '"v3"' }},
+        json: async () => ({{
+          epoch: 'ep1', activity_seq: 18, latest_seq: 18, last_read_seq: 5, has_more_turns: true,
+          turns: [OLD_TURN, SETTLED_TURN],
+          events: [...OLD_EVENTS, EV_13, EV_14, EV_15, EV_17_SYNC, EV_18_THREAD_SYNC],
         }}),
       }});
       await tick(); await tick();
@@ -192,6 +202,12 @@ export async function runTrace(trace, staticBase) {{
       await tick();
     }} else if (step === 'sse_16_final') {{
       sendSse(EV_16);
+      await tick();
+    }} else if (step === 'sse_17_sync') {{
+      sendSse(EV_17_SYNC); sendSse(EV_18_THREAD_SYNC);
+      await tick();
+    }} else if (step === 'sse_backlog_16_18') {{
+      sendSse([EV_17_SYNC, EV_18_THREAD_SYNC]);
       await tick();
     }} else if (step === 'load_earlier') {{
       // Drive the real ThreadNavigator.loadEarlier: headers resolve immediately,
@@ -240,6 +256,13 @@ export async function runTrace(trace, staticBase) {{
     pendingReqs: net.pending.filter((p) => !p.settled).map((p) => p.kind || p.url),
     dirtyIdbKeys: [...(cache._dirtyIdb?.keys?.() || [])],
     readReports: readReports.filter((r) => r.tk === 'web:a'),
+    sysSeqCounts: (() => {{
+      const m = {{}};
+      for (const el of feed.sysLines) {{
+        if (el._seq > 0) m[el._seq] = (m[el._seq] || 0) + 1;
+      }}
+      return m;
+    }})(),
   }};
 }}
 """
@@ -248,8 +271,8 @@ _BFS_JS = f"""
 {_TRACE_RUNNER_JS}
 const staticBase = {str(STATIC_URI)!r};
 const ACTIONS = [
-  'net_200_running', 'net_304', 'net_500', 'sse_13_14', 'sse_backlog_14_15', 'sse_15',
-  'sse_16_final', 'load_earlier', 'earlier_body', 'user_scroll_up',
+  'net_200_running', 'net_200_settled', 'net_304', 'net_500', 'sse_13_14', 'sse_backlog_14_15', 'sse_15',
+  'sse_16_final', 'sse_17_sync', 'sse_backlog_16_18', 'load_earlier', 'earlier_body', 'user_scroll_up',
   'switch_B', 'open_A',
 ];
 const seen = new Set();
@@ -267,7 +290,7 @@ while (queue.length) {{
   const key = JSON.stringify([
     st.curThread, st.turnCount, st.hasNewRunning, st.tNewText,
     st.tNewFinalized, st.catchUpPending, st.scrollMode, st.firstTurn,
-    st.lastSeq, st.bHasMore, st.pendingReqs, st.dirtyIdbKeys,
+    st.lastSeq, st.bHasMore, st.pendingReqs, st.dirtyIdbKeys, st.sysSeqCounts,
   ]);
   if (seen.has(key)) continue;
   seen.add(key);
@@ -277,7 +300,7 @@ while (queue.length) {{
     violations.I1_STREAM_TEXT_DUPLICATED_OR_CORRUPT ??= st.tNewText;
     traces.I1_STREAM_TEXT_DUPLICATED_OR_CORRUPT ??= trace.join(' -> ');
   }}
-  if (st.hasNewRunning && (trace.includes('sse_15') || trace.includes('sse_backlog_14_15')) && st.tNewText !== 'Hi world') {{
+  if (st.hasNewRunning && !trace.includes('net_200_settled') && (trace.includes('sse_15') || trace.includes('sse_backlog_14_15')) && st.tNewText !== 'Hi world') {{
     violations.I1B_STREAM_LOST_OR_DUP_AFTER_SSE15 ??= st.tNewText;
     traces.I1B_STREAM_LOST_OR_DUP_AFTER_SSE15 ??= trace.join(' -> ');
   }}
@@ -293,6 +316,10 @@ while (queue.length) {{
     violations.I4_CATCHUP_STUCK_AFTER_304 ??= 'pendingCacheCatchUp=true after 304';
     traces.I4_CATCHUP_STUCK_AFTER_304 ??= trace.join(' -> ');
   }}
+  if (Object.values(st.sysSeqCounts || {{}}).some((n) => n > 1)) {{
+    violations.I5_SYS_LINE_DUPLICATED ??= JSON.stringify(st.sysSeqCounts);
+    traces.I5_SYS_LINE_DUPLICATED ??= trace.join(' -> ');
+  }}
   if (seen.size > STATE_CAP) {{ hitCap = true; break; }}
   if (trace.length - 1 >= MAX_DEPTH) continue;
   for (const act of ACTIONS) {{
@@ -306,7 +333,15 @@ while (queue.length) {{
     if (act === 'sse_16_final' && !trace.includes('sse_15')) continue;
     if (act === 'sse_13_14' && trace.includes('sse_13_14')) continue;
     if (act === 'sse_15' && trace.includes('sse_15')) continue;
+    if (
+      (act === 'net_200_running' || act === 'net_200_settled' || act === 'net_304' || act === 'net_500')
+      && trace.filter((s) => s.startsWith('net_')).length >= trace.filter((s) => s === 'open_A' || s === 'switch_B').length
+    ) continue;
     if (act === 'sse_16_final' && trace.includes('sse_16_final')) continue;
+    if ((act === 'sse_17_sync' || act === 'sse_backlog_16_18') && !trace.includes('sse_15')) continue;
+    if (act === 'net_200_running' && trace.includes('net_200_settled')) continue;
+    if (act === 'sse_backlog_16_18' && trace.includes('sse_backlog_16_18')) continue;
+    if (act === 'sse_17_sync' && trace.includes('sse_17_sync')) continue;
     if (act.startsWith('net_') && trace.filter((s) => s.startsWith('net_')).length >= 2) continue;
     edges++;
     queue.push([...trace, act]);
@@ -344,7 +379,26 @@ process.stdout.write(JSON.stringify(st));
     assert out["tNewText"] == want_text, out
 
 
-def test_load_earlier_body_resolving_after_thread_switch_does_not_pollute() -> None:
+def test_revalidate_settled_then_sse_replay_dedupes_state_sync_sys_lines() -> (
+    None
+):
+    out = run_web_module(
+        _TRACE_RUNNER_JS
+        + f"""
+const st = await runTrace(
+  ['open_A', 'net_200_settled', 'sse_backlog_16_18'],
+  {str(STATIC_URI)!r},
+);
+process.stdout.write(JSON.stringify(st));
+"""
+    )
+    assert out["sysSeqCounts"].get("17") == 1, out
+    assert out["sysSeqCounts"].get("18") == 1, out
+
+
+def test_load_earlier_body_resolving_after_thread_switch_does_not_pollute() -> (
+    None
+):
     out = run_web_module(
         _TRACE_RUNNER_JS
         + f"""
@@ -431,7 +485,7 @@ async def test_real_chromium_static_range_304_etag_and_idb_debounce(
                 "} });"
                 "const etag304 = r304.headers.get('etag');"
                 "const rRange = await fetch('/static/turns.js', { headers: {"
-                "  'Range': 'bytes=0-99', 'Accept-Encoding': 'gzip'"
+                "  'Range': 'bytes=0-999', 'Accept-Encoding': 'gzip'"
                 "} });"
                 "const rangeBuf = await rRange.arrayBuffer();"
                 "const { HistoryCache } = await import('/static/history_cache.js');"
@@ -465,7 +519,7 @@ async def test_real_chromium_static_range_304_etag_and_idb_debounce(
             assert probe["etag304"] == probe["etag1"], probe
             assert probe["rangeStatus"] == 206, probe
             assert probe["rangeEncoding"] is None, probe
-            assert probe["rangeLen"] == 100, probe
+            assert probe["rangeLen"] == 1000, probe
             assert probe["putsImmediate"] == 0, probe
             assert probe["putsAfterPagehide"] == 1, probe
             assert probe["persistedSeq"] == 4, probe
