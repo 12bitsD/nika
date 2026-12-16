@@ -472,6 +472,37 @@ def delete_watch_safe(conn: sqlite3.Connection, key: str) -> str:
     return "deleted"
 
 
+def _advance_manual_lease_marker(
+    conn: sqlite3.Connection, watch_id: str, new_lease_task_id: str
+) -> str | None:
+    """Carry a manual run_now episode marker across a same-episode lease handoff.
+
+    Returns serialized last_receipt_json when the current lease holds a manual
+    marker, otherwise None (leave last_receipt_json untouched).
+    """
+    row = conn.execute(
+        "SELECT lease_task_id, last_receipt_json FROM watches WHERE watch_id = ?",
+        (watch_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    cur_lease = str(row["lease_task_id"] or "")
+    if not cur_lease or cur_lease == new_lease_task_id:
+        return None
+    try:
+        receipt = json.loads(str(row["last_receipt_json"] or "{}"))
+    except ValueError:
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    if not receipt.get("_manual_prev_state") or (
+        receipt.get("_manual_lease_task_id") != cur_lease
+    ):
+        return None
+    receipt["_manual_lease_task_id"] = new_lease_task_id
+    return json.dumps(receipt, ensure_ascii=False)
+
+
 def update_watch_state(
     conn: sqlite3.Connection,
     watch_id: str,
@@ -512,6 +543,11 @@ def update_watch_state(
     if last_receipt is not None:
         sets.append("last_receipt_json = ?")
         params.append(json.dumps(dict(last_receipt), ensure_ascii=False))
+    elif not release_lease and lease_task_id is not None:
+        carried = _advance_manual_lease_marker(conn, watch_id, lease_task_id)
+        if carried is not None:
+            sets.append("last_receipt_json = ?")
+            params.append(carried)
     if consecutive_failures is not None:
         sets.append("consecutive_failures = ?")
         params.append(consecutive_failures)
@@ -924,7 +960,9 @@ def try_wake_watch(
     if row is None:
         return None
     state = str(row["state"])
-    manual_terminal = reason.startswith("manual:") and state in _WATCH_TERMINAL_STATES
+    manual_terminal = (
+        reason.startswith("manual:") and state in _WATCH_TERMINAL_STATES
+    )
     if state in _WATCH_TERMINAL_STATES and not manual_terminal:
         return None
     now = utc_now()
@@ -1001,6 +1039,14 @@ def try_wake_watch(
                 "lease_task_id = ?, lease_until = ?, "
                 f"next_check_at = {keep_check} WHERE watch_id = ?",
                 (str(open_row["task_id"]), lease_exp, watch_id),
+            )
+        carried = _advance_manual_lease_marker(
+            conn, watch_id, str(open_row["task_id"])
+        )
+        if carried is not None:
+            conn.execute(
+                "UPDATE watches SET last_receipt_json = ? WHERE watch_id = ?",
+                (carried, watch_id),
             )
         _coalesce_watch_wake(conn, row, reason, now)
         return None
@@ -1080,16 +1126,28 @@ def try_wake_watch(
         next_check = row["next_check_at"]
     receipt_sql = ""
     receipt_params: list[Any] = []
+    try:
+        prev_receipt = json.loads(str(row["last_receipt_json"] or "{}"))
+    except ValueError:
+        prev_receipt = {}
+    if not isinstance(prev_receipt, dict):
+        prev_receipt = {}
     if manual_terminal:
-        try:
-            prev_receipt = json.loads(str(row["last_receipt_json"] or "{}"))
-        except ValueError:
-            prev_receipt = {}
-        if not isinstance(prev_receipt, dict):
-            prev_receipt = {}
         prev_receipt["_manual_prev_state"] = state
-        prev_receipt["_manual_prev_fails"] = int(row["consecutive_failures"] or 0)
+        prev_receipt["_manual_prev_fails"] = int(
+            row["consecutive_failures"] or 0
+        )
         prev_receipt["_manual_lease_task_id"] = task.task_id
+        receipt_sql = ", last_receipt_json = ?"
+        receipt_params.append(json.dumps(prev_receipt, ensure_ascii=False))
+    elif "_manual_prev_state" in prev_receipt:
+        # A fresh scheduled wake starts a new episode: drop any stale marker.
+        for key in (
+            "_manual_prev_state",
+            "_manual_prev_fails",
+            "_manual_lease_task_id",
+        ):
+            prev_receipt.pop(key, None)
         receipt_sql = ", last_receipt_json = ?"
         receipt_params.append(json.dumps(prev_receipt, ensure_ascii=False))
     conn.execute(
@@ -1165,7 +1223,9 @@ def rollback_watch_wake(
                 rec.pop(k, None)
             cleaned_receipt = json.dumps(rec, ensure_ascii=False)
     if restore_state is None:
-        tr = step_watch(WatchSnapshot(state=state, lease=lease), "rollback_wake")
+        tr = step_watch(
+            WatchSnapshot(state=state, lease=lease), "rollback_wake"
+        )
         restore_state = tr.snap.state
     extra = ""
     params: list[Any] = [restore_state, next_check_at, utc_now()]

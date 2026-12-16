@@ -200,9 +200,7 @@ def _collect_memory_dir(
                 "title": _topic_title(slug, content),
                 "content": content,
                 "redirect": redirect,
-                "updated_at": datetime.fromtimestamp(
-                    mtime, tz=UTC
-                ).isoformat(),
+                "updated_at": datetime.fromtimestamp(mtime, tz=UTC).isoformat(),
             }
         )
     return items, len(entries)
@@ -322,9 +320,7 @@ async def _load_memory_payload(deps: HttpDaemonDeps) -> dict[str, Any]:
     return {**memory_files, "commits": commits}
 
 
-async def _read_usage_offloop(
-    ledger: Any, fn: Any
-) -> Any:
+async def _read_usage_offloop(ledger: Any, fn: Any) -> Any:
     """Run read-only usage SQL through the ledger's dedicated WAL reader."""
     return await ledger.read_usage_offloop(fn)
 
@@ -425,8 +421,12 @@ def _usage_daily_series(
             {
                 "day": day,
                 "input_tokens": int(r["input_tokens"]) if r is not None else 0,
-                "output_tokens": int(r["output_tokens"]) if r is not None else 0,
-                "cached_tokens": int(r["cached_tokens"]) if r is not None else 0,
+                "output_tokens": int(r["output_tokens"])
+                if r is not None
+                else 0,
+                "cached_tokens": int(r["cached_tokens"])
+                if r is not None
+                else 0,
                 "est_cost_usd": (
                     round(float(r["est_cost_usd"]), 6) if r is not None else 0.0
                 ),
@@ -441,7 +441,9 @@ def _build_dashboard_payload(
     day_rows = conn.execute(SQL_USAGE_DAILY, (start_day,)).fetchall()
     by_day = {str(r["day_utc"]): r for r in day_rows}
     usage_daily = _usage_daily_series(conn, days, today, by_day)
-    period_tokens = sum(d["input_tokens"] + d["output_tokens"] for d in usage_daily)
+    period_tokens = sum(
+        d["input_tokens"] + d["output_tokens"] for d in usage_daily
+    )
     period_cost = sum(d["est_cost_usd"] for d in usage_daily)
     today_row = by_day.get(today)
 
@@ -532,9 +534,7 @@ def _build_dashboard_payload(
                 "tasks_running": spec["tasks_running"],
                 "tasks_failed": spec["tasks_failed"],
                 "tasks_total": spec["tasks_total"],
-                "daily_tokens": [
-                    spec["daily"].get(day, 0) for day in day_keys
-                ],
+                "daily_tokens": [spec["daily"].get(day, 0) for day in day_keys],
                 "recent_tasks": recent,
             }
         )
@@ -693,9 +693,11 @@ def _local_bounds_utc(
     start_dt = datetime(
         start_day.year, start_day.month, start_day.day, tzinfo=UTC
     ) - timedelta(minutes=tz_offset_min)
-    end_dt = datetime(
-        end_day.year, end_day.month, end_day.day, tzinfo=UTC
-    ) - timedelta(minutes=tz_offset_min) + timedelta(days=1)
+    end_dt = (
+        datetime(end_day.year, end_day.month, end_day.day, tzinfo=UTC)
+        - timedelta(minutes=tz_offset_min)
+        + timedelta(days=1)
+    )
     return (
         start_dt.strftime("%Y-%m-%dT%H:%M:%S"),
         end_dt.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -1173,9 +1175,7 @@ def _assemble_usage_fast(
             dmb["cost"] += cost
         if want_spec:
             _accum_group_row(by_spec.setdefault(spec, _new_stat_bucket()), r)
-            dsb = day_specs[day].setdefault(
-                spec, {"tokens": 0, "cost": 0.0}
-            )
+            dsb = day_specs[day].setdefault(spec, {"tokens": 0, "cost": 0.0})
             dsb["tokens"] += toks
             dsb["cost"] += cost
         if want_ws:
@@ -1252,8 +1252,7 @@ def _assemble_usage_fast(
         mapping: dict[Any, dict[str, Any]], label_fn: Any
     ) -> list[dict[str, Any]]:
         out = [
-            {**label_fn(k), **_finalize_bucket(b)}
-            for k, b in mapping.items()
+            {**label_fn(k), **_finalize_bucket(b)} for k, b in mapping.items()
         ]
         out.sort(
             key=lambda x: (x["est_cost_usd"], x["total_tokens"]),
@@ -1296,17 +1295,13 @@ def _assemble_usage_fast(
     }
 
 
-def _parse_usage_filters(
-    qp: Any, now_utc: datetime
-) -> dict[str, Any]:
+def _parse_usage_filters(qp: Any, now_utc: datetime) -> dict[str, Any]:
     tz_offset = _parse_tz_offset(qp.get("tz_offset_min"))
     local_today = (now_utc + timedelta(minutes=tz_offset)).date()
     end_raw = str(qp.get("end") or "").strip()
     start_raw = str(qp.get("start") or "").strip()
     try:
-        end_day = (
-            date.fromisoformat(end_raw) if end_raw else local_today
-        )
+        end_day = date.fromisoformat(end_raw) if end_raw else local_today
         start_day = (
             date.fromisoformat(start_raw)
             if start_raw
@@ -1550,7 +1545,6 @@ def _build_usage_trace_payload(
     }
 
 
-
 _GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _L0_BUDGET_BYTES = 6 * 1024
 
@@ -1632,11 +1626,7 @@ def _resolve_run_sha(
     used_shas: set[str] | None = None,
 ) -> str:
     sha = _match_run_commit(run, commits)
-    if (
-        not sha
-        and allow_latest
-        and str(run.get("status")) == "done"
-    ):
+    if not sha and allow_latest and str(run.get("status")) == "done":
         expected = f"dream: digest {int(run.get('threads_scanned') or 0)}"
         skip = used_shas or set()
         sha = next(
@@ -1663,11 +1653,7 @@ def _dreaming_model_status(deps: HttpDaemonDeps) -> dict[str, Any]:
     base = getattr(router, "_graph", None)
     base_default = str(getattr(base, "base_default", "") or "")
     cfg_fn = getattr(router, "configured_alias", None)
-    alias = (
-        str(cfg_fn("dreaming") or "")
-        if callable(cfg_fn)
-        else base_default
-    )
+    alias = str(cfg_fn("dreaming") or "") if callable(cfg_fn) else base_default
     role_router = router.for_specialist("dreaming", alias or base_default)
     model_id = ""
     desc = getattr(role_router, "describe_models", None)
@@ -1708,10 +1694,7 @@ def _memory_inventory(root: Path | None) -> dict[str, Any]:
         l0_bytes = len(l0_path.read_bytes())
     docs = list_all_atoms(root)
     atom_count = sum(
-        1
-        for doc in docs.values()
-        for a in doc.atoms
-        if a.status == "active"
+        1 for doc in docs.values() for a in doc.atoms if a.status == "active"
     )
     conflicts: list[str] = []
     c_path = _resolve_contained_file(root, root / "conflicts.log")
@@ -1761,9 +1744,7 @@ class DashboardApi:
         ) not in ("0", "false")
         if include_memory:
             payload["memory"] = await _load_memory_payload(self._deps)
-        return JSONResponse(
-            payload, headers={"Cache-Control": CACHE_NO_CACHE}
-        )
+        return JSONResponse(payload, headers={"Cache-Control": CACHE_NO_CACHE})
 
     async def get_memory(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -1823,7 +1804,12 @@ class DashboardApi:
                 for w in payload["abnormal_watches"]
             ],
             "watches": [
-                (w.get("watch_id"), w.get("state"), w.get("wake_count"), w.get("updated_at"))
+                (
+                    w.get("watch_id"),
+                    w.get("state"),
+                    w.get("wake_count"),
+                    w.get("updated_at"),
+                )
                 for w in payload["watches"]
             ],
             "usage_daily": payload["usage_daily"],
@@ -1867,7 +1853,10 @@ class DashboardApi:
             if hasattr(ledger, "get_db_epoch")
             else str(getattr(ledger, "path", ""))
         )
-        cache_key = f"{ledger_id}:{request.url.query}"
+        cache_key = (
+            f"{ledger_id}:{flt['start'].isoformat()}:{flt['end'].isoformat()}:"
+            f"{request.url.query}"
+        )
         now_mono = time.monotonic()
         with _USAGE_CACHE_LOCK:
             hit = _USAGE_CACHE.get(cache_key)
@@ -1878,7 +1867,9 @@ class DashboardApi:
                     hit[2], headers={"Cache-Control": CACHE_NO_CACHE}
                 )
 
-        def _query_snapshot(conn: sqlite3.Connection) -> tuple[Any, dict[str, Any]]:
+        def _query_snapshot(
+            conn: sqlite3.Connection,
+        ) -> tuple[Any, dict[str, Any]]:
             # Read the fingerprint and usage aggregates inside one WAL snapshot
             # so concurrent writes can never pair stale data with a fresh fp.
             if not conn.in_transaction:
@@ -1896,9 +1887,7 @@ class DashboardApi:
             if len(_USAGE_CACHE) > 64:
                 _USAGE_CACHE.clear()
             _USAGE_CACHE[cache_key] = (now_mono, fp, built)
-        return JSONResponse(
-            built, headers={"Cache-Control": CACHE_NO_CACHE}
-        )
+        return JSONResponse(built, headers={"Cache-Control": CACHE_NO_CACHE})
 
     async def get_usage_tasks(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -1919,14 +1908,13 @@ class DashboardApi:
         sort = str(qp.get("sort") or "cost").strip().lower()
         if sort not in ("cost", "tokens"):
             return JSONResponse({"error": "invalid sort"}, status_code=400)
-        payload = await ledger._read_fast(
+        payload = await _read_usage_offloop(
+            ledger,
             lambda conn: _build_usage_tasks_payload(
                 conn, flt, limit=limit, sort=sort
-            )
+            ),
         )
-        return JSONResponse(
-            payload, headers={"Cache-Control": CACHE_NO_CACHE}
-        )
+        return JSONResponse(payload, headers={"Cache-Control": CACHE_NO_CACHE})
 
     async def get_usage_trace(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -1949,17 +1937,16 @@ class DashboardApi:
         except ValueError:
             return JSONResponse({"error": "invalid limit"}, status_code=400)
         limit = min(500, max(1, limit))
-        payload = await ledger._read_fast(
+        payload = await _read_usage_offloop(
+            ledger,
             lambda conn: _build_usage_trace_payload(
                 conn,
                 task_id=task_id,
                 thread_key=thread_key,
                 limit=limit,
-            )
+            ),
         )
-        return JSONResponse(
-            payload, headers={"Cache-Control": CACHE_NO_CACHE}
-        )
+        return JSONResponse(payload, headers={"Cache-Control": CACHE_NO_CACHE})
 
     async def get_dreaming(self, request: Request) -> Response:
         denied = _require_web_auth(self._deps, request)
@@ -1980,9 +1967,7 @@ class DashboardApi:
         inv = await asyncio.to_thread(_memory_inventory, root)
         conflicts = inv.pop("conflicts")
         commits = (
-            await _list_memory_commit_index(root)
-            if root is not None
-            else []
+            await _list_memory_commit_index(root) if root is not None else []
         )
         latest_sha = ""
         for c in commits:
@@ -2032,8 +2017,12 @@ class DashboardApi:
         root = _resolve_memory_root(self._deps)
         if root is None or not (root / ".git").exists():
             return JSONResponse(
-                {"run_id": "", "commit_sha": "", "patch": "",
-                 "truncated": False}
+                {
+                    "run_id": "",
+                    "commit_sha": "",
+                    "patch": "",
+                    "truncated": False,
+                }
             )
         qp = request.query_params
         sha = str(qp.get("commit") or "").strip()
@@ -2050,10 +2039,7 @@ class DashboardApi:
             )
             if idx is not None:
                 commits = await _list_memory_commit_index(root)
-                used = {
-                    str(r.get("memory_commit_sha"))
-                    for r in runs[:idx]
-                }
+                used = {str(r.get("memory_commit_sha")) for r in runs[:idx]}
                 sha = _resolve_run_sha(
                     runs[idx],
                     commits,
@@ -2062,8 +2048,12 @@ class DashboardApi:
                 )
         if not sha:
             return JSONResponse(
-                {"run_id": run_id, "commit_sha": "", "patch": "",
-                 "truncated": False}
+                {
+                    "run_id": run_id,
+                    "commit_sha": "",
+                    "patch": "",
+                    "truncated": False,
+                }
             )
         if not _GIT_SHA_RE.match(sha):
             return JSONResponse({"error": "invalid_commit"}, status_code=400)
@@ -2088,9 +2078,7 @@ class DashboardApi:
             max_output_bytes=64 * 1024,
         )
         if res.returncode != 0:
-            return JSONResponse(
-                {"error": "git_show_failed"}, status_code=404
-            )
+            return JSONResponse({"error": "git_show_failed"}, status_code=404)
         patch = redact_secrets(res.stdout)
         truncated = len(patch) > 32 * 1024
         if truncated:
@@ -2108,15 +2096,9 @@ class DashboardApi:
     def routes(self) -> list[Route]:
         return [
             Route("/api/dashboard", self.get_dashboard, methods=["GET"]),
-            Route(
-                "/api/dashboard/memory", self.get_memory, methods=["GET"]
-            ),
-            Route(
-                "/api/dashboard/summary", self.get_summary, methods=["GET"]
-            ),
-            Route(
-                "/api/dashboard/usage", self.get_usage, methods=["GET"]
-            ),
+            Route("/api/dashboard/memory", self.get_memory, methods=["GET"]),
+            Route("/api/dashboard/summary", self.get_summary, methods=["GET"]),
+            Route("/api/dashboard/usage", self.get_usage, methods=["GET"]),
             Route(
                 "/api/dashboard/usage/tasks",
                 self.get_usage_tasks,
