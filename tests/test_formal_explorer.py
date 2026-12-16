@@ -485,7 +485,7 @@ async def test_execution_receipt_appends_formal_line_only_when_present(
         )
         assert "\nformal:" not in without.content
 
-        run_state_check(
+        res = run_state_check(
             {
                 "task_id": settled.task_id,
                 "lang": "python",
@@ -510,6 +510,55 @@ async def test_execution_receipt_appends_formal_line_only_when_present(
             read_roots=(REPO_ROOT,),
             out_dir=tmp_path,
         )
+        # A receipt file on disk alone (no tool call in this turn) is NOT trusted.
+        still_without = await format_child_report_with_receipt(
+            storage.store, "coder", settled, receipt_dirs=(tmp_path,)
+        )
+        assert "\nformal:" not in still_without.content
+
+        from nextloop import EventType, NewEvent, SurfaceOp
+
+        epoch, seq, _ = await storage.store.attach_writer(
+            settled.session_id, force=True
+        )
+        await storage.store.append(
+            settled.session_id,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "sc_demo",
+                        "name": "state_check",
+                        "arguments": "{}",
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "sc_demo",
+                        "outcome": {
+                            "kind": "completed",
+                            "is_error": False,
+                            "content": json.dumps(
+                                {
+                                    "task_id": settled.task_id,
+                                    "ok": res.ok,
+                                    "receipt_path": res.receipt_path,
+                                }
+                            ),
+                        },
+                    },
+                ),
+            ],
+        )
         with_formal = await format_child_report_with_receipt(
             storage.store, "coder", settled, receipt_dirs=(tmp_path,)
         )
@@ -526,8 +575,11 @@ async def test_state_check_tool_entry_and_path_containment(tmp_path: Path) -> No
     assert "state_check" in ALL_DECLARED_TOOLS
     assert STATE_CHECK_SPEC.name == "state_check"
     runtime = NikaToolRuntime()
+    receipts_dir = tmp_path / "server_receipts"
     register_state_check_tool(
-        runtime, WorkspaceMount(roots=(REPO_ROOT,), scratch_roots=(tmp_path,))
+        runtime,
+        WorkspaceMount(roots=(REPO_ROOT,), scratch_roots=(tmp_path,)),
+        receipts_dir=receipts_dir,
     )
     ident = SessionIdentity(
         session_id="sess_sc",
@@ -556,7 +608,6 @@ async def test_state_check_tool_entry_and_path_containment(tmp_path: Path) -> No
                 "set_fields": {"lease": "running"},
             }
         ],
-        "out_dir": str(tmp_path),
     }
     async def _call(payload: dict[str, Any], cid: str) -> Completed:
         res = await scoped.execute(
@@ -575,7 +626,7 @@ async def test_state_check_tool_entry_and_path_containment(tmp_path: Path) -> No
     body = json.loads(str(out.content))
     assert body["ok"] is True
     assert body["mutants_killed"] == ["lease_leak"]
-    assert (tmp_path / "formal_receipts" / "task_sc_tool.json").is_file()
+    assert (receipts_dir / "formal_receipts" / "task_sc_tool.json").is_file()
 
     # Escapes / traversal must be rejected before importing or writing anything.
     escaped_module = await _call(
@@ -587,11 +638,11 @@ async def test_state_check_tool_entry_and_path_containment(tmp_path: Path) -> No
 
     bad_task = await _call({**spec_payload, "task_id": "../escape"}, "tc_sc_3")
     assert bad_task.is_error is True
-    assert "invalid formal receipt task_id" in str(bad_task.content)
+    assert "cross-task receipt override denied" in str(bad_task.content)
 
     escaped_out = await _call({**spec_payload, "out_dir": "/etc"}, "tc_sc_4")
     assert escaped_out.is_error is True
-    assert "outside allowed roots" in str(escaped_out.content)
+    assert "server-controlled receipts directory" in str(escaped_out.content)
 
 
 def _watch_snap(tr: Any) -> Any:
@@ -680,7 +731,11 @@ async def test_execution_receipt_falls_back_to_state_check_tool_result(
                             "kind": "completed",
                             "is_error": False,
                             "content": json.dumps(
-                                {"ok": result.ok, "receipt_path": result.receipt_path}
+                                {
+                                    "task_id": "task_trace_fallback",
+                                    "ok": result.ok,
+                                    "receipt_path": result.receipt_path,
+                                }
                             ),
                         },
                     },
@@ -706,7 +761,13 @@ async def test_execution_receipt_falls_back_to_state_check_tool_result(
             created_at="2026-12-17T00:00:00Z",
             updated_at="2026-12-17T00:00:00Z",
         )
-        report = await format_child_report_with_receipt(storage.store, "coder", settled)
+        untrusted_dir = await format_child_report_with_receipt(
+            storage.store, "coder", settled
+        )
+        assert "untrusted receipt path | FAIL" in untrusted_dir.content
+        report = await format_child_report_with_receipt(
+            storage.store, "coder", settled, receipt_dirs=(tmp_path,)
+        )
         assert "formal: " in report.content
         assert "1/1 inv | 1/1 mutants killed" in report.content
     finally:
