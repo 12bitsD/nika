@@ -174,7 +174,10 @@ export class FeedView {
       },
     );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
-    bindInternalAnchors(feedEl, doc);
+    bindInternalAnchors(feedEl, doc, () => {
+      this.scroller.cancelAnchorSettle();
+      this.scroller.pinned = false;
+    });
     this.handlers = {
       task_started: (ev) => this.onTaskStarted(ev),
       step: (ev) => this.onStep(ev),
@@ -296,8 +299,9 @@ export class FeedView {
       clearIndicator();
       return;
     }
-    // Background reloads with turns already on screen stay undisturbed.
-    if (this.turns.size > 0) {
+    // Background reloads with turns on screen or an already-active initial
+    // load (e.g. retry backoff) keep their current state without re-flashing.
+    if (this.turns.size > 0 || this.loadingEl) {
       return;
     }
     const win = this.doc.defaultView || globalThis;
@@ -409,7 +413,7 @@ export class FeedView {
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
-    this.scroller.observeContent?.(this.inner);
+    this.scroller.observeContent?.();
   }
 
   consumeResumeLatch(view) {
@@ -447,6 +451,8 @@ export class FeedView {
   locateTurn(taskId) {
     const view = this.turns.get(taskId);
     if (!view?.dispatchCard) return;
+    this.scroller.cancelAnchorSettle();
+    this.scroller.pinned = false;
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
     void view.dispatchCard.root.offsetWidth;
@@ -893,7 +899,6 @@ export class FeedView {
   finishHistory(
     preserveScroll = false, dispatchTasks = null, historicalOnly = false,
   ) {
-    this.setHistoryLoading(false);
     const placed = new Set(this.turns.values());
     const cards = [];
     for (const view of placed) {

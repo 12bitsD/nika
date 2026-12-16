@@ -672,7 +672,7 @@ a:hover { border-bottom-color: var(--accent); }
   justify-content: center;
   gap: 10px;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   animation: fade-in var(--dur-2) var(--ease-out);
 }
 .feed-loading-dots { display: inline-flex; align-items: center; gap: 4px; }
@@ -3550,10 +3550,6 @@ mark.find-hit.active,
   .dispatch-extra-chev,
   .dispatch-board-chev {
     transition: none !important;
-  }
-  .feed-loading,
-  .feed-loading-dots i {
-    animation: none !important;
   }
 }
 
