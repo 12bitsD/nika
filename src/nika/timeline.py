@@ -228,9 +228,15 @@ def _first_token_ms(
     return None
 
 
-def _child_active_span(child: TaskRecord) -> tuple[float, float]:
+def _child_active_span(
+    child: TaskRecord, parent_span_end: float
+) -> tuple[float, float]:
     start = parse_ts_ms(child.created_at)
-    end = parse_ts_ms(child.updated_at)
+    end = (
+        parse_ts_ms(child.updated_at)
+        if child.status in TASK_TERMINAL_STATUSES
+        else parent_span_end
+    )
     return (start, max(start, end))
 
 
@@ -379,7 +385,9 @@ def _collect_phase_intervals(
         bucket.append((tool.start, tool.end))
     busy = merge_intervals([*ttft_ivs, *gen_ivs, *tool_ivs, *peer_ivs])
     idle = subtract_intervals([(span_start, span_end)], busy)
-    awaited = [_child_active_span(c) for c in children if c.async_wait]
+    awaited = [
+        _child_active_span(c, span_end) for c in children if c.async_wait
+    ]
     if awaited:
         parent_idle_waiting = clip_intervals(idle, span_start, span_end)
         peer_ivs.extend(
@@ -400,10 +408,10 @@ def _collect_phase_intervals(
 def _coverage_level(
     models: Sequence[_ModelSpan],
     tools: Sequence[_ToolSpan],
-    oe_start: float | None,
+    has_execution: bool,
     ttft_observed: int,
 ) -> str:
-    if not models and not tools and oe_start is None:
+    if not has_execution:
         return "task_row_only"
     if ttft_observed < len(models):
         return "partial_ttft"
@@ -460,6 +468,7 @@ def build_task_timeline(
     output_events: Sequence[OutputEvent] = (),
     children: Sequence[TaskRecord] = (),
     now_ms: float | None = None,
+    raw_events: Sequence[Any] = (),
 ) -> dict[str, Any]:
     """Build a wall-clock-partitioned phase timeline for one task."""
     payload, _parts = build_task_timeline_with_parts(
@@ -468,6 +477,7 @@ def build_task_timeline(
         output_events=output_events,
         children=children,
         now_ms=now_ms,
+        raw_events=raw_events,
     )
     return payload
 
@@ -482,12 +492,48 @@ def _raw_turn_starts(raw_events: Sequence[Any]) -> list[float]:
     ]
 
 
+_EXEC_OUTPUT_KINDS = frozenset(
+    {"step", "text_delta", "final", "error", "need_decision", "agent_report"}
+)
+
+
+def _resolve_run_start(
+    task: TaskRecord,
+    *,
+    turn_starts: Sequence[float],
+    exec_ts: Sequence[float],
+    oe_start: float | None,
+    span_start: float,
+    span_end: float,
+) -> float:
+    """task_started is emitted at enqueue time, not execution start. Move
+    run_start forward only on real execution signals (turn/start or step /
+    delta / final events); tasks that never executed stay queued to span_end."""
+    if turn_starts:
+        return min(turn_starts)
+    if exec_ts:
+        return min(exec_ts)
+    if task.status == TaskStatus.QUEUED or task.stop_reason:
+        return span_end
+    if oe_start is not None:
+        return oe_start
+    return span_start
+
+
 def _open_tool_spans(
-    raw_events: Sequence[Any], span_end: float
+    raw_events: Sequence[Any], span_end: float, *, terminal: bool
 ) -> list[_ToolSpan]:
-    """In-flight tool/call events without a closing tool/result yet."""
+    """In-flight tool/call events without a closing tool/result yet.
+
+    Only non-terminal running tasks extend open tools to the live window end;
+    for terminal (e.g. INTERRUPTED) tasks clamp to the last recorded event so
+    post-crash downtime is never fabricated as tool_exec.
+    """
     open_tools: dict[tuple[int, int, str], _ToolSpan] = {}
+    last_ts = 0.0
     for ev in raw_events:
+        ts = parse_ts_ms(str(getattr(ev, "occurred_at", "") or ""))
+        last_ts = max(last_ts, ts)
         et = str(getattr(ev, "event_type", "") or "")
         if et not in ("tool/call", "tool/result", "reconciliation/result"):
             continue
@@ -500,13 +546,13 @@ def _open_tool_spans(
             str(payload.get("call_id") or ""),
         )
         if et == "tool/call":
-            start = parse_ts_ms(str(getattr(ev, "occurred_at", "") or ""))
-            if start > 0:
+            if ts > 0:
+                end = span_end if not terminal else max(ts, min(last_ts, span_end))
                 open_tools[key] = _ToolSpan(
                     name=str(payload.get("name") or ""),
                     call_id=key[2],
-                    start=start,
-                    end=max(start, span_end),
+                    start=ts,
+                    end=end,
                     is_error=False,
                 )
         else:
@@ -530,19 +576,30 @@ def build_task_timeline_with_parts(
     end_raw = parse_ts_ms(task.updated_at) if terminal else now
     span_end = max(span_start, end_raw)
     models, tools, turns = _extract_spans(traces)
-    tools.extend(_open_tool_spans(raw_events, span_end))
+    live_open = not terminal and task.status != TaskStatus.QUEUED
+    tools.extend(
+        _open_tool_spans(raw_events, span_end, terminal=not live_open)
+    )
     oe_start, approval_spans = _output_window(output_events, span_end)
     turn_starts = [s for s, _e, _st in turns if s > 0]
     if not turn_starts and raw_events:
         turn_starts = _raw_turn_starts(raw_events)
-    if turn_starts:
-        run_start = min(turn_starts)
-    elif oe_start:
-        run_start = oe_start
-    elif task.status == TaskStatus.QUEUED:
-        run_start = span_end
-    else:
-        run_start = span_start
+    exec_ts = [
+        ts
+        for ev in output_events
+        if ev.kind in _EXEC_OUTPUT_KINDS
+        for ts in (parse_ts_ms(ev.created_at),)
+        if ts > 0
+    ]
+    has_execution = bool(turn_starts or exec_ts or models or tools)
+    run_start = _resolve_run_start(
+        task,
+        turn_starts=turn_starts,
+        exec_ts=exec_ts,
+        oe_start=oe_start,
+        span_start=span_start,
+        span_end=span_end,
+    )
 
     retry_pairs = _retry_pairs(models)
     raw, ttft_observed = _collect_phase_intervals(
@@ -569,7 +626,7 @@ def build_task_timeline_with_parts(
             for s, e in parts["unobserved"][-_MAX_TIMELINE_SEGMENTS:]
         ],
     }
-    level = _coverage_level(models, tools, oe_start, ttft_observed)
+    level = _coverage_level(models, tools, has_execution, ttft_observed)
     return {
         "ok": True,
         "task_id": task.task_id,
