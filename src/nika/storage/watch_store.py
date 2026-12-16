@@ -485,6 +485,7 @@ def update_watch_state(
     last_receipt: Mapping[str, Any] | None = None,
     consecutive_failures: int | None = None,
     tokens_used: int | None = None,
+    expected_lease_task_id: str | None = None,
 ) -> WatchRecord | None:
     """Transition watch state and update scheduling/receipt metadata."""
     if state not in WATCH_STATES:
@@ -518,8 +519,12 @@ def update_watch_state(
         sets.append("tokens_used = ?")
         params.append(tokens_used)
     params.append(watch_id)
+    where = "watch_id = ?"
+    if expected_lease_task_id is not None:
+        where += " AND lease_task_id = ?"
+        params.append(expected_lease_task_id)
     cur = conn.execute(
-        f"UPDATE watches SET {', '.join(sets)} WHERE watch_id = ?",
+        f"UPDATE watches SET {', '.join(sets)} WHERE {where}",
         tuple(params),
     )
     if cur.rowcount == 0:
@@ -919,7 +924,8 @@ def try_wake_watch(
     if row is None:
         return None
     state = str(row["state"])
-    if state in _WATCH_TERMINAL_STATES:
+    manual_terminal = reason.startswith("manual:") and state in _WATCH_TERMINAL_STATES
+    if state in _WATCH_TERMINAL_STATES and not manual_terminal:
         return None
     now = utc_now()
     spec = json.loads(str(row["wake_spec_json"] or "{}"))
@@ -1068,15 +1074,28 @@ def try_wake_watch(
         focus_specialist="main",
     )
     lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
-    claimed_state = gate.snap.state
+    claimed_state = "active" if manual_terminal else gate.snap.state
     next_check: str | None = None
-    if schedule_id and spec.get("kind") != "once":
+    if schedule_id and spec.get("kind") != "once" and not manual_terminal:
         next_check = row["next_check_at"]
+    receipt_sql = ""
+    receipt_params: list[Any] = []
+    if manual_terminal:
+        try:
+            prev_receipt = json.loads(str(row["last_receipt_json"] or "{}"))
+        except ValueError:
+            prev_receipt = {}
+        if not isinstance(prev_receipt, dict):
+            prev_receipt = {}
+        prev_receipt["_manual_prev_state"] = state
+        prev_receipt["_manual_prev_fails"] = int(row["consecutive_failures"] or 0)
+        receipt_sql = ", last_receipt_json = ?"
+        receipt_params.append(json.dumps(prev_receipt, ensure_ascii=False))
     conn.execute(
         "UPDATE watches SET state = ?, next_check_at = ?, "
         "lease_task_id = ?, lease_until = ?, dirty = 0, "
         "wake_reason_json = '[]', wake_count = ?, last_run_at = ?, "
-        "updated_at = ? WHERE watch_id = ?",
+        f"updated_at = ?{receipt_sql} WHERE watch_id = ?",
         (
             claimed_state,
             next_check,
@@ -1085,6 +1104,7 @@ def try_wake_watch(
             next_wake,
             now if schedule_id else row["last_run_at"],
             now,
+            *receipt_params,
             watch_id,
         ),
     )

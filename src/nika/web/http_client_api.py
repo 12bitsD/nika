@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from nextloop import utc_now
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
@@ -572,15 +573,40 @@ class ClientThreadApi:
         if lock is None or not isinstance(idx, dict):
             return
         with lock:
-            refs = list(idx.values())
-        for ref in refs[:500]:
-            await ledger.upsert_attachment_meta(
-                attachment_id=ref.attachment_id,
-                kind=ref.kind,
-                filename=ref.filename,
-                mime_type=ref.mime_type,
-                size_bytes=ref.size_bytes,
+            refs = list(idx.values())[:500]
+        if not refs:
+            return
+        now = utc_now()
+        rows = [
+            (
+                ref.attachment_id,
+                ref.kind,
+                ref.filename,
+                ref.mime_type,
+                int(ref.size_bytes or 0),
+                getattr(ref, "created_at", "") or now,
             )
+            for ref in refs
+        ]
+
+        def _insert_missing(conn: Any) -> None:
+            existing = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT attachment_id FROM attachments_meta"
+                ).fetchall()
+            }
+            missing = [r for r in rows if r[0] not in existing]
+            if missing:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO attachments_meta("
+                    "attachment_id, session_id, thread_key, kind, filename, "
+                    "mime_type, size_bytes, created_at"
+                    ") VALUES (?, '', '', ?, ?, ?, ?, ?)",
+                    missing,
+                )
+
+        await ledger._run_write(_insert_missing)
 
     async def _search_structured(
         self, kind: str, qp: Any, backlog: int
@@ -629,6 +655,26 @@ class ClientThreadApi:
                 if until:
                     where.append("a.created_at <= ?")
                     params.append(until)
+                legacy_where = [
+                    "t.granted_approval_scope != ''",
+                    "NOT EXISTS (SELECT 1 FROM task_approvals x "
+                    "WHERE x.task_id = t.task_id)",
+                ]
+                if tk:
+                    legacy_where.append("t.thread_key = ?")
+                    params.append(tk)
+                if q:
+                    legacy_where.append(
+                        "(t.prompt LIKE ? ESCAPE '\\' "
+                        "OR t.granted_approval_scope LIKE ? ESCAPE '\\')"
+                    )
+                    params.extend([needle, needle])
+                if since:
+                    legacy_where.append("t.updated_at >= ?")
+                    params.append(since)
+                if until:
+                    legacy_where.append("t.updated_at <= ?")
+                    params.append(until)
                 sql = (
                     "SELECT a.approval_id AS id, a.task_id, a.thread_key, "
                     "a.action, a.actor, a.scope, a.summary, a.created_at, "
@@ -650,14 +696,9 @@ class ClientThreadApi:
                     "COALESCE(th.archived_at, '') AS archived_at "
                     "FROM tasks t LEFT JOIN threads th "
                     "ON th.thread_key = t.thread_key "
-                    "WHERE t.granted_approval_scope != '' "
-                    "AND NOT EXISTS (SELECT 1 FROM task_approvals x "
-                    "WHERE x.task_id = t.task_id) "
-                    + (" AND t.thread_key = ?" if tk else "")
+                    "WHERE " + " AND ".join(legacy_where)
                     + " ORDER BY created_at DESC LIMIT 300"
                 )
-                if tk:
-                    params.append(tk)
                 rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
                 return rows
 
@@ -728,6 +769,21 @@ class ClientThreadApi:
             if tk:
                 where.append("(a.thread_key = ? OR a.session_id = ?)")
                 params.extend([tk, tk])
+            if since:
+                where.append("a.created_at >= ?")
+                params.append(since)
+            if until:
+                where.append("a.created_at <= ?")
+                params.append(until)
+            spec_sql = (
+                "COALESCE((SELECT t.specialist FROM tasks t "
+                "WHERE (a.session_id != '' AND t.session_id = a.session_id) "
+                "OR (a.thread_key != '' AND t.thread_key = a.thread_key) "
+                "ORDER BY t.created_at DESC LIMIT 1), 'main')"
+            )
+            if spec:
+                where.append(f"{spec_sql} = ?")
+                params.append(spec)
             sql = (
                 "SELECT a.*, "
                 "COALESCE((SELECT th.workspace FROM threads th "
@@ -741,7 +797,8 @@ class ClientThreadApi:
                 "COALESCE((SELECT th.archived_at FROM threads th "
                 "WHERE th.thread_key = a.thread_key "
                 "OR th.last_session_id = a.session_id LIMIT 1), '') "
-                "AS archived_at "
+                "AS archived_at, "
+                f"{spec_sql} AS specialist "
                 "FROM attachments_meta a WHERE "
                 + " AND ".join(where)
                 + " ORDER BY a.created_at DESC LIMIT 300"
@@ -766,7 +823,7 @@ class ClientThreadApi:
                     "task_id": "",
                     "session_id": r.get("session_id") or "",
                     "source": "",
-                    "specialist": "main",
+                    "specialist": r.get("specialist") or "main",
                     "workspace": r.get("workspace") or "",
                     "kind": "attachment",
                     "turn": 0,
