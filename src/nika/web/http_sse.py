@@ -34,7 +34,6 @@ def _parse_after_seq(request: Request) -> int:
     return _parse_ascii_uint(raw) or 0
 
 
-
 def _same_delta_stream(prev: OutputEvent, ev: OutputEvent) -> bool:
     return (
         prev.kind == "text_delta"
@@ -43,6 +42,7 @@ def _same_delta_stream(prev: OutputEvent, ev: OutputEvent) -> bool:
         and prev.session_id == ev.session_id
         and prev.specialist == ev.specialist
         and prev.payload.get("step") == ev.payload.get("step")
+        and prev.payload.get("attempt") == ev.payload.get("attempt")
         and prev.payload.get("channel") == ev.payload.get("channel")
     )
 
@@ -114,9 +114,7 @@ async def _replay_since(
                 run.append(ev)
                 run_bytes += nbytes
             else:
-                chunks.append(
-                    _format_sse_event(ev.seq, _event_wire_dict(ev))
-                )
+                chunks.append(_format_sse_event(ev.seq, _event_wire_dict(ev)))
             if remaining and scanned >= remaining:
                 flush_run()
                 return chunks, cursor, scanned
@@ -138,9 +136,7 @@ async def _drain_overflow(
     if not bus.consume_overflow(queue):
         return None
     rem = max_events - sent if max_events else 0
-    return await _replay_since(
-        bus, thread_key, after_seq=cursor, remaining=rem
-    )
+    return await _replay_since(bus, thread_key, after_seq=cursor, remaining=rem)
 
 
 async def _live_sse_event_stream(
@@ -340,10 +336,7 @@ async def _replay_global_lifecycle(
     max_events: int,
 ) -> tuple[list[bytes], int, int]:
     chunks: list[bytes] = []
-    while (
-        cursor < until_seq
-        and (not max_events or sent < max_events)
-    ):
+    while cursor < until_seq and (not max_events or sent < max_events):
         page = await ledger.list_recent_output_events(
             after_seq=cursor, limit=_SSE_REPLAY_PAGE_SIZE
         )
@@ -428,9 +421,7 @@ async def _global_sse_event_stream(
                 continue
             if ev.kind in _GLOBAL_LIFECYCLE_KINDS:
                 sent += 1
-                yield _format_sse_event(
-                    ev.seq, _global_event_wire_dict(ev)
-                )
+                yield _format_sse_event(ev.seq, _global_event_wire_dict(ev))
             if ev.seq == cursor + 1:
                 cursor += 1
                 while cursor + 1 in ahead:

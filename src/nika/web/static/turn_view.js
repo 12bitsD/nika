@@ -525,12 +525,23 @@ export class TurnView {
     return 'stream';
   }
 
+  deltaAttemptKey(step, attempt = 0) {
+    const att =
+      Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
+    return `${att}:${step}`;
+  }
+
   settle({
     text = '', label = 'done', terminal = false, finalized = false,
     telemetry = '',
   } = {}) {
     this.stopWaiting();
     this.terminal = this.terminal || terminal;
+    if (this.terminal) {
+      // Terminal turns no longer need per-attempt delta prefixes for overlap
+      // trimming; release the extra copy of streamed text.
+      this.appliedDeltaByStep?.clear();
+    }
     this.finalized = this.finalized || finalized;
     this.streaming = false;
     this.syncLiveFlag();
