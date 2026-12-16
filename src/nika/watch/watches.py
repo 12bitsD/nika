@@ -77,9 +77,7 @@ _iso = iso_utc
 _parse_iso = parse_iso_utc
 
 
-def next_watch_check(
-    wake_spec: Mapping[str, Any], ref: datetime
-) -> str | None:
+def next_watch_check(wake_spec: Mapping[str, Any], ref: datetime) -> str | None:
     """Compute next timer wake (cron preferred, else interval_sec)."""
     if wake_spec.get("kind") == "once":
         return None
@@ -132,9 +130,7 @@ async def collect_watch_facts(
     if not argv or any("\x00" in a for a in argv):
         facts["exit_code"] = 127
         facts["data"] = watch.cursor.get("data")
-        facts["count"] = int(
-            watch.cursor.get("count", len(watch.work_keys))
-        )
+        facts["count"] = int(watch.cursor.get("count", len(watch.work_keys)))
         return facts
     timeout = min(
         _CHECK_MAX_SECONDS,
@@ -143,7 +139,11 @@ async def collect_watch_facts(
     cwd_raw = str(watch.check_spec.get("cwd") or "").strip()
     cwd = Path(cwd_raw) if cwd_raw else None
     check_env = _check_env(env if env is not None else os.environ)
-    if os.name == "nt" and argv[0].lower() in ("python", "python3", "python3.exe"):
+    if os.name == "nt" and argv[0].lower() in (
+        "python",
+        "python3",
+        "python3.exe",
+    ):
         if not getattr(sys, "frozen", False) and sys.executable:
             argv[0] = sys.executable
         else:
@@ -197,10 +197,7 @@ def build_wake_prompt(
         watch.step_prompt,
         "",
         "## 长期备注（standing notes）",
-        *(
-            [f"- {note}" for note in watch.standing_notes[-20:]]
-            or ["（无）"]
-        ),
+        *([f"- {note}" for note in watch.standing_notes[-20:]] or ["（无）"]),
         "",
         "## 进度游标（cursor）",
         json.dumps(watch.cursor, ensure_ascii=False)[:2000],
@@ -213,8 +210,10 @@ def build_wake_prompt(
     if events:
         for ev in reversed(events[-10:]):
             raw = json.dumps(ev.payload, ensure_ascii=False)[:_EVENT_TEXT_MAX]
-            body = raw.replace("&", "&amp;").replace("<", "&lt;").replace(
-                ">", "&gt;"
+            body = (
+                raw.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
             )
             src = re.sub(r"[^a-zA-Z0-9_.:-]", "_", ev.source)[:48]
             kind = re.sub(r"[^a-zA-Z0-9_.:-]", "_", ev.kind)[:48]
@@ -453,7 +452,9 @@ class WatchRunner:
                 if summary:
                     lines.append(f"  {summary[:400]}")
         else:
-            lines.append(f"Watch 触发（{', '.join(watch.wake_reasons[-3:])}）。")
+            lines.append(
+                f"Watch 触发（{', '.join(watch.wake_reasons[-3:])}）。"
+            )
         envelope = IngressEnvelope(
             event_id=f"watch_notify:{watch.watch_id}:{watch.wake_count}",
             source=IngressSource.WEB,
@@ -472,7 +473,7 @@ class WatchRunner:
         ref = now or datetime.now(UTC)
         watches = await self._ledger.list_leased_watches()
         for watch in watches:
-            if watch.state in TERMINAL_WATCH_STATES and watch.state != "done":
+            if watch.state in TERMINAL_WATCH_STATES:
                 continue
             task = (
                 await self._ledger.get_task(watch.lease_task_id)
@@ -552,8 +553,10 @@ class WatchRunner:
     ) -> None:
         status: TaskStatus | None = task.status if task is not None else None
         interrupted = status is not None and status.value == "interrupted"
-        failed = status is None or status.value == "failed" or (
-            interrupted and watch.schedule_id is None
+        failed = (
+            status is None
+            or status.value == "failed"
+            or (interrupted and watch.schedule_id is None)
         )
         facts = await collect_watch_facts(watch, env=self._env)
         until_ok = bool(evaluate(watch.until_expr, facts))
@@ -693,9 +696,7 @@ class WatchRunner:
         await self._ledger.update_watch_state(
             wid,
             tr.snap.state,
-            next_check_at=(
-                watch.next_check_at if watch.schedule_id else None
-            ),
+            next_check_at=(watch.next_check_at if watch.schedule_id else None),
             lease_task_id=task_id,
             lease_until=lease_exp,
         )
@@ -751,14 +752,11 @@ class WatchRunner:
             updated = await self._ledger.get_watch(watch_id)
         return updated
 
-    async def _poll_internal_all(
-        self, watches: Sequence[WatchRecord]
-    ) -> None:
+    async def _poll_internal_all(self, watches: Sequence[WatchRecord]) -> None:
         if not watches:
             return
         seqs = [
-            int(_poller_bookmarks(w).get("internal_seq") or 0)
-            for w in watches
+            int(_poller_bookmarks(w).get("internal_seq") or 0) for w in watches
         ]
         if self._internal_seq is None:
             self._internal_seq = min(seqs)
