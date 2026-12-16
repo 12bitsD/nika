@@ -146,15 +146,24 @@ async def test_usage_workspace_local_bucket_matches_rankings(
         for tid in ("t_local", "t_proj"):
             await ledger.record_usage(
                 UsageEvent(
-                    specialist="main", provider_name="p", model_id="m",
-                    input_tokens=100, output_tokens=50, cached_tokens=0,
-                    est_cost_usd=0.01, thread_key=tid,
+                    specialist="main",
+                    provider_name="p",
+                    model_id="m",
+                    input_tokens=100,
+                    output_tokens=50,
+                    cached_tokens=0,
+                    est_cost_usd=0.01,
+                    thread_key=tid,
                 )
             )
         await ledger.record_usage(
             UsageEvent(
-                specialist="main", provider_name="p", model_id="m",
-                input_tokens=40, output_tokens=10, cached_tokens=0,
+                specialist="main",
+                provider_name="p",
+                model_id="m",
+                input_tokens=40,
+                output_tokens=10,
+                cached_tokens=0,
                 est_cost_usd=0.005,
             )
         )
@@ -169,7 +178,9 @@ async def test_usage_workspace_local_bucket_matches_rankings(
                 )
             ).json()
             local_rank = next(
-                r for r in all_resp["rankings"]["workspaces"] if r["workspace"] == "local"
+                r
+                for r in all_resp["rankings"]["workspaces"]
+                if r["workspace"] == "local"
             )
             filtered = (
                 await client.get(
@@ -177,8 +188,12 @@ async def test_usage_workspace_local_bucket_matches_rankings(
                     params={"group_by": "workspace", "workspaces": "local"},
                 )
             ).json()
-            assert filtered["totals"]["input_tokens"] == local_rank["input_tokens"]
-            assert filtered["totals"]["est_cost_usd"] == local_rank["est_cost_usd"]
+            assert (
+                filtered["totals"]["input_tokens"] == local_rank["input_tokens"]
+            )
+            assert (
+                filtered["totals"]["est_cost_usd"] == local_rank["est_cost_usd"]
+            )
     finally:
         await ledger.close()
 
@@ -192,9 +207,14 @@ async def test_usage_cache_isolated_per_db_and_invalidated_on_workspace_update(
         for led, ws in ((l1, "/ws/alpha"), (l2, "/ws/beta")):
             await led.record_usage(
                 UsageEvent(
-                    specialist="main", provider_name="p", model_id="m",
-                    input_tokens=10, output_tokens=5, cached_tokens=0,
-                    est_cost_usd=0.001, thread_key="web:x",
+                    specialist="main",
+                    provider_name="p",
+                    model_id="m",
+                    input_tokens=10,
+                    output_tokens=5,
+                    cached_tokens=0,
+                    est_cost_usd=0.001,
+                    thread_key="web:x",
                 )
             )
 
@@ -219,7 +239,10 @@ async def test_usage_cache_isolated_per_db_and_invalidated_on_workspace_update(
                         "/api/dashboard/usage", params={"group_by": "workspace"}
                     )
                 ).json()
-                assert data["rankings"]["workspaces"][0]["workspace"] == expected_ws
+                assert (
+                    data["rankings"]["workspaces"][0]["workspace"]
+                    == expected_ws
+                )
                 if led is l1:
                     # Mutate threads.workspace only (no new usage_stats rows).
                     await led._run_write(
@@ -230,10 +253,14 @@ async def test_usage_cache_isolated_per_db_and_invalidated_on_workspace_update(
                     )
                     moved = (
                         await client.get(
-                            "/api/dashboard/usage", params={"group_by": "workspace"}
+                            "/api/dashboard/usage",
+                            params={"group_by": "workspace"},
                         )
                     ).json()
-                    assert moved["rankings"]["workspaces"][0]["workspace"] == "/ws/moved"
+                    assert (
+                        moved["rankings"]["workspaces"][0]["workspace"]
+                        == "/ws/moved"
+                    )
     finally:
         await l1.close()
         await l2.close()
@@ -246,14 +273,19 @@ async def test_usage_tasks_aggregates_in_sql_not_full_scan(
     for idx in range(30):
         await ledger.record_usage(
             UsageEvent(
-                specialist="main", provider_name="p", model_id="m",
-                input_tokens=10 + idx, output_tokens=5, cached_tokens=0,
+                specialist="main",
+                provider_name="p",
+                model_id="m",
+                input_tokens=10 + idx,
+                output_tokens=5,
+                cached_tokens=0,
                 est_cost_usd=0.001 * (idx + 1),
-                task_id=f"task_{idx % 3}", thread_key="web:t",
+                task_id=f"task_{idx % 3}",
+                thread_key="web:t",
             )
         )
     statements: list[str] = []
-    orig_read = ledger._read_fast
+    orig_read = ledger.read_usage_offloop
 
     async def _spy_read(fn: Any) -> Any:
         def _wrapped(conn: sqlite3.Connection) -> Any:
@@ -265,7 +297,7 @@ async def test_usage_tasks_aggregates_in_sql_not_full_scan(
 
         return await orig_read(_wrapped)
 
-    ledger._read_fast = _spy_read  # type: ignore[method-assign]
+    ledger.read_usage_offloop = _spy_read  # type: ignore[method-assign]
     app = _make_app(ledger)
     try:
         async with httpx.AsyncClient(
@@ -308,8 +340,12 @@ async def test_usage_cache_not_busted_by_unrelated_writes_and_stable_key(
     try:
         await ledger.record_usage(
             UsageEvent(
-                specialist="main", provider_name="p", model_id="m",
-                input_tokens=10, output_tokens=5, cached_tokens=0,
+                specialist="main",
+                provider_name="p",
+                model_id="m",
+                input_tokens=10,
+                output_tokens=5,
+                cached_tokens=0,
                 est_cost_usd=0.01,
             )
         )
@@ -327,13 +363,18 @@ async def test_usage_cache_not_busted_by_unrelated_writes_and_stable_key(
             for i in range(3):
                 await ledger.accept_ingress(
                     IngressEnvelope(
-                        f"ev-unrel-{i}", "web", "web:unrel", "hi",
+                        f"ev-unrel-{i}",
+                        "web",
+                        "web:unrel",
+                        "hi",
                         ReplyTarget(ReplyKind.WEB_ONLY),
                     )
                 )
             for _ in range(3):
                 await client.get("/api/dashboard/usage")
-            assert builds == 1, f"usage cache rebuilt {builds}x on unrelated writes"
+            assert builds == 1, (
+                f"usage cache rebuilt {builds}x on unrelated writes"
+            )
     finally:
         http_dashboard._query_usage_fast = orig
         await ledger.close()
@@ -394,17 +435,21 @@ async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
             # (NOT 2026-05-07 from the hardcoded UTC+8 day_local column).
             assert usage["series"][0]["day"] == "2026-05-06"
             assert usage["series"][0]["total_tokens"] == 1500, usage["series"]
-            assert usage["series"][0]["by_specialist"]["coder"]["tokens"] == 1500
+            assert (
+                usage["series"][0]["by_specialist"]["coder"]["tokens"] == 1500
+            )
 
             # Seed a row at 01:30 UTC today: in UTC-4 it belongs to yesterday
             # 21:30, whereas UTC day_utc / hardcoded UTC+8 day_local say today.
             from datetime import timedelta
 
             now_utc = datetime.now(UTC)
-            early_utc = now_utc.replace(hour=1, minute=30, second=0, microsecond=0)
+            early_utc = now_utc.replace(
+                hour=1, minute=30, second=0, microsecond=0
+            )
             ny_yesterday = (
-                early_utc + timedelta(minutes=-240)
-            ).date().isoformat()
+                (early_utc + timedelta(minutes=-240)).date().isoformat()
+            )
             utc_today = early_utc.date().isoformat()
             assert ny_yesterday != utc_today
 
@@ -425,8 +470,12 @@ async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
                 )
             ).json()
             by_day = {d["day"]: d for d in summary["usage_daily"]}
-            assert by_day[ny_yesterday]["input_tokens"] == 777, summary["usage_daily"]
-            assert by_day[utc_today]["input_tokens"] == 0, summary["usage_daily"]
+            assert by_day[ny_yesterday]["input_tokens"] == 777, summary[
+                "usage_daily"
+            ]
+            assert by_day[utc_today]["input_tokens"] == 0, summary[
+                "usage_daily"
+            ]
 
             tasks = (
                 await client.get(
