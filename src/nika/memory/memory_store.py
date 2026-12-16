@@ -955,19 +955,63 @@ def _wrap_auto_block(rendered: str) -> str:
     return f"{_AUTO_BLOCK_START}\n{rendered.strip()}\n{_AUTO_BLOCK_END}\n"
 
 
-def _read_sha_record(root: Path) -> tuple[str, str]:
+def _read_sha_record(root: Path) -> tuple[str, str, str]:
     sha_path = root / _L0_RENDER_SHA_FILE
     if not sha_path.is_file() or sha_path.is_symlink():
-        return "", ""
+        return "", "", ""
     try:
         parts = sha_path.read_text(encoding="utf-8").split()
     except OSError:
-        return "", ""
+        return "", "", ""
+    if len(parts) >= 3:
+        return parts[0], parts[1], parts[2]
     if len(parts) == 2:
-        return parts[0], parts[1]
+        return parts[0], parts[1], ""
     if len(parts) == 1:
-        return "clean", parts[0]
-    return "", ""
+        return "clean", parts[0], ""
+    return "", "", ""
+
+
+def split_memory_manual_section(actual: str) -> tuple[str, str | None]:
+    """Split MEMORY.md into (text outside auto block, inner auto text)."""
+    stripped_lines = [
+        ln
+        for ln in actual.splitlines()
+        if ln.strip() not in (_AUTO_BLOCK_START, _AUTO_BLOCK_END)
+    ]
+    if (
+        actual.count(_AUTO_BLOCK_START) == 1
+        and actual.count(_AUTO_BLOCK_END) == 1
+    ):
+        m = _AUTO_BLOCK_RE.search(actual)
+        if m is not None:
+            outside = (actual[: m.start()] + actual[m.end() :]).strip()
+            inner = m.group(0)[
+                len(_AUTO_BLOCK_START) : -len(_AUTO_BLOCK_END)
+            ].strip()
+            return outside, inner
+    return "\n".join(stripped_lines).strip(), None
+
+
+def disk_auto_block_was_edited(memory_dir: Path) -> tuple[str, str, bool]:
+    """Return (manual_text, disk_inner_text, inner_was_edited)."""
+    root = Path(memory_dir)
+    mem = root / "MEMORY.md"
+    if mem.is_symlink() or not mem.is_file():
+        return "", "", False
+    try:
+        actual = mem.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return "", "", False
+    outside, inner = split_memory_manual_section(actual)
+    if inner is None:
+        return outside, "", True
+    _mode, _recorded, inner_sha = _read_sha_record(root)
+    edited = bool(
+        inner_sha
+        and hashlib.sha256(inner.encode("utf-8")).hexdigest() != inner_sha
+    )
+    return outside, inner, edited
 
 
 def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
@@ -983,7 +1027,7 @@ def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
         actual = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return True
-    mode, recorded = _read_sha_record(root)
+    mode, recorded, _inner_sha = _read_sha_record(root)
     if not recorded:
         return False
     if hashlib.sha256(raw).hexdigest() == recorded:
@@ -1051,7 +1095,7 @@ def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
     except (OSError, UnicodeDecodeError) as exc:
         logger.warning("Skipping L0 write: cannot decode MEMORY.md (%s)", exc)
         return
-    mode, recorded = _read_sha_record(root)
+    mode, recorded, _inner_sha = _read_sha_record(root)
     digest = hashlib.sha256(raw).hexdigest()
     plan = _plan_l0_write(exists, actual, mode, recorded, digest, rendered)
     if plan is None:
@@ -1072,7 +1116,10 @@ def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
         _backup_legacy_memory(root, raw)
     atomic_write_text(mem, new_text)
     new_sha = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
-    atomic_write_text(root / _L0_RENDER_SHA_FILE, f"{new_mode} {new_sha}\n")
+    inner_sha = hashlib.sha256(rendered.strip().encode("utf-8")).hexdigest()
+    atomic_write_text(
+        root / _L0_RENDER_SHA_FILE, f"{new_mode} {new_sha} {inner_sha}\n"
+    )
 
 
 def _l0_atom_visible(atom: Atom, role: str) -> bool:
@@ -1209,19 +1256,32 @@ def render_l0(
     ]
     kept_core = _pack_l0_lines(
         [*primary, *overflow],
+        primary_count=len(primary),
         protected_ids={a.id for a in (*core_prefs, *redline_lessons)},
         byte_budget=core_byte_budget,
         line_budget=core_line_budget,
     )
     rendered = "\n".join(header + kept_core + footer).rstrip() + "\n"
     if write:
-        _write_l0_preserving_manual(Path(memory_dir), rendered)
+        disk_rendered = (
+            rendered
+            if role == "main"
+            else render_l0(
+                memory_dir,
+                specialist="main",
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+                write=False,
+            )
+        )
+        _write_l0_preserving_manual(Path(memory_dir), disk_rendered)
     return rendered
 
 
 def _pack_l0_lines(
     ordered: Sequence[Atom],
     *,
+    primary_count: int,
     protected_ids: set[str],
     byte_budget: int,
     line_budget: int,
@@ -1231,7 +1291,7 @@ def _pack_l0_lines(
     used_bytes = 0
     seen_exact: set[str] = set()
     seen_grams: list[set[str]] = []
-    for atom in ordered:
+    for idx, atom in enumerate(ordered):
         norm = normalize_atom_text(atom.text).lower()
         if not norm or norm in seen_exact:
             continue
@@ -1246,6 +1306,8 @@ def _pack_l0_lines(
         line = f"- {cleaned}{tag}"
         cost = len(line.encode("utf-8")) + 1
         if len(kept) >= line_budget or used_bytes + cost > byte_budget:
+            if idx < primary_count:
+                continue
             break
         seen_exact.add(norm)
         seen_grams.append(grams)

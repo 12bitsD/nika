@@ -20,6 +20,7 @@ from typing import Any
 
 from .memory_store import (
     SCOPE_TAG_RE,
+    disk_auto_block_was_edited,
     list_all_atoms,
     memory_md_is_hand_edited,
     render_l0,
@@ -29,6 +30,9 @@ from .memory_store import (
 
 MAX_MEMORY_MD_LINES = 200
 MAX_MEMORY_MD_BYTES = 6000
+MANUAL_MEMORY_MAX_LINES = 40
+MANUAL_MEMORY_MAX_BYTES = 1500
+_AUTO_MARKER_LINES = frozenset({"<!-- auto:start -->", "<!-- auto:end -->"})
 
 
 @dataclass(frozen=True)
@@ -67,11 +71,28 @@ def _read_scoped_memory(
         raw_lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeDecodeError):
         return ""
+    return _filter_scoped_lines(
+        raw_lines,
+        specialist=specialist,
+        max_lines=max_lines,
+        max_bytes=max_bytes,
+    )
+
+
+def _filter_scoped_lines(
+    raw_lines: Sequence[str],
+    *,
+    specialist: str,
+    max_lines: int,
+    max_bytes: int,
+) -> str:
     out: list[str] = []
     used_bytes = 0
     for raw_line in raw_lines:
         if len(out) >= max_lines:
             break
+        if raw_line.strip() in _AUTO_MARKER_LINES:
+            continue
         match = SCOPE_TAG_RE.search(raw_line)
         scope = match.group(1) if match else "global"
         if not scope_visible(scope, specialist):
@@ -171,9 +192,9 @@ class FrozenPrefixAssembler:
             if mem_path.is_file():
                 canonical = render_l0(root, specialist="main", write=False)
                 if memory_md_is_hand_edited(root, canonical):
-                    manual = _read_scoped_memory(mem_path, specialist=role)
-                    if manual:
-                        return manual
+                    combined = _compose_manual_and_role_l0(root, role)
+                    if combined:
+                        return combined
             rendered = render_l0(root, specialist=role, write=False)
             lines = [
                 SCOPE_TAG_RE.sub("", ln).rstrip()
@@ -208,6 +229,43 @@ class FrozenPrefixAssembler:
         """Evict cached prefix once a session is permanently closed."""
         for key in [k for k in self._cache if k[0] == session_id]:
             self._cache.pop(key, None)
+
+
+def _compose_manual_and_role_l0(root: Path, role: str) -> str:
+    manual_raw, disk_inner, inner_edited = disk_auto_block_was_edited(root)
+    manual = (
+        _filter_scoped_lines(
+            manual_raw.splitlines(),
+            specialist=role,
+            max_lines=MANUAL_MEMORY_MAX_LINES,
+            max_bytes=MANUAL_MEMORY_MAX_BYTES,
+        )
+        if manual_raw
+        else ""
+    )
+    manual_bytes = len(manual.encode("utf-8"))
+    manual_lines = len(manual.splitlines())
+    auto_bytes = max(1000, MAX_MEMORY_MD_BYTES - manual_bytes - 2)
+    auto_lines = max(30, MAX_MEMORY_MD_LINES - manual_lines - 1)
+    if inner_edited and disk_inner:
+        auto_part = _filter_scoped_lines(
+            disk_inner.splitlines(),
+            specialist=role,
+            max_lines=auto_lines,
+            max_bytes=auto_bytes,
+        )
+    else:
+        rendered = render_l0(
+            root,
+            specialist=role,
+            write=False,
+            max_bytes=auto_bytes,
+            max_lines=auto_lines,
+        )
+        auto_part = "\n".join(
+            SCOPE_TAG_RE.sub("", ln).rstrip() for ln in rendered.splitlines()
+        ).strip()
+    return "\n\n".join(part for part in (manual, auto_part) if part)
 
 
 TASK_SNAPSHOT_MAX_BYTES = 2048
