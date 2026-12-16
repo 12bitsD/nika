@@ -648,7 +648,7 @@ class ClientThreadApi:
         )
 
     def _history_cache_headers(
-        self, request: Request, thread: Any, tk: str
+        self, request: Request, thread: Any, tk: str, epoch: str = ""
     ) -> tuple[dict[str, str], int, int, bool, str]:
         qp = request.query_params
         after = _parse_after_seq(request)
@@ -661,7 +661,7 @@ class ClientThreadApi:
         read_seq = thread.last_read_seq if thread is not None else 0
         etag_src = (
             f"v3|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
-            f"|{turn_limit}|{before_turn}|lr:{read_seq}"
+            f"|{turn_limit}|{before_turn}|lr:{read_seq}|ep:{epoch}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
@@ -1057,7 +1057,7 @@ class ClientThreadApi:
         thread = await deps.ledger.get_thread(tk)
         focus = thread.focus_specialist if thread is not None else "main"
         headers, _, turn_limit, compact, before_turn = (
-            self._history_cache_headers(request, thread, tk)
+            self._history_cache_headers(request, thread, tk, epoch)
         )
         inm = request.headers.get("if-none-match", "")
         etag = headers["ETag"]

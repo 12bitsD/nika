@@ -885,6 +885,23 @@ export class FeedView {
         for (const turn of turns || []) {
           const view = this.turns.get(turn?.task_id);
           if (view?.isHistorical) {
+            if (
+              !view.terminal
+              && this._preHistoryKeys?.has(turn?.task_id)
+              && TERMINAL.has(turn?.status)
+            ) {
+              this.settleTurn(
+                view,
+                { label: turn.status, terminal: true },
+                turn.completed_at || turn.updated_at || '',
+              );
+              this.advancePhase(turn.task_id, 'terminal', {
+                specialist: turn.specialist,
+              });
+              this.activeTasks.delete(turn.task_id);
+              this.waitingTasks.delete(turn.task_id);
+              this.activeSig = '';
+            }
             view.markSettled();
           }
         }
@@ -980,7 +997,7 @@ export class FeedView {
     );
   }
 
-  hydrateTurnPrompt(view, meta = {}) {
+  hydrateTurnPrompt(view, meta = {}, { refreshDispatch = false } = {}) {
     if (!view || !meta) {
       return;
     }
@@ -989,7 +1006,8 @@ export class FeedView {
       view.promptText = prompt;
     }
     if (this.isStructuredDispatch(meta)) {
-      if (!view.dispatchCard) {
+      if (!view.dispatchCard || refreshDispatch) {
+        const created = !view.dispatchCard;
         view.updateDispatch(
           {
             taskId: meta.task_id || view.key,
@@ -1007,11 +1025,13 @@ export class FeedView {
           },
           this.dispatchHooks(),
         );
-        view.syncDispatchProjection?.(
-          this.hooks.activeAgent ? this.hooks.activeAgent() : '',
-        );
+        if (created) {
+          view.syncDispatchProjection?.(
+            this.hooks.activeAgent ? this.hooks.activeAgent() : '',
+          );
+          this.filterDirty = true;
+        }
         this.board?.upsertFromCard(view.dispatchCard);
-        this.filterDirty = true;
       }
     } else if (prompt && !view.promptRendered) {
       view.addUserLine(prompt, {
@@ -1028,6 +1048,9 @@ export class FeedView {
     }
     const existing = this.turns.get(turn.task_id);
     const prompt = String(turn.prompt || '');
+    const wasShell = Boolean(
+      existing && !existing.promptRendered && !existing.dispatchCard,
+    );
     if (
       this.historicalOnly
       && existing
@@ -1040,9 +1063,45 @@ export class FeedView {
       if (Number(turn.last_seq) > 0) {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
+      this.ensureTurn(turn.task_id, turn.specialist, turn.session_id, turn);
       existing.setSourceMeta(turn);
-      this.syncTurnSession(existing, turn.session_id);
       this.hydrateTurnPrompt(existing, turn);
+      // Only a provisional shell (never hydrated with a prompt or dispatch
+      // card) adopts the snapshot's lifecycle; an already-hydrated live turn
+      // must not be regressed by an overlapping historical page.
+      if (!wasShell) {
+        return existing;
+      }
+      existing.isHistorical = !(
+        this.backfillOpen && ACTIVE_STATUSES.has(turn.status)
+      );
+      existing.isTopLevel = turn.kind === 'ingress' && !turn.parent_task_id;
+      existing.promptTruncated = Boolean(turn.prompt_truncated);
+      if (turn.started_at && !existing.runStartedAt) {
+        existing.runStartedAt = turn.started_at;
+      }
+      if (!existing.terminal) {
+        if (turn.status === 'blocked') {
+          existing.isBlocked = true;
+        }
+        if (TERMINAL.has(turn.status)) {
+          existing.settledAt =
+            turn.completed_at || turn.updated_at || existing.settledAt || '';
+        }
+        if (turn.status === 'need_decision') {
+          this.advancePhase(turn.task_id, 'approval', {
+            specialist: turn.specialist,
+          });
+          this.waitingTasks.add(turn.task_id);
+        }
+      }
+      if (
+        existing.isTopLevel
+        && turn.status
+        && !ACTIVE_STATUSES.has(turn.status)
+      ) {
+        existing.markSettled();
+      }
       return existing;
     }
     if (DECISION_PROMPT_RE.test(prompt)) {
@@ -1161,29 +1220,16 @@ export class FeedView {
     }
     view.promptTruncated = Boolean(p.prompt_truncated);
     view.setCreatedAt(p.created_at || ev.created_at);
-    if (this.isStructuredDispatch(p)) {
-      view.updateDispatch(
-        {
-          taskId: ev.task_id,
-          sender: p.sender_specialist || 'main',
-          status: p.status,
-          reportStatus: p.report_status,
-          queuePosition: Number(p.queue_position) || 0,
-          startedAt: p.started_at,
-          createdAt: p.created_at || ev.created_at,
-          updatedAt: ev.created_at,
-          promptTruncated: p.prompt_truncated,
-          dispatch: p.dispatch,
-        },
-        this.dispatchHooks(),
-      );
-      this.board?.upsertFromCard(view.dispatchCard);
-    } else if (p.prompt) {
-      view.addUserLine(p.prompt, {
-        origin: this.originForKind(p.kind, p),
-        source: resolveTurnSource(p),
-      });
-    }
+    this.hydrateTurnPrompt(
+      view,
+      {
+        ...p,
+        task_id: ev.task_id,
+        created_at: p.created_at || ev.created_at,
+        updated_at: ev.created_at,
+      },
+      { refreshDispatch: true },
+    );
     if (p.status === 'queued' || p.status === 'running') {
       this.advancePhase(ev.task_id, p.status, {
         specialist: ev.specialist,
@@ -1354,7 +1400,7 @@ export class FeedView {
       && this._preHistoryKeys?.has(key)
     ) {
       if (ev.kind === 'task_started') {
-        this.hydrateTurnPrompt(existing, ev.payload || {});
+        // Fall through to onTaskStarted for idempotent prompt hydration.
       } else if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
         // Thread-level specialist switch has no per-turn state to regress.
       } else if (id) {
@@ -1849,6 +1895,10 @@ export class FeedView {
       telemetry: ev.payload?.telemetry || '',
     }, ev.created_at);
     if (this.historicalOnly) {
+      this.advancePhase(ev.task_id, 'terminal', { specialist: ev.specialist });
+      this.activeTasks.delete(ev.task_id);
+      this.waitingTasks.delete(ev.task_id);
+      this.activeSig = '';
       return;
     }
     this.clearApproval(ev.task_id);
@@ -1868,8 +1918,8 @@ export class FeedView {
     const view = this.ensureEventTurn(ev);
     this.consumeTaskResumeActivity(ev.task_id);
     const text = ev.payload?.text || '';
+    const rep = ev.payload?.report_status || 'done';
     if (view.dispatchCard) {
-      const rep = ev.payload?.report_status || 'done';
       const status = rep === 'need_decision'
         ? 'need_decision'
         : rep === 'blocked'
@@ -1887,6 +1937,13 @@ export class FeedView {
     }
     this.settleTurn(view, { text, label: 'done' });
     if (this.historicalOnly) {
+      view.isTopLevel = false;
+      if (rep !== 'need_decision' && rep !== 'blocked') {
+        this.advancePhase(ev.task_id, 'terminal', { specialist: ev.specialist });
+        this.activeTasks.delete(ev.task_id);
+        this.waitingTasks.delete(ev.task_id);
+        this.activeSig = '';
+      }
       return;
     }
     view.isBlocked = ev.payload?.report_status === 'blocked';
@@ -1940,6 +1997,10 @@ export class FeedView {
       onRetry: () => this.deps_retry(),
     });
     if (this.historicalOnly) {
+      this.advancePhase(ev.task_id, 'terminal', { specialist: ev.specialist });
+      this.activeTasks.delete(ev.task_id);
+      this.waitingTasks.delete(ev.task_id);
+      this.activeSig = '';
       return;
     }
     this.clearApproval(ev.task_id);

@@ -1062,7 +1062,7 @@ export class ThreadNavigator {
     const baseStamp = threadStore.threadStamp(tk);
     const startStamp = threadStore.stamp;
     return {
-      onHistory: (data) => {
+      onHistory: (data, ctx) => {
         this.deps.onHistory?.(data);
         if (data?.thread?.thread_key) {
           threadStore.bindRows([data.thread]);
@@ -1095,9 +1095,9 @@ export class ThreadNavigator {
         ) {
           // Sidebar activity from a retired epoch is skipped (merged.applied is
           // false), but the SQLite turns/events snapshot is still a valid prefix:
-          // render it below and re-read in the background to converge onto the
-          // current epoch without ever regressing threadStore.epoch.
-          void this.reloadCurrent();
+          // render it below, then schedule a bounded backoff revalidation on the
+          // same session context (no begin(), so generation/cursor stay intact).
+          session.revalidateHistory?.(ctx);
         }
         if (data?.thread_activity && merged.applied) {
           if (tk === this.curThread) {
@@ -1141,6 +1141,8 @@ export class ThreadNavigator {
           });
           return;
         }
+        const preserveScroll = Boolean(feed.domReady);
+        const savedTop = preserveScroll ? feed.feedEl?.scrollTop || 0 : 0;
         feed.reset();
         if (agentBar) {
           if (agentBar.threadKey && agentBar.threadKey !== tk) {
@@ -1153,7 +1155,13 @@ export class ThreadNavigator {
           hasMoreTurns: Boolean(data.has_more_turns),
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
+          preserveScroll,
         });
+        if (preserveScroll && feed.feedEl) {
+          feed.scroller?.runProgrammatic?.(() => {
+            feed.feedEl.scrollTop = savedTop;
+          });
+        }
       },
       onEvent: (ev) => {
         const evTk = ev.thread_key || this.curThread;

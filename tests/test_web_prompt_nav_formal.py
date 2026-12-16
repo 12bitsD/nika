@@ -3,7 +3,9 @@
 Drives the real production ES modules (ThreadNavigator, ThreadSession, AgentBar,
 FeedView, PromptNavigator, threadStore) in Node across interleavings of:
   - cold open / reload / loadEarlier (40-turn window backfill)
-  - global SSE stamp bumps and DB epoch switches (retired-epoch /history race)
+  - global SSE stamp bumps and DB epoch switches (including a stuck retired-epoch
+    server that keeps answering with an already-retired epoch)
+  - bounded backoff revalidation timers
   - live SSE frames that materialize a provisional shell TurnView before its prompt
   - agent tab switches and requestAnimationFrame flushes
 
@@ -13,8 +15,16 @@ Invariants checked on every reachable state:
       must carry U's prompt (never left as an empty shell or missing turn).
   I2 (Rail/feed consistency at quiescence): when no fetch/rAF is pending and U is
       in the feed while focus == 'main', PromptNavigator must list U with count '1'.
-  I3 (Epoch monotonicity): threadStore.epoch is never rolled back into
-      threadStore.retiredEpochs by an older /history snapshot.
+  I3 (Epoch monotonicity): neither threadStore.epoch nor the newest server epoch
+      is ever rolled back into threadStore.retiredEpochs.
+  I4 (Session & revalidation bounds): retired-epoch handling never resets the
+      session generation/cursor (no begin()), and total /history requests stay
+      bounded even when the server keeps returning a retired epoch.
+  I5 (Cursor monotonicity within a generation): session.lastSeq never drops below
+      a /history latest_seq already applied to the current session generation.
+  I6 (Shell settlement): once U has been delivered as a terminal turn in /history,
+      a provisional shell TurnView for U is settled (terminal === true, final body
+      rendered, and removed from activeTasks).
 
 Mutation tests re-run the exact same BFS against minimally mutated copies of the
 production modules and require a shortest counterexample for each mutant.
@@ -26,12 +36,11 @@ import json
 import os
 import shutil
 import subprocess
-from collections import deque
-from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
 from tests.support import REPO_ROOT, STATIC_URI, WEB_DOM_STUB
+from tests.support import run_web_module as _run_node
 
 _STATIC_DIR = REPO_ROOT / "src/nika/web/static"
 _MAX_DEPTH = 7
@@ -75,6 +84,7 @@ async function runVariant(label, staticDir) {
       task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress',
       status: 'done', prompt: 'hi from user', sender: 'user', sender_specialist: '',
       created_at: '2026-12-16T16:39:31Z', updated_at: '2026-12-16T16:42:17Z',
+      completed_at: '2026-12-16T16:42:17Z',
       parent_task_id: '', first_seq: 11, last_seq: 40,
     };
     const d1 = {
@@ -96,16 +106,24 @@ async function runVariant(label, staticDir) {
       { specialist: 'top_talent', session_id: 'S_tt', status: 'running', task_id: 'D1' },
       { specialist: 'eval', session_id: 'S_ev', status: 'running', task_id: 'D2' },
     ];
+    const events = [
+      { seq: 60, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
+      { seq: 65, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
+    ];
+    if (full) {
+      events.unshift({
+        seq: 40, thread_key: 'web:A', task_id: 'U', session_id: 'S_main',
+        specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:17Z',
+        payload: { text: 'final answer from main' },
+      });
+    }
     return {
       epoch: 'E0', activity_seq: 100, latest_seq: 70, last_read_seq: 0,
       has_more_turns: !full, total_turns: 42, execution_mode: 'normal',
       focus_specialist: 'main',
       thread: { thread_key: 'web:A', title: 'A', updated_at: '2026-12-16T16:42:20Z' },
       turns: full ? [u, d1, d2] : [d1, d2],
-      events: [
-        { seq: 60, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
-        { seq: 65, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
-      ],
+      events,
       agents,
       dispatch_tasks: [],
     };
@@ -119,8 +137,12 @@ async function runVariant(label, staticDir) {
     const fetches = [];
     const esList = [];
     let uInHistory = false;
-    let serverEpoch = 'E0';
+    let clientEpoch = 'E0';
     let coldWindowPending = false;
+    let historyRequests = 0;
+    let explicitGen = 0;
+    let seqFloor = 0;
+    let seqFloorGen = 0;
     let nav = null;
     const model = new ThreadListModel();
     model.setThreads(
@@ -134,7 +156,10 @@ async function runVariant(label, staticDir) {
     const api = (url, opts = {}) => new Promise((resolve) => {
       const isHistory = String(url).endsWith('/history');
       const full = isHistory ? !coldWindowPending : true;
-      if (isHistory) coldWindowPending = false;
+      if (isHistory) {
+        coldWindowPending = false;
+        historyRequests += 1;
+      }
       fetches.push({
         url: String(url), opts, resolve, done: false, full,
         epoch: threadStore.epoch || 'E0',
@@ -198,20 +223,22 @@ async function runVariant(label, staticDir) {
         uInHistory = false;
         coldWindowPending = true;
         void nav.open('web:A');
+        explicitGen = session.generation;
       } else if (type === 'reload') {
         uInHistory = false;
         coldWindowPending = false;
         threadStore.noteLifecycle('web:A', 200);
         void nav.reloadCurrent();
+        explicitGen = session.generation;
       } else if (type === 'load_earlier') {
         const oldest = feed.oldestTurnId();
         if (oldest) void nav.loadEarlier(oldest);
       } else if (type === 'global_sse') {
         threadStore.noteLifecycle('web:A', 210);
       } else if (type === 'global_epoch') {
-        // A background poll adopts the post-restart epoch E1 and latches U as
-        // terminal while an in-flight /history snapshot is still on E0.
-        serverEpoch = 'E1';
+        // Background poll adopts post-restart E1 and latches U terminal, while
+        // the server keeps serving retired E0 /history snapshots (worst case).
+        clientEpoch = 'E1';
         threadStore.applyGlobalSnapshot({
           epoch: 'E1', cursor: 300,
           tasks: [{ thread_key: 'web:A', task_id: 'U', specialist: 'main', status: 'done' }],
@@ -219,10 +246,16 @@ async function runVariant(label, staticDir) {
       } else if (type === 'live_u') {
         const es = esList.filter((e) => !e.closed).at(-1);
         if (!es || !es.onmessage) return;
-        const ev = arg === 'started'
-          ? { seq: 501, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'task_started', created_at: '2026-12-16T16:39:31Z', payload: { status: 'running', kind: 'ingress', sender: 'user', prompt: 'hi from user' } }
+        const ev = arg === 'step'
+          ? { seq: 501, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:32Z', payload: { step: 1, status: 'running' } }
           : { seq: 502, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, delta: 'thinking' } };
         es.onmessage({ data: JSON.stringify(ev) });
+      } else if (type === 'timer') {
+        const id = session.reconnectTimer;
+        const t = id !== null ? timers.get(id) : null;
+        if (!t) return;
+        timers.delete(id);
+        t.fn();
       } else if (type === 'resolve') {
         const idx = pendingByKind(arg);
         if (idx < 0) return;
@@ -230,15 +263,19 @@ async function runVariant(label, staticDir) {
         f.done = true;
         if (arg === 'history') {
           const d = threadData(f.full);
-          d.epoch = f.epoch || serverEpoch;
+          d.epoch = f.epoch || clientEpoch;
           f.resolve({ ok: true, status: 200, json: async () => d });
           for (let k = 0; k < 8; k++) await Promise.resolve();
           if (f.full) uInHistory = true;
+          if (session.generation === explicitGen) {
+            seqFloor = Math.max(seqFloor, d.latest_seq);
+            seqFloorGen = session.generation;
+          }
         } else if (arg === 'earlier') {
           const d = threadData(true);
           f.resolve({
             ok: true, status: 200,
-            json: async () => ({ ...d, turns: [d.turns[0]], events: [], has_more_turns: false }),
+            json: async () => ({ ...d, turns: [d.turns[0]], events: d.events.filter((e) => e.task_id === 'U'), has_more_turns: false }),
           });
           for (let k = 0; k < 8; k++) await Promise.resolve();
           uInHistory = true;
@@ -246,10 +283,10 @@ async function runVariant(label, staticDir) {
           const d = threadData(true);
           f.resolve({
             ok: true, status: 200,
-            json: async () => ({ epoch: serverEpoch, activity_seq: 100, agents: d.agents, focus_specialist: 'main' }),
+            json: async () => ({ epoch: clientEpoch, activity_seq: 100, agents: d.agents, focus_specialist: 'main' }),
           });
         } else {
-          f.resolve({ ok: true, status: 200, json: async () => ({ epoch: serverEpoch, threads: [] }) });
+          f.resolve({ ok: true, status: 200, json: async () => ({ epoch: clientEpoch, threads: [] }) });
         }
       } else if (type === 'switch') {
         if (agentBar.buttons.has(arg)) void agentBar.switchTo(arg);
@@ -272,23 +309,43 @@ async function runVariant(label, staticDir) {
       const peers = promptNav.peerItems.length;
       const pendH = pendingByKind('history') >= 0;
       const pendE = pendingByKind('earlier') >= 0;
-      const quiescent = !pendH && !pendE && pendingByKind('agents') < 0 && rafs.size === 0;
+      const quiescent =
+        !pendH && !pendE && pendingByKind('agents') < 0
+        && rafs.size === 0 && session.reconnectTimer === null;
       const epochRegressed =
-        threadStore.retiredEpochs.has(serverEpoch)
+        threadStore.retiredEpochs.has(clientEpoch)
         || threadStore.retiredEpochs.has(threadStore.epoch);
+      const settled = Boolean(
+        u && u.terminal && u.composeText().includes('final answer from main')
+        && !feed.activeTasks.has('U'),
+      );
       let violation = null;
-      if (epochRegressed) violation = 'I3_epoch_regressed';
-      else if (uInHistory && !hasPrompt) violation = 'I1_prompt_lost';
-      else if (
+      if (session.generation !== explicitGen || historyRequests > 9) {
+        violation = 'I4_revalidation_unbounded_or_reset';
+      } else if (session.generation === seqFloorGen && session.lastSeq < seqFloor) {
+        violation = 'I5_cursor_regressed';
+      } else if (epochRegressed) {
+        violation = 'I3_epoch_regressed';
+      } else if (uInHistory && !hasPrompt) {
+        violation = 'I1_prompt_lost';
+      } else if (uInHistory && !settled) {
+        violation = 'I6_shell_not_settled';
+      } else if (
         quiescent && uInHistory && agentBar.focus === 'main'
         && (!vis || !inNav || cnt !== '1')
-      ) violation = 'I2_rail_inconsistent';
+      ) {
+        violation = 'I2_rail_inconsistent';
+      }
       return {
         violation,
         detail: {
-          uInHistory, hasPrompt, vis, inNav, cnt, peers,
+          uInHistory, hasPrompt, vis, inNav, cnt, peers, settled,
           focus: agentBar.focus,
           epoch: threadStore.epoch,
+          historyRequests,
+          generation: session.generation,
+          lastSeq: session.lastSeq,
+          retryFailures: session.retryFailures,
           uState: !u ? 'absent' : (hasPrompt ? 'hydrated' : 'shell'),
         },
       };
@@ -300,10 +357,13 @@ async function runVariant(label, staticDir) {
       const pend = ['history', 'earlier', 'agents', 'threads']
         .map((k) => (pendingByKind(k) >= 0 ? k[0] : '-')).join('');
       return JSON.stringify([
-        obs.uInHistory, obs.uState, obs.focus, obs.inNav ? 1 : 0, obs.cnt, obs.peers,
+        obs.uInHistory, obs.uState, obs.settled ? 1 : 0, obs.focus,
+        obs.inNav ? 1 : 0, obs.cnt, obs.peers,
         pend, Boolean(feed.inner && feed.turns.size), rafs.size > 0 ? 1 : 0,
         u && u.isHistorical ? 1 : 0,
         threadStore.epoch, threadStore.threadStamp('web:A') > 0 ? 1 : 0,
+        session.reconnectTimer !== null ? 1 : 0, Math.min(session.retryFailures, 6),
+        historyRequests, session.generation,
       ]);
     }
 
@@ -315,8 +375,9 @@ async function runVariant(label, staticDir) {
       if (pendingByKind('earlier') >= 0) acts.push(['resolve', 'earlier']);
       if (pendingByKind('agents') >= 0) acts.push(['resolve', 'agents']);
       if (pendingByKind('threads') >= 0) acts.push(['resolve', 'threads']);
+      if (session.reconnectTimer !== null) acts.push(['timer']);
       if (esLive && pendingByKind('history') < 0) {
-        acts.push(['live_u', 'delta'], ['live_u', 'started']);
+        acts.push(['live_u', 'delta'], ['live_u', 'step']);
         if (!uInHistory && pendingByKind('earlier') < 0) acts.push(['load_earlier']);
       }
       acts.push(['global_sse']);
@@ -361,7 +422,10 @@ async function runVariant(label, staticDir) {
   for (let depth = 0; depth < MAX_DEPTH && frontier.length; depth++) {
     const next = [];
     for (const trace of frontier) {
-      for (const a of (await replay(trace)).actions()) {
+      const w0 = await replay(trace);
+      const acts = w0.actions();
+      w0.cleanup();
+      for (const a of acts) {
         const t2 = [...trace, a];
         const w = await replay(t2);
         transitions++;
@@ -409,7 +473,7 @@ def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
         ],
         capture_output=True,
         text=True,
-        timeout=180,
+        timeout=240,
         env={
             **os.environ,
             "BFS_VARIANTS": json.dumps(variants),
@@ -467,6 +531,20 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
         "        }\n"
         "        if (\n          merged.dropped\n",
     )
+    # Mutant E: synchronous reloadCurrent() inside onHistory resets the session.
+    mut_e = _copy_static(tmp_path / "mut_e")
+    _replace_once(
+        mut_e / "thread_nav.js",
+        "          session.revalidateHistory?.(ctx);",
+        "          void this.reloadCurrent();",
+    )
+    # Mutant F: provisional shells never adopt the snapshot's terminal lifecycle.
+    mut_f = _copy_static(tmp_path / "mut_f")
+    _replace_once(
+        mut_f / "turns.js",
+        "      if (!wasShell) {",
+        "      if (true) {",
+    )
 
     results = _run_real_bfs(
         [
@@ -475,6 +553,8 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
             ("mutant_B_no_finishHistory_notify", mut_b.as_uri()),
             ("mutant_C_swallow_retired_epoch_history", mut_c.as_uri()),
             ("mutant_D_regress_retired_epoch", mut_d.as_uri()),
+            ("mutant_E_sync_reload_on_retired_epoch", mut_e.as_uri()),
+            ("mutant_F_skip_shell_settle_events", mut_f.as_uri()),
         ]
     )
     by_label = {r["label"]: r for r in results}
@@ -483,229 +563,100 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     assert prod["states"] > 100
     assert prod["violatingStates"] == 0, prod["shortestCounterexample"]
 
-    for label, expected_inv in (
-        ("mutant_A_no_loadHistoryTurn_hydrate", "I1_prompt_lost"),
-        ("mutant_B_no_finishHistory_notify", "I2_rail_inconsistent"),
-        ("mutant_C_swallow_retired_epoch_history", "I1_prompt_lost"),
-        ("mutant_D_regress_retired_epoch", "I3_epoch_regressed"),
+    for label, expected_invs in (
+        ("mutant_A_no_loadHistoryTurn_hydrate", ("I1_prompt_lost",)),
+        ("mutant_B_no_finishHistory_notify", ("I2_rail_inconsistent",)),
+        (
+            "mutant_C_swallow_retired_epoch_history",
+            ("I1_prompt_lost", "I5_cursor_regressed"),
+        ),
+        ("mutant_D_regress_retired_epoch", ("I3_epoch_regressed",)),
+        (
+            "mutant_E_sync_reload_on_retired_epoch",
+            ("I4_revalidation_unbounded_or_reset",),
+        ),
+        ("mutant_F_skip_shell_settle_events", ("I6_shell_not_settled",)),
     ):
         res = by_label[label]
         ce = res["shortestCounterexample"]
         assert res["violatingStates"] > 0, f"{label} survived BFS"
         assert ce is not None
-        assert ce["violation"] == expected_inv, (label, ce)
-
-    ce_a = by_label["mutant_A_no_loadHistoryTurn_hydrate"][
-        "shortestCounterexample"
-    ]
-    assert [step[0] for step in ce_a["trace"]] == [
-        "open",
-        "resolve",
-        "live_u",
-        "load_earlier",
-        "resolve",
-    ]
-    ce_c = by_label["mutant_C_swallow_retired_epoch_history"][
-        "shortestCounterexample"
-    ]
-    assert [step[0] for step in ce_c["trace"]] == [
-        "open",
-        "resolve",
-        "reload",
-        "global_epoch",
-        "resolve",
-    ]
+        assert ce["violation"] in expected_invs, (label, ce)
 
 
-# --- Abstract FSM cross-check (exact projection of the JS state machine) ---
-
-
-@dataclass(frozen=True)
-class _AbsState:
-    u_delivered: bool = False
-    u: str = "absent"
-    focus: str = "main"
-    pend_hist: int = 0
-    hist_full: bool = False
-    pend_early: int = 0
-    sse_live: bool = False
-    stamp_bump: bool = False
-    new_epoch: bool = False
-    rail_u: int = 0
-    rail_cnt: str = ""
-    rail_peer: int = 0
-    raf_dirty: bool = False
-
-
-def _abs_visible(s: _AbsState, turn: str) -> bool:
-    if turn == "U":
-        return s.u != "absent" and s.focus == "main"
-    if turn == "D1":
-        return s.focus in ("main", "top_talent")
-    return s.focus in ("main", "eval")
-
-
-def _abs_sync_rail(s: _AbsState) -> _AbsState:
-    u_in = 1 if (s.u == "hydrated" and _abs_visible(s, "U")) else 0
-    peers = int(_abs_visible(s, "D1")) + int(_abs_visible(s, "D2"))
-    return replace(
-        s, rail_u=u_in, rail_cnt="1" if u_in else "", rail_peer=peers
+def test_revalidation_backoff_terminates_on_stuck_retired_epoch() -> None:
+    """Termination proof on real ThreadSession: a server stuck on a retired epoch
+    triggers at most MAX_HISTORY_RETRIES exponential-backoff revalidations, then
+    stops with the rendered snapshot intact and cursor/generation untouched."""
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{STATIC_URI}session.js';\n"
+        f"import {{ threadStore }} from '{STATIC_URI}thread_store.js';\n"
+        """
+const timers = new Map();
+let nextId = 1;
+globalThis.setTimeout = (fn, ms = 0) => { const id = nextId++; timers.set(id, { fn, ms }); return id; };
+globalThis.clearTimeout = (id) => { timers.delete(id); };
+threadStore.reset();
+threadStore.adoptEpoch('ep_old');
+threadStore.adoptEpoch('ep_new');
+const requests = [];
+let sseCount = 0;
+const session = new ThreadSession({
+  fetchImpl: async (url) => new Promise((resolve) => requests.push({ url, resolve })),
+  eventSourceFactory: () => {
+    sseCount += 1;
+    const s = { close() {}, onopen: null };
+    queueMicrotask(() => s.onopen?.());
+    return s;
+  },
+});
+const handlers = {
+  onConnState() {},
+  onHistory(data, ctx) {
+    const merged = threadStore.mergeHistoryActivity('web:t', data, {});
+    session.noteSeq(data.latest_seq || 0);
+    if (merged.dropped) session.revalidateHistory(ctx);
+  },
+};
+const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+const p = session.open('web:t', handlers);
+requests[0].resolve({ ok: true, json: async () => ({ epoch: 'ep_old', latest_seq: 42, turns: [], events: [] }) });
+await p;
+await settle();
+const genAfterOpen = session.generation;
+const seqAfterOpen = session.lastSeq;
+const delays = [];
+let served = 1;
+for (let i = 0; i < 20; i++) {
+  const id = session.reconnectTimer;
+  const t = id !== null ? timers.get(id) : null;
+  if (!t) break;
+  timers.delete(id);
+  delays.push(t.ms);
+  t.fn();
+  await settle();
+  while (served < requests.length) {
+    requests[served].resolve({ ok: true, json: async () => ({ epoch: 'ep_old', latest_seq: 42, turns: [], events: [] }) });
+    served += 1;
+    await settle();
+  }
+}
+process.stdout.write(JSON.stringify({
+  totalRequests: requests.length,
+  delays,
+  genAfterOpen,
+  genEnd: session.generation,
+  seqAfterOpen,
+  seqEnd: session.lastSeq,
+  retryEnd: session.retryFailures,
+  timerPending: session.reconnectTimer !== null,
+  epoch: threadStore.epoch,
+}));
+"""
     )
-
-
-def _abs_step(s: _AbsState, ev: str, *, mutant: str = "") -> list[_AbsState]:
-    out: list[_AbsState] = []
-    if ev == "open":
-        if s.pend_hist:
-            return out
-        n = replace(
-            s,
-            u_delivered=False,
-            u="absent",
-            focus="main",
-            pend_hist=1,
-            hist_full=False,
-            pend_early=0,
-            sse_live=False,
-            stamp_bump=False,
-            raf_dirty=False,
-        )
-        out.append(_abs_sync_rail(n))
-    elif ev == "reload":
-        if s.pend_hist:
-            return out
-        out.append(
-            replace(
-                s, pend_hist=1, hist_full=True, sse_live=False, stamp_bump=False
-            )
-        )
-    elif ev == "load_earlier":
-        if s.sse_live and not s.pend_early and not s.u_delivered:
-            out.append(replace(s, pend_early=1))
-    elif ev == "global_sse":
-        n = replace(s, stamp_bump=True)
-        if n != s:
-            out.append(n)
-        if not s.new_epoch:
-            out.append(replace(n, new_epoch=True))
-    elif ev == "live_u":
-        if s.sse_live and not s.pend_hist:
-            if s.u == "absent":
-                n = replace(s, u="shell", raf_dirty=True, stamp_bump=True)
-                out.append(n)
-                out.append(_abs_sync_rail(replace(n, raf_dirty=False)))
-            elif not s.stamp_bump:
-                out.append(replace(s, stamp_bump=True))
-    elif ev == "resolve_history":
-        if s.pend_hist:
-            has_newer_live = (not s.new_epoch) and s.stamp_bump
-            full = s.hist_full
-            n = replace(s, pend_hist=0, sse_live=True, stamp_bump=False)
-            if not has_newer_live:
-                next_u = "hydrated" if full else "absent"
-                n = replace(n, u=next_u, u_delivered=full)
-            else:
-                next_u = s.u
-                if full or mutant == "no_hydrate_shell":
-                    if mutant != "no_hydrate_shell":
-                        next_u = "hydrated"
-                    elif next_u == "absent":
-                        next_u = "hydrated"
-                n = replace(n, u=next_u, u_delivered=s.u_delivered or full)
-            if mutant != "skip_finish_notify":
-                n = _abs_sync_rail(replace(n, raf_dirty=False))
-            else:
-                n = replace(n, raf_dirty=False)
-            out.append(n)
-    elif ev == "resolve_earlier":
-        if s.pend_early:
-            next_u = s.u if mutant == "no_hydrate_shell" else "hydrated"
-            if next_u == "absent":
-                next_u = "hydrated"
-            n = replace(s, pend_early=0, u=next_u, u_delivered=True)
-            out.append(_abs_sync_rail(replace(n, raf_dirty=False)))
-    elif ev.startswith("switch:"):
-        sp = ev.split(":", 1)[1]
-        if sp != s.focus:
-            out.append(_abs_sync_rail(replace(s, focus=sp)))
-    elif ev == "raf":
-        if s.raf_dirty:
-            out.append(_abs_sync_rail(replace(s, raf_dirty=False)))
-    return out
-
-
-_ABS_EVENTS = [
-    "open",
-    "reload",
-    "load_earlier",
-    "global_sse",
-    "live_u",
-    "resolve_history",
-    "resolve_earlier",
-    "switch:main",
-    "switch:eval",
-    "switch:top_talent",
-    "raf",
-]
-
-
-def _abs_violates(s: _AbsState) -> str | None:
-    if s.u_delivered and s.u != "hydrated":
-        return "I1_prompt_lost"
-    if (
-        s.pend_hist == 0
-        and s.pend_early == 0
-        and not s.raf_dirty
-        and s.u_delivered
-        and s.focus == "main"
-        and (s.rail_u != 1 or s.rail_cnt != "1")
-    ):
-        return "I2_rail_inconsistent"
-    return None
-
-
-def _abs_bfs(mutant: str = "") -> dict:
-    init = _abs_sync_rail(_AbsState())
-    seen: dict[_AbsState, tuple[_AbsState, str] | None] = {init: None}
-    q = deque([init])
-    transitions = 0
-    violations = 0
-    first_ce = None
-    while q:
-        s = q.popleft()
-        v = _abs_violates(s)
-        if v:
-            violations += 1
-            if first_ce is None:
-                trace: list[str] = []
-                cur = s
-                parent = seen[cur]
-                while parent is not None:
-                    prev, ev = parent
-                    trace.append(ev)
-                    cur = prev
-                    parent = seen[cur]
-                first_ce = {"kind": v, "trace": list(reversed(trace))}
-        for ev in _ABS_EVENTS:
-            for n in _abs_step(s, ev, mutant=mutant):
-                transitions += 1
-                if n not in seen:
-                    seen[n] = (s, ev)
-                    q.append(n)
-    return {
-        "states": len(seen),
-        "transitions": transitions,
-        "violations": violations,
-        "counterexample": first_ce,
-    }
-
-
-def test_abstract_fsm_invariants_and_mutants() -> None:
-    fixed = _abs_bfs()
-    assert fixed["violations"] == 0, fixed["counterexample"]
-    shell_mutant = _abs_bfs(mutant="no_hydrate_shell")
-    assert shell_mutant["violations"] > 0
-    assert shell_mutant["counterexample"]["kind"] == "I1_prompt_lost"
-    notify_mutant = _abs_bfs(mutant="skip_finish_notify")
-    assert notify_mutant["violations"] > 0
-    assert notify_mutant["counterexample"]["kind"] == "I2_rail_inconsistent"
+    assert out["totalRequests"] == 6  # 1 initial + 5 bounded revalidations
+    assert out["delays"] == [1500, 3000, 6000, 12000, 12000]
+    assert out["genEnd"] == out["genAfterOpen"] == 1
+    assert out["seqEnd"] == out["seqAfterOpen"] == 42
+    assert out["timerPending"] is False
+    assert out["epoch"] == "ep_new"

@@ -174,6 +174,14 @@ const HIST = {json.dumps(_HISTORY)};
 
 function makeWorld() {{
   mockAnimationFrames();
+  const timers = new Map();
+  let nextTimerId = 1;
+  globalThis.setTimeout = (fn, ms = 0) => {{
+    const id = nextTimerId++;
+    timers.set(id, {{ fn, ms }});
+    return id;
+  }};
+  globalThis.clearTimeout = (id) => {{ timers.delete(id); }};
   threadStore.reset();
   globalThis.location = {{ hash: '#web:other' }};
   globalThis.history = {{ replaceState(_s, _t, url) {{
@@ -240,7 +248,7 @@ function makeWorld() {{
   }});
   feed.reset();
   agentBar.reset('web:other');
-  return {{ feed, promptNav, agentBar, nav, session, pendingHist, sseSources }};
+  return {{ feed, promptNav, agentBar, nav, session, pendingHist, sseSources, timers }};
 }}
 
 async function settle() {{
@@ -377,8 +385,14 @@ const firstPaint = {
   epoch: threadStore.epoch,
   ep1Retired: threadStore.retiredEpochs.has('ep1'),
   ep2Retired: threadStore.retiredEpochs.has('ep2'),
-  reloadTriggered: w.pendingHist.length > 1,
+  reloadScheduled: w.timers.size > 0,
+  immediateExtraRequests: w.pendingHist.length - 1,
 };
+for (const [id, t] of [...w.timers.entries()]) {
+  w.timers.delete(id);
+  t.fn();
+}
+await settle();
 if (w.pendingHist.length > 1) {
   w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, epoch: 'ep2' });
 }
@@ -399,7 +413,8 @@ process.stdout.write(JSON.stringify({
     assert first["epoch"] == "ep2"
     assert first["ep1Retired"] is True
     assert first["ep2Retired"] is False
-    assert first["reloadTriggered"] is True
+    assert first["reloadScheduled"] is True
+    assert first["immediateExtraRequests"] == 0
     assert out["finalEpoch"] == "ep2"
     assert out["finalCount"] == "1"
     assert out["newerSnapshotDropped"] is False
@@ -440,6 +455,228 @@ process.stdout.write(JSON.stringify({
     assert out["ep1Retired"] is True
     assert out["ep2Retired"] is False
     assert out["newerSnapshotDropped"] is False
+
+
+def test_retired_epoch_revalidation_is_bounded_and_preserves_session() -> None:
+    """Persistent retired-epoch responses must not loop unboundedly, must back
+    off, and must not reset session.generation or session.lastSeq."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+const p = w.nav.open(TK);
+const genBefore = w.session.generation;
+w.pendingHist[0].resolve(HIST); // retired ep1
+await p;
+await settle();
+const afterFirst = {
+  generation: w.session.generation,
+  lastSeq: w.session.lastSeq,
+  count: w.promptNav.count.textContent,
+  epoch: threadStore.epoch,
+};
+const delays = [];
+let resolvedRequests = 1;
+for (let round = 0; round < 12; round++) {
+  const id = w.session.reconnectTimer;
+  const t = id !== null ? w.timers.get(id) : null;
+  if (!t) break;
+  w.timers.delete(id);
+  delays.push(t.ms);
+  t.fn();
+  await settle();
+  while (resolvedRequests < w.pendingHist.length) {
+    w.pendingHist[resolvedRequests].resolve(HIST);
+    resolvedRequests += 1;
+    await settle();
+  }
+}
+// Fire any remaining session timer once more to prove retries are exhausted.
+const beforeExtra = w.pendingHist.length;
+const lastId = w.session.reconnectTimer;
+const lastTimer = lastId !== null ? w.timers.get(lastId) : null;
+if (lastTimer) {
+  w.timers.delete(lastId);
+  lastTimer.fn();
+}
+await settle();
+process.stdout.write(JSON.stringify({
+  afterFirst,
+  totalHistoryRequests: w.pendingHist.length,
+  requestsAfterExhaustion: w.pendingHist.length - beforeExtra,
+  delays,
+  generationEnd: w.session.generation,
+  lastSeqEnd: w.session.lastSeq,
+  epochEnd: threadStore.epoch,
+}));
+"""
+    )
+    first = out["afterFirst"]
+    assert first["generation"] == 1  # open() called begin() once
+    assert first["generation"] == out["generationEnd"]
+    assert first["lastSeq"] == 200
+    assert out["lastSeqEnd"] >= 200
+    assert first["count"] == "1"
+    assert first["epoch"] == "ep2"
+    assert out["epochEnd"] == "ep2"
+    assert (
+        2 <= out["totalHistoryRequests"] <= 7
+    )  # initial + <=5 bounded retries
+    assert out["requestsAfterExhaustion"] == 0
+    assert out["delays"][0] >= 1000
+    assert out["delays"] == sorted(out["delays"])
+
+
+def test_background_revalidation_preserves_scroll_and_closes_old_sse() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+w.pendingHist[0].resolve(HIST);
+await settle();
+w.feed.feedEl.scrollTop = 420;
+w.feed.scroller.unpin?.();
+const sseBefore = w.sseSources.filter((s) => !s.closed).length;
+// Fire the scheduled revalidation timer.
+for (const [id, t] of [...w.timers.entries()]) {
+  w.timers.delete(id);
+  t.fn();
+}
+await settle();
+if (w.pendingHist.length > 1) {
+  w.pendingHist[1].resolve({ ...HIST, epoch: 'ep2' });
+}
+await settle();
+process.stdout.write(JSON.stringify({
+  requested: w.pendingHist.length,
+  scrollTop: w.feed.feedEl.scrollTop,
+  sseBefore,
+  sseOpenAfter: w.sseSources.filter((s) => !s.closed).length,
+  count: w.promptNav.count.textContent,
+  epoch: threadStore.epoch,
+}));
+"""
+    )
+    assert out["requested"] == 2
+    assert out["scrollTop"] == 420
+    assert out["sseOpenAfter"] == 1
+    assert out["count"] == "1"
+    assert out["epoch"] == "ep2"
+
+
+def test_provisional_shell_turn_settles_from_history_backfill() -> None:
+    """A provisional shell created before its prompt/final must receive both the
+    prompt and the terminal reply when /history backfills."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const turn = HIST.turns[0];
+w.feed.applyEvent({
+  seq: 120, thread_key: TK, task_id: turn.task_id, session_id: turn.session_id,
+  specialist: 'main', kind: 'step', payload: { step: 1, status: 'running' },
+});
+w.feed.markActive(turn.task_id, 'main');
+w.feed.applyHistory(HIST.turns, HIST.events, {
+  historicalOnly: true, backfillOpen: true, preserveScroll: true,
+});
+const view = w.feed.turns.get(turn.task_id);
+process.stdout.write(JSON.stringify({
+  terminal: view.terminal,
+  text: view.composeText(),
+  prompts: view.userInputs.length,
+  hasActions: Boolean(view.actionsEl),
+  stillActive: w.feed.activeTasks.has(turn.task_id),
+  isLiveClass: view.root.classList.contains('is-live'),
+}));
+"""
+    )
+    assert out["terminal"] is True
+    assert "两路分析已在后台并行跑" in out["text"]
+    assert out["prompts"] == 1
+    assert out["hasActions"] is True
+    assert out["stillActive"] is False
+    assert out["isLiveClass"] is False
+
+
+def test_provisional_shell_without_specialist_visible_after_hydrate() -> None:
+    """A shell created by a specialist-less sync defaults spec='main'; once
+    hydrated from history while another specialist is focused, its real spec
+    must make it visible and indexed."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+globalThis.fetch = async () => ({ ok: true, json: async () => ({ ok: true }) });
+await w.agentBar.switchTo('top_talent');
+// Provisional shell for top_talent's dispatch created without specialist.
+w.feed.turns.get('task_disp_tt').root.remove();
+w.feed.turns.delete('task_disp_tt');
+w.feed.applyEvent({
+  seq: 250, thread_key: TK, task_id: 'task_disp_tt', session_id: 'sess_tt_1',
+  specialist: '', kind: 'state_sync', payload: { state: 'queued', queue_position: 1 },
+});
+const shell = w.feed.turns.get('task_disp_tt');
+const specBefore = shell.spec;
+const visibleBefore = w.feed.isTurnVisible(shell);
+const p = w.nav.reloadCurrent();
+threadStore.applySseEvent(TK, {
+  seq: 260, task_id: 'task_disp_eval', specialist: 'eval', kind: 'step',
+  payload: { step: 9 },
+}, {});
+w.pendingHist[w.pendingHist.length - 1].resolve(HIST);
+await p;
+await settle();
+const view = w.feed.turns.get('task_disp_tt');
+process.stdout.write(JSON.stringify({
+  focus: w.agentBar.focus,
+  specBefore,
+  visibleBefore,
+  specAfter: view.spec,
+  visible: w.feed.isTurnVisible(view),
+  domHidden: view.root.classList.contains('hidden'),
+  hasCard: Boolean(view.dispatchCard),
+  peerKeys: w.promptNav.peerItems.map((e) => e.view.key),
+}));
+"""
+    )
+    assert out["focus"] == "top_talent"
+    assert out["specBefore"] == "main"
+    assert out["visibleBefore"] is False
+    assert out["specAfter"] == "top_talent"
+    assert out["visible"] is True
+    assert out["domHidden"] is False
+    assert out["hasCard"] is True
+    assert "task_disp_tt" in out["peerKeys"]
+
+
+def test_prompt_index_syncs_even_when_restore_scroll_throws() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+let syncs = 0;
+const prev = w.feed.hooks.onPromptIndex;
+w.feed.hooks.onPromptIndex = () => { syncs += 1; prev(); };
+w.feed.restoreViewScroll = () => { throw new Error('layout boom'); };
+let threw = false;
+try {
+  w.feed.applyHistory(HIST.turns, HIST.events, {});
+} catch {
+  threw = true;
+}
+process.stdout.write(JSON.stringify({ threw, syncs, count: w.promptNav.count.textContent }));
+"""
+    )
+    assert out["threw"] is True
+    assert out["syncs"] >= 1
+    assert out["count"] == "1"
 
 
 def test_switching_threads_clears_previous_user_inputs_while_loading() -> None:

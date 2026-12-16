@@ -420,6 +420,44 @@ async def test_history_etag_returns_304_when_unchanged_and_200_after_new_event(
         await ledger.close()
 
 
+async def test_history_etag_busts_when_db_epoch_changes(tmp_path: Path) -> None:
+    """Daemon restarts change the DB epoch even when thread rows/seqs are
+    unchanged; /history must not answer 304 with a stale-epoch cached body."""
+    ledger = NikaLedger(tmp_path / "etag_epoch.db")
+    bus = OutputEventBus(ledger)
+    try:
+        await _seed_busy_thread(ledger, bus, turns=2, steps=1)
+        app = _make_app(ledger, bus)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            r1 = await client.get("/api/threads/web:perf/history")
+            etag1 = r1.headers.get("etag")
+            epoch1 = r1.json()["epoch"]
+            assert etag1
+
+            same = await client.get(
+                "/api/threads/web:perf/history",
+                headers={"If-None-Match": etag1},
+            )
+            assert same.status_code == 304
+
+            # Simulate daemon restart / DB swap rotating the epoch only.
+            ledger._epoch = "restarted-epoch-token"
+            r2 = await client.get(
+                "/api/threads/web:perf/history",
+                headers={"If-None-Match": etag1},
+            )
+            assert r2.status_code == 200
+            assert r2.headers.get("etag") != etag1
+            assert r2.json()["epoch"] == "restarted-epoch-token"
+            assert r2.json()["epoch"] != epoch1
+    finally:
+        await ledger.close()
+
+
 async def test_history_compaction_preserves_thread_level_switch_events(
     tmp_path: Path,
 ) -> None:

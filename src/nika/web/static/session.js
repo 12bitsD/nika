@@ -122,7 +122,9 @@ export class ThreadSession {
   }
 
   async openHistory(ctx, isRetry) {
-    ctx.handlers.onConnState('connecting…');
+    if (!this.source) {
+      ctx.handlers.onConnState('connecting…');
+    }
     const signal = this.abortController.signal;
     try {
       const resp = await this.fetchImpl(
@@ -141,12 +143,14 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      ctx.handlers.onHistory(data);
+      ctx.handlers.onHistory(data, ctx);
       this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
         return;
       }
-      this.retryFailures = 0;
+      if (this.reconnectTimer === null) {
+        this.retryFailures = 0;
+      }
       this.connect(ctx);
     } catch (err) {
       const aborted = err?.name === 'AbortError';
@@ -158,13 +162,38 @@ export class ThreadSession {
     }
   }
 
+  revalidateHistory(ctx) {
+    if (!ctx || !this.isCurrent(ctx) || this.reconnectTimer !== null) {
+      return;
+    }
+    this.retryFailures += 1;
+    if (this.retryFailures > MAX_HISTORY_RETRIES) {
+      return;
+    }
+    const backoff = Math.min(this.retryFailures - 1, 3);
+    const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.isCurrent(ctx)) {
+        void this.openHistory(ctx, true);
+      }
+    }, delay);
+  }
+
   connect(ctx) {
+    if (this.source) {
+      const previous = this.source;
+      this.source = null;
+      previous.close();
+    }
     const path = '/events?after_seq=' + this.lastSeq;
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
-        this.retryFailures = 0;
+        if (this.reconnectTimer === null) {
+          this.retryFailures = 0;
+        }
         ctx.handlers.onConnState('live');
       }
     };
