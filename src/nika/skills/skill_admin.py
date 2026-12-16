@@ -124,6 +124,7 @@ class SkillEntry:
     default_roles: tuple[str, ...] = ()
     enabled_roles: tuple[str, ...] = ()
     active_roles: tuple[str, ...] = ()
+    disabled_roles: tuple[str, ...] = ()
     requires_tools: tuple[str, ...] = ()
     missing_tools_by_role: Mapping[str, tuple[str, ...]] = field(
         default_factory=dict
@@ -323,6 +324,7 @@ class SkillAdmin:
         self._registry_error = ""
         self._scan_error = ""
         self._store: SkillConfigStore | None = None
+        self._skill_doc_cache: dict[str, tuple[tuple[int, int], Any]] = {}
         self._configure_paths(
             repo_root=repo_root,
             home_dir=home_dir,
@@ -618,6 +620,7 @@ class SkillAdmin:
             default_roles=tuple(sorted(defaults)),
             enabled_roles=tuple(sorted(effective)),
             active_roles=tuple(active),
+            disabled_roles=tuple(sorted(delta.disabled)),
             requires_tools=required,
             missing_tools_by_role=missing,
             has_scripts=scanned.has_scripts,
@@ -765,6 +768,67 @@ class SkillAdmin:
                     for s in specs
                 ],
             }
+
+    def skill_docs(self) -> tuple[Any, ...]:
+        """Return SkillDoc metadata for all active skills (mtime-cached)."""
+        from .scene_routing import SkillDoc, parse_skill_metadata
+
+        with self._lock:
+            out: list[SkillDoc] = []
+            for name, entry in sorted(self._catalog.items()):
+                if entry.status != "ok":
+                    continue
+                md = entry.path / "SKILL.md"
+                try:
+                    st = md.stat()
+                except OSError:
+                    continue
+                sig = (st.st_mtime_ns, st.st_size)
+                cached = self._skill_doc_cache.get(name)
+                if cached is not None and cached[0] == sig:
+                    parsed = cached[1]
+                else:
+                    try:
+                        text = md.read_text(encoding="utf-8")
+                    except OSError:
+                        continue
+                    parsed = parse_skill_metadata(text, fallback_name=name)
+                    if len(self._skill_doc_cache) >= 512:
+                        self._skill_doc_cache.clear()
+                    self._skill_doc_cache[name] = (sig, parsed)
+                is_core = entry.origin == "builtin" and bool(entry.default_roles)
+                out.append(
+                    replace(
+                        parsed,
+                        name=name,
+                        description=entry.description or parsed.description,
+                        core=parsed.core or is_core,
+                        roles=tuple(entry.active_roles),
+                        origin=entry.origin,
+                        disabled_roles=entry.disabled_roles,
+                    )
+                )
+            return tuple(out)
+
+    def skill_paths(
+        self, names: Sequence[str], *, role: str = ""
+    ) -> list[str]:
+        """Resolve SKILL.md paths for enabled catalog skills (read-only view)."""
+        with self._lock:
+            out: list[str] = []
+            for name in names:
+                entry = self._catalog.get(name)
+                if (
+                    entry is None
+                    or entry.status != "ok"
+                    or not entry.active_roles
+                    or (role and role in entry.disabled_roles)
+                ):
+                    continue
+                path = str(entry.path / "SKILL.md")
+                if path not in out:
+                    out.append(path)
+            return out
 
     def _require_store(self) -> SkillConfigStore:
         if self._store is None:
