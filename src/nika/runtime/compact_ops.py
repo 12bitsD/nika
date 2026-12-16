@@ -361,10 +361,13 @@ async def _execute_compact(
         tools=tool_specs or (),
     )
 
-    from nika.models.models import USAGE_LINEAGE
+    from nika.models.models import USAGE_CONTEXT, USAGE_LINEAGE
 
     cancel_ev = _COMPACT_CANCELS.get(sid) or asyncio.Event()
     lineage = USAGE_LINEAGE.set((thread_key, "", ""))
+    context_tok = USAGE_CONTEXT.set(
+        {"session_id": sid, "purpose": "compact"}
+    )
     prior_ledger = (
         latest_ledger(surface)
         if loop_cfg.compaction_ledger_enabled
@@ -381,6 +384,7 @@ async def _execute_compact(
     except Exception:  # noqa: BLE001
         return _fail("provider_error", specialist=specialist)
     finally:
+        USAGE_CONTEXT.reset(context_tok)
         USAGE_LINEAGE.reset(lineage)
     if result is None or result.cancelled or cancel_ev.is_set():
         return _fail("cancelled", specialist=specialist)
