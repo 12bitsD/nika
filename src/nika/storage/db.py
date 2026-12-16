@@ -3885,53 +3885,65 @@ class NikaLedger:
 
         return await self._run_write(_mark)
 
-    async def set_thread_workspace(
-        self, thread_key: str, workspace: str | None
+    async def set_thread_route(
+        self,
+        thread_key: str,
+        *,
+        workspace: str | None = None,
+        device: str | None = None,
     ) -> None:
-        """Persist the workspace label without bumping sidebar updated_at."""
-        cleaned: str | None = (
-            workspace.strip() if isinstance(workspace, str) else None
-        )
-        cleaned = cleaned or None
+        """Atomically persist the requested route columns in one transaction.
+
+        ``None`` leaves that column unchanged; pass ``""`` to clear workspace.
+        """
+        if workspace is None and device is None:
+            return
         prefix = thread_key.split(":", 1)[0].strip()
         source = (
             normalize_source(prefix)
             if prefix and prefix != thread_key
             else "feishu"
         )
+        columns = ["thread_key", "source", "updated_at"]
+        now = utc_now()
+        values: list[Any] = [thread_key, source, now]
+        updates: list[str] = []
+        if workspace is not None:
+            cleaned_ws = workspace.strip() or None
+            columns.append("workspace")
+            values.append(cleaned_ws)
+            updates.append("workspace = excluded.workspace")
+        if device is not None:
+            from nika.contracts import normalize_requested_device
+
+            cleaned_dev = normalize_requested_device(device) or "local"
+            columns.append("device")
+            values.append(cleaned_dev)
+            updates.append("device = excluded.device")
+        placeholders = ", ".join("?" for _ in columns)
+        sql = (
+            f"INSERT INTO threads({', '.join(columns)}) "
+            f"VALUES ({placeholders}) "
+            f"ON CONFLICT(thread_key) DO UPDATE SET {', '.join(updates)}"
+        )
 
         def _upd(conn: sqlite3.Connection) -> None:
-            now = utc_now()
-            conn.execute(
-                "INSERT INTO threads(thread_key, source, workspace, updated_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(thread_key) DO UPDATE SET "
-                "workspace = excluded.workspace",
-                (thread_key, source, cleaned, now),
-            )
+            conn.execute(sql, tuple(values))
 
         await self._run_write(_upd)
+
+    async def set_thread_workspace(
+        self, thread_key: str, workspace: str | None
+    ) -> None:
+        """Persist the workspace label without bumping sidebar updated_at."""
+        cleaned = workspace.strip() if isinstance(workspace, str) else ""
+        await self.set_thread_route(thread_key, workspace=cleaned)
 
     async def set_thread_device(
         self, thread_key: str, device: str | None
     ) -> None:
         """Persist default bash device without touching updated_at."""
-        from nika.contracts import normalize_requested_device
-
-        normalized = normalize_requested_device(device) or "local"
-        source = "web" if thread_key.startswith("web:") else "feishu"
-
-        def _upd(conn: sqlite3.Connection) -> None:
-            now = utc_now()
-            conn.execute(
-                "INSERT INTO threads(thread_key, source, device, updated_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(thread_key) DO UPDATE SET "
-                "device = excluded.device",
-                (thread_key, source, normalized, now),
-            )
-
-        await self._run_write(_upd)
+        await self.set_thread_route(thread_key, device=device or "local")
 
     async def list_recent_thread_workspaces(
         self, *, limit: int = 20
