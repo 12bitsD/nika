@@ -3234,7 +3234,7 @@ export class DashboardController {
         this.compactionCli = cp.cli_command || '';
       }
       onDone?.();
-      this.renderBody(true);
+      this.renderBody({ quiet: true });
     } catch {
       statusEl.textContent = '收录失败，请重试';
     }
@@ -3281,7 +3281,7 @@ export class DashboardController {
         return;
       }
       this.archiveDraftKey = this.archiveDraftKey === key ? '' : key;
-      this.renderBody(true);
+      this.renderBody({ quiet: true });
     };
     summary.append(av, main, delta, archiveBtn);
     det.appendChild(summary);
@@ -3304,7 +3304,7 @@ export class DashboardController {
       cancelBtn.type = 'button';
       cancelBtn.onclick = () => {
         this.archiveDraftKey = '';
-        this.renderBody(true);
+        this.renderBody({ quiet: true });
       };
       form.append(input, okBtn, cancelBtn, status);
       det.appendChild(form);

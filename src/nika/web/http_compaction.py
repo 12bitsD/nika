@@ -231,7 +231,7 @@ def _standalone_export_entries(
             {
                 "case_id": redact_secrets(cid),
                 "session_id": str(obj.get("session_id") or ""),
-                "seq": _safe_int(obj.get("seq")),
+                "seq": _safe_int(obj.get("compaction_seq") or obj.get("seq")),
                 "archived_at": "",
                 "updated_at": "",
                 "notes": redact_secrets(str(obj.get("notes") or "")),
