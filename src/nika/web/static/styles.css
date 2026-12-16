@@ -2141,17 +2141,18 @@ body.ws-resizing iframe { pointer-events: none; }
   box-shadow: var(--shadow-pop);
   padding: 20px;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
 }
 .model-cfg-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .model-cfg-title { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
-.model-cfg-form { display: grid; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.model-cfg-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 .model-cfg-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .model-cfg-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
 .model-cfg-grid .field-label { display: grid; gap: 5px; }
 .model-cfg-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .model-cfg-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--fg-dim); }
-.model-cfg-status { font-size: 12.5px; min-height: 18px; }
+.model-cfg-status { font-size: 12.5px; min-height: 18px; min-width: 0; overflow-wrap: anywhere; }
 .model-cfg-list-wrap { display: grid; gap: 8px; }
 .model-cfg-list { display: grid; gap: 6px; }
 .model-cfg-row {
@@ -2244,7 +2245,7 @@ body.ws-resizing iframe { pointer-events: none; }
 .skill-cfg-hint { color: var(--fg-dim); line-height: 1.55; overflow-wrap: anywhere; min-width: 0; }
 .skill-cfg-error { overflow-wrap: anywhere; min-width: 0; }
 .skill-cfg-roles { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 14px; margin-top: 2px; }
-.skill-cfg-check { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 2px 0; font-size: 12.5px; color: var(--fg); white-space: nowrap; cursor: pointer; }
+.skill-cfg-check { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; max-width: 100%; padding: 2px 0; font-size: 12.5px; color: var(--fg); overflow-wrap: anywhere; cursor: pointer; }
 .skill-cfg-check input { margin: 0; flex-shrink: 0; accent-color: var(--accent); }
 .skill-cfg-check:has(input:disabled) { cursor: not-allowed; opacity: 0.65; }
 
