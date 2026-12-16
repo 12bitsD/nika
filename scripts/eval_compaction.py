@@ -9,11 +9,18 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from nextloop import Event, EventType, LoopConfig, ModelProvider, SurfaceOp
+from nextloop import (
+    Event,
+    EventType,
+    LoopConfig,
+    ModelProvider,
+    ProviderError,
+    SurfaceOp,
+)
 from nextloop.events.project import (
     compaction_events,
     make_compaction_request,
@@ -455,6 +462,19 @@ def _report_paths(out: Path) -> tuple[Path, Path]:
     return out / "eval_report.json", out / "eval_report.md"
 
 
+async def _retry_transient(
+    fn: Any, *, attempts: int = 4, base_delay: float = 2.0
+) -> Any:
+    """Retry transient gateway errors (429/5xx/timeouts) with bounded backoff."""
+    for idx in range(attempts):
+        try:
+            return await fn()
+        except (ProviderError, TimeoutError):
+            if idx + 1 >= attempts:
+                raise
+            await asyncio.sleep(base_delay * (2**idx))
+
+
 async def _run_eval(args: argparse.Namespace, repo_root: Path) -> int:
     del repo_root
     cases = load_exported_cases(args.cases)
@@ -488,10 +508,12 @@ async def _run_eval(args: argparse.Namespace, repo_root: Path) -> int:
             row = _run_offline_baseline(case)
             if judge_provider is not None:
                 async with sem:
-                    judged = await judge_compaction_output(
-                        judge_provider, case, row.output_text
+                    judged = await _retry_transient(
+                        lambda: judge_compaction_output(
+                            judge_provider, case, row.output_text
+                        )
                     )
-                row = ProfileRunResult(**{**asdict(row), "judge": judged})
+                row = replace(row, judge=judged)
             return cid, row
 
         try:
@@ -511,18 +533,22 @@ async def _run_eval(args: argparse.Namespace, repo_root: Path) -> int:
             ) -> tuple[str, ProfileRunResult]:
                 cid = str(case.get("case_id") or "case")
                 async with sem:
-                    row = await _run_profile_on_case(
-                        router,
-                        case,
-                        profile,
-                        context_window=args.context_window,
-                        temperature=temperature,
+                    row = await _retry_transient(
+                        lambda: _run_profile_on_case(
+                            router,
+                            case,
+                            profile,
+                            context_window=args.context_window,
+                            temperature=temperature,
+                        )
                     )
                     if not args.skip_judge:
-                        judged = await judge_compaction_output(
-                            router, case, row.output_text
+                        judged = await _retry_transient(
+                            lambda: judge_compaction_output(
+                                router, case, row.output_text
+                            )
                         )
-                        row = ProfileRunResult(**{**asdict(row), "judge": judged})
+                        row = replace(row, judge=judged)
                 return cid, row
 
             try:

@@ -625,3 +625,100 @@ def test_eval_full_replacement_post_tokens() -> None:
     )
     assert full_post < 500
     assert partial_post > full_post + 2_000
+
+
+def test_cli_offline_baseline_with_judge_writes_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    from types import SimpleNamespace
+
+    import scripts.eval_compaction as cli
+    from nika.eval.compaction.metrics import JudgeScore
+
+    case = {
+        "case_id": "C01",
+        "events": [
+            {
+                "session_id": "s",
+                "seq": 1,
+                "turn": 1,
+                "step": 1,
+                "attempt": 0,
+                "writer_epoch": 1,
+                "event_id": "e1",
+                "event_type": "user_message",
+                "surface_op": "append",
+                "payload": {
+                    "message": message_to_data(Message("user", "请记住约束 X"))
+                },
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "schema_version": "1.1",
+            }
+        ],
+        "baseline": {
+            "output_text": "[Constraint ledger]\n- 约束 X\n\n[Task summary]\n继续任务",
+            "summary": "继续任务",
+            "ledger": "- 约束 X",
+        },
+        "active_handles": {"task_ids": [], "job_ids": []},
+    }
+    cases_path = tmp_path / "cases.jsonl"
+    cases_path.write_text(json.dumps(case) + "\n", encoding="utf-8")
+
+    class _DummyCtx:
+        async def aclose(self) -> None:
+            return None
+
+    score = JudgeScore(
+        constraint_fidelity=5,
+        state_freshness=5,
+        factuality=5,
+        ledger_hygiene=5,
+        overall=5.0,
+    )
+    monkeypatch.setattr(
+        cli, "load_provider_settings", lambda *a, **k: SimpleNamespace()
+    )
+    monkeypatch.setattr(cli, "build_http_client", lambda s: _DummyCtx())
+    monkeypatch.setattr(
+        cli, "build_openai_provider", lambda s, c: SimpleNamespace()
+    )
+
+    async def _fake_judge(*a: Any, **k: Any) -> JudgeScore:
+        return score
+
+    monkeypatch.setattr(cli, "judge_compaction_output", _fake_judge)
+    out_dir = tmp_path / "out"
+    args = argparse.Namespace(
+        cases=str(cases_path),
+        out=str(out_dir),
+        profiles="v2",
+        offline_baseline=True,
+        skip_judge=False,
+        concurrency=1,
+        context_window=1_048_576,
+        provider_config=str(tmp_path / "missing.json"),
+    )
+    rc = asyncio.run(cli._run_eval(args, tmp_path))
+    assert rc == 0
+    payload = json.loads((out_dir / "eval_report.json").read_text(encoding="utf-8"))
+    assert payload["aggregates"]["baseline"]["judge_overall"] == 5.0
+
+
+def test_retry_transient_recovers_from_provider_error() -> None:
+    from nextloop import ProviderError
+
+    from scripts.eval_compaction import _retry_transient
+
+    calls = 0
+
+    async def _flaky() -> str:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise ProviderError("429 engine_overloaded")
+        return "ok"
+
+    assert asyncio.run(_retry_transient(_flaky, base_delay=0.0)) == "ok"
+    assert calls == 3
