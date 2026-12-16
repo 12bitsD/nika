@@ -492,6 +492,7 @@ RESERVED_SLASH_NAMES = frozenset({
     "stop",
     "wish",
     "btw",
+    "prove",
     "agent",
     "model",
     "ws",
@@ -551,6 +552,20 @@ class BtwBusyError(RuntimeError):
 
 class BtwClosedError(RuntimeError):
     """Scheduler is shutting down."""
+
+
+PROVE_USAGE_TEXT = "用法: /prove <任务>（按分级形式化验证节拍执行）"
+
+_PROVE_RE = re.compile(r"^\s*/prove(?:\s+([\s\S]*))?$", re.IGNORECASE)
+
+
+def is_prove_prompt(raw: str) -> bool:
+    return bool(_PROVE_RE.match(raw))
+
+
+def extract_prove_body(raw: str) -> str:
+    match = _PROVE_RE.match(raw)
+    return (match.group(1) or "").strip() if match else raw.strip()
 
 
 ALL_DECLARED_TOOLS: tuple[str, ...] = (
