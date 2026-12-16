@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import threading
 import time
@@ -354,15 +355,17 @@ async def test_task_event_queries_use_composite_index_not_full_scans(
                     "2026-01-01T00:00:00+00:00",
                 )
             )
-        dispatch_ids = [f"disp_{i}" for i in range(10)]
-        for tid in dispatch_ids:
-            await ledger.create_card_agent_task(
-                _child_spec("web:target", tid)
+        dispatch_ids: list[str] = []
+        for i in range(10):
+            created = await ledger.create_card_agent_task(
+                _child_spec("web:target", f"disp_{i}")
             )
+            assert created is not None
+            dispatch_ids.append(created.task_id)
             rows.append(
                 (
                     "web:target",
-                    tid,
+                    created.task_id,
                     "s1",
                     "coder",
                     "task_started",
@@ -381,6 +384,7 @@ async def test_task_event_queries_use_composite_index_not_full_scans(
                 ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
+        assert dec.task is not None
         target_tid = dec.task.task_id
         rows.append(
             (
@@ -506,10 +510,8 @@ async def test_cancelled_queued_read_is_dequeued_and_close_is_prompt(
     ran_queued = False
 
     def _blocker(_conn: Any) -> int:
-        try:
+        with contextlib.suppress(threading.BrokenBarrierError):
             entered.wait(timeout=2.0)
-        except threading.BrokenBarrierError:
-            pass
         release.wait(3.0)
         return 1
 
@@ -527,10 +529,8 @@ async def test_cancelled_queued_read_is_dequeued_and_close_is_prompt(
         # Wait until all 4 workers have started; queued task is now waiting.
         await asyncio.sleep(0.05)
         queued.cancel()
-        try:
+        with contextlib.suppress(asyncio.CancelledError):
             await queued
-        except asyncio.CancelledError:
-            pass
         release.set()
         await asyncio.gather(*blockers)
         assert not ran_queued, "Cancelled read still executed on worker"

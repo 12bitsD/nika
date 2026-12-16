@@ -6078,16 +6078,18 @@ class NikaLedger:
                 "SELECT thread_key FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
             if t_row is not None:
-                return conn.execute(
+                row: sqlite3.Row | None = conn.execute(
                     "SELECT 1 FROM output_events "
                     "WHERE thread_key = ? AND task_id = ? AND kind = ? LIMIT 1",
                     (str(t_row[0]), task_id, kind),
                 ).fetchone()
-            return conn.execute(
+                return row
+            fallback: sqlite3.Row | None = conn.execute(
                 "SELECT 1 FROM output_events "
                 "WHERE task_id = ? AND kind = ? LIMIT 1",
                 (task_id, kind),
             ).fetchone()
+            return fallback
 
         return await self._read_fast(_read) is not None
 
