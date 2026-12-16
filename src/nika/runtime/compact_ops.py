@@ -69,15 +69,13 @@ COMPACT_ERROR_TEXT: dict[str, str] = {
     "interrupted_turn": "上次执行意外中断，请先续跑或发一条消息恢复后再整理",
     "unresolved_tools": "有未完成的工具调用，请先续跑恢复后再整理",
     "context_too_small": "上下文还很短，无需整理",
-    "compact_in_progress": "正在整理上下文，请稍候",
+    "maintenance_in_progress": "正在整理或清空上下文，请稍候",
     "not_shrinking": "整理失败：摘要为空或未能缩短上下文，已保留原文",
     "provider_error": "整理失败：模型调用出错，已保留原文",
     "concurrent_update": "会话已有新进展，已取消本次整理",
 }
 
 _MAINTENANCE_LOCKS: dict[str, asyncio.Lock] = {}
-_MAINTENANCE_WAITERS: dict[str, int] = {}
-_MAINTENANCE_LOCK_CAP = 2048
 _COMPACT_CANCELS: dict[str, asyncio.Event] = {}
 _SUBSTANTIVE_TYPES = frozenset(
     {
@@ -149,38 +147,18 @@ async def _never_steer() -> bool:
 def maintenance_lock_for(session_id: str) -> asyncio.Lock:
     """Resident per-session lock shared by /compact, /clear, and turn startup.
 
-    Never popped while in use so queued turn waiters always serialize with the
-    next maintenance operation; idle entries are pruned only above the cap and
-    only when unlocked with zero registered waiters.
+    One small lock per resident session (~64B), never evicted so no waiter can
+    ever be stranded on an orphaned lock object.
     """
-    lock = _MAINTENANCE_LOCKS.get(session_id)
-    if lock is None:
-        if len(_MAINTENANCE_LOCKS) >= _MAINTENANCE_LOCK_CAP:
-            for key, candidate in tuple(_MAINTENANCE_LOCKS.items()):
-                if not candidate.locked() and not _MAINTENANCE_WAITERS.get(key):
-                    _MAINTENANCE_LOCKS.pop(key, None)
-                    if len(_MAINTENANCE_LOCKS) < _MAINTENANCE_LOCK_CAP:
-                        break
-        lock = asyncio.Lock()
-        _MAINTENANCE_LOCKS[session_id] = lock
-    return lock
+    return _MAINTENANCE_LOCKS.setdefault(session_id, asyncio.Lock())
 
 
 async def wait_maintenance_idle(session_id: str) -> None:
     """Wait for any in-flight /compact or /clear on session_id to finish."""
     lock = maintenance_lock_for(session_id)
-    if not lock.locked():
-        return
-    _MAINTENANCE_WAITERS[session_id] = _MAINTENANCE_WAITERS.get(session_id, 0) + 1
-    try:
+    if lock.locked():
         async with lock:
             pass
-    finally:
-        remaining = _MAINTENANCE_WAITERS.get(session_id, 1) - 1
-        if remaining > 0:
-            _MAINTENANCE_WAITERS[session_id] = remaining
-        else:
-            _MAINTENANCE_WAITERS.pop(session_id, None)
 
 
 def cancel_compact_for_session(session_id: str) -> bool:
@@ -556,7 +534,7 @@ async def compact_for_action(
     sid = agent_task.session_id
     lock = maintenance_lock_for(sid)
     if lock.locked():
-        return _fail("compact_in_progress", specialist=role)
+        return _fail("maintenance_in_progress", specialist=role)
     cancel_ev = asyncio.Event()
     _COMPACT_CANCELS[sid] = cancel_ev
     await lock.acquire()

@@ -878,12 +878,12 @@ async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
             res_c = await clear_for_session(
                 sched, thread_key=tk, specialist="coder"
             )
-            assert res_c["ok"] is False and res_c["code"] == "compact_in_progress"
+            assert res_c["ok"] is False and res_c["code"] == "maintenance_in_progress"
         finally:
             _COMPACT_CANCELS.pop(sid, None)
             maint_lock.release()
 
-        # Two concurrent /clear calls: the second gets clear_in_progress.
+        # Two concurrent /clear calls: the second gets maintenance_in_progress.
         entered = asyncio.Event()
         release = asyncio.Event()
         real_execute = clear_ops_mod._execute_clear
@@ -901,7 +901,7 @@ async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
         second = await clear_for_session(
             sched, thread_key=tk, specialist="coder"
         )
-        assert second["ok"] is False and second["code"] == "clear_in_progress"
+        assert second["ok"] is False and second["code"] == "maintenance_in_progress"
         release.set()
         first_res = await first
         assert first_res["ok"] is True
@@ -1665,7 +1665,7 @@ async def test_message_peer_clear_holds_maintenance_lock_until_enqueue(
             sched, thread_key=tk, specialist="coder"
         )
         assert competing_clear["ok"] is False
-        assert competing_clear["code"] == "clear_in_progress"
+        assert competing_clear["code"] == "maintenance_in_progress"
         assert maintenance_lock_for(coder_sid).locked()
 
         allow_enqueue.set()
@@ -2160,7 +2160,7 @@ async def test_compact_and_clear_strictly_mutually_exclusive_under_toctou(
             sched, thread_key=tk, specialist="coder"
         )
         assert clear_res["ok"] is False
-        assert clear_res["code"] in ("compact_in_progress", "clear_in_progress")
+        assert clear_res["code"] == "maintenance_in_progress"
         assert not overlap
         allow_compact_model.set()
         c_res = await asyncio.wait_for(compact_task, timeout=5)
@@ -2236,3 +2236,56 @@ async def test_normal_dispatch_cancelled_before_ensure_task_cleans_up_child(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_maintenance_lock_never_evicted_while_acquire_slow_path_waiter_pending() -> (
+    None
+):
+    """R4: lock.release() -> slow-path acquire() -> waiter count hits 0 -> eviction must not split locks."""
+    from nika.runtime.compact_ops import (
+        _MAINTENANCE_LOCKS,
+        maintenance_lock_for,
+        wait_maintenance_idle,
+    )
+
+    sid = "sess_evict_window"
+    saved = dict(_MAINTENANCE_LOCKS)
+    try:
+        _MAINTENANCE_LOCKS.clear()
+        lock1 = maintenance_lock_for(sid)
+        await lock1.acquire()
+        # Fill registry to the eviction cap with unrelated idle sessions.
+        for i in range(2047):
+            maintenance_lock_for(f"sess_filler_{i}")
+        assert len(_MAINTENANCE_LOCKS) == 2048
+
+        # 1) Turn waiter W registers and suspends on lock1.
+        w_task = asyncio.create_task(wait_maintenance_idle(sid))
+        await asyncio.sleep(0)
+
+        # 2) Holder releases lock1: W's future is scheduled, locked()==False.
+        lock1.release()
+        assert not lock1.locked()
+
+        # 3) /clear C enters acquire() slow path before W resumes: C suspends on
+        # lock1's wait queue (not tracked by _MAINTENANCE_WAITERS).
+        acquire_coro = lock1.acquire()
+        pending_future = acquire_coro.send(None)
+        assert isinstance(pending_future, asyncio.Future)
+
+        # 4) W resumes, exits `async with lock1`, and drops _MAINTENANCE_WAITERS to 0.
+        await w_task
+        assert not lock1.locked()
+
+        # 5) A new session triggers eviction scan: lock1 (with C still pending on
+        # its wait queue) must never be evicted and replaced by a second lock.
+        lock_after = maintenance_lock_for("sess_trigger_eviction")
+        assert maintenance_lock_for(sid) is lock1, (
+            "maintenance lock was evicted while an acquire() waiter was still pending"
+        )
+        assert lock_after is not lock1
+        pending_future.cancel()
+        acquire_coro.close()
+    finally:
+        _MAINTENANCE_LOCKS.clear()
+        _MAINTENANCE_LOCKS.update(saved)
