@@ -1421,7 +1421,11 @@ export class FeedView {
         // Merged SSE replay frame (seq = last merged seq, first_seq = first
         // merged seq) straddles already-applied deltas: strip that prefix.
         const step = Number(ev.payload?.step) || 0;
-        const prefix = existing.appliedDeltaByStep?.get(step) || '';
+        const dKey =
+          typeof existing.deltaAttemptKey === 'function'
+            ? existing.deltaAttemptKey(step, ev.payload?.attempt)
+            : `${Number(ev.payload?.attempt) || existing.steps?.attemptByStep?.get(step) || 1}:${step}`;
+        const prefix = existing.appliedDeltaByStep?.get(dKey) || '';
         const raw = String(ev.payload?.delta || '');
         if (prefix && raw.startsWith(prefix)) {
           const rest = raw.slice(prefix.length);
@@ -1857,9 +1861,10 @@ export class FeedView {
     }
     const deltaSeq = Number(ev.seq) || 0;
     if (deltaSeq > 0 && deltaSeq >= (view.appliedDeltaSeq || 0)) {
-      const prior = view.appliedDeltaByStep?.get(step) || '';
+      const dKey = view.deltaAttemptKey(step, ev.payload?.attempt);
+      const prior = view.appliedDeltaByStep?.get(dKey) || '';
       view.appliedDeltaByStep?.set(
-        step,
+        dKey,
         prior + String(ev.payload?.delta || ''),
       );
       view.appliedDeltaSeq = deltaSeq;

@@ -2093,3 +2093,59 @@ async def test_review_r3_versioned_static_single_walk_and_single_stat(
     assert [s[0] for s in sig] == ["a.js", "sub/b.js"]
     # 3 entries visited (a.js, sub, sub/b.js) -> at most 3 stat calls, not 5+.
     assert stat_calls <= 3, stat_calls
+
+
+def test_review_r3_retry_attempt_delta_prefix_isolated_and_cleared_on_final() -> (
+    None
+):
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        (async () => {{
+          const runCase = (withAttemptField) => {{
+            const tk = withAttemptField ? 'web:a1' : 'web:a2';
+            const tid = withAttemptField ? 't_retry_1' : 't_retry_2';
+            const feed = makeFeedView(FeedView, {{ currentThread: () => tk }});
+            const ev = (seq, kind, payload) => ({{
+              seq, kind, thread_key: tk, task_id: tid, specialist: 'main',
+              session_id: 's_' + tid, payload,
+            }});
+            const delta = (seq, text, extra = {{}}) => ev(seq, 'text_delta', {{
+              step: 1, delta: text,
+              ...(withAttemptField ? {{ attempt: extra.attempt || 1 }} : {{}}),
+              ...(extra.first_seq ? {{ first_seq: extra.first_seq }} : {{}}),
+            }});
+            feed.applyEvent(ev(10, 'task_started', {{ prompt: 'q', kind: 'ingress' }}));
+            // Attempt 1 writes a partial prefix, then retries the same step.
+            feed.applyEvent(delta(11, 'Hello', {{ attempt: 1 }}));
+            feed.applyEvent(ev(12, 'step', {{ step: 1, status: 'retry', attempt: 2 }}));
+            // Attempt 2 re-runs step 1 and emits the full text in two chunks.
+            feed.applyEvent(delta(14, 'Hello', {{ attempt: 2 }}));
+            feed.applyEvent(delta(15, ' world!', {{ attempt: 2 }}));
+            const beforeReplay = feed.turns.get(tid)._rawText;
+            // SSE replay coalesces attempt 2's chunks into one merged frame.
+            feed.applyEvent(delta(15, 'Hello world!', {{ attempt: 2, first_seq: 14 }}));
+            const view = feed.turns.get(tid);
+            const afterReplay = view._rawText;
+            const prefixes = Object.fromEntries(view.appliedDeltaByStep.entries());
+            feed.applyEvent(ev(16, 'final', {{ text: 'Hello world!' }}));
+            return {{
+              beforeReplay, afterReplay, prefixes,
+              dupAfterReplay: afterReplay.endsWith('Hello world!Hello world!'),
+              clearedOnFinal: view.appliedDeltaByStep.size === 0,
+            }};
+          }};
+          process.stdout.write(JSON.stringify({{
+            withAttempt: runCase(true),
+            legacyNoAttempt: runCase(false),
+          }}));
+        }})();
+        """
+    )
+    for name, res in out.items():
+        assert res["dupAfterReplay"] is False, (name, res)
+        assert res["prefixes"] == {"1:1": "Hello", "2:1": "Hello world!"}, (
+            name,
+            res,
+        )
+        assert res["clearedOnFinal"] is True, (name, res)
