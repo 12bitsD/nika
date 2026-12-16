@@ -123,35 +123,16 @@ def _resolve_memory_root(deps: HttpDaemonDeps) -> Path | None:
     return Path.home() / ".nika" / "memory"
 
 
-def _read_skill_proposals(root: Path) -> list[dict[str, str]]:
-    import json
+def _read_skill_proposals(root: Path) -> list[dict[str, Any]]:
+    from .skill_proposals import list_proposals, normalize_record
 
     path = _resolve_contained_file(root, root / "proposals" / "skills.json")
-    if path is None:
+    if path is None or not path.is_file():
         return []
-    raw = _read_capped(path)
-    if not raw:
-        return []
-    try:
-        items = json.loads(raw)
-    except ValueError:
-        return []
-    if not isinstance(items, list):
-        return []
-    out: list[dict[str, str]] = []
-    for item in items[:100]:
-        if not isinstance(item, dict):
-            continue
-        out.append(
-            {
-                "title": str(item.get("title", ""))[:120],
-                "trigger": str(item.get("trigger", ""))[:240],
-                "do_instead": str(item.get("do_instead", ""))[:400],
-                "evidence": str(item.get("evidence", ""))[:240],
-                "target": str(item.get("target", ""))[:120],
-            }
-        )
-    return out
+    repo_root = Path(__file__).resolve().parents[2]
+    if not (repo_root / "skills").is_dir():
+        return [normalize_record(x) for x in list_proposals(root)]
+    return list_proposals(root, repo_root=repo_root)
 
 
 def _collect_memory_dir(
