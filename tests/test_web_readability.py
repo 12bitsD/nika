@@ -318,3 +318,62 @@ def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
     assert out["firstStep"] is True
     assert out["secondStepText"] == "顺便补一条回归"
     assert out["handoffRole"] == "user"
+
+
+def test_prompt_nav_keeps_user_anchor_at_callbacks_and_rebinds_after_reload() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        "const root = new FakeEl('main');\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root);\n"
+        "const wire = () => [\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第一问', first_seq: 1, last_seq: 1 },\n"
+        "  { task_id: 'u2', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第二问', first_seq: 3, last_seq: 3 },\n"
+        "  { task_id: 'u3', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第三问', first_seq: 5, last_seq: 5 },\n"
+        "  { task_id: 'p1', kind: 'dispatch', sender: 'peer_reply', sender_specialist: 'coder', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第三问下的回包', first_seq: 7, last_seq: 7 },\n"
+        "  { task_id: 'u4', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第四问', first_seq: 9, last_seq: 9 },\n"
+        "  { task_id: 'u5', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第五问', first_seq: 11, last_seq: 11 },\n"
+        "];\n"
+        "feed.applyHistory(wire(), []);\n"
+        "nav.sync(feed);\n"
+        "const jumps = [];\n"
+        "nav.items.forEach((item, i) => { item.flashEl.scrollIntoView = () => jumps.push(i); });\n"
+        "const setTops = (userTops, peerTops) => {\n"
+        "  nav.items.forEach((item, i) => { item.flashEl.getBoundingClientRect = () => ({ top: userTops[i] }); });\n"
+        "  nav.peerItems.forEach((item, i) => { item.flashEl.getBoundingClientRect = () => ({ top: peerTops[i] }); });\n"
+        "};\n"
+        "feed.scroller.pinned = false;\n"
+        "setTops([-300, -120, 20, 260, 480], [80]);\n"
+        "nav.updateSpy();\n"
+        "const anchorAtCallback = nav.activeIdx;\n"
+        "const userHighlightWhileCollapsed = nav.list.children.map((b) => b.classList.contains('active'));\n"
+        "const peerStillCollapsed = nav.peerList.classList.contains('hidden');\n"
+        "nav.step(-1);\n"
+        "nav.updateSpy();\n"
+        "setTops([-300, -120, 20, 260, 480], [80]);\n"
+        "nav.updateSpy();\n"
+        "nav.step(1);\n"
+        "const sigBeforeReload = nav.sig;\n"
+        "feed.reset();\n"
+        "feed.applyHistory(wire(), []);\n"
+        "nav.sync(feed);\n"
+        "const sigUnchanged = nav.sig === sigBeforeReload;\n"
+        "const reboundToLiveDom = nav.items[0].flashEl === feed.turns.get('u1').userInputs[0].el;\n"
+        "const freshEl = feed.turns.get('u1').userInputs[0].el;\n"
+        "let freshClicked = false;\n"
+        "freshEl.scrollIntoView = () => { freshClicked = true; };\n"
+        "nav.list.children[0].onclick();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  anchorAtCallback, userHighlightWhileCollapsed, peerStillCollapsed,\n"
+        "  jumps, sigUnchanged, reboundToLiveDom, freshClicked,\n"
+        "}));"
+    )
+    assert out["anchorAtCallback"] == 2
+    assert out["userHighlightWhileCollapsed"] == [False, False, True, False, False]
+    assert out["peerStillCollapsed"] is True
+    assert out["jumps"] == [1, 3]
+    assert out["sigUnchanged"] is True
+    assert out["reboundToLiveDom"] is True
+    assert out["freshClicked"] is True
