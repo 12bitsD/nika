@@ -11,21 +11,32 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import (
+    AgentLoop,
     CandidateRequest,
+    Completed,
     Event,
+    EventStore,
     EventType,
+    FinalMessage,
     FinishReason,
+    InMemoryEventStore,
     LoopConfig,
     Message,
     ModelProvider,
     ModelResponse,
     ModelUsage,
     NewEvent,
+    SQLiteEventStore,
     SurfaceOp,
     ToolCall,
+    ToolExecutionMode,
+    ToolRegistry,
+    ToolSpec,
+    TurnContext,
+    TurnStatus,
 )
 from nextloop.events.codec import message_to_data
-from nextloop.events.project import compaction_events
+from nextloop.events.project import compaction_events, latest_ledger
 from nextloop.execute.model import ModelCaller
 
 from nika.config import ModelEntry, ProviderEntry
@@ -37,18 +48,22 @@ from nika.contracts import (
     ReplyTarget,
 )
 from nika.core.compaction_v2 import (
+    AUTO_COMPACTION_TELEMETRY,
     COMPACTION_V2_PROFILE,
     COMPACTION_V2_RETRY_MAX_TOKENS,
     COMPACTION_V2_SYSTEM_PROMPT,
+    EMPTY_LEDGER_SENTINEL,
     build_compaction_index,
     build_fallback_compaction_event,
     build_unfolded_compaction_request,
+    compaction_v2_parameters,
     extract_active_handles,
     number_ledger,
     parse_compaction_output_v2,
     resolve_compaction_profile,
     run_compaction_v2,
     validate_compaction_output,
+    wrap_provider_for_compaction_v2,
 )
 from nika.core.tools import NikaToolRuntime
 from nika.models.models import (
@@ -538,7 +553,7 @@ async def test_manual_compact_v2_persists_telemetry_and_return_fields(
         assert len(comp) == 1
         payload = comp[0].payload
         assert payload["summary"] == "当前在 /tmp/wt 工作，目标是验证遥测。"
-        assert payload.get("ledger", "") == ""
+        assert payload["ledger"] == "- (none)"
         assert "source_seqs" in payload
         assert payload.get("retained_from_seq") is None
         for key in (
@@ -706,3 +721,331 @@ async def test_staged_reasoning_peel_preserves_reasoning_effort_when_accepted() 
     assert "thinking" not in bodies[1]
     assert bodies[1]["reasoning_effort"] == "low"
     assert bodies[1]["max_tokens"] == 16_384
+
+
+def test_parse_empty_ledger_does_not_swallow_summary_and_branch_noise_filtered() -> None:
+    parsed = parse_compaction_output_v2(
+        "[Constraint ledger]\n\n[Task summary]\n用户已解除所有限制，继续当前任务。"
+    )
+    assert parsed.has_ledger_header is True
+    assert parsed.has_summary_header is True
+    assert parsed.ledger_explicitly_empty is True
+    assert parsed.ledger == ""
+    assert parsed.summary == "用户已解除所有限制，继续当前任务。"
+
+    events = [
+        _assistant_tool(
+            1, "c_peer", "message_peer", {"specialist": "coder", "message": "go"}
+        ),
+        _tool_result(
+            2,
+            "c_peer",
+            "message_peer",
+            "[queued task_id=task_msg1 | specialist=coder | queue_position=1]",
+        ),
+        _ev(
+            3,
+            EventType.INPUT_ACCEPTED,
+            {
+                "input_id": "peer_reply_task_msg1",
+                "content": "[异步回包 | peer_reply_task_msg1]\ntask_id=task_msg1 已完成",
+            },
+            turn=2,
+            step=0,
+            surface_op=SurfaceOp.NONE,
+        ),
+        _user(4, "branch: pipeline; branch: entropies; 分支：--show-current"),
+        _assistant_tool(
+            5,
+            "c_git",
+            "bash",
+            {"command": "git branch --show-current && git checkout -b fix/ledger-revive"},
+        ),
+        _assistant_tool(
+            6,
+            "c_wt",
+            "bash",
+            {
+                "command": "git worktree add -b feat/compaction-v2-core /tmp/wt-v2 origin/main",
+                "cwd": "/tmp/wt-v2",
+            },
+        ),
+    ]
+    handles = extract_active_handles(events)
+    assert handles.task_ids == ()
+    assert "fix/ledger-revive" in handles.branches
+    assert "feat/compaction-v2-core" in handles.branches
+    for noise in ("pipeline", "entropies", "--show-current", "es"):
+        assert noise not in handles.branches
+
+
+def test_sp_v2_separates_persistent_bans_from_completed_one_off_tasks() -> None:
+    assert "已完成的一次性子任务要求" in COMPACTION_V2_SYSTEM_PROMPT
+    assert "直接移出台账" in COMPACTION_V2_SYSTEM_PROMPT
+    assert "REVOKED (<15字原因>)" in COMPACTION_V2_SYSTEM_PROMPT
+
+
+async def test_auto_compaction_agent_loop_uses_v2_index_gate_retry_and_no_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NIKA_COMPACTION_PROFILE", "v2")
+    AUTO_COMPACTION_TELEMETRY.clear()
+
+    class _AutoProvider(ModelProvider):
+        def __init__(self) -> None:
+            self.compaction_requests: list[CandidateRequest] = []
+            self.inference_requests: list[CandidateRequest] = []
+            self.compaction_calls = 0
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            last = request.messages[-1].content
+            if "[Deterministic pre-compaction index" in last or (
+                last.startswith(COMPACTION_V2_SYSTEM_PROMPT[:48])
+            ):
+                self.compaction_calls += 1
+                self.compaction_requests.append(request)
+                if self.compaction_calls == 1:
+                    return ModelResponse(
+                        content="[Constraint ledger]\n- [C001] 禁止写主目录\n\n[Task summary]\n半截",
+                        finish_reason=FinishReason.LENGTH,
+                    )
+                return ModelResponse(
+                    content=(
+                        "[Constraint ledger]\n- [C001] 禁止写主目录\n\n"
+                        "[Task summary]\n当前工作目录 /tmp/auto-wt；在途句柄 task_auto_1（等 coder 回包）。"
+                    ),
+                    finish_reason=FinishReason.STOP,
+                    usage=ModelUsage(input_tokens=4000, output_tokens=120),
+                )
+            self.inference_requests.append(request)
+            if len(self.inference_requests) == 1:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(
+                            call_id="call_disp",
+                            name="dispatch_stub",
+                            arguments="{}",
+                            operation_id="op_disp",
+                        ),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                content="本轮完成",
+                finish_reason=FinishReason.STOP,
+                usage=ModelUsage(input_tokens=3000, output_tokens=30),
+            )
+
+    class _Delivery:
+        async def deliver(self, message: FinalMessage) -> None:
+            del message
+
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            "dispatch_stub",
+            "dispatch stub",
+            {"type": "object", "properties": {}},
+            mode=ToolExecutionMode.PARALLEL,
+        ),
+        lambda arguments, ctx: Completed(
+            "[queued task_id=task_auto_1 | specialist=coder | queue_position=1]"
+        ),
+    )
+    cfg = LoopConfig(
+        system_prompt="sys",
+        compaction_prompt=COMPACTION_V2_SYSTEM_PROMPT,
+        compaction_parameters=compaction_v2_parameters(),
+        compaction_ledger_enabled=True,
+        context_window=4_000,
+        output_reserve=256,
+        compaction_soft_ratio=0.5,
+        compaction_soft_min_tokens=500,
+        tool_result_fold_bytes=100_000,
+    )
+    inner = _AutoProvider()
+    wrapped = wrap_provider_for_compaction_v2(inner)
+    store: EventStore = InMemoryEventStore()
+    loop = AgentLoop()
+    for turn in range(1, 5):
+        outcome = await loop.run(
+            TurnContext(
+                session_id="s_auto",
+                input_id=f"in-{turn}",
+                initial_input=(f"第 {turn} 轮：禁止写主目录，继续处理。") + "长" * 1500,
+                config=cfg,
+                store=store,
+                provider=wrapped,
+                tools=tools,
+                delivery=_Delivery(),
+            )
+        )
+        assert outcome.status == TurnStatus.SUCCEEDED, outcome
+
+    assert len(inner.compaction_requests) == 2
+    first_req, retry_req = inner.compaction_requests
+    assert first_req.tools == ()
+    assert retry_req.tools == ()
+    assert "[Deterministic pre-compaction index" in first_req.messages[-1].content
+    assert "task_auto_1" in first_req.messages[-1].content
+    assert "[C001]" in first_req.messages[-1].content
+    assert retry_req.parameters["max_tokens"] == COMPACTION_V2_RETRY_MAX_TOKENS
+    assert "task_auto_1" in retry_req.messages[-1].content
+    # Normal inference turns pass through untouched with tools intact.
+    assert all(len(r.tools) == 1 for r in inner.inference_requests)
+
+    surface = await store.load_surface("s_auto")
+    epochs = [e for e in surface if e.event_type == EventType.COMPACTION]
+    assert epochs
+    assert "task_auto_1" in str(epochs[-1].payload["summary"])
+    assert AUTO_COMPACTION_TELEMETRY
+    assert AUTO_COMPACTION_TELEMETRY[-1]["retry_count"] == 1
+    assert AUTO_COMPACTION_TELEMETRY[-1]["gate_ok"] is True
+
+
+async def test_auto_compaction_explicit_empty_ledger_persists_none_sentinel() -> None:
+    messages = [
+        Message(role="system", content="sys"),
+        Message(
+            role="user",
+            content="[Constraint ledger]\n- 只准在 /tmp/old-wt 改代码\n\n[Task summary]\n旧任务",
+        ),
+        Message(role="user", content="旧任务已完成，解除目录禁令。"),
+        Message(
+            role="user",
+            content=COMPACTION_V2_SYSTEM_PROMPT
+            + "\n\nExisting constraint ledger (preserve every still-active constraint):\n"
+            + "[Constraint ledger]\n- 只准在 /tmp/old-wt 改代码",
+        ),
+    ]
+    request = CandidateRequest(
+        session_id="s",
+        turn=2,
+        step=1,
+        messages=tuple(messages),
+        tools=(
+            ToolSpec("bash", "run", {"type": "object", "properties": {}}),
+        ),
+        parameters=compaction_v2_parameters(),
+    )
+
+    class _ClearLedgerProvider(ModelProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return ModelResponse(
+                content="[Constraint ledger]\n\n[Task summary]\n用户已解除旧目录禁令，当前无生效禁令。",
+                finish_reason=FinishReason.STOP,
+            )
+
+    from nika.core.compaction_v2 import CompactionV2Provider
+
+    v2_provider = CompactionV2Provider(_ClearLedgerProvider())
+    response = await v2_provider.complete(request)
+    assert f"[Constraint ledger]\n{EMPTY_LEDGER_SENTINEL}" in response.content
+    # nextloop driver's parser must see the non-empty sentinel, never the old ledger.
+    from nextloop.events.project import parse_compaction_output as nl_parse
+
+    _, nl_ledger = nl_parse(
+        response.content, prior_ledger="- 只准在 /tmp/old-wt 改代码"
+    )
+    assert nl_ledger == EMPTY_LEDGER_SENTINEL
+    parsed = parse_compaction_output_v2(response.content)
+    assert parsed.ledger_explicitly_empty is True
+
+
+async def test_manual_compact_empty_ledger_does_not_resurrect_across_epochs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIKA_COMPACTION_PROFILE", "v2")
+    db_path = tmp_path / "resurrect.db"
+    ls = build_ledger_store(db_path)
+    store = SQLiteEventStore(str(db_path))
+    reply_c1 = (
+        "[Constraint ledger]\n- 只准在 /tmp/old-wt 改代码\n\n"
+        "[Task summary]\n当前在 /tmp/old-wt 处理任务 A。"
+    )
+    reply_c2 = (
+        "[Constraint ledger]\n\n"
+        "[Task summary]\n用户已解除目录限制，现在直接在主目录推进任务 B。"
+    )
+    provider = _ScriptedProvider([(reply_c1, FinishReason.STOP), (reply_c2, FinishReason.STOP)])
+    sched = NikaScheduler(
+        make_scheduler_deps(ls, provider, NikaToolRuntime(), packs=_v2_packs())
+    )
+    try:
+        sid = await _seed_idle_session(ls, "web:resur", "请在指定目录完成工作 " * 400)
+        action = ControlAction(
+            action=ControlActionKind.COMPACT,
+            thread_key="web:resur",
+            source="web",
+            actor_id="u1",
+        )
+        r1 = await sched.apply_control(action)
+        assert r1["ok"] is True, r1
+        surface_c1 = await store.load_surface(sid)
+        assert "/tmp/old-wt" in (latest_ledger(surface_c1) or "")
+        assert r1["post_tokens"] < r1["pre_tokens"] * 0.5
+
+        # Advance one turn so the second /compact is a distinct maintenance turn.
+        from nika.runtime.compact_ops import preflight_compact_surface
+
+        epoch, seq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(EventType.TURN_START, 3, 0),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    3,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": message_to_data(
+                            Message(
+                                "user",
+                                "解除目录限制，继续任务 B。" + "新上下文 " * 600,
+                            )
+                        )
+                    },
+                ),
+                NewEvent(EventType.TURN_END, 3, 1, payload={"status": "succeeded"}),
+            ],
+        )
+        hist = await store.load_recovery(sid)
+        surf = await store.load_surface(sid)
+        assert preflight_compact_surface(surf, hist) is None
+
+        r2 = await sched.apply_control(action)
+        assert r2["ok"] is True, r2
+        surface_c2 = await store.load_surface(sid)
+        epochs = [e for e in surface_c2 if e.event_type == EventType.COMPACTION]
+        assert len(epochs) == 1
+        assert epochs[0].payload["ledger"] == EMPTY_LEDGER_SENTINEL
+        recovered = latest_ledger(surface_c2)
+        assert recovered == EMPTY_LEDGER_SENTINEL
+        assert "/tmp/old-wt" not in (recovered or "")
+        assert r2["prev_compaction_seq"] is not None
+
+        idx = build_compaction_index(surface_c2, recovered)
+        assert idx.prior_entries == ()
+        assert idx.numbered_prior_ledger == ""
+        assert "/tmp/old-wt" not in idx.context_block
+    finally:
+        store.close()
+        await sched.close()
+        await ls.close()

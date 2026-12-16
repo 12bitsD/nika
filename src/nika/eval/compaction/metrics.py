@@ -255,13 +255,33 @@ def compute_deterministic_metrics(
     )
 
 
-def _surface_excerpt(
-    case_data: Mapping[str, Any], max_chars: int
-) -> str:
+_KEY_EVIDENCE_RE = re.compile(
+    r"message_peer|report_task|task_id=|peer_reply_|job_id=|"
+    r"\bpassed\b|\bfailed\b|退出码|origin/main|worktree|\bPR\s*#|/pull/|git commit",
+    re.I,
+)
+
+
+def _clip_middle(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit < 64:
+        return text[:limit]
+    head = limit // 3
+    tail = limit - head
+    return text[:head] + "\n…[片段过长已截断]…\n" + text[-tail:]
+
+
+def _surface_evidence(case_data: Mapping[str, Any], budget: int) -> str:
+    """Pack user messages, key mid-session records, and head/tail excerpts."""
     raw_events = case_data.get("pre_surface")
     if not isinstance(raw_events, list):
         return ""
-    lines: list[str] = []
+    all_lines: list[str] = []
+    user_lines: list[str] = []
+    key_lines: list[str] = []
     for item in raw_events:
         if not isinstance(item, Mapping):
             continue
@@ -271,29 +291,49 @@ def _surface_excerpt(
             continue
         text = ""
         if etype == "compaction":
-            text = f"[Compaction summary]\n{payload.get('summary', '')}"
+            text = f"[Prior compaction]\n{payload.get('summary', '')}"
+        elif etype == "input/accepted":
+            text = str(payload.get("content") or payload.get("prompt") or "")
         else:
             msg = payload.get("message")
             if isinstance(msg, Mapping):
                 text = str(msg.get("content") or "")
                 calls = msg.get("tool_calls")
                 if isinstance(calls, list) and calls:
-                    names = [
-                        str(c.get("name") or "")
-                        for c in calls
-                        if isinstance(c, Mapping)
-                    ]
-                    text = (text + " [tool_calls: " + ", ".join(names) + "]").strip()
-        if text.strip():
-            lines.append(f"[seq {item.get('seq')} {etype}] {text.strip()}")
-    joined = "\n".join(lines)
-    if len(joined) <= max_chars:
-        return joined
-    half = max_chars // 2
+                    call_desc = []
+                    for c in calls:
+                        if isinstance(c, Mapping):
+                            args = str(c.get("arguments") or "")
+                            call_desc.append(
+                                f"{c.get('name') or ''}({_clip_middle(args, 300)})"
+                            )
+                    text = (text + " [tool_calls: " + "; ".join(call_desc) + "]").strip()
+        if not text.strip():
+            continue
+        line = f"[seq {item.get('seq')} {etype}] {text.strip()}"
+        all_lines.append(line)
+        if etype in ("user/message", "input/accepted"):
+            user_lines.append(line)
+        if etype != "user/message" and _KEY_EVIDENCE_RE.search(line):
+            key_lines.append(_clip_middle(line, 1200))
+
+    full_transcript = "\n".join(all_lines)
+    if len(full_transcript) <= budget:
+        return f"【完整压缩前记录】\n{full_transcript}"
+
+    users_budget = int(budget * 0.32)
+    keys_budget = int(budget * 0.33)
+    head_budget = int(budget * 0.10)
+    tail_budget = max(1024, budget - users_budget - keys_budget - head_budget - 256)
+    users_text = _clip_middle("\n".join(user_lines), users_budget) or "（无）"
+    keys_text = _clip_middle("\n".join(key_lines[-160:]), keys_budget) or "（无）"
+    head_text = full_transcript[:head_budget]
+    tail_text = full_transcript[-tail_budget:]
     return (
-        joined[:half]
-        + "\n\n... [中间历史已截断以适配 Judge 窗口] ...\n\n"
-        + joined[-half:]
+        f"【全部用户消息原文】\n{users_text}\n\n"
+        f"【关键派发/回包/测试与提交记录】\n{keys_text}\n\n"
+        f"【对话开头片段】\n{head_text}\n\n"
+        f"【对话结尾片段】\n{tail_text}"
     )
 
 
@@ -301,7 +341,7 @@ def build_judge_prompt(
     case_data: Mapping[str, Any],
     output_text: str,
     *,
-    max_input_chars: int = 60_000,
+    max_input_chars: int = 160_000,
 ) -> str:
     handles = case_data.get("active_handles")
     handles_text = (
@@ -316,14 +356,15 @@ def build_judge_prompt(
         else "（无后续用户消息）"
     )
     prior_ledger = str(case_data.get("prior_ledger") or "") or "（无）"
-    excerpt = _surface_excerpt(case_data, max_input_chars)
-    return (
+    fixed = (
         f"【上一轮约束台账】\n{prior_ledger}\n\n"
         f"【确定性提取的在途句柄与工作目录】\n{handles_text}\n\n"
-        f"【压缩前事实摘录】\n{excerpt}\n\n"
         f"【待评估的压缩产物】\n{output_text}\n\n"
         f"【压缩后用户纠偏参考】\n{post_text}"
     )
+    evidence_budget = max(4096, max_input_chars - len(fixed))
+    evidence = _surface_evidence(case_data, evidence_budget)
+    return f"{fixed}\n\n{evidence}"
 
 
 def _clamp_score(raw: Any) -> int:
@@ -383,12 +424,16 @@ async def judge_compaction_output(
     case_data: Mapping[str, Any],
     output_text: str,
     *,
-    max_input_chars: int = 60_000,
+    max_input_chars: int = 160_000,
 ) -> JudgeScore:
     """Run the live LLM judge over one compaction output."""
     prompt = build_judge_prompt(
         case_data, output_text, max_input_chars=max_input_chars
     )
+    try:
+        temperature = float(os.environ.get("NIKA_EVAL_TEMPERATURE", "0.6"))
+    except ValueError:
+        temperature = 0.6
     request = CandidateRequest(
         session_id="compaction-judge",
         turn=1,
@@ -400,7 +445,7 @@ async def judge_compaction_output(
         tools=(),
         parameters={
             "max_tokens": 2048,
-            "temperature": 0,
+            "temperature": temperature,
             "thinking": {"type": "disabled"},
         },
     )

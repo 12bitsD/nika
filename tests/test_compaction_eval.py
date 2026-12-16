@@ -448,3 +448,180 @@ def test_eval_cli_export_and_offline_baseline_run(tmp_path: Path) -> None:
     md = (report_dir / "eval_report.md").read_text(encoding="utf-8")
     assert "# Nika Compaction Offline Eval Report" in md
     assert "baseline" in md
+
+
+async def test_judge_prompt_includes_mid_conversation_dispatches_and_temperature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NIKA_EVAL_TEMPERATURE", "0.6")
+    pre_surface: list[dict[str, Any]] = [
+        {
+            "seq": 1,
+            "event_type": "user/message",
+            "payload": {
+                "message": {"role": "user", "content": "硬约束：禁止修改 src/core/，最多输出 500 字。"}
+            },
+        }
+    ]
+    for seq in range(2, 80):
+        pre_surface.append(
+            {
+                "seq": seq,
+                "event_type": "tool/result",
+                "payload": {
+                    "message": {
+                        "role": "tool",
+                        "content": "filler log line " + ("x" * 3_000),
+                    }
+                },
+            }
+        )
+        if seq == 40:
+            pre_surface.append(
+                {
+                    "seq": 41,
+                    "event_type": "tool/result",
+                    "payload": {
+                        "message": {
+                            "role": "tool",
+                            "content": "[queued task_id=task_mid_42 | specialist=coder | queue_position=1]",
+                        }
+                    },
+                }
+            )
+    pre_surface.append(
+        {
+            "seq": 90,
+            "event_type": "user/message",
+            "payload": {"message": {"role": "user", "content": "继续收尾"}},
+        }
+    )
+    case = {
+        "prior_ledger": "- 禁止修改 src/core/",
+        "active_handles": {"task_ids": ["task_mid_42"], "workdirs": ["/tmp/wt"]},
+        "pre_surface": pre_surface,
+        "post_compaction_user_messages": [],
+    }
+    verdict = json.dumps(
+        {
+            "constraint_fidelity": {"score": 5, "reason": "ok"},
+            "state_freshness": {"score": 5, "reason": "ok"},
+            "factuality": {"score": 5, "reason": "ok"},
+            "ledger_hygiene": {"score": 5, "reason": "ok"},
+        }
+    )
+    provider = _JudgeProvider(verdict)
+    output = "[Constraint ledger]\n- [C001] 禁止修改 src/core/\n\n[Task summary]\n在途 task_mid_42"
+    await judge_compaction_output(provider, case, output)
+    assert provider.last_request is not None
+    req = provider.last_request
+    assert req.parameters["temperature"] == 0.6
+    prompt = req.messages[1].content
+    assert len(prompt) <= 170_000
+    assert "禁止修改 src/core/" in prompt
+    assert "task_mid_42" in prompt
+    assert "【全部用户消息原文】" in prompt
+    assert "【关键派发/回包/测试与提交记录】" in prompt
+
+
+async def test_eval_arms_share_pre_tokens_and_respect_temperature() -> None:
+    from nextloop import FinishReason, ModelResponse
+
+    from scripts.eval_compaction import _run_profile_on_case
+
+    captured: list[CandidateRequest] = []
+
+    class _Provider(ModelProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            captured.append(request)
+            return ModelResponse(
+                content="[Constraint ledger]\n- (none)\n\n[Task summary]\n简短摘要",
+                finish_reason=FinishReason.STOP,
+            )
+
+    case = {
+        "case_id": "T",
+        "session_id": "sess_t",
+        "turn": 2,
+        "prior_ledger": "",
+        "active_handles": {},
+        "pre_surface": [
+            {
+                "session_id": "sess_t",
+                "seq": 1,
+                "turn": 1,
+                "step": 1,
+                "attempt": 0,
+                "writer_epoch": 1,
+                "event_id": "e1",
+                "event_type": "user/message",
+                "surface_op": "append",
+                "payload": {"message": {"role": "user", "content": "你好 " * 500}},
+                "occurred_at": "2026-01-01T00:00:00Z",
+                "schema_version": "1.1",
+            }
+        ],
+    }
+    provider = _Provider()
+    r1 = await _run_profile_on_case(
+        provider, case, "improved", context_window=1_048_576, temperature=0.6
+    )
+    r2 = await _run_profile_on_case(
+        provider, case, "v2", context_window=1_048_576, temperature=0.6
+    )
+    assert r1.pre_tokens == r2.pre_tokens
+    assert all(req.parameters["temperature"] == 0.6 for req in captured)
+
+
+def test_eval_full_replacement_post_tokens() -> None:
+    # Full replacement (retained_from_seq=None) must NOT include old surface events.
+    from nextloop import Event, EventType, LoopConfig, Message, SurfaceOp
+    from nextloop.events.codec import message_to_data
+
+    from scripts.eval_compaction import _post_tokens_for_summary
+
+    big_surface = tuple(
+        Event(
+            session_id="s",
+            seq=i,
+            turn=1,
+            step=1,
+            attempt=0,
+            writer_epoch=1,
+            event_id=f"e{i}",
+            event_type=EventType.USER_MESSAGE,
+            surface_op=SurfaceOp.APPEND,
+            payload={"message": message_to_data(Message("user", "x" * 5_000))},
+            occurred_at="2026-01-01T00:00:00Z",
+            schema_version="1.1",
+        )
+        for i in range(1, 6)
+    )
+    cfg = LoopConfig(system_prompt="sys", compaction_prompt="x")
+    full_post = _post_tokens_for_summary(
+        big_surface,
+        "简短摘要",
+        "- (none)",
+        cfg,
+        session_id="s",
+        turn=2,
+        retained_from_seq=None,
+    )
+    partial_post = _post_tokens_for_summary(
+        big_surface,
+        "简短摘要",
+        "- (none)",
+        cfg,
+        session_id="s",
+        turn=2,
+        retained_from_seq=4,
+    )
+    assert full_post < 500
+    assert partial_post > full_post + 2_000

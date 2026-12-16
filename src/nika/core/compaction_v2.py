@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import time
-from collections.abc import Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -28,6 +30,8 @@ from nextloop import (
     HarnessError,
     LoopConfig,
     Message,
+    ModelProvider,
+    ModelResponse,
     ModelUsage,
     NewEvent,
     SurfaceOp,
@@ -41,10 +45,15 @@ from nextloop.execute.model import ModelCaller
 
 from nika.models.models import compaction_request_scope
 
+logger = logging.getLogger(__name__)
+
 COMPACTION_PROFILE_ENV = "NIKA_COMPACTION_PROFILE"
 COMPACTION_V2_PROFILE = "v2"
 COMPACTION_V2_MAX_TOKENS = 16_384
 COMPACTION_V2_RETRY_MAX_TOKENS = 32_768
+EMPTY_LEDGER_SENTINEL = "- (none)"
+# Recent auto-compaction gate/usage telemetry (bounded, in-memory).
+AUTO_COMPACTION_TELEMETRY: deque[dict[str, Any]] = deque(maxlen=64)
 
 
 def resolve_compaction_profile(raw: str | None = None) -> str:
@@ -65,23 +74,23 @@ COMPACTION_V2_SYSTEM_PROMPT = """你负责将当前会话压缩为供后续轮�
 严格按以下两个标题顺序输出（保留英文方括号标题，正文用简洁中文短句）：
 
 [Constraint ledger]
-「当前生效约束台账」：只收**当前仍生效**的任务硬约束、安全红线、负向约束与尚未兑现的用户纠偏。
-- 每条以稳定编号开头，格式为 `- [C001] 约束内容`。下方注入的旧台账已带编号：仍生效的条目保留原编号与原意（可补充精确路径），不得静默丢弃或弱化。
-- 若某条旧约束仅适用于**已完成的历史任务、旧工作树或已合并/关闭的 PR**，不得让它继续限制当前工作目录：标注 `- [C001] [REVOKED] <一句失效原因>`（如 `PR #3 已合并，原工作树禁令解除`），或明确限定其作用域。若用户已明确解除或推翻某条约束，同样标注 `[REVOKED]` 并注明依据。
-- 安全红线（如不泄露密钥、未经批准不删库/强推）保持生效。
-- 易变的长期表达偏好、考试座位、历史分数、已完成任务的过程记录**不要**写进台账，按需放入 Task summary。
-- 若确实没有任何仍生效的硬约束，在标题下只写一行 `- (none)`。
+「当前生效约束台账」：只收**当前仍生效的持久约束、安全红线、禁令与当前任务的验收口径**。
+- 每条以稳定编号开头，格式为 `- [C001] 约束内容`。下方注入的旧台账已带编号：仍对当前任务生效的条目保留原编号与原意（可补充精确路径），不得静默弱化。
+- **已完成的一次性子任务要求、历史交付物/旧 PR 专属的验收标准直接移出台账**，完成结果记入 `[Task summary]` 进展即可，不要把已完成事项留在台账里当墓碑，也不要让旧任务的验收口径与当前任务混杂。
+- 只有「此前明文生效的禁令/授权限制，现已被用户解除或被新任务取代」（如旧工作树仅限目录禁令）才保留一行极简 `- [C001] REVOKED (<15字原因>)`，例如 `- [C001] REVOKED (旧工作树任务已交付)`。
+- 台账条目里**严禁**混入 PR 进度、commit SHA、一次性测试注记、考场座位、易变表达偏好或长篇撤销理由；安全红线（如不泄露密钥、未经批准不删库/强推）保持生效。
+- 若确实没有任何仍生效的持久约束与禁令，在标题下只写一行 `- (none)`。
 
 [Task summary]
 「任务状态快照」：
-1. 当前目标与范围：写明当前活跃工作目录/worktree 绝对路径、当前分支与相关 PR 号。
-2. 已验证进展与关键坐标：commit、测试命令与退出码、关键文件路径与结论。
+1. 当前目标与范围：写明当前活跃工作目录/worktree 绝对路径、当前分支与相关 PR 号，以及当前任务的验收口径。
+2. 已验证进展与关键坐标：已完成的历史任务/PR 结论、commit、测试命令与退出码、关键文件路径。
 3. 活跃外部句柄与待决事项：逐条列出下方索引中仍未闭合的 `task_id` / `job_id`（含一句该句柄在做什么、当前状态与下一步是等回包还是收割）；已回包或已取消的句柄不要列为在途。
 4. 下一步动作与按需恢复入口：重要工具输出保留 event_id（后续轮次可用 read_tool_result 取回原文），关键产物写明文件路径。"""
 
-_LEDGER_HEADING_RE = re.compile(r"^\s*\[Constraint ledger\]\s*$", re.I | re.M)
-_SUMMARY_HEADING_RE = re.compile(r"^\s*\[Task summary\]\s*$", re.I | re.M)
-_ANY_HEADING_RE = re.compile(r"^\s*\[[A-Za-z][^\]\n]{0,60}\]\s*$", re.M)
+_LEDGER_HEADING_RE = re.compile(r"^[ \t]*\[Constraint ledger\][ \t]*$", re.I | re.M)
+_SUMMARY_HEADING_RE = re.compile(r"^[ \t]*\[Task summary\][ \t]*$", re.I | re.M)
+_ANY_HEADING_RE = re.compile(r"^[ \t]*\[[A-Za-z][^\]\n]{0,60}\][ \t]*$", re.M)
 _CID_RE = re.compile(r"\[C(\d{1,5})\]")
 _REVOKED_RE = re.compile(r"\[REVOKED\]", re.I)
 _NONE_LEDGER_RE = re.compile(r"^(?:[-*•]\s*)?(?:\((?:none|empty)\)|none|无|暂无|N/?A)[.。]?\s*$", re.I)
@@ -105,10 +114,19 @@ _JOB_JSON_RE = re.compile(r'"job_id"\s*:\s*"([A-Za-z0-9_-]+)"')
 _TERMINAL_JOB_STATUSES = frozenset(
     {"exited", "killed", "timeout", "completed", "failed"}
 )
-_BRANCH_RES = (
-    re.compile(r"\bworktree\s+add\s+(?:[^\n;]*?\s)?-b\s+([A-Za-z0-9_./-]+)"),
-    re.compile(r"\bgit\s+(?:checkout|switch)\s+(?:-[bc]\s+)([A-Za-z0-9_./-]+)"),
-    re.compile(r"(?:当前分支|分支|branch)\s*[:：是为]?\s*[`'\"]*([A-Za-z0-9_./-]+)"),
+_CMD_BRANCH_RES = (
+    re.compile(
+        r"\bworktree\s+add\s+(?:[^\n;]*?\s)?-b\s+([A-Za-z0-9_][A-Za-z0-9_./-]*)"
+    ),
+    re.compile(
+        r"\bgit\s+(?:checkout|switch)\s+-[bc]\s+([A-Za-z0-9_][A-Za-z0-9_./-]*)"
+    ),
+    re.compile(
+        r"\bgit\s+(?:checkout|switch)\s+(?!--?)([A-Za-z0-9_]+/[A-Za-z0-9_./-]*)"
+    ),
+)
+_TEXT_BRANCH_RE = re.compile(
+    r"(?:当前分支|分支|branch)\s*[:：]\s*[`'\"]*([A-Za-z0-9_]+/[A-Za-z0-9_./-]+)"
 )
 _PR_RES = (
     re.compile(r"/pull/(\d+)\b"),
@@ -266,7 +284,7 @@ def _content_text(content: Any) -> str:
 
 def _event_text(event: Event) -> str:
     if event.event_type == EventType.INPUT_ACCEPTED:
-        for key in ("prompt", "text", "message"):
+        for key in ("content", "prompt", "text", "message"):
             val = event.payload.get(key)
             if isinstance(val, str) and val:
                 return val
@@ -291,7 +309,9 @@ def _iter_tool_calls(event: Event) -> list[tuple[str, str, dict[str, Any]]]:
     elif event.event_type == EventType.TOOL_CALL:
         name = str(event.payload.get("name") or "")
         call_id = str(event.payload.get("call_id") or "")
-        calls.append((call_id, name, _parse_json_args(event.payload.get("arguments"))))
+        calls.append(
+            (call_id, name, _parse_json_args(event.payload.get("arguments")))
+        )
     return calls
 
 
@@ -315,114 +335,189 @@ def _append_unique(items: list[str], seen: set[str], value: str) -> None:
         items.append(cleaned)
 
 
+class _HandleScanner:
+    """Shared state machine for open peer tasks, detached jobs, and coords."""
+
+    def __init__(self) -> None:
+        self.open_tasks: dict[str, int] = {}
+        self.closed_tasks: set[str] = set()
+        self.open_jobs: dict[str, int] = {}
+        self.closed_jobs: set[str] = set()
+        self.call_names: dict[str, tuple[str, dict[str, Any]]] = {}
+        self.workdirs: list[str] = []
+        self.seen_dirs: set[str] = set()
+        self.branches: list[str] = []
+        self.seen_branches: set[str] = set()
+        self.prs: list[str] = []
+        self.seen_prs: set[str] = set()
+
+    def scan_tool_call(
+        self, call_id: str, name: str, args: Mapping[str, Any]
+    ) -> None:
+        if call_id:
+            self.call_names[call_id] = (name, dict(args))
+        if name == "message_peer":
+            cancel_id = str(args.get("cancel_task_id") or "").strip()
+            if cancel_id:
+                self.closed_tasks.add(cancel_id)
+        cwd = args.get("cwd")
+        if isinstance(cwd, str) and cwd.startswith("/"):
+            _append_unique(self.workdirs, self.seen_dirs, cwd)
+        cmd = args.get("command")
+        if isinstance(cmd, str):
+            for regex in _CMD_BRANCH_RES:
+                for m in regex.finditer(cmd):
+                    _append_unique(self.branches, self.seen_branches, m.group(1))
+            for m in re.finditer(r"(?:^|\s)cd\s+(/[^\s;&|]+)", cmd):
+                _append_unique(self.workdirs, self.seen_dirs, m.group(1))
+            for m in re.finditer(
+                r"\bworktree\s+add\s+[^\n;]*?(/[^\s;&|]+)", cmd
+            ):
+                _append_unique(self.workdirs, self.seen_dirs, m.group(1))
+
+    def scan_tool_result(
+        self,
+        call_id: str,
+        fallback_name: str,
+        text: str,
+        seq: int,
+        *,
+        is_error: bool = False,
+    ) -> None:
+        name, args = self.call_names.get(call_id, (fallback_name, {}))
+        for regex in _ASYNC_TASK_OPEN_RES:
+            for m in regex.finditer(text):
+                self.open_tasks[m.group(1)] = seq
+        self.scan_close_markers(text)
+
+        job_matches = [m.group(1) for m in _JOB_OPEN_RE.finditer(text)]
+        if not job_matches:
+            job_matches = [m.group(1) for m in _JOB_JSON_RE.finditer(text)]
+        if name == "job_ctl":
+            jid = str(args.get("job_id") or "").strip()
+            action = str(args.get("action") or "").strip()
+            failed = is_error or "not found" in text.lower()
+            if jid and action == "kill" and not failed:
+                self.closed_jobs.add(jid)
+            elif jid and action in ("status", "logs"):
+                parsed = _parse_json_args(text)
+                status = str(parsed.get("status") or "").lower()
+                if status in _TERMINAL_JOB_STATUSES:
+                    self.closed_jobs.add(jid)
+        elif name == "bash" or "Use job_ctl(" in text:
+            for jid in job_matches:
+                if jid not in self.open_jobs:
+                    self.open_jobs[jid] = seq
+
+    def scan_close_markers(self, text: str) -> None:
+        for regex in _ASYNC_TASK_CLOSE_RES:
+            for m in regex.finditer(text):
+                self.closed_tasks.add(m.group(1))
+
+    def scan_user_text(self, text: str) -> None:
+        self.scan_close_markers(text)
+        for m in _PR_RES[0].finditer(text):
+            _append_unique(self.prs, self.seen_prs, m.group(1))
+        for m in _PR_RES[1].finditer(text):
+            _append_unique(self.prs, self.seen_prs, m.group(1))
+        for m in _TEXT_BRANCH_RE.finditer(text):
+            _append_unique(self.branches, self.seen_branches, m.group(1))
+
+    def finish(self) -> ActiveHandles:
+        workdirs = list(self.workdirs)
+        if workdirs:
+            latest = workdirs.pop()
+            workdirs.insert(0, latest)
+        return ActiveHandles(
+            task_ids=tuple(t for t in self.open_tasks if t not in self.closed_tasks),
+            job_ids=tuple(j for j in self.open_jobs if j not in self.closed_jobs),
+            workdirs=(
+                tuple(workdirs[-4:])
+                if len(workdirs) <= 4
+                else (workdirs[0], *workdirs[-3:])
+            ),
+            branches=tuple(self.branches[-4:]),
+            prs=tuple(self.prs[-4:]),
+        )
+
+
 def extract_active_handles(events: Sequence[Event]) -> ActiveHandles:
     """Scan events for still-open peer `task_id`s, detached `job_id`s, and coords."""
-    open_tasks: dict[str, int] = {}
-    closed_tasks: set[str] = set()
-    open_jobs: dict[str, int] = {}
-    closed_jobs: set[str] = set()
-    call_names: dict[str, tuple[str, dict[str, Any]]] = {}
-    workdirs: list[str] = []
-    seen_dirs: set[str] = set()
-    branches: list[str] = []
-    seen_branches: set[str] = set()
-    prs: list[str] = []
-    seen_prs: set[str] = set()
-
+    scanner = _HandleScanner()
     for event in events:
         for call_id, name, args in _iter_tool_calls(event):
-            if call_id:
-                call_names[call_id] = (name, args)
-            if name == "message_peer":
-                cancel_id = str(args.get("cancel_task_id") or "").strip()
-                if cancel_id:
-                    closed_tasks.add(cancel_id)
-            cwd = args.get("cwd")
-            if isinstance(cwd, str) and cwd.startswith("/"):
-                _append_unique(workdirs, seen_dirs, cwd)
-            cmd = args.get("command")
-            if isinstance(cmd, str):
-                for regex in _BRANCH_RES:
-                    for m in regex.finditer(cmd):
-                        _append_unique(branches, seen_branches, m.group(1))
-                for m in re.finditer(r"(?:^|\s)cd\s+(/[^\s;&|]+)", cmd):
-                    _append_unique(workdirs, seen_dirs, m.group(1))
-                for m in re.finditer(r"\bworktree\s+add\s+[^\n;]*?(/[^\s;&|]+)", cmd):
-                    _append_unique(workdirs, seen_dirs, m.group(1))
-
+            scanner.scan_tool_call(call_id, name, args)
         if event.event_type == EventType.TOOL_RESULT:
             msg = _message_payload(event)
-            text = _event_text(event)
-            call_id = str(msg.get("tool_call_id") or event.payload.get("tool_call_id") or "")
-            name, args = call_names.get(
-                call_id, (str(msg.get("name") or event.payload.get("name") or ""), {})
+            call_id = str(
+                msg.get("tool_call_id") or event.payload.get("tool_call_id") or ""
             )
-            for regex in _ASYNC_TASK_OPEN_RES:
-                for m in regex.finditer(text):
-                    open_tasks[m.group(1)] = event.seq
-            for regex in _ASYNC_TASK_CLOSE_RES:
-                for m in regex.finditer(text):
-                    closed_tasks.add(m.group(1))
-
-            job_matches = [m.group(1) for m in _JOB_OPEN_RE.finditer(text)]
-            if not job_matches:
-                job_matches = [m.group(1) for m in _JOB_JSON_RE.finditer(text)]
-            if name == "job_ctl":
-                jid = str(args.get("job_id") or "").strip()
-                action = str(args.get("action") or "").strip()
-                is_error = bool(event.payload.get("is_error")) or "not found" in text.lower()
-                if jid and action == "kill" and not is_error:
-                    closed_jobs.add(jid)
-                elif jid and action in ("status", "logs"):
-                    parsed = _parse_json_args(text)
-                    status = str(parsed.get("status") or "").lower()
-                    if status in _TERMINAL_JOB_STATUSES:
-                        closed_jobs.add(jid)
-            elif name == "bash" or "Use job_ctl(" in text:
-                for jid in job_matches:
-                    if jid not in open_jobs:
-                        open_jobs[jid] = event.seq
-
-        if event.event_type in (
+            name = str(msg.get("name") or event.payload.get("name") or "")
+            scanner.scan_tool_result(
+                call_id,
+                name,
+                _event_text(event),
+                event.seq,
+                is_error=bool(event.payload.get("is_error")),
+            )
+        elif event.event_type in (
             EventType.USER_MESSAGE,
             EventType.INPUT_ACCEPTED,
             EventType.RECONCILIATION_RESULT,
         ):
-            text = _event_text(event)
-            for regex in _ASYNC_TASK_CLOSE_RES:
-                for m in regex.finditer(text):
-                    closed_tasks.add(m.group(1))
-            for m in _PR_RES[0].finditer(text):
-                _append_unique(prs, seen_prs, m.group(1))
-            for m in _PR_RES[1].finditer(text):
-                _append_unique(prs, seen_prs, m.group(1))
-            for regex in _BRANCH_RES[2:]:
-                for m in regex.finditer(text):
-                    _append_unique(branches, seen_branches, m.group(1))
-
-    if workdirs:
-        # Most recently referenced directory is the current working location.
-        latest = workdirs.pop()
-        workdirs.insert(0, latest)
-
-    return ActiveHandles(
-        task_ids=tuple(t for t in open_tasks if t not in closed_tasks),
-        job_ids=tuple(j for j in open_jobs if j not in closed_jobs),
-        workdirs=tuple(workdirs[-4:]) if len(workdirs) <= 4 else (workdirs[0], *workdirs[-3:]),
-        branches=tuple(branches[-4:]),
-        prs=tuple(prs[-4:]),
-    )
+            scanner.scan_user_text(_event_text(event))
+    return scanner.finish()
 
 
-def build_compaction_index(
-    events: Sequence[Event],
+def extract_handles_from_messages(messages: Sequence[Message]) -> ActiveHandles:
+    """Scan projected `Message`s (used by the auto-compaction provider wrapper)."""
+    scanner = _HandleScanner()
+    for seq, msg in enumerate(messages, start=1):
+        if msg.role == "assistant":
+            for call in msg.tool_calls:
+                scanner.scan_tool_call(
+                    call.call_id, call.name, _parse_json_args(call.arguments)
+                )
+        elif msg.role == "tool":
+            scanner.scan_tool_result(
+                msg.tool_call_id or "",
+                msg.name or "",
+                _content_text(msg.content),
+                seq,
+            )
+        elif msg.role == "user":
+            scanner.scan_user_text(_content_text(msg.content))
+    return scanner.finish()
+
+
+def extract_prior_ledger_from_messages(messages: Sequence[Message]) -> str:
+    """Recover the prior ledger embedded by nextloop's compaction prompt/surface."""
+    if not messages:
+        return ""
+    last = messages[-1].content
+    marker = "Existing constraint ledger"
+    pos = last.rfind(marker)
+    if pos >= 0:
+        tail = last[pos:]
+        _, sep, block = tail.partition("[Constraint ledger]")
+        if sep:
+            body = block.strip()
+            return "" if _is_none_ledger_body(body) else body
+    for msg in reversed(messages[:-1]):
+        if msg.role == "user" and "[Constraint ledger]" in msg.content:
+            parsed = parse_compaction_output_v2(msg.content)
+            if parsed.has_ledger_header:
+                return "" if parsed.ledger_explicitly_empty else parsed.ledger
+    return ""
+
+
+def _render_compaction_index(
+    handles: ActiveHandles,
     prior_ledger: str | None,
     *,
     current_workdir: str | None = None,
 ) -> CompactionIndex:
-    """Build deterministic ledger numbering + active handle context block."""
     numbered, entries = number_ledger(prior_ledger)
-    handles = extract_active_handles(events)
     workdirs = handles.workdirs
     if current_workdir and current_workdir.strip():
         cw = current_workdir.strip()
@@ -457,17 +552,42 @@ def build_compaction_index(
     if numbered:
         lines.append("")
         lines.append(
-            "上一轮约束台账（已补稳定编号；仍生效的保留编号，已完成/已解除的标注 [REVOKED]，"
-            "不要让旧工作树禁令限制当前工作目录）:"
+            "上一轮约束台账（已补稳定编号；仍生效的保留编号，已解除的禁令标 REVOKED，"
+            "已完成的一次性任务要求直接移出，不要让旧工作树禁令限制当前工作目录）:"
         )
         lines.append(numbered)
     else:
-        lines.append("上一轮约束台账: 无（若当前仍无生效硬约束，[Constraint ledger] 下写 `- (none)`）")
+        lines.append(
+            "上一轮约束台账: 无（若当前仍无生效硬约束，[Constraint ledger] 下写 `- (none)`）"
+        )
     return CompactionIndex(
         numbered_prior_ledger=numbered,
         prior_entries=entries,
         handles=handles,
         context_block="\n".join(lines),
+    )
+
+
+def build_compaction_index(
+    events: Sequence[Event],
+    prior_ledger: str | None,
+    *,
+    current_workdir: str | None = None,
+) -> CompactionIndex:
+    """Build deterministic ledger numbering + active handle context block."""
+    return _render_compaction_index(
+        extract_active_handles(events),
+        prior_ledger,
+        current_workdir=current_workdir,
+    )
+
+
+def build_compaction_index_from_messages(
+    messages: Sequence[Message], prior_ledger: str | None
+) -> CompactionIndex:
+    """Build the same deterministic index from a projected message sequence."""
+    return _render_compaction_index(
+        extract_handles_from_messages(messages), prior_ledger
     )
 
 
@@ -505,6 +625,25 @@ def surface_token_estimate(
         tools=(),
     )
     return request_token_estimate(projection.request)
+
+
+def unfolded_surface_token_estimate(
+    events: Sequence[Event],
+    loop_cfg: LoopConfig,
+    *,
+    session_id: str,
+    turn: int,
+    step: int = 1,
+) -> int:
+    """Comparable pre-compaction token estimate with tool-result folding disabled."""
+    unfolded_cfg = replace(loop_cfg, tool_result_fold_bytes=0)
+    return surface_token_estimate(
+        _strip_epoch_fold_for_projection(events),
+        unfolded_cfg,
+        session_id=session_id,
+        turn=turn,
+        step=step,
+    )
 
 
 def build_unfolded_compaction_request(
@@ -584,12 +723,15 @@ def parse_compaction_output_v2(text: str) -> ParsedCompaction:
         summary = (tail[: next_heading.start()] if next_heading else tail).strip()
 
     if ledger_match is not None:
-        end = (
-            summary_match.start()
-            if summary_match is not None and summary_match.start() > ledger_match.end()
-            else len(cleaned)
-        )
-        body = cleaned[ledger_match.end() : end].strip()
+        if summary_match is not None and summary_match.start() < ledger_match.end():
+            # Reversed heading order or overlapping headings: never swallow summary.
+            start = summary_match.end() if ledger_match.start() >= summary_match.end() else ledger_match.end()
+            body = cleaned[start:].strip()
+            if ledger_match.start() >= summary_match.end():
+                summary = cleaned[summary_match.end() : ledger_match.start()].strip()
+        else:
+            end = summary_match.start() if summary_match is not None else len(cleaned)
+            body = cleaned[ledger_match.end() : end].strip()
         if _is_none_ledger_body(body):
             ledger = ""
             explicitly_empty = True
@@ -603,6 +745,30 @@ def parse_compaction_output_v2(text: str) -> ParsedCompaction:
         has_summary_header=summary_match is not None,
         ledger_explicitly_empty=explicitly_empty,
     )
+
+
+def storage_ledger(ledger: str | None) -> str:
+    """Persist explicit empty ledgers as `- (none)` so nextloop never revives older ones."""
+    if ledger is None or not ledger.strip():
+        return EMPTY_LEDGER_SENTINEL
+    return ledger.strip()
+
+
+def normalize_compaction_output(
+    raw_text: str, *, prior_ledger: str | None = None
+) -> str:
+    """Render canonical two-section text compatible with nextloop's parser."""
+    parsed = parse_compaction_output_v2(raw_text)
+    if parsed.has_ledger_header:
+        ledger_body = (
+            EMPTY_LEDGER_SENTINEL
+            if parsed.ledger_explicitly_empty
+            else parsed.ledger
+        )
+    else:
+        numbered, _ = number_ledger(prior_ledger)
+        ledger_body = numbered or (prior_ledger or "").strip() or EMPTY_LEDGER_SENTINEL
+    return f"[Constraint ledger]\n{ledger_body}\n\n[Task summary]\n{parsed.summary}"
 
 
 def count_ledger_items(ledger: str) -> int:
@@ -884,7 +1050,7 @@ def build_fallback_compaction_event(
             if text:
                 user_lines.append(f"[seq {ev.seq} input] {text}")
 
-    ledger_body = idx.numbered_prior_ledger or "- (none)"
+    ledger_body = idx.numbered_prior_ledger or EMPTY_LEDGER_SENTINEL
     coord_lines: list[str] = []
     if idx.handles.workdirs:
         coord_lines.append("- 当前工作目录: " + ", ".join(idx.handles.workdirs))
@@ -912,10 +1078,190 @@ def build_fallback_compaction_event(
         surface_op=SurfaceOp.EPOCH,
         payload={
             "summary": summary,
-            "ledger": ledger_body if ledger_body != "- (none)" else "",
+            "ledger": ledger_body,
             "source_seqs": list(source_seqs),
             "retained_from_seq": retained_from_seq,
             "trigger": "auto_fallback",
             "profile": COMPACTION_V2_PROFILE,
         },
     )
+
+
+_COMPACTION_PROMPT_SIGNATURE = COMPACTION_V2_SYSTEM_PROMPT[:48]
+
+
+def is_v2_compaction_request(request: CandidateRequest) -> bool:
+    """Detect nextloop driver's auto-compaction request carrying the v2 SP."""
+    if not request.messages or request.messages[-1].role != "user":
+        return False
+    content = request.messages[-1].content
+    return (
+        content.startswith(_COMPACTION_PROMPT_SIGNATURE)
+        and "[Constraint ledger]" in content
+        and "[Task summary]" in content
+        and request.parameters.get("thinking") == {"type": "disabled"}
+    )
+
+
+def wrap_provider_for_compaction_v2(provider: ModelProvider) -> ModelProvider:
+    """Wrap `provider` only when `NIKA_COMPACTION_PROFILE=v2` is active."""
+    if resolve_compaction_profile() != COMPACTION_V2_PROFILE:
+        return provider
+    if isinstance(provider, CompactionV2Provider):
+        return provider
+    return CompactionV2Provider(provider)
+
+
+class CompactionV2Provider(ModelProvider):
+    """Provider wrapper bringing auto-compaction onto the v2 index + gate path."""
+
+    def __init__(self, inner: ModelProvider) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int = 1,
+        cancel: asyncio.Event | None = None,
+    ) -> ModelResponse:
+        return await self._dispatch(
+            request, attempt=attempt, cancel=cancel, emit=None
+        )
+
+    async def complete_with_preview(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int = 1,
+        cancel: asyncio.Event | None = None,
+        emit: Callable[[Mapping[str, Any]], None] | None = None,
+    ) -> ModelResponse:
+        return await self._dispatch(
+            request, attempt=attempt, cancel=cancel, emit=emit
+        )
+
+    async def _call_inner(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event | None,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        cancel_ev = cancel if cancel is not None else asyncio.Event()
+        stream_fn = getattr(self._inner, "complete_with_preview", None)
+        if emit is not None and callable(stream_fn):
+            streamed: ModelResponse = await stream_fn(
+                request, attempt=attempt, cancel=cancel_ev, emit=emit
+            )
+            return streamed
+        return await self._inner.complete(
+            request, attempt=attempt, cancel=cancel_ev
+        )
+
+    def _build_auto_request(
+        self,
+        request: CandidateRequest,
+        index: CompactionIndex,
+        *,
+        retry_hint: str = "",
+        max_tokens: int = COMPACTION_V2_MAX_TOKENS,
+    ) -> CandidateRequest:
+        instruction = COMPACTION_V2_SYSTEM_PROMPT + index.context_block
+        if retry_hint.strip():
+            instruction += (
+                "\n\n[上一次压缩输出未通过确定性校验，请修正以下问题后重新完整输出两个标题]\n"
+                + retry_hint.strip()
+            )
+        return replace(
+            request,
+            messages=(
+                *request.messages[:-1],
+                Message(role="user", content=instruction),
+            ),
+            tools=(),
+            parameters=merge_parameters(
+                request.parameters,
+                compaction_v2_parameters(max_tokens=max_tokens),
+            ),
+        )
+
+    async def _dispatch(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event | None,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        if not is_v2_compaction_request(request):
+            return await self._call_inner(
+                request, attempt=attempt, cancel=cancel, emit=emit
+            )
+
+        started = time.monotonic()
+        prior_ledger = extract_prior_ledger_from_messages(request.messages)
+        history_msgs = (
+            request.messages[1:-1]
+            if len(request.messages) >= 2
+            and request.messages[0].role == "system"
+            else request.messages[:-1]
+        )
+        index = build_compaction_index_from_messages(history_msgs, prior_ledger)
+        pre_tokens = request_token_estimate(request)
+        retry_count = 0
+        outgoing = self._build_auto_request(request, index)
+
+        with compaction_request_scope():
+            response = await self._call_inner(
+                outgoing, attempt=attempt, cancel=cancel, emit=emit
+            )
+        gate = validate_compaction_output(
+            response.content,
+            finish_reason=response.finish_reason,
+            index=index,
+        )
+        if not gate.ok and not (cancel is not None and cancel.is_set()):
+            retry_count = 1
+            retry_req = self._build_auto_request(
+                request,
+                index,
+                retry_hint=gate.retry_hint,
+                max_tokens=COMPACTION_V2_RETRY_MAX_TOKENS,
+            )
+            with compaction_request_scope():
+                response = await self._call_inner(
+                    retry_req, attempt=attempt, cancel=cancel, emit=emit
+                )
+            gate = validate_compaction_output(
+                response.content,
+                finish_reason=response.finish_reason,
+                index=index,
+            )
+
+        telemetry = {
+            "trigger": "auto",
+            "profile": COMPACTION_V2_PROFILE,
+            "session_id": request.session_id,
+            "turn": request.turn,
+            "pre_tokens": pre_tokens,
+            "usage": usage_dict(response.usage),
+            "duration_ms": round((time.monotonic() - started) * 1000, 3),
+            "finish_reason": _finish_reason_name(response.finish_reason),
+            "retry_count": retry_count,
+            "gate_ok": gate.ok,
+            "gate_issues": list(gate.issues),
+        }
+        AUTO_COMPACTION_TELEMETRY.append(telemetry)
+        logger.info("compaction_v2_auto %s", json.dumps(telemetry, ensure_ascii=False))
+
+        if gate.parsed.has_summary_header and gate.parsed.summary:
+            normalized = normalize_compaction_output(
+                response.content, prior_ledger=prior_ledger
+            )
+            return replace(response, content=normalized)
+        return response
