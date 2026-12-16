@@ -11,7 +11,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
-from nika.skills.plugin_market import PluginMarket
+from nika.skills.plugin_market import PluginMarket, UpstreamNetworkError
 
 from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON, ERR_PAYLOAD_TOO_LARGE
@@ -44,6 +44,10 @@ class PluginSettingsApi:
 
     @staticmethod
     def _error(exc: Exception) -> JSONResponse:
+        if isinstance(exc, UpstreamNetworkError):
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=502
+            )
         if isinstance(exc, (ValueError, PermissionError)):
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400
@@ -87,7 +91,12 @@ class PluginSettingsApi:
                 return market
             sources = market.add_source(str(payload.get("source") or ""))
             return JSONResponse({"ok": True, "sources": sources})
-        except (ValueError, PermissionError, OSError) as exc:
+        except (
+            ValueError,
+            PermissionError,
+            OSError,
+            UpstreamNetworkError,
+        ) as exc:
             return self._error(exc)
 
     async def get_market(self, request: Request) -> Response:
@@ -100,7 +109,12 @@ class PluginSettingsApi:
             if isinstance(market, Response):
                 return market
             return JSONResponse(await market.market(source))
-        except (ValueError, PermissionError, OSError) as exc:
+        except (
+            ValueError,
+            PermissionError,
+            OSError,
+            UpstreamNetworkError,
+        ) as exc:
             return self._error(exc)
 
     async def post_inspect(self, request: Request) -> Response:
@@ -121,7 +135,12 @@ class PluginSettingsApi:
                     version=str(payload.get("version") or ""),
                 )
             )
-        except (ValueError, PermissionError, OSError) as exc:
+        except (
+            ValueError,
+            PermissionError,
+            OSError,
+            UpstreamNetworkError,
+        ) as exc:
             return self._error(exc)
 
     async def post_install(self, request: Request) -> Response:
@@ -146,7 +165,12 @@ class PluginSettingsApi:
             return JSONResponse(
                 market.install(str(payload.get("plan_id") or ""), roles)
             )
-        except (ValueError, PermissionError, OSError) as exc:
+        except (
+            ValueError,
+            PermissionError,
+            OSError,
+            UpstreamNetworkError,
+        ) as exc:
             return self._error(exc)
 
     async def post_discard(self, request: Request) -> Response:

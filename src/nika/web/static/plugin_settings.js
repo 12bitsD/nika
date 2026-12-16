@@ -172,7 +172,8 @@ export class PluginSettingsController {
               this.doc,
               'div',
               HINT_CLASS,
-              '将写入 config.toml 的命令：' + data.command.join(' '),
+              '将写入 config.toml 的命令：' +
+                data.command.map((arg) => JSON.stringify(String(arg))).join(' '),
             ),
           );
         }
@@ -244,12 +245,20 @@ export class PluginSettingsController {
         body: JSON.stringify({ plan_id: planId, roles }),
       });
       button.textContent = '已安装';
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
       if (box) {
         for (const cb of box.querySelectorAll?.('input') || []) {
           cb.disabled = true;
         }
+        for (const warning of warnings) {
+          box.appendChild(makeEl(this.doc, 'div', HINT_CLASS, '⚠ ' + warning));
+        }
       }
-      this.setStatus(`安装完成：${data.destination}；新对话或重新加载后生效。`);
+      const warnSuffix = warnings.length ? ` 注意：${warnings.join('；')}` : '';
+      this.setStatus(
+        `安装完成：${data.destination}；新对话或重新加载后生效。${warnSuffix}`,
+        warnings.length > 0,
+      );
     } catch (error) {
       button.disabled = false;
       this.setStatus(error.message, true);
