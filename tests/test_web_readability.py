@@ -245,3 +245,76 @@ def test_composer_bottom_aligns_with_feed_column_when_rail_open() -> None:
     assert ".studio-body.prompt-nav-closed ~ .studio-bottom" in css
     assert "padding-right: calc(var(--ws-drawer-w) + 28px)" in css
     assert "padding: 0 28px 14px;" in css
+
+
+def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        f"import {{ resolveTurnSource }} from '{_STATIC}turn_view.js';\n"
+        "let agent = 'main';\n"
+        "const root = new FakeEl('main');\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => agent }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '帮我排查分身回调混排的问题', first_seq: 1, last_seq: 2 },\n"
+        "  { task_id: 'd1', kind: 'dispatch', sender: 'agent', sender_specialist: 'main', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '[Dispatch] 检查代码仓改动', dispatch: { goal: '检查代码仓改动', files: [] }, first_seq: 3, last_seq: 4 },\n"
+        "  { task_id: 'p1', kind: 'dispatch', sender: 'peer_reply', sender_specialist: 'coder', specialist: 'main', session_id: 'sm', status: 'done', prompt: '[异步回包 | peer_reply_d1] 检查完成', first_seq: 5, last_seq: 6 },\n"
+        "  { task_id: 'c1', kind: 'consult', sender: 'consult', sender_specialist: 'main', specialist: 'eval', session_id: 'se', status: 'done', prompt: '请盲审这个补丁', first_seq: 7, last_seq: 8 },\n"
+        "  { task_id: 'p2', kind: 'dispatch', origin_call_id: 'peer_reply_d2', sender_specialist: 'eval', specialist: 'main', session_id: 'sm', status: 'done', prompt: '旧版无 sender 字段的回包', first_seq: 9, last_seq: 10 },\n"
+        "  { task_id: 'u2', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '继续收尾', first_seq: 11, last_seq: 12 },\n"
+        "], []);\n"
+        "feed.onSteerEcho('p1', 'main', 'sm', '顺便补一条回归');\n"
+        "nav.sync(feed);\n"
+        "const userLabels = nav.list.children.map((b) => b.textContent);\n"
+        "const headerCount = nav.count.textContent;\n"
+        "const peerHiddenByDefault = nav.peerList.classList.contains('hidden');\n"
+        "const peerExpandedAttr = nav.peerToggle.getAttribute('aria-expanded');\n"
+        "const peerCount = nav.peerCount.textContent;\n"
+        "const peerSectionVisible = !nav.peerSection.classList.contains('hidden');\n"
+        "nav.peerToggle.onclick();\n"
+        "const peerLabels = nav.peerList.children.map((b) => b.textContent);\n"
+        "const jumps = [];\n"
+        "const replyEl = feed.turns.get('p1').userInputs[0].el;\n"
+        "replyEl.scrollIntoView = (opts) => jumps.push('reply:' + opts.block);\n"
+        "const cardEl = feed.turns.get('d1').dispatchCard.root;\n"
+        "cardEl.scrollIntoView = (opts) => jumps.push('card:' + opts.block);\n"
+        "nav.peerList.children[1].onclick();\n"
+        "const replyFlashed = replyEl.classList.contains('is-anchor-target');\n"
+        "const peerActive = nav.peerList.children[1].classList.contains('active');\n"
+        "nav.peerList.children[0].onclick();\n"
+        "const cardFlashed = cardEl.classList.contains('is-anchor-target');\n"
+        "const replyUnflashed = !replyEl.classList.contains('is-anchor-target');\n"
+        "nav.setActive(-1);\n"
+        "nav.step(1);\n"
+        "const firstStep = nav.list.children[0].classList.contains('active');\n"
+        "nav.step(1);\n"
+        "const secondStepText = nav.items[nav.activeIdx].input.text;\n"
+        "const handoffRole = resolveTurnSource({ kind: 'dispatch', origin_call_id: 'handoff_t0', parent_task_id: 't0' }).role;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  userLabels, headerCount, peerHiddenByDefault, peerExpandedAttr, peerCount, peerSectionVisible,\n"
+        "  peerLabels, jumps, replyFlashed, peerActive, cardFlashed, replyUnflashed,\n"
+        "  firstStep, secondStepText, handoffRole,\n"
+        "}));"
+    )
+    assert len(out["userLabels"]) == 3
+    assert "分身回调混排" in out["userLabels"][0]
+    assert "顺便补一条回归" in out["userLabels"][1]
+    assert "继续收尾" in out["userLabels"][2]
+    assert out["headerCount"] == "3"
+    assert out["peerSectionVisible"] is True
+    assert out["peerHiddenByDefault"] is True
+    assert out["peerExpandedAttr"] == "false"
+    assert out["peerCount"] == "3"
+    assert len(out["peerLabels"]) == 3
+    assert "检查代码仓改动" in out["peerLabels"][0]
+    assert "coder" in out["peerLabels"][1]
+    assert "旧版无 sender 字段的回包" in out["peerLabels"][2]
+    assert out["jumps"] == ["reply:start", "card:center"]
+    assert out["replyFlashed"] is True
+    assert out["peerActive"] is True
+    assert out["cardFlashed"] is True
+    assert out["replyUnflashed"] is True
+    assert out["firstStep"] is True
+    assert out["secondStepText"] == "顺便补一条回归"
+    assert out["handoffRole"] == "user"

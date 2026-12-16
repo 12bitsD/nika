@@ -12,6 +12,11 @@ function orderedVisibleTurns(feed) {
   return unique.sort((a, b) => a.firstSeq - b.firstSeq);
 }
 
+function entrySourceRole(view, input) {
+  const role = input?.source?.role || view?.source?.role || 'user';
+  return role === 'peer' ? 'peer' : 'user';
+}
+
 export class PromptNavigator {
   constructor(doc, feedEl, navEl = null, hooks = {}) {
     this.doc = doc;
@@ -19,9 +24,13 @@ export class PromptNavigator {
     this.feedEl = feedEl;
     this.feed = null;
     this.items = [];
+    this.peerItems = [];
     this.activeIdx = -1;
+    this.activePeerIdx = -1;
+    this.peerExpanded = false;
     this.sig = '';
     this.flashTimer = null;
+    this.flashedEl = null;
     this.spyQueued = false;
     this.root = navEl || doc.createElement('aside');
     if (!navEl) {
@@ -54,8 +63,30 @@ export class PromptNavigator {
 
     this.list = doc.createElement('div');
     this.list.className = 'prompt-nav-list';
+
+    this.peerSection = doc.createElement('div');
+    this.peerSection.className = 'prompt-nav-peer hidden';
+    this.peerToggle = doc.createElement('button');
+    this.peerToggle.type = 'button';
+    this.peerToggle.className = 'prompt-nav-peer-toggle';
+    this.peerToggle.setAttribute('aria-expanded', 'false');
+    const peerLabel = doc.createElement('span');
+    peerLabel.className = 'prompt-nav-peer-label';
+    peerLabel.textContent = '分身回调';
+    this.peerChevron = doc.createElement('span');
+    this.peerChevron.className = 'prompt-nav-peer-chev';
+    this.peerChevron.setAttribute('aria-hidden', 'true');
+    this.peerChevron.textContent = '▸';
+    this.peerCount = doc.createElement('span');
+    this.peerCount.className = 'prompt-nav-peer-count';
+    this.peerToggle.append(peerLabel, this.peerChevron, this.peerCount);
+    this.peerToggle.onclick = () => this.togglePeer();
+    this.peerList = doc.createElement('div');
+    this.peerList.className = 'prompt-nav-peer-list hidden';
+    this.peerSection.append(this.peerToggle, this.peerList);
+
     if (!navEl || !this.root.querySelector?.('.prompt-nav-head')) {
-      this.root.append(head, this.list);
+      this.root.append(head, this.list, this.peerSection);
     }
     const parent = this.root.parentNode;
     const closed = parent
@@ -70,6 +101,13 @@ export class PromptNavigator {
     return Boolean(
       win?.matchMedia?.('(min-width: 1680px)')?.matches ??
         (win?.innerWidth || 0) >= 1680,
+    );
+  }
+
+  prefersReducedMotion() {
+    const win = this.doc.defaultView || globalThis.window;
+    return Boolean(
+      win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
     );
   }
 
@@ -109,16 +147,47 @@ export class PromptNavigator {
   }
 
   collect(feed) {
-    const out = [];
+    const user = [];
+    const peer = [];
     for (const view of orderedVisibleTurns(feed)) {
-      for (const input of view.userInputs || []) {
-        out.push({ view, input });
+      const inputs = view.userInputs || [];
+      for (const input of inputs) {
+        const role = entrySourceRole(view, input);
+        const entry = { view, input, flashEl: input.el, role };
+        if (role === 'peer') {
+          peer.push(entry);
+        } else {
+          user.push(entry);
+        }
+      }
+      // Structured dispatches render as DispatchCard instead of a user-line.
+      // Index peer-originated cards so child-agent tabs can still locate them.
+      const card = view.dispatchCard;
+      if (
+        card?.root &&
+        inputs.length === 0 &&
+        entrySourceRole(view, null) === 'peer'
+      ) {
+        const text =
+          String(card.state?.goal || '').trim() || String(view.promptText || '');
+        peer.push({
+          view,
+          input: {
+            el: card.root,
+            text,
+            isSteer: false,
+            isDispatch: true,
+            source: view.source,
+          },
+          flashEl: card.root,
+          role: 'peer',
+        });
       }
     }
-    return out;
+    return { user, peer };
   }
 
-  buildItem(entry, idx) {
+  buildUserItem(entry, idx) {
     const btn = this.doc.createElement('button');
     btn.type = 'button';
     btn.className = 'prompt-nav-item';
@@ -137,59 +206,126 @@ export class PromptNavigator {
     return btn;
   }
 
+  buildPeerItem(entry, idx) {
+    const btn = this.doc.createElement('button');
+    btn.type = 'button';
+    btn.className = 'prompt-nav-item is-peer';
+    const from = this.doc.createElement('span');
+    from.className = 'prompt-nav-from';
+    from.textContent = entry.input.source?.senderSpecialist || '分身';
+    const text = this.doc.createElement('span');
+    text.className = 'prompt-nav-text';
+    text.textContent = compactSnippet(entry.input.text) || '(空回调)';
+    btn.title = entry.input.text || from.textContent;
+    btn.append(from, text);
+    btn.onclick = () => this.jumpToPeer(idx);
+    return btn;
+  }
+
+  syncPeerSection() {
+    const peers = this.peerItems;
+    this.peerSection.classList.toggle('hidden', peers.length === 0);
+    if (!peers.length) {
+      this.peerExpanded = false;
+      this.activePeerIdx = -1;
+      this.peerList.replaceChildren();
+      this.peerList.classList.add('hidden');
+      return;
+    }
+    this.peerCount.textContent = String(peers.length);
+    this.peerChevron.textContent = this.peerExpanded ? '▾' : '▸';
+    this.peerToggle.setAttribute('aria-expanded', String(this.peerExpanded));
+    this.peerToggle.title = this.peerExpanded ? '收起分身回调' : '展开分身回调';
+    this.peerList.classList.toggle('hidden', !this.peerExpanded);
+    this.peerList.replaceChildren();
+    if (this.peerExpanded) {
+      peers.forEach((entry, idx) => {
+        const btn = this.buildPeerItem(entry, idx);
+        btn.classList.toggle('active', idx === this.activePeerIdx);
+        this.peerList.appendChild(btn);
+      });
+    }
+  }
+
+  togglePeer() {
+    if (!this.peerItems.length) {
+      return;
+    }
+    this.peerExpanded = !this.peerExpanded;
+    this.syncPeerSection();
+  }
+
   sync(feed) {
     this.feed = feed;
-    const entries = this.collect(feed);
-    const sig = entries
-      .map(
-        (e) =>
-          e.view.key + ':' + String(e.input.isSteer) + ':' + e.input.text,
-      )
-      .join('|');
-    this.count.textContent = entries.length ? String(entries.length) : '';
+    const { user, peer } = this.collect(feed);
+    const entrySig = (e) =>
+      e.view.key +
+      ':' +
+      e.role +
+      ':' +
+      String(e.input.isSteer) +
+      ':' +
+      String(e.input.source?.senderSpecialist || '') +
+      ':' +
+      e.input.text;
+    const sig =
+      user.map(entrySig).join('|') + '||' + peer.map(entrySig).join('|');
+    this.count.textContent = user.length ? String(user.length) : '';
     if (sig === this.sig) {
       return;
     }
     this.sig = sig;
-    this.items = entries;
-    this.list.innerHTML = '';
-    entries.forEach((entry, idx) => {
-      this.list.appendChild(this.buildItem(entry, idx));
+    this.items = user;
+    this.peerItems = peer;
+    this.list.replaceChildren();
+    user.forEach((entry, idx) => {
+      this.list.appendChild(this.buildUserItem(entry, idx));
     });
-    if (entries.length) {
-      this.setActive(entries.length - 1, { scrollList: false });
+    this.syncPeerSection();
+    if (user.length) {
+      this.setActive(user.length - 1, { scrollList: false });
     } else {
       this.activeIdx = -1;
     }
   }
 
   flash(el) {
+    if (this.flashedEl) {
+      this.flashedEl.classList.remove(ANCHOR_TARGET_CLASS);
+    }
     for (const item of this.items) {
-      item.input.el.classList.remove(ANCHOR_TARGET_CLASS);
+      item.flashEl.classList.remove(ANCHOR_TARGET_CLASS);
+    }
+    for (const item of this.peerItems) {
+      item.flashEl.classList.remove(ANCHOR_TARGET_CLASS);
     }
     void el.offsetWidth;
     el.classList.add(ANCHOR_TARGET_CLASS);
+    this.flashedEl = el;
     if (this.flashTimer) {
       clearTimeout(this.flashTimer);
     }
     this.flashTimer = setTimeout(() => {
       el.classList.remove(ANCHOR_TARGET_CLASS);
+      if (this.flashedEl === el) {
+        this.flashedEl = null;
+      }
     }, 1600);
+    this.flashTimer?.unref?.();
   }
 
-  jumpTo(idx) {
-    if (!this.items.length) {
-      return;
-    }
-    const clamped = Math.max(0, Math.min(this.items.length - 1, idx));
-    const { input } = this.items[clamped];
+  scrollToEntry(entry) {
+    const el = entry.flashEl;
     if (this.feed?.scroller) {
       this.feed.scroller.pinned = false;
     }
-    if (typeof input.el.scrollIntoView === 'function') {
-      input.el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({
+        behavior: this.prefersReducedMotion() ? 'auto' : 'smooth',
+        block: entry.input.isDispatch ? 'center' : 'start',
+      });
     } else {
-      const top = input.el.offsetTop ?? input.el.parentNode?.offsetTop ?? 0;
+      const top = el.offsetTop ?? el.parentNode?.offsetTop ?? 0;
       const apply = () => {
         this.feedEl.scrollTop = Math.max(0, top - 12);
       };
@@ -199,11 +335,28 @@ export class PromptNavigator {
         apply();
       }
     }
-    this.flash(input.el);
-    this.setActive(clamped);
+    this.flash(el);
     if (!this.isWide()) {
       this.closeOverlay();
     }
+  }
+
+  jumpTo(idx) {
+    if (!this.items.length) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(this.items.length - 1, idx));
+    this.scrollToEntry(this.items[clamped]);
+    this.setActive(clamped);
+  }
+
+  jumpToPeer(idx) {
+    if (!this.peerItems.length) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(this.peerItems.length - 1, idx));
+    this.scrollToEntry(this.peerItems[clamped]);
+    this.setActivePeer(clamped);
   }
 
   step(delta) {
@@ -219,7 +372,27 @@ export class PromptNavigator {
 
   setActive(idx, { scrollList = true } = {}) {
     this.activeIdx = idx;
+    this.activePeerIdx = -1;
     const buttons = this.list.children || [];
+    for (let i = 0; i < buttons.length; i++) {
+      buttons[i].classList.toggle('active', i === idx);
+    }
+    for (const btn of this.peerList.children || []) {
+      btn.classList.remove('active');
+    }
+    const active = buttons[idx];
+    if (scrollList && active && typeof active.scrollIntoView === 'function') {
+      active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  setActivePeer(idx, { scrollList = true } = {}) {
+    this.activePeerIdx = idx;
+    this.activeIdx = -1;
+    for (const btn of this.list.children || []) {
+      btn.classList.remove('active');
+    }
+    const buttons = this.peerList.children || [];
     for (let i = 0; i < buttons.length; i++) {
       buttons[i].classList.toggle('active', i === idx);
     }
@@ -242,11 +415,13 @@ export class PromptNavigator {
   }
 
   updateSpy() {
-    if (!this.items.length) {
+    if (!this.items.length && !this.peerItems.length) {
       return;
     }
     if (this.feed?.scroller?.pinned) {
-      this.setActive(this.items.length - 1);
+      if (this.items.length) {
+        this.setActive(this.items.length - 1);
+      }
       return;
     }
     if (typeof this.feedEl.getBoundingClientRect !== 'function') {
@@ -254,20 +429,35 @@ export class PromptNavigator {
     }
     const feedRect = this.feedEl.getBoundingClientRect();
     const line = feedRect.top + 96;
-    let current = 0;
-    for (let i = 0; i < this.items.length; i++) {
-      const el = this.items[i].input.el;
-      if (typeof el.getBoundingClientRect !== 'function') {
-        return;
+    const scan = (list) => {
+      let idx = -1;
+      let top = Number.NEGATIVE_INFINITY;
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i].flashEl;
+        if (typeof el.getBoundingClientRect !== 'function') {
+          return { idx: -1, top };
+        }
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= line) {
+          idx = i;
+          top = rect.top;
+        } else {
+          break;
+        }
       }
-      if (el.getBoundingClientRect().top <= line) {
-        current = i;
-      } else {
-        break;
+      return { idx, top };
+    };
+    const userHit = scan(this.items);
+    const peerHit = scan(this.peerItems);
+    if (peerHit.idx >= 0 && peerHit.top >= userHit.top) {
+      if (peerHit.idx !== this.activePeerIdx || this.activeIdx !== -1) {
+        this.setActivePeer(peerHit.idx, { scrollList: this.peerExpanded });
       }
+      return;
     }
-    if (current !== this.activeIdx) {
-      this.setActive(current);
+    const nextUser = userHit.idx >= 0 ? userHit.idx : 0;
+    if (this.items.length && (nextUser !== this.activeIdx || this.activePeerIdx !== -1)) {
+      this.setActive(nextUser);
     }
   }
 }

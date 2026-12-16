@@ -24,7 +24,7 @@ import {
   OPEN_TASK_STATUS_SET,
   TERMINAL_TASK_STATUS_SET,
 } from './task_status.js';
-import { TurnView } from './turn_view.js';
+import { resolveTurnSource, TurnView, USER_INPUT_SOURCE } from './turn_view.js';
 import {
   isResumePayload,
   terminalEventStatus,
@@ -921,6 +921,7 @@ export class FeedView {
       if (Number(turn.last_seq) > 0) {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
+      existing.setSourceMeta(turn);
       return existing;
     }
     const prompt = String(turn.prompt || '');
@@ -938,6 +939,10 @@ export class FeedView {
       turn.session_id,
       turn,
     );
+    view.setSourceMeta(turn);
+    if (prompt) {
+      view.promptText = prompt;
+    }
     view.createdAt = turn.created_at || '';
     if (Number(turn.first_seq) > 0) {
       view.firstSeq = Math.min(view.firstSeq, Number(turn.first_seq));
@@ -992,6 +997,7 @@ export class FeedView {
     } else if (prompt) {
       view.addUserLine(prompt, {
         origin: this.originForKind(turn.kind, turn),
+        source: resolveTurnSource(turn),
       });
     }
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
@@ -1023,12 +1029,19 @@ export class FeedView {
     }
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    view.setSourceMeta(p);
+    if (p.prompt) {
+      view.promptText = String(p.prompt);
+    }
     if (this.historicalOnly) {
       if (!view.isHistorical) {
         return;
       }
       if (p.prompt) {
-        view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
+        view.addUserLine(p.prompt, {
+          origin: this.originForKind(p.kind, p),
+          source: resolveTurnSource(p),
+        });
       }
       return;
     }
@@ -1075,7 +1088,10 @@ export class FeedView {
       );
       this.board?.upsertFromCard(view.dispatchCard);
     } else if (p.prompt) {
-      view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
+      view.addUserLine(p.prompt, {
+        origin: this.originForKind(p.kind, p),
+        source: resolveTurnSource(p),
+      });
     }
     if (p.status === 'queued' || p.status === 'running') {
       this.advancePhase(ev.task_id, p.status, {
@@ -1166,7 +1182,7 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, view.spec);
     }
-    if (!view.addUserLine(text, { isSteer })) {
+    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
       return;
     }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
@@ -1858,6 +1874,7 @@ export class FeedView {
       isSteer: true,
       isEcho: true,
       skipBalance: this.replaying,
+      source: USER_INPUT_SOURCE,
     });
     if (added) {
       this.hooks.onUserPrompt(text);
