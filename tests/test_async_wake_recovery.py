@@ -45,13 +45,9 @@ class _ScriptedProvider(ModelProvider):
     ) -> ModelResponse:
         del attempt, cancel
         self.calls += 1
-        if any(
-            "peer_reply_" in (m.content or "") for m in request.messages
-        ):
+        if any("peer_reply_" in (m.content or "") for m in request.messages):
             self.wake_prompts += 1
-        outcome = (
-            self.outcomes.pop(0) if self.outcomes else "ok"
-        )
+        outcome = self.outcomes.pop(0) if self.outcomes else "ok"
         if outcome == "fail":
             raise ProviderError("simulated llm outage", retryable=False)
         return ModelResponse(content="ack", finish_reason=FinishReason.STOP)
@@ -298,15 +294,13 @@ def test_v18_to_v19_migration_adds_wake_retries_idempotently(
         for _ in range(2):
             upgraded = NikaLedger(db_path)
             try:
-                ver = upgraded._conn.execute(
-                    "PRAGMA user_version"
-                ).fetchone()[0]
+                ver = upgraded._conn.execute("PRAGMA user_version").fetchone()[
+                    0
+                ]
                 assert ver == SCHEMA_VERSION and SCHEMA_VERSION >= 19
                 cols = {
                     str(r[1])
-                    for r in upgraded._conn.execute(
-                        "PRAGMA table_info(tasks)"
-                    )
+                    for r in upgraded._conn.execute("PRAGMA table_info(tasks)")
                 }
                 assert "wake_retries" in cols
             finally:
@@ -508,6 +502,7 @@ async def test_wake_loop_run_crash_schedules_live_budgeted_retry(
         return await orig_run(ctx)
 
     from typing import cast
+
     cast(Any, sched._loop).run = _crash_first
     try:
         tk = "web:wake_crash"
@@ -658,7 +653,11 @@ async def test_wake_final_then_turn_failure_accounts_budget_and_retries(
         for _ in range(60):
             await asyncio.wait_for(sched.drain(), timeout=2.0)
             wake = await _wake_row(ledger, tk)
-            if state["failed_once"] and wake.status == TaskStatus.DONE and wake.wake_retries >= 1:
+            if (
+                state["failed_once"]
+                and wake.status == TaskStatus.DONE
+                and wake.wake_retries >= 1
+            ):
                 break
             await asyncio.sleep(0.02)
         wake = await _wake_row(ledger, tk)
@@ -684,7 +683,9 @@ async def test_recover_then_manual_resume_wake_keeps_prompt_and_repeats(
     db_path = tmp_path / "wake_resume_e2e.db"
     store = SQLiteEventStore(str(db_path))
     ledger = NikaLedger(db_path)
-    sched = _make_scheduler(store, ledger, _ScriptedProvider(["ok", "ok", "ok"]))
+    sched = _make_scheduler(
+        store, ledger, _ScriptedProvider(["ok", "ok", "ok"])
+    )
     orig_run = sched._loop.run
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -703,7 +704,9 @@ async def test_recover_then_manual_resume_wake_keeps_prompt_and_repeats(
         await asyncio.wait_for(entered.wait(), timeout=2.0)
         wake = await _wake_row(ledger, tk)
         original_prompt = wake.prompt
-        assert await ledger.set_task_status(wake.task_id, TaskStatus.INTERRUPTED)
+        assert await ledger.set_task_status(
+            wake.task_id, TaskStatus.INTERRUPTED
+        )
         release.set()
     finally:
         await sched.close()
