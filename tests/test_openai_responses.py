@@ -859,6 +859,7 @@ async def test_vision_responses_multimodal_payload_and_parsing(
         urls.append(str(request.url))
         body = json.loads(request.content)
         bodies.append(body)
+        events: list[tuple[str, dict[str, Any]]] = []
         if mode == "text":
             payload: dict[str, Any] = {
                 "status": "completed",
@@ -876,6 +877,9 @@ async def test_vision_responses_multimodal_payload_and_parsing(
                     "input_tokens_details": {"cached_tokens": 256},
                 },
             }
+            events.append(
+                ("response.output_text.delta", {"delta": "A red button."})
+            )
         elif mode == "tool":
             payload = {
                 "status": "completed",
@@ -889,6 +893,16 @@ async def test_vision_responses_multimodal_payload_and_parsing(
                     }
                 ],
             }
+            events.append(
+                (
+                    "response.function_call_arguments.delta",
+                    {
+                        "output_index": 0,
+                        "call_id": "call_9",
+                        "delta": '{"key":"red-button"}',
+                    },
+                )
+            )
         elif mode == "refusal":
             payload = {
                 "status": "incomplete",
@@ -900,6 +914,9 @@ async def test_vision_responses_multimodal_payload_and_parsing(
                     }
                 ],
             }
+            events.append(
+                ("response.refusal.delta", {"delta": "Cannot."})
+            )
         else:
             if body["max_output_tokens"] > 4096:
                 return httpx.Response(
@@ -919,7 +936,20 @@ async def test_vision_responses_multimodal_payload_and_parsing(
                     }
                 ],
             }
-        return httpx.Response(200, json=payload)
+            events.append(
+                ("response.output_text.delta", {"delta": "clamped"})
+            )
+        terminal = (
+            "response.incomplete"
+            if payload["status"] == "incomplete"
+            else "response.completed"
+        )
+        events.append((terminal, {"response": payload}))
+        return httpx.Response(
+            200,
+            content=_responses_sse(events),
+            headers={"Content-Type": "text/event-stream"},
+        )
 
     entry = _entry(
         "responses",
@@ -993,7 +1023,7 @@ async def test_vision_responses_multimodal_payload_and_parsing(
 
     assert all(u == "https://gw.example.com/v1/responses" for u in urls)
     first = bodies[0]
-    assert first["stream"] is False
+    assert first["stream"] is True
     assert first["max_output_tokens"] == 8192
     for forbidden in ("messages", "max_tokens", "stream_options"):
         assert forbidden not in first
