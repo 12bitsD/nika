@@ -357,6 +357,20 @@ def _compacted_segment_maps(
     return out_segments
 
 
+def _segment_arg_map(
+    seg_items: list[tuple[Any, Any]],
+) -> tuple[dict[tuple[int, int], list[str]], int]:
+    seg_map: dict[tuple[int, int], list[str]] = {}
+    barriers = 0
+    for k, p in seg_items:
+        if k == "step" and p.get("channel") == "tool_call":
+            key = (int(p["step"]), int(p["index"]))
+            seg_map.setdefault(key, []).append(str(p["args_delta"]))
+        else:
+            barriers += 1
+    return seg_map, barriers
+
+
 def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
     """Interleaved streams: per-(step, index) byte-exact, bounded, no barrier
     crossing."""
@@ -369,13 +383,8 @@ def test_tool_arg_compaction_property_byte_lossless_and_bounded() -> None:
             seg_raw, _seg_runs = _random_tool_segment(rng)
             seg_items = _maybe_interleave_parallel(rng, list(seg_raw))
             items.extend(seg_items)
-            seg_map: dict[tuple[int, int], list[str]] = {}
-            for k, p in seg_items:
-                if k == "step" and p.get("channel") == "tool_call":
-                    key = (int(p["step"]), int(p["index"]))
-                    seg_map.setdefault(key, []).append(str(p["args_delta"]))
-                else:
-                    barrier_count += 1
+            seg_map, barriers = _segment_arg_map(seg_items)
+            barrier_count += barriers
             segments.append(seg_map)
 
         compacted = _compact_tool_arg_items(items)
