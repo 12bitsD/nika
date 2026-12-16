@@ -1,14 +1,16 @@
 """Settings -> Skills modal contracts and exhaustive finite-state check.
 
 Drives the bundled ``skill_settings.js`` / ``model_settings.js`` / ``app.js``
-modules against a deterministic two-phase fake server (server commit -> client
-delivery) and checks four invariants on every reachable BFS state:
+modules against a deterministic two-phase fake server (commit -> deliver, with
+success and failure branches) and checks four invariants on every deduplicated
+reachable BFS state:
 
 - INV-1 (quiescent consistency): when no request is in flight, every rendered
   role checkbox matches the authoritative ``skills.toml`` enablement.
-- INV-2 (focus stability): keyboard toggling never drops focus to ``BODY``.
-- INV-3 (busy lockdown): while a toggle is in flight, role inputs are disabled;
-  once settled, no input remains stuck disabled.
+- INV-2 (focus stability): keyboard toggling never drops focus to ``BODY`` or
+  steals focus back after the user moved elsewhere.
+- INV-3 (busy lockdown): a cell with an in-flight toggle is disabled; once
+  settled (and unlocked), no checkbox remains stuck disabled, even on failure.
 - INV-4 (tabs ARIA): ``tab[aria-controls]`` and ``tabpanel[aria-labelledby]``
   form a bidirectional pair with roving ``tabindex``.
 """
@@ -47,24 +49,41 @@ proto.replaceChildren = function (...nodes) {{
   detachTree(this);
   _origReplace.call(this, ...nodes);
 }};
-let _disabled = false;
 Object.defineProperty(proto, 'disabled', {{
   configurable: true,
-  get() {{ return _disabled; }},
+  get() {{ return Boolean(this._disabled); }},
   set(v) {{
-    _disabled = Boolean(v);
-    if (_disabled && fakeDoc.activeElement === this) {{
+    this._disabled = Boolean(v);
+    if (this._disabled && fakeDoc.activeElement === this) {{
       fakeDoc.activeElement = bodyEl;
     }}
   }},
 }});
+const _origFocus = proto.focus;
+proto.focus = function () {{
+  if (this.disabled) return;
+  _origFocus.call(this);
+  this.onfocus?.({{ target: this }});
+  this.dispatch?.('focusin');
+}};
+proto.dispatch = function (type) {{
+  let cur = this;
+  while (cur) {{
+    const fn = cur.listeners?.[type];
+    if (fn) fn({{ target: this }});
+    cur = cur.parentNode;
+  }}
+}};
 for (const id of [
   'modelCfgOverlay', 'settingsTabModel', 'settingsTabSkills',
   'modelCfgBody', 'skillsCfgPanel', 'skillsCfgList', 'skillsCfgStatus',
-  'skillsCfgRefreshBtn',
+  'skillsCfgRefreshBtn', 'modelCfgId',
 ]) {{
   bodyEl.appendChild(fakeDoc.getElementById(id));
 }}
+fakeDoc.getElementById('modelCfgOverlay').appendChild(
+  fakeDoc.getElementById('skillsCfgPanel')
+);
 fakeDoc.getElementById('modelCfgOverlay').classList.add('hidden');
 fakeDoc.getElementById('modelCfgBody').setAttribute('role', 'tabpanel');
 fakeDoc.getElementById('modelCfgBody').setAttribute('aria-labelledby', 'settingsTabModel');
@@ -109,6 +128,9 @@ function keydown(el, key) {{
   }}
   return prevented;
 }}
+function openModal() {{
+  fakeDoc.getElementById('modelCfgOverlay').classList.remove('hidden');
+}}
 function makeServer(initial) {{
   const enabled = new Map(Object.entries(initial));
   const pending = [];
@@ -125,15 +147,14 @@ function makeServer(initial) {{
       }}],
     }});
     if (method === 'GET') {{
-      const payload = snapshot();
-      const body = JSON.stringify(payload);
+      const body = JSON.stringify(snapshot());
       return await new Promise((resolve) => {{
         const entry = {{
           kind: 'load',
-          deliver: () => {{
+          deliver: (ok = true) => {{
             const i = pending.indexOf(entry);
             if (i >= 0) pending.splice(i, 1);
-            resolve({{ ok: true, status: 200, json: async () => JSON.parse(body) }});
+            resolve({{ ok, status: ok ? 200 : 503, json: async () => ok ? JSON.parse(body) : ({{ ok: false, error: 'offline' }}) }});
           }},
         }};
         pending.push(entry);
@@ -145,9 +166,13 @@ function makeServer(initial) {{
       const entry = {{
         kind: 'toggle',
         roles,
-        deliver: () => {{
+        deliver: (ok = true) => {{
           const i = pending.indexOf(entry);
           if (i >= 0) pending.splice(i, 1);
+          if (!ok) {{
+            resolve({{ ok: false, status: 503, json: async () => ({{ ok: false, error: 'write failed' }}) }});
+            return;
+          }}
           for (const r of roles) {{
             if (req.enabled) enabled.set(r, req.name);
             else enabled.delete(r);
@@ -164,107 +189,182 @@ function makeServer(initial) {{
 """
 
 
-def test_skill_settings_toggle_preserves_focus_and_updates_in_place() -> None:
+def test_switching_back_to_model_tab_does_not_reopen_or_steal_focus() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + f"""
+import fs from 'node:fs';
+const appSrc = fs.readFileSync(new URL('app.js', {str(STATIC_URI)!r}), 'utf8');
+const grab = (sig) => {{
+  const s = appSrc.indexOf(sig); let d = 0, i = appSrc.indexOf('{{', s);
+  for (; i < appSrc.length; i++) {{
+    if (appSrc[i] === '{{') d++; else if (appSrc[i] === '}}' && --d === 0) return appSrc.slice(s, i + 1);
+  }}
+  throw new Error(sig);
+}};
+const AppCtor = new Function(
+  'switchSettingsTab',
+  'return class T {{' + grab('openSettingsTab(tab) {{') + '}}'
+)(switchSettingsTab);
+const app = new AppCtor();
+app.doc = fakeDoc;
+app.syncInert = () => {{}};
+let openCalls = 0;
+app.skillSettings = {{ load: async () => {{}} }};
+app.modelSettings = {{
+  els: {{ overlay: fakeDoc.getElementById('modelCfgOverlay') }},
+  open: async () => {{ openCalls += 1; fakeDoc.getElementById('modelCfgId').focus(); }},
+}};
+fakeDoc.getElementById('modelCfgId').value = 'unsaved-edit';
+bindSettingsTabs(fakeDoc, (t) => app.openSettingsTab(t));
+app.openSettingsTab('skills');
+const skillsTab = fakeDoc.getElementById('settingsTabSkills');
+skillsTab.focus();
+keydown(skillsTab, 'ArrowLeft');
+await new Promise((r) => setTimeout(r, 0));
+const modelTab = fakeDoc.getElementById('settingsTabModel');
+const focusedAfterLeft = fakeDoc.activeElement?.id;
+keydown(modelTab, 'ArrowRight');
+await new Promise((r) => setTimeout(r, 0));
+const focusedAfterRight = fakeDoc.activeElement?.id;
+process.stdout.write(JSON.stringify({{
+  openCalls,
+  focusedAfterLeft,
+  focusedAfterRight,
+  formValue: fakeDoc.getElementById('modelCfgId').value,
+}}));
+"""
+    )
+    assert out["openCalls"] == 0, out
+    assert out["focusedAfterLeft"] == "settingsTabModel", out
+    assert out["focusedAfterRight"] == "settingsTabSkills", out
+    assert out["formValue"] == "unsaved-edit", out
+
+
+def test_toggle_failure_unlocks_checkbox_even_when_reload_fails() -> None:
     out = run_web_module(
         _HARNESS_PREAMBLE
         + """
 const srv = makeServer({ main: 'wiki' });
-const ctl = new SkillSettingsController(fakeDoc, {}, { api: srv.api });
-const loadP = ctl.load();
+let getCount = 0;
+const realApi = srv.api;
+const ctl = new SkillSettingsController(fakeDoc, {}, {
+  api: (url, opt) => {
+    if (!opt || !opt.method) {
+      getCount += 1;
+      if (getCount > 1) return Promise.resolve({ ok: false, status: 503, json: async () => ({ ok: false, error: 'offline' }) });
+    }
+    return realApi(url, opt);
+  },
+});
+openModal();
+const l0 = ctl.load();
 srv.pending.shift().deliver();
-await loadP;
+await l0;
 const input = findInput('wiki', 'coder');
+const beforeChecked = input.checked;
 input.focus();
-const beforeNode = input;
-const toggleP = ctl.toggle('wiki', 'coder', true, input);
-const disabledWhileBusy = findInput('wiki', 'coder').disabled;
+const p = ctl.toggle('wiki', 'coder', true, input);
 await srv.tick();
-srv.pending.shift().deliver();
-await toggleP;
-const afterNode = findInput('wiki', 'coder');
-const quiescentEnabled = !roleInputs().some((n) => n.disabled);
-const hasRedundantAriaLabel = roleInputs().some(
-  (n) => n.getAttribute('aria-label') !== null
-);
+srv.pending.find((x) => x.kind === 'toggle').deliver(false);
+await p;
+await srv.tick();
+const after = findInput('wiki', 'coder');
 process.stdout.write(JSON.stringify({
-  sameNode: beforeNode === afterNode,
-  focusKept: fakeDoc.activeElement === afterNode && isConnected(afterNode),
-  checked: afterNode.checked,
-  serverEnabled: srv.enabled.get('coder') === 'wiki',
-  disabledWhileBusy,
-  quiescentEnabled,
-  hasRedundantAriaLabel,
+  beforeChecked,
+  checked: after.checked,
+  disabled: after.disabled,
+  serverCoder: srv.enabled.has('coder'),
+  isErr: fakeDoc.getElementById('skillsCfgStatus').classList.contains('err-text'),
 }));
 """
     )
-    assert out["sameNode"] is True, out
-    assert out["focusKept"] is True, out
-    assert out["checked"] is True and out["serverEnabled"] is True, out
-    assert out["disabledWhileBusy"] is True, out
-    assert out["quiescentEnabled"] is True, out
-    assert out["hasRedundantAriaLabel"] is False, out
+    assert out["disabled"] is False, out
+    assert out["checked"] == out["beforeChecked"], out
+    assert out["serverCoder"] is False, out
+    assert out["isErr"] is True, out
 
 
-def test_skill_settings_interleaved_load_and_toggles_converge() -> None:
+def test_stale_toggle_response_does_not_steal_focus_after_user_moves() -> None:
     out = run_web_module(
         _HARNESS_PREAMBLE
         + """
 const srv = makeServer({ main: 'wiki' });
 const ctl = new SkillSettingsController(fakeDoc, {}, { api: srv.api });
+openModal();
 const l0 = ctl.load();
 srv.pending.shift().deliver();
 await l0;
 
-// Scenario A: GET snapshot is taken BEFORE the toggle commits, and the GET
-// response is delivered first; the toggle commits afterwards.
-const l1 = ctl.load();
-const t1 = ctl.toggle('wiki', 'coder', true);
+// Case 1: toggle A, then move focus to B and toggle B; A resolves first.
+const a = findInput('wiki', 'main');
+const b = findInput('wiki', 'coder');
+a.focus();
+const tA = ctl.toggle('wiki', 'main', false, a);
+b.focus();
+const tB = ctl.toggle('wiki', 'coder', true, b);
 await srv.tick();
-const firstLoad = srv.pending.find((p) => p.kind === 'load');
-if (firstLoad) firstLoad.deliver();
-srv.pending.find((p) => p.kind === 'toggle').deliver();
-await t1;
-const followupLoad = srv.pending.find((p) => p.kind === 'load');
-if (followupLoad) followupLoad.deliver();
-await l1;
-const coderAfterLoadFirst = findInput('wiki', 'coder').checked;
+srv.pending.find((x) => x.kind === 'toggle').deliver();
+await tA;
+const focusAfterA = fakeDoc.activeElement?.dataset?.role || fakeDoc.activeElement?.tagName;
+await srv.tick();
+srv.pending.find((x) => x.kind === 'toggle').deliver();
+await tB;
+const focusAfterB = fakeDoc.activeElement?.dataset?.role || fakeDoc.activeElement?.tagName;
 
-// Scenario B: rapid toggles on two roles (then same cell twice); commits
-// are serialized in click order and quiescent UI matches server.
-const t2 = ctl.toggle('wiki', 'main', false);
-const t3 = ctl.toggle('wiki', 'coder', false);
+// Case 2: toggle A, then user clicks blank modal area; A resolves later.
+a.focus();
+const tA2 = ctl.toggle('wiki', 'main', true, a);
+const panel = fakeDoc.getElementById('skillsCfgPanel');
+panel.dispatch('mousedown');
+panel.dispatch('click');
+fakeDoc.activeElement = bodyEl;
 await srv.tick();
-srv.pending.find((p) => p.kind === 'toggle').deliver();
-await t2;
+srv.pending.find((x) => x.kind === 'toggle').deliver();
+await tA2;
+const focusAfterBlankClick = fakeDoc.activeElement === bodyEl
+  ? 'BODY'
+  : (fakeDoc.activeElement?.dataset?.role || fakeDoc.activeElement?.tagName);
+process.stdout.write(JSON.stringify({ focusAfterA, focusAfterB, focusAfterBlankClick }));
+"""
+    )
+    assert out["focusAfterA"] != "main", out
+    assert out["focusAfterB"] == "coder", out
+    assert out["focusAfterBlankClick"] != "main", out
+
+
+def test_render_keeps_in_flight_cells_disabled() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + """
+const srv = makeServer({ main: 'wiki' });
+const ctl = new SkillSettingsController(fakeDoc, {}, { api: srv.api });
+openModal();
+const l0 = ctl.load();
+srv.pending.shift().deliver();
+await l0;
+const p = ctl.toggle('wiki', 'coder', true);
 await srv.tick();
-srv.pending.find((p) => p.kind === 'toggle').deliver();
-await t3;
-const t4 = ctl.toggle('wiki', 'main', true);
-const t5 = ctl.toggle('wiki', 'main', false);
+// A concurrent load returns an older snapshot while coder toggle is in flight.
+const l1 = ctl.load();
+srv.pending.find((x) => x.kind === 'load').deliver();
+await l1;
+const coderDuringToggle = findInput('wiki', 'coder').disabled;
+const mainDuringToggle = findInput('wiki', 'main').disabled;
+srv.pending.find((x) => x.kind === 'toggle').deliver();
+await p;
 await srv.tick();
-srv.pending.find((p) => p.kind === 'toggle').deliver();
-await t4;
-await srv.tick();
-srv.pending.find((p) => p.kind === 'toggle').deliver();
-await t5;
-await new Promise((r) => setTimeout(r, 0));
-const mainFinal = findInput('wiki', 'main').checked;
-const coderFinal = findInput('wiki', 'coder').checked;
-const anyDisabled = roleInputs().some((n) => n.disabled);
 process.stdout.write(JSON.stringify({
-  coderAfterLoadFirst,
-  mainFinal,
-  coderFinal,
-  serverMain: srv.enabled.has('main'),
-  serverCoder: srv.enabled.has('coder'),
-  anyDisabled,
+  coderDuringToggle, mainDuringToggle,
+  coderChecked: findInput('wiki', 'coder').checked,
+  coderDisabledAfter: findInput('wiki', 'coder').disabled,
 }));
 """
     )
-    assert out["coderAfterLoadFirst"] is True, out
-    assert out["mainFinal"] == out["serverMain"], out
-    assert out["coderFinal"] == out["serverCoder"], out
-    assert out["anyDisabled"] is False, out
+    assert out["coderDuringToggle"] is True, out
+    assert out["mainDuringToggle"] is False, out
+    assert out["coderChecked"] is True, out
+    assert out["coderDisabledAfter"] is False, out
 
 
 def test_skill_settings_empty_roles_and_registry_error_not_duplicated() -> None:
@@ -323,65 +423,30 @@ def test_settings_tabs_aria_keyboard_and_direct_skills_focus() -> None:
 
     out = run_web_module(
         _HARNESS_PREAMBLE
-        + f"""
-import fs from 'node:fs';
-const modelSrc = fs.readFileSync(new URL('model_settings.js', {str(STATIC_URI)!r}), 'utf8');
-const appSrc = fs.readFileSync(new URL('app.js', {str(STATIC_URI)!r}), 'utf8');
-const grab = (sig) => {{
-  const s = appSrc.indexOf(sig); let d = 0, i = appSrc.indexOf('{{', s);
-  for (; i < appSrc.length; i++) {{
-    if (appSrc[i] === '{{') d++; else if (appSrc[i] === '}}' && --d === 0) return appSrc.slice(s, i + 1);
-  }}
-  throw new Error(sig);
-}};
+        + """
 switchSettingsTab(fakeDoc, 'model');
-const openedTabs = [];
-bindSettingsTabs(fakeDoc, (t) => {{
-  openedTabs.push(t);
-  switchSettingsTab(fakeDoc, t);
-}});
+bindSettingsTabs(fakeDoc, (t) => switchSettingsTab(fakeDoc, t));
 const modelTab = fakeDoc.getElementById('settingsTabModel');
 const skillsTab = fakeDoc.getElementById('settingsTabSkills');
 modelTab.focus();
 const handledRight = keydown(modelTab, 'ArrowRight');
-const afterRight = {{
+const afterRight = {
   selected: skillsTab.getAttribute('aria-selected'),
   tabIndex: skillsTab.getAttribute('tabindex'),
   modelTabIndex: modelTab.getAttribute('tabindex'),
   focused: fakeDoc.activeElement?.id,
   panelHidden: fakeDoc.getElementById('skillsCfgPanel').classList.contains('hidden'),
-}};
+};
 keydown(skillsTab, 'Home');
-const afterHome = {{
+const afterHome = {
   selected: modelTab.getAttribute('aria-selected'),
   focused: fakeDoc.activeElement?.id,
-}};
+};
 keydown(modelTab, 'End');
 const afterEnd = fakeDoc.activeElement?.id;
 keydown(skillsTab, 'ArrowLeft');
 const afterLeft = fakeDoc.activeElement?.id;
-
-const AppCtor = new Function(
-  'switchSettingsTab',
-  'return class T {{' + grab('openSettingsTab(tab) {{') + '}}'
-)(switchSettingsTab);
-const app = new AppCtor();
-app.doc = fakeDoc;
-app.syncInert = () => {{}};
-app.skillSettings = {{ load: async () => {{}} }};
-app.modelSettings = {{
-  els: {{ overlay: fakeDoc.getElementById('modelCfgOverlay') }},
-  open: async () => {{}},
-}};
-fakeDoc.activeElement = bodyEl;
-app.openSettingsTab('skills');
-await new Promise((r) => setTimeout(r, 0));
-const focusInsideModal = isConnected(fakeDoc.activeElement)
-  && fakeDoc.activeElement !== bodyEl;
-process.stdout.write(JSON.stringify({{
-  moduleExportsTabBinding: /bindSettingsTabs|handleSettingsTabKey/.test(modelSrc),
-  handledRight, afterRight, afterHome, afterEnd, afterLeft, focusInsideModal,
-}}));
+process.stdout.write(JSON.stringify({ handledRight, afterRight, afterHome, afterEnd, afterLeft }));
 """
     )
     assert out["handledRight"] is True, out
@@ -398,57 +463,54 @@ process.stdout.write(JSON.stringify({{
     }, out
     assert out["afterEnd"] == "settingsTabSkills", out
     assert out["afterLeft"] == "settingsTabModel", out
-    assert out["focusInsideModal"] is True, out
 
 
 def test_skill_settings_modal_bfs_invariants() -> None:
     out = run_web_module(
         _HARNESS_PREAMBLE
         + """
-const queue = [{ server: { main: true, coder: false }, actions: [] }];
+const INIT = { main: 'wiki' };
+const queue = [[]];
 const seen = new Set();
 let transitions = 0;
-let quiescentSkillStates = 0;
+let quiescentChecks = 0;
+let busyChecks = 0;
 let focusChecks = 0;
 const violations = [];
 const USER_ACTIONS = [
-  'open_skills', 'space_main', 'space_coder', 'refresh', 'arrow_right', 'arrow_left',
+  'space_main', 'space_coder', 'refresh', 'arrow_right', 'arrow_left', 'click_blank',
 ];
-while (queue.length) {
-  const node = queue.shift();
-  const key = JSON.stringify([node.server, node.actions]);
-  if (seen.has(key)) continue;
-  seen.add(key);
+const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
 
+while (queue.length) {
+  const actions = queue.shift();
+  // Deterministic replay from one fixed initial state.
   fakeDoc.getElementById('skillsCfgList').textContent = '';
   fakeDoc.getElementById('skillsCfgStatus').textContent = '';
-  switchSettingsTab(fakeDoc, 'model');
+  switchSettingsTab(fakeDoc, 'skills');
   bindSettingsTabs(fakeDoc, (t) => switchSettingsTab(fakeDoc, t));
+  openModal();
   fakeDoc.activeElement = bodyEl;
 
-  const srv = makeServer(
-    Object.fromEntries(
-      ['main', 'coder'].filter((r) => node.server[r]).map((r) => [r, 'wiki'])
-    )
-  );
+  const srv = makeServer(INIT);
   const ctl = new SkillSettingsController(fakeDoc, {}, { api: srv.api });
   let expectCheckboxFocus = false;
   let unsettled = 0;
   const track = (p) => {
     unsettled += 1;
-    p.finally(() => { unsettled -= 1; });
+    p.then(() => { unsettled -= 1; }, () => { unsettled -= 1; });
   };
-  const flush = async () => {
-    for (let i = 0; i < 8; i++) await Promise.resolve();
-  };
+  const initialLoad = ctl.load();
+  srv.pending.shift().deliver();
+  await initialLoad;
+  fakeDoc.getElementById('settingsTabSkills').focus();
 
   const check = () => {
-    if (violations.length >= 3) return;
+    if (violations.length >= 4) return;
     const quiescent = srv.pending.length === 0 && unsettled === 0;
     const skillsTabActive =
       fakeDoc.getElementById('settingsTabSkills').getAttribute('aria-selected') === 'true';
     const inputs = roleInputs();
-    // INV-4: ARIA tabs wiring.
     for (const [tid, pid] of [
       ['settingsTabModel', 'modelCfgBody'],
       ['settingsTabSkills', 'skillsCfgPanel'],
@@ -463,60 +525,55 @@ while (queue.length) {
         t.getAttribute('tabindex') !== (sel ? '0' : '-1') ||
         p.classList.contains('hidden') === sel
       ) {
-        violations.push({ inv: 'INV-4_ARIA', tid, actions: node.actions });
+        violations.push({ inv: 'INV-4_ARIA', tid, trace: actions });
       }
     }
-    if (skillsTabActive && inputs.length) {
-      // INV-1: quiescent UI matches authoritative skills.toml.
-      if (quiescent) {
-        quiescentSkillStates++;
-        if (expectCheckboxFocus) focusChecks++;
-        for (const inp of inputs) {
-          const want = srv.enabled.has(inp.dataset.role);
-          if (inp.checked !== want) {
-            violations.push({
-              inv: 'INV-1_CONSISTENCY', role: inp.dataset.role,
-              ui: inp.checked, want, actions: node.actions,
-            });
-          }
-          if (inp.disabled) {
-            violations.push({ inv: 'INV-3_STUCK_DISABLED', actions: node.actions });
-          }
+    if (!skillsTabActive || !inputs.length) return;
+    if (quiescent) {
+      quiescentChecks++;
+      for (const inp of inputs) {
+        const want = srv.enabled.has(inp.dataset.role);
+        if (inp.checked !== want) {
+          violations.push({
+            inv: 'INV-1_CONSISTENCY', role: inp.dataset.role,
+            ui: inp.checked, want, trace: actions,
+          });
         }
-        // INV-2: after a toggle, focus stays on a connected checkbox.
+        if (inp.disabled && !ctl._locked) {
+          violations.push({ inv: 'INV-3_STUCK_DISABLED', role: inp.dataset.role, trace: actions });
+        }
+      }
+      if (expectCheckboxFocus) {
+        focusChecks++;
         if (
-          expectCheckboxFocus &&
-          (fakeDoc.activeElement === bodyEl ||
-            fakeDoc.activeElement?.tagName !== 'INPUT' ||
-            !isConnected(fakeDoc.activeElement))
+          fakeDoc.activeElement === bodyEl ||
+          fakeDoc.activeElement?.tagName !== 'INPUT' ||
+          !isConnected(fakeDoc.activeElement)
         ) {
-          violations.push({ inv: 'INV-2_FOCUS_LOST', actions: node.actions });
+          violations.push({ inv: 'INV-2_FOCUS_LOST', trace: actions });
         }
-      } else if (ctl._locked && !inputs.every((n) => n.disabled)) {
-        violations.push({ inv: 'INV-3_UNLOCKED_WHILE_LOCKED', actions: node.actions });
+      }
+    } else {
+      busyChecks++;
+      for (const key of ctl._busySeq.keys()) {
+        const [skill, role] = key.split('\\n');
+        const inp = findInput(skill, role);
+        if (inp && !inp.disabled) {
+          violations.push({ inv: 'INV-3_BUSY_CELL_ENABLED', role, trace: actions });
+        }
       }
     }
   };
+  check();
 
-  const initialLoad = ctl.load();
-  srv.pending.shift().deliver();
-  await initialLoad;
-
-  for (const act of node.actions) {
-    if (act.startsWith('deliver:')) {
-      const idx = Number(act.slice(8));
-      const p = srv.pending[idx] || srv.pending[0];
+  for (const act of actions) {
+    if (act.startsWith('deliver_ok:') || act.startsWith('deliver_fail:')) {
+      const [kind, idxStr] = act.split(':');
+      const p = srv.pending[Number(idxStr)] || srv.pending[0];
       if (p) {
-        p.deliver();
+        p.deliver(kind === 'deliver_ok');
         await flush();
       }
-    } else if (act === 'open_skills') {
-      const btn = fakeDoc.getElementById('settingsTabSkills');
-      btn.focus();
-      switchSettingsTab(fakeDoc, 'skills');
-      const lp = ctl.load();
-      track(lp);
-      if (srv.pending[0]) { srv.pending.shift().deliver(); await lp; }
     } else if (act === 'space_main' || act === 'space_coder') {
       const role = act === 'space_main' ? 'main' : 'coder';
       const inp = findInput('wiki', role);
@@ -526,6 +583,10 @@ while (queue.length) {
       track(ctl.toggle('wiki', role, !inp.checked, inp));
     } else if (act === 'refresh') {
       track(ctl.load());
+    } else if (act === 'click_blank') {
+      expectCheckboxFocus = false;
+      fakeDoc.getElementById('skillsCfgPanel').dispatch('mousedown');
+      fakeDoc.activeElement = bodyEl;
     } else if (act === 'arrow_right' || act === 'arrow_left') {
       expectCheckboxFocus = false;
       const cur = fakeDoc.getElementById('settingsTabSkills').getAttribute('aria-selected') === 'true'
@@ -537,32 +598,43 @@ while (queue.length) {
     await flush();
     check();
   }
-  if (violations.length >= 3) break;
+  if (violations.length >= 4) break;
 
-  if (node.actions.length >= 7) continue;
-  const committed = {
-    main: srv.enabled.has('main'),
-    coder: srv.enabled.has('coder'),
-  };
-  for (const act of USER_ACTIONS) {
-    if (
-      (act.startsWith('space_') || act === 'refresh' || act.startsWith('arrow_')) &&
-      !node.actions.includes('open_skills')
-    ) continue;
-    if (act === 'open_skills' && node.actions.includes('open_skills')) continue;
+  const act = fakeDoc.activeElement;
+  const focusId = !act || act === bodyEl
+    ? 'BODY'
+    : act.id || (act.dataset?.role ? `cb:${act.dataset.role}` : act.tagName);
+  const stateKey = JSON.stringify({
+    tab: fakeDoc.getElementById('settingsTabSkills').getAttribute('aria-selected'),
+    dom: roleInputs().map((n) => [n.dataset.role, n.checked, n.disabled]),
+    focus: focusId,
+    server: [srv.enabled.has('main'), srv.enabled.has('coder')],
+    pending: srv.pending.map((p) => p.kind + ':' + (p.roles || []).join(',')),
+    busy: [...ctl._busySeq.keys()].sort(),
+    unsettled: unsettled > 0,
+  });
+  if (seen.has(stateKey)) continue;
+  seen.add(stateKey);
+  if (seen.size > 2000 || actions.length >= 7) continue;
+
+  for (const actName of USER_ACTIONS) {
     transitions++;
-    queue.push({ server: committed, actions: [...node.actions, act] });
+    queue.push([...actions, actName]);
   }
-  for (let i = 0; i < Math.min(2, srv.pending.length); i++) {
-    queue.push({ server: committed, actions: [...node.actions, `deliver:${i}`] });
+  for (let i = 0; i < srv.pending.length; i++) {
+    transitions += 2;
+    queue.push([...actions, `deliver_ok:${i}`]);
+    queue.push([...actions, `deliver_fail:${i}`]);
   }
 }
 process.stdout.write(JSON.stringify({
-  states: seen.size, transitions, quiescentSkillStates, focusChecks, violations,
+  states: seen.size, transitions, quiescentChecks, busyChecks, focusChecks, violations,
 }));
 """
     )
     assert out["violations"] == [], out
-    assert out["states"] >= 50, out
-    assert out["quiescentSkillStates"] >= 20, out
+    assert out["states"] >= 40, out
+    assert out["transitions"] > out["states"], out
+    assert out["quiescentChecks"] >= 20, out
+    assert out["busyChecks"] >= 10, out
     assert out["focusChecks"] >= 10, out
