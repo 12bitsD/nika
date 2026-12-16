@@ -133,3 +133,81 @@ def test_semantic_chunks_remain_markdown_only(tmp_path: Path) -> None:
         [src], cache_root=tmp_path / "cache", use_vectors=False
     )
     assert {c.relpath for c in chunks} == {"notes.md"}
+
+
+def test_pruned_dirs_match_between_rg_and_python(tmp_path: Path) -> None:
+    corpus = tmp_path.resolve()
+    pruned = (
+        ".pytest_cache/c.md",
+        ".mypy_cache/m.txt",
+        ".ruff_cache/r.log",
+        ".svn/entries",
+        ".hg/store",
+        ".next/build.md",
+        "pkg.egg-info/PKG-INFO",
+        "sub/.git/config",
+    )
+    for rel in pruned:
+        fp = corpus / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text("prune_probe_token\n", encoding="utf-8")
+    (corpus / "src").mkdir()
+    (corpus / "src" / "keep.txt").write_text(
+        "prune_probe_token\n", encoding="utf-8"
+    )
+
+    src = kb.SearchSource(label="work", scope="wiki", root=corpus)
+    hits_rg, _ = kb.literal_search(
+        "prune_probe_token", [src], kb.LiteralOptions(context=0), backend="rg"
+    )
+    hits_py, _ = kb.literal_search(
+        "prune_probe_token",
+        [src],
+        kb.LiteralOptions(context=0),
+        backend="python",
+    )
+    assert [(h.relpath, h.line_number) for h in hits_rg] == [
+        ("src/keep.txt", 1)
+    ]
+    assert [(h.relpath, h.line_number) for h in hits_py] == [
+        ("src/keep.txt", 1)
+    ]
+
+
+def test_large_and_medium_files_stream_consistently_in_both_backends(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path.resolve()
+    huge = corpus / "huge.log"
+    huge.write_text(
+        "size_probe_token header\n" + ("filler line\n" * 220_000),
+        encoding="utf-8",
+    )
+    assert huge.stat().st_size > kb.MAX_LITERAL_FILE_BYTES
+    medium_lines = [
+        f"row {i}" + (" size_probe_token" if i in (2, 5) else "")
+        for i in range(1, 2001)
+    ]
+    (corpus / "medium.txt").write_text(
+        "\n".join(medium_lines) + "\n", encoding="utf-8"
+    )
+
+    src = kb.SearchSource(label="work", scope="wiki", root=corpus)
+    opts = kb.LiteralOptions(context=2)
+    hits_rg, _ = kb.literal_search(
+        "size_probe_token", [src], opts, backend="rg"
+    )
+    hits_py, _ = kb.literal_search(
+        "size_probe_token", [src], opts, backend="python"
+    )
+
+    assert [(h.relpath, h.line_number) for h in hits_rg] == [
+        ("medium.txt", 2),
+        ("medium.txt", 5),
+    ]
+    assert [(h.relpath, h.line_number) for h in hits_py] == [
+        (h.relpath, h.line_number) for h in hits_rg
+    ]
+    for hr, hp in zip(hits_rg, hits_py, strict=True):
+        assert hr.context_before == hp.context_before
+        assert hr.context_after == hp.context_after
