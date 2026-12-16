@@ -993,6 +993,7 @@ def test_compaction_refresh_does_not_double_fetch_or_wipe_focused_note() -> None
         "await new Promise((r) => setTimeout(r, 30));\n"
         "const initialCalls = compCalls;\n"
         "const noteInput = { classList: { contains: (c) => c === 'dash-comp-note-input' } };\n"
+        "dash.archiveDraftKey = 'sess_a_1';\n"
         "fakeDoc.activeElement = noteInput;\n"
         "const origRender = dash.renderCompactionsTab.bind(dash);\n"
         "dash.renderCompactionsTab = (b) => { renders += 1; return origRender(b); };\n"
@@ -1149,3 +1150,42 @@ async def test_multi_range_source_seqs_fallback_and_corrupt_index_no_partial_wri
     assert hc._estimate_source_tokens([[2, 50]]) == 49 * 256
     assert hc._estimate_source_tokens([10, 20]) == 11 * 256
     assert hc._estimate_source_tokens([[True, 5]]) == 0
+
+
+
+def test_compaction_archive_opens_details_and_detail_errors_are_not_cached() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let detailCalls = 0;\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: (url) => {\n"
+        "    if (url.includes('/detail')) {\n"
+        "      detailCalls += 1;\n"
+        "      return Promise.resolve({ ok: false, status: 503, json: async () => ({}) });\n"
+        "    }\n"
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({ cases: [] }) });\n"
+        "  },\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "dash.compactions = { kpi: {}, daily: [], specialists: [], recent: [{ session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false }] };\n"
+        "dash.compactionsLoadedDays = dash.days;\n"
+        "const rec = dash.compactions.recent[0];\n"
+        "dash.detailState.set('comp_sess_a_7', false);\n"
+        "dash.archiveDraftKey = 'sess_a_7';\n"
+        "dash.renderBody({ quiet: true });\n"
+        "// Simulate clicking the archive button when the row is collapsed.\n"
+        "dash.archiveDraftKey = '';\n"
+        "const btnHandlerRow = dash.compactionRow(rec);\n"
+        "const summaryBtn = btnHandlerRow.querySelectorAll('button')[0];\n"
+        "summaryBtn.onclick({ preventDefault() {}, stopPropagation() {} });\n"
+        "const openedForDraft = dash.detailState.get('comp_sess_a_7');\n"
+        "// Failed detail fetch must not poison the cache.\n"
+        "const box = { children: [], replaceChildren(...n) { this.children = n; }, appendChild(n) { this.children.push(n); }, closest: () => null };\n"
+        "await dash.loadCompactionDetail(rec, box);\n"
+        "await dash.loadCompactionDetail(rec, box);\n"
+        "process.stdout.write(JSON.stringify({ openedForDraft, detailCalls, cached: dash.compactionDetailCache.has('sess_a_7') }));"
+    )
+    assert out == {"openedForDraft": True, "detailCalls": 2, "cached": False}

@@ -747,6 +747,7 @@ export class DashboardController {
     if (
       quiet &&
       this.tab === 'compactions' &&
+      this.archiveDraftKey &&
       focused &&
       focused.classList?.contains('dash-comp-note-input')
     ) {
@@ -3151,9 +3152,9 @@ export class DashboardController {
 
   async loadCompactionDetail(rec, container) {
     const key = `${rec.session_id}_${rec.seq}`;
+    let entry;
     if (!this.compactionDetailCache.has(key)) {
       container.replaceChildren(this.el('div', 'dash-empty sm', '加载压缩详情…'));
-      let entry;
       try {
         const res = await this.hooks.api(
           `/api/dashboard/compactions/detail?session_id=${encodeURIComponent(rec.session_id)}&seq=${encodeURIComponent(rec.seq)}`,
@@ -3165,18 +3166,24 @@ export class DashboardController {
       } catch {
         entry = { error: true };
       }
-      // Bound in-memory detail cache to 30 entries to avoid unbounded growth.
-      if (this.compactionDetailCache.size >= 30) {
-        const oldest = this.compactionDetailCache.keys().next().value;
-        if (oldest !== undefined) {
-          this.compactionDetailCache.delete(oldest);
+      if (entry && !entry.error) {
+        // Bound in-memory detail cache to 30 entries to avoid unbounded growth.
+        if (this.compactionDetailCache.size >= 30) {
+          const oldest = this.compactionDetailCache.keys().next().value;
+          if (oldest !== undefined) {
+            this.compactionDetailCache.delete(oldest);
+          }
         }
+        this.compactionDetailCache.set(key, entry);
       }
-      this.compactionDetailCache.set(key, entry);
     }
-    const detail = this.compactionDetailCache.get(key) || {};
+    const detail = this.compactionDetailCache.get(key) || entry || {};
     container.replaceChildren();
     if (detail.error) {
+      const owner = container.closest?.('details');
+      if (owner?.dataset) {
+        delete owner.dataset.loaded;
+      }
       container.appendChild(this.el('div', 'dash-empty sm', '详情加载失败，请稍后重试。'));
       return;
     }
@@ -3233,6 +3240,8 @@ export class DashboardController {
         this.compactionCases = cp.cases || [];
         this.compactionCli = cp.cli_command || '';
       }
+      this.archiveDraftKey = '';
+      input.blur?.();
       onDone?.();
       this.renderBody({ quiet: true });
     } catch {
@@ -3281,7 +3290,13 @@ export class DashboardController {
         return;
       }
       this.archiveDraftKey = this.archiveDraftKey === key ? '' : key;
+      if (this.archiveDraftKey) {
+        this.detailState.set(`comp_${key}`, true);
+      }
       this.renderBody({ quiet: true });
+      if (this.archiveDraftKey) {
+        this.bodyEl()?.querySelector('.dash-comp-note-input')?.focus?.();
+      }
     };
     summary.append(av, main, delta, archiveBtn);
     det.appendChild(summary);
@@ -3304,6 +3319,7 @@ export class DashboardController {
       cancelBtn.type = 'button';
       cancelBtn.onclick = () => {
         this.archiveDraftKey = '';
+        input.blur?.();
         this.renderBody({ quiet: true });
       };
       form.append(input, okBtn, cancelBtn, status);
