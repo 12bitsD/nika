@@ -10,11 +10,14 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import ssl
+import tempfile
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -48,24 +51,42 @@ from nika.config import (
     NikaConfig,
     ProviderEntry,
     default_max_output_tokens,
+    upsert_secret_env,
 )
 from nika.config import (
     canonical_protocol as _canonical_protocol,
 )
 from nika.contracts import UsageEvent as UsageEvent
 from nika.core.context_meter import CONTEXT_METERS
+from nika.error_view import redact_error_text
 from nika.model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
     CatalogEntry,
+    CatalogProviderEntry,
     ModelCatalogStore,
     validate_catalog_entry,
+    validate_catalog_provider,
 )
 from nika.model_routes import ModelRouteStore
+from nika.models.chatgpt_auth import (
+    OPENAI_API_BASE_URL,
+    ChatGPTAuthError,
+    ChatGPTAuthStore,
+    ChatGPTLoginManager,
+    ChatGPTResponsesProvider,
+    fetch_chatgpt_models,
+    stream_responses_body,
+    strip_chatgpt_forbidden_params,
+    translate_chatgpt_error,
+)
 
 logger = logging.getLogger(__name__)
 
 USAGE_LINEAGE: ContextVar[tuple[str, str, str]] = ContextVar(
     "nika_usage_lineage", default=("", "", "")
+)
+USAGE_CONTEXT: ContextVar[Mapping[str, Any] | None] = ContextVar(
+    "nika_usage_context", default=None
 )
 
 
@@ -270,8 +291,21 @@ def _is_responses_endpoint_unusable(exc: ProviderError) -> bool:
     )
 
 
+def _is_chatgpt_provider(entry: ProviderEntry) -> bool:
+    return entry.auth.strip().lower() == "chatgpt"
+
+
+def _is_chatgpt_backend(backend: ModelProvider) -> bool:
+    inner = backend._inner if isinstance(backend, VisionModelProvider) else backend
+    return isinstance(inner, ChatGPTResponsesProvider)
+
+
 def _default_provider_factory(
-    entry: ProviderEntry, model: ModelEntry, api_key: str
+    entry: ProviderEntry,
+    model: ModelEntry,
+    api_key: str,
+    *,
+    auth_store: ChatGPTAuthStore | None = None,
 ) -> ModelProvider:
     proto = _canonical_protocol(entry.protocol)
     if proto not in ("openai", "anthropic", "openai-responses"):
@@ -283,6 +317,22 @@ def _default_provider_factory(
         logger.warning(
             "provider %r parameter 'input' is reserved and will be stripped",
             entry.name,
+        )
+    if _is_chatgpt_provider(entry):
+        params = strip_chatgpt_forbidden_params(
+            {
+                "store": False,
+                **_normalize_responses_params(entry.parameters),
+            }
+        )
+        params["store"] = False
+        return ChatGPTResponsesProvider(
+            auth_store=auth_store or ChatGPTAuthStore(),
+            model_id=model.model_id,
+            base_url=entry.base_url or OPENAI_API_BASE_URL,
+            api_key=api_key,
+            default_parameters=params,
+            timeout_seconds=entry.timeout_seconds,
         )
     if proto == "openai-responses":
         params = {
@@ -354,21 +404,51 @@ def _build_backend(
     model: ModelEntry,
     api_key: str,
     factory: ProviderFactory,
+    *,
+    auth_store: ChatGPTAuthStore | None = None,
 ) -> ModelProvider:
-    backend = factory(entry, model, api_key)
+    if factory is _default_provider_factory:
+        backend = _default_provider_factory(
+            entry, model, api_key, auth_store=auth_store
+        )
+    else:
+        backend = factory(entry, model, api_key)
     if not model.vision:
         return backend
     raw_params = getattr(backend, "default_parameters", None)
     params = dict(raw_params) if isinstance(raw_params, Mapping) else None
+    proto = (
+        "openai-responses"
+        if _is_chatgpt_provider(entry)
+        else entry.protocol
+    )
     return VisionModelProvider(
         backend,
         vision=True,
-        protocol=entry.protocol,
-        base_url=entry.base_url,
+        protocol=proto,
+        base_url=entry.base_url or OPENAI_API_BASE_URL,
         api_key=api_key,
         model_id=model.model_id,
         default_parameters=params,
     )
+
+
+def _graph_auth_store(graph: _GraphState) -> ChatGPTAuthStore:
+    if graph.auth_store is None:
+        home = graph.home_dir
+        if home is None and graph.catalog_store is not None:
+            home = graph.catalog_store.path.parent
+        graph.auth_store = ChatGPTAuthStore(home)
+    return graph.auth_store
+
+
+def _provider_key_or_token(entry: ProviderEntry, graph: _GraphState) -> str:
+    if _is_chatgpt_provider(entry):
+        creds = _graph_auth_store(graph).load()
+        if creds is not None and creds.access_token:
+            return creds.access_token
+        return ""
+    return graph.env.get(entry.api_key_env, "").strip()
 
 
 async def _close_one_backend(backend: ModelProvider) -> None:
@@ -396,6 +476,9 @@ class _GraphState:
     default_alias: str = DEFAULT_MODEL_ALIAS
     base_default: str = DEFAULT_MODEL_ALIAS
     configured_aliases: dict[str, str] = field(default_factory=dict)
+    catalog_pricing: dict[str, dict[str, float | None]] = field(
+        default_factory=dict
+    )
     learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
         field(default_factory=dict)
     )
@@ -406,19 +489,160 @@ class _GraphState:
     upgraded_backends: dict[str, ModelProvider] = field(
         default_factory=dict
     )
+    home_dir: Path | None = None
+    auth_store: ChatGPTAuthStore | None = None
+    login_manager: ChatGPTLoginManager | None = None
 
 
-def estimate_cost_usd(model: ModelEntry, usage: ModelUsage | None) -> float:
-    """Estimate completion USD cost from configured per-1M token rates."""
+def _pricing_fields(m: ModelEntry | None) -> dict[str, Any]:
+    inp = float(m.input_cost_per_1m) if m is not None else 0.0
+    out = float(m.output_cost_per_1m) if m is not None else 0.0
+    cached = m.cached_input_cost_per_1m if m is not None else None
+    return {
+        "input_cost_per_1m": inp,
+        "output_cost_per_1m": out,
+        "cached_input_cost_per_1m": cached,
+        "priced": bool(inp > 0.0 or out > 0.0),
+    }
+
+
+_CATALOG_MODEL_HEADER_RE = re.compile(r'^\[models\."([^"]+)"\]\s*$')
+
+
+def _sync_catalog_pricing(
+    store: ModelCatalogStore,
+    pricing: Mapping[str, Mapping[str, float | None]],
+) -> None:
+    """Persist explicit pricing (including 0.0 and cache rate) atomically."""
+    if not pricing:
+        return
+    path = store._path
+    if path.is_symlink() or not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    out: list[str] = []
+    cur_alias: str | None = None
+    seen_keys: set[str] = set()
+    price_keys = (
+        "input_cost_per_1m",
+        "output_cost_per_1m",
+        "cached_input_cost_per_1m",
+    )
+
+    def _flush(alias: str | None, seen: set[str]) -> None:
+        if not alias or alias not in pricing:
+            return
+        for key in price_keys:
+            if key in seen:
+                continue
+            val = pricing[alias].get(key)
+            if val is not None:
+                out.append(f"{key} = {float(val)}")
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            _flush(cur_alias, seen_keys)
+            cur_alias = None
+            seen_keys = set()
+            match = _CATALOG_MODEL_HEADER_RE.match(stripped)
+            if match:
+                cur_alias = match.group(1)
+            out.append(line)
+            continue
+        if cur_alias is not None and cur_alias in pricing:
+            key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
+            if key in price_keys:
+                if key in pricing[cur_alias]:
+                    val = pricing[cur_alias][key]
+                    if val is not None:
+                        out.append(f"{key} = {float(val)}")
+                        seen_keys.add(key)
+                    continue
+                out.append(line)
+                seen_keys.add(key)
+                continue
+        out.append(line)
+    _flush(cur_alias, seen_keys)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".model-pricing-", suffix=".tmp", dir=path.parent
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write("\n".join(out) + "\n")
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _classify_provider_error(exc: ProviderError) -> str:
+    code = str(getattr(exc, "code", "") or "").strip()
+    msg = str(exc).lower()
+    if code == "429" or "429" in msg or "rate limit" in msg:
+        return "rate_limit"
+    if isinstance(exc, TimeoutError) or "timeout" in msg or "timed out" in msg:
+        return "timeout"
+    if code.startswith("5") or "http 5" in msg:
+        return "server_error"
+    if code == "400" and "max_tokens" in msg:
+        return "output_limit"
+    if code:
+        return f"http_{code}"
+    return "provider_error"
+
+
+
+@dataclass(frozen=True)
+class _ProtocolUsage(ModelUsage):
+    """ModelUsage carrying cache-inclusion semantics across event payloads."""
+
+    input_includes_cached: bool = True
+
+
+def _tag_usage_protocol(res: ModelResponse, protocol: str) -> ModelResponse:
+    if res.usage is None or protocol != "anthropic":
+        return res
+    u = res.usage
+    tagged = _ProtocolUsage(
+        input_tokens=u.input_tokens,
+        output_tokens=u.output_tokens,
+        cached_input_tokens=u.cached_input_tokens,
+        input_includes_cached=False,
+    )
+    return replace(res, usage=tagged)
+
+
+def estimate_cost_usd(
+    model: ModelEntry,
+    usage: ModelUsage | None,
+    *,
+    protocol: str = "openai",
+) -> float:
+    """Estimate completion USD cost with protocol-aware cache accounting."""
     if usage is None:
         return 0.0
-    inp = usage.input_tokens or 0
-    out = usage.output_tokens or 0
-    cost = (
-        (inp / 1_000_000.0) * model.input_cost_per_1m
+    raw_in = max(0, int(usage.input_tokens or 0))
+    out = max(0, int(usage.output_tokens or 0))
+    cached = max(0, int(usage.cached_input_tokens or 0))
+    uncached = (
+        raw_in if protocol == "anthropic" else max(0, raw_in - cached)
+    )
+    if model.cached_input_cost_per_1m is None:
+        mult = 0.1 if protocol == "anthropic" else 1.0
+        cache_rate = model.input_cost_per_1m * mult
+    else:
+        cache_rate = model.cached_input_cost_per_1m
+    return (
+        (uncached / 1_000_000.0) * model.input_cost_per_1m
+        + (cached / 1_000_000.0) * cache_rate
         + (out / 1_000_000.0) * model.output_cost_per_1m
     )
-    return round(cost, 6)
 
 
 def configured_model_alias(config: NikaConfig, specialist: str) -> str:
@@ -604,14 +828,25 @@ def _clone_provider_with_params(
     merged = _merge_provider_params(protocol, base, extra)
     if merged == backend.default_parameters:
         return backend
-    cloned = type(backend)(
-        model_id=backend.model_id,
-        base_url=backend.base_url,
-        api_key=backend.api_key,
-        default_parameters=merged,
-        timeout_seconds=backend.timeout_seconds,
-        http_client=backend.http_client,
-    )
+    if isinstance(backend, ChatGPTResponsesProvider):
+        cloned: ModelProvider = ChatGPTResponsesProvider(
+            auth_store=backend.auth_store,
+            model_id=backend.model_id,
+            base_url=backend.base_url,
+            api_key=backend.api_key,
+            default_parameters=merged,
+            timeout_seconds=backend.timeout_seconds,
+            http_client=backend.http_client,
+        )
+    else:
+        cloned = type(backend)(
+            model_id=backend.model_id,
+            base_url=backend.base_url,
+            api_key=backend.api_key,
+            default_parameters=merged,
+            timeout_seconds=backend.timeout_seconds,
+            http_client=backend.http_client,
+        )
     _share_overlay_client(backend, cloned)
     return cloned
 
@@ -864,21 +1099,49 @@ class RoutingModelProvider:
         route_store: ModelRouteStore | None = None,
         catalog_store: ModelCatalogStore | None = None,
         remote_fetcher: RemoteModelFetcher = _default_remote_fetcher,
+        auth_store: ChatGPTAuthStore | None = None,
     ) -> RoutingModelProvider:
         """Build a RoutingModelProvider for one specialist from NikaConfig."""
+        home_dir = config.runtime.home_dir
+        graph = _GraphState(
+            models=dict(config.models),
+            backends={},
+            providers=dict(config.providers),
+            env=env,
+            factory=factory,
+            catalog_store=catalog_store,
+            remote_fetcher=remote_fetcher,
+            configured_aliases={
+                role: configured_model_alias(config, role)
+                for role in {*config.specialists, "main", "dreaming"}
+            },
+            home_dir=home_dir,
+            auth_store=auth_store,
+        )
         backends: dict[str, ModelProvider] = {}
         for alias, m_entry in config.models.items():
             p_entry = config.providers.get(m_entry.provider)
             if p_entry is None:
                 continue
-            api_key = env.get(p_entry.api_key_env, "").strip()
+            api_key = _provider_key_or_token(p_entry, graph)
             if not api_key:
                 continue
             backends[alias] = _build_backend(
-                p_entry, m_entry, api_key, factory
+                p_entry,
+                m_entry,
+                api_key,
+                factory,
+                auth_store=(
+                    _graph_auth_store(graph)
+                    if _is_chatgpt_provider(p_entry)
+                    else None
+                ),
             )
         alias = configured_model_alias(config, specialist)
         main_alias = configured_model_alias(config, "main")
+        graph.backends = backends
+        graph.default_alias = main_alias
+        graph.base_default = main_alias
         return cls(
             models=config.models,
             backends=backends,
@@ -893,22 +1156,33 @@ class RoutingModelProvider:
             factory=factory,
             catalog_store=catalog_store,
             remote_fetcher=remote_fetcher,
-            _graph=_GraphState(
-                models=dict(config.models),
-                backends=backends,
-                providers=dict(config.providers),
-                env=env,
-                factory=factory,
-                catalog_store=catalog_store,
-                remote_fetcher=remote_fetcher,
-                default_alias=main_alias,
-                base_default=main_alias,
-                configured_aliases={
-                    role: configured_model_alias(config, role)
-                    for role in {*config.specialists, "main", "dreaming"}
-                },
-            ),
+            _graph=graph,
         )
+
+    @property
+    def home_dir(self) -> Path:
+        if self._graph.home_dir is not None:
+            return self._graph.home_dir
+        if self._graph.catalog_store is not None:
+            return self._graph.catalog_store.path.parent
+        return Path("~/.nika").expanduser()
+
+    @property
+    def auth_store(self) -> ChatGPTAuthStore:
+        return _graph_auth_store(self._graph)
+
+    def chatgpt_login_manager(self) -> ChatGPTLoginManager:
+        """Return the shared ChatGPT OAuth login state machine."""
+        if self._graph.login_manager is None:
+            self._graph.login_manager = ChatGPTLoginManager(
+                self.auth_store,
+                on_authenticated=self.ensure_chatgpt_provider,
+            )
+        return self._graph.login_manager
+
+    @property
+    def secrets_path(self) -> Path:
+        return self.home_dir / "secrets.env"
 
     def configured_alias(self, specialist: str) -> str:
         """Resolve config-level model alias for a specialist role."""
@@ -1026,6 +1300,7 @@ class RoutingModelProvider:
                 else DEFAULT_CONTEXT_WINDOW
             ),
             "override": overridden,
+            **_pricing_fields(entry),
             "available": [
                 {
                     "alias": alias,
@@ -1033,6 +1308,7 @@ class RoutingModelProvider:
                     "vision": m.vision,
                     "fallback": m.fallback,
                     "context_window": m.context_window,
+                    **_pricing_fields(m),
                 }
                 for alias, m in self._models.items()
                 if alias in self._backends
@@ -1055,8 +1331,12 @@ class RoutingModelProvider:
         p_entry = self._graph.providers.get(cleaned)
         if p_entry is None:
             raise ValueError(f"unknown provider '{cleaned}'")
-        api_key = self._graph.env.get(p_entry.api_key_env, "").strip()
+        api_key = _provider_key_or_token(p_entry, self._graph)
         if not api_key:
+            if _is_chatgpt_provider(p_entry):
+                raise ValueError(
+                    f"provider '{cleaned}' 尚未登录 ChatGPT，请先在设置中登录"
+                )
             raise ValueError(
                 f"provider '{cleaned}' missing API key "
                 f"({p_entry.api_key_env})"
@@ -1082,6 +1362,7 @@ class RoutingModelProvider:
                     "fallback": m.fallback,
                     "context_window": m.context_window,
                     "usable": alias in self._backends,
+                    **_pricing_fields(m),
                 }
                 for alias, m in self._graph.models.items()
             ],
@@ -1091,12 +1372,262 @@ class RoutingModelProvider:
                     "protocol": p.protocol,
                     "base_url": p.base_url,
                     "has_api_key": bool(
-                        self._graph.env.get(p.api_key_env, "").strip()
+                        _provider_key_or_token(p, self._graph)
                     ),
+                    "auth": p.auth,
                 }
                 for p in self._graph.providers.values()
             ],
         }
+
+    @staticmethod
+    def _resolve_rate(
+        incoming: float | None,
+        prior: float | None,
+        default: float | None,
+    ) -> float | None:
+        if incoming is not None:
+            if isinstance(incoming, bool) or not (
+                incoming == incoming and abs(incoming) != float("inf")
+            ):
+                raise ValueError("invalid cost_per_1m")
+            return max(0.0, float(incoming))
+        return prior if prior is not None else default
+    def _overlay_provider_names(self) -> set[str]:
+        if self._graph.catalog_store is None:
+            return set()
+        return set(self._graph.catalog_store.load().providers)
+
+    def list_providers(self) -> list[dict[str, Any]]:
+        """Secret-safe provider inventory for the settings UI."""
+        self._register_chatgpt_provider_if_connected()
+        overlay_names = self._overlay_provider_names()
+        out: list[dict[str, Any]] = []
+        for p in self._graph.providers.values():
+            is_chatgpt = _is_chatgpt_provider(p)
+            has_key = bool(
+                self._graph.env.get(p.api_key_env, "").strip()
+            )
+            connected = (
+                self.auth_store.has_credentials() if is_chatgpt else has_key
+            )
+            out.append(
+                {
+                    "name": p.name,
+                    "protocol": p.protocol,
+                    "base_url": p.base_url,
+                    "auth_mode": "chatgpt" if is_chatgpt else "api_key",
+                    "has_api_key": has_key,
+                    "connected": connected,
+                    "source": (
+                        "overlay" if p.name in overlay_names else "config"
+                    ),
+                    "editable": not is_chatgpt,
+                }
+            )
+        return out
+
+    async def _rebuild_provider_backends(self, provider_name: str) -> None:
+        p_entry = self._graph.providers.get(provider_name)
+        api_key = (
+            _provider_key_or_token(p_entry, self._graph)
+            if p_entry is not None
+            else ""
+        )
+        store = (
+            _graph_auth_store(self._graph)
+            if p_entry is not None and _is_chatgpt_provider(p_entry)
+            else None
+        )
+        for alias, m_entry in list(self._models.items()):
+            if m_entry.provider != provider_name:
+                continue
+            old = self._backends.pop(alias, None)
+            self._graph.upgraded_backends.pop(alias, None)
+            if p_entry is not None and api_key:
+                self._backends[alias] = _build_backend(
+                    p_entry,
+                    m_entry,
+                    api_key,
+                    self._graph.factory,
+                    auth_store=store,
+                )
+            if old is not None:
+                await _close_one_backend(old)
+
+    async def upsert_provider(
+        self,
+        name: str,
+        *,
+        protocol: str = "",
+        base_url: str = "",
+        api_key: str | None = None,
+        api_key_env: str | None = None,
+        auth: str = "",
+        timeout_seconds: float | None = None,
+        parameters: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Add or update a provider overlay + optional secret, hot-applied."""
+        clean_name = name.strip()
+        existing = self._graph.providers.get(clean_name)
+        if not protocol:
+            protocol = existing.protocol if existing is not None else "openai"
+        if not base_url and existing is not None:
+            base_url = existing.base_url
+        if timeout_seconds is None:
+            timeout_seconds = (
+                existing.timeout_seconds if existing is not None else 90.0
+            )
+        if parameters is None:
+            parameters = (
+                dict(existing.parameters) if existing is not None else {}
+            )
+        env_key = (
+            (api_key_env or "").strip()
+            or (existing.api_key_env if existing is not None else "")
+        )
+        clean_auth = auth.strip().lower()
+        if clean_auth != "chatgpt":
+            if not env_key:
+                slug = (
+                    re.sub(r"[^A-Za-z0-9]+", "_", clean_name)
+                    .strip("_")
+                    .upper()
+                )
+                digest = hashlib.sha256(clean_name.encode("utf-8")).hexdigest()[
+                    :8
+                ]
+                env_key = (
+                    f"NIKA_PROVIDER_{slug or 'CUSTOM'}_{digest}_API_KEY"
+                )
+            if api_key is not None and api_key.strip():
+                upsert_secret_env(self.secrets_path, env_key, api_key)
+                self._graph.env = {
+                    **self._graph.env,
+                    env_key: api_key.strip(),
+                }
+        else:
+            protocol = "openai-responses"
+            base_url = base_url or OPENAI_API_BASE_URL
+            env_key = ""
+            parameters = {"store": False, **parameters}
+        clean = validate_catalog_provider(
+            CatalogProviderEntry(
+                name=clean_name,
+                protocol=protocol,
+                base_url=base_url,
+                api_key_env=env_key,
+                auth=clean_auth,
+                timeout_seconds=timeout_seconds,
+                parameters=parameters,
+            )
+        )
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.upsert_provider(clean)
+        self._graph.providers[clean.name] = ProviderEntry(
+            name=clean.name,
+            protocol=_canonical_protocol(clean.protocol),
+            base_url=clean.base_url,
+            api_key_env=clean.api_key_env,
+            timeout_seconds=clean.timeout_seconds,
+            parameters=dict(clean.parameters),
+            auth=clean.auth,
+        )
+        await self._rebuild_provider_backends(clean.name)
+        return next(
+            item
+            for item in self.list_providers()
+            if item["name"] == clean.name
+        )
+
+    async def remove_provider(self, name: str) -> None:
+        cleaned = name.strip()
+        used_by = sorted(
+            alias
+            for alias, m in self._models.items()
+            if m.provider == cleaned
+        )
+        if used_by:
+            raise ValueError(
+                f"provider '{cleaned}' 仍被模型 {', '.join(used_by)} "
+                "使用，请先删除或修改这些模型"
+            )
+        if cleaned not in self._overlay_provider_names():
+            raise ValueError(
+                f"provider '{cleaned}' 不是用户添加的连接，无法在此删除"
+            )
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.remove_provider(cleaned)
+        self._graph.providers.pop(cleaned, None)
+
+    def _chatgpt_oauth_provider_name(self) -> str:
+        for p in self._graph.providers.values():
+            if _is_chatgpt_provider(p):
+                return p.name
+        candidate = "chatgpt"
+        suffix = 0
+        while candidate in self._graph.providers:
+            suffix += 1
+            candidate = (
+                "chatgpt-oauth" if suffix == 1 else f"chatgpt-oauth-{suffix}"
+            )
+        return candidate
+
+    def _register_chatgpt_provider_if_connected(self) -> str:
+        """Idempotently ensure an OAuth provider exists once credentials exist."""
+        for p in self._graph.providers.values():
+            if _is_chatgpt_provider(p):
+                return p.name
+        if not self.auth_store.has_credentials():
+            return ""
+        name = self._chatgpt_oauth_provider_name()
+        entry = CatalogProviderEntry(
+            name=name,
+            protocol="openai-responses",
+            base_url=OPENAI_API_BASE_URL,
+            api_key_env="",
+            auth="chatgpt",
+            timeout_seconds=120.0,
+            parameters={"store": False},
+        )
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.upsert_provider(entry)
+        p_entry = ProviderEntry(
+            name=name,
+            protocol="openai-responses",
+            base_url=OPENAI_API_BASE_URL,
+            api_key_env="",
+            timeout_seconds=120.0,
+            parameters={"store": False},
+            auth="chatgpt",
+        )
+        self._graph.providers[name] = p_entry
+        token = _provider_key_or_token(p_entry, self._graph)
+        for alias, m_entry in self._models.items():
+            if m_entry.provider == name and alias not in self._backends and token:
+                self._backends[alias] = _build_backend(
+                    p_entry,
+                    m_entry,
+                    token,
+                    self._graph.factory,
+                    auth_store=self.auth_store,
+                )
+        return name
+
+    async def ensure_chatgpt_provider(self) -> None:
+        """Register the ChatGPT OAuth provider without clobbering API keys."""
+        existing_name = self._register_chatgpt_provider_if_connected()
+        if existing_name:
+            await self._rebuild_provider_backends(existing_name)
+            return
+        await self.upsert_provider(
+            self._chatgpt_oauth_provider_name(),
+            protocol="openai-responses",
+            base_url=OPENAI_API_BASE_URL,
+            auth="chatgpt",
+            timeout_seconds=120.0,
+            parameters={"store": False},
+        )
 
     async def upsert_model(
         self,
@@ -1106,11 +1637,28 @@ class RoutingModelProvider:
         provider: str = "",
         vision: bool = False,
         fallback: str = "",
-        input_cost_per_1m: float = 0.0,
-        output_cost_per_1m: float = 0.0,
+        input_cost_per_1m: float | None = None,
+        output_cost_per_1m: float | None = None,
+        cached_input_cost_per_1m: float | None = None,
         context_window: int = DEFAULT_CONTEXT_WINDOW,
     ) -> dict[str, Any]:
-        """Add or update a model alias live across all specialists."""
+        """Add or update a model alias live, preserving omitted pricing."""
+        prior = self._models.get(alias.strip())
+        prior_in = prior.input_cost_per_1m if prior is not None else None
+        prior_out = prior.output_cost_per_1m if prior is not None else None
+        prior_cached = (
+            prior.cached_input_cost_per_1m if prior is not None else None
+        )
+        resolved_in = self._resolve_rate(
+            input_cost_per_1m, prior_in, 0.0
+        )
+        resolved_out = self._resolve_rate(
+            output_cost_per_1m, prior_out, 0.0
+        )
+        resolved_cached = self._resolve_rate(
+            cached_input_cost_per_1m, prior_cached, None
+        )
+        assert resolved_in is not None and resolved_out is not None
         clean = validate_catalog_entry(
             CatalogEntry(
                 alias=alias,
@@ -1118,8 +1666,8 @@ class RoutingModelProvider:
                 model_id=model_id,
                 fallback=fallback,
                 vision=vision,
-                input_cost_per_1m=input_cost_per_1m,
-                output_cost_per_1m=output_cost_per_1m,
+                input_cost_per_1m=resolved_in,
+                output_cost_per_1m=resolved_out,
                 context_window=context_window,
             )
         )
@@ -1133,16 +1681,39 @@ class RoutingModelProvider:
             input_cost_per_1m=clean.input_cost_per_1m,
             output_cost_per_1m=clean.output_cost_per_1m,
             context_window=clean.context_window,
+            cached_input_cost_per_1m=resolved_cached,
         )
         backend = _build_backend(
-            p_entry, entry, api_key, self._graph.factory
+            p_entry,
+            entry,
+            api_key,
+            self._graph.factory,
+            auth_store=(
+                _graph_auth_store(self._graph)
+                if _is_chatgpt_provider(p_entry)
+                else None
+            ),
         )
         old = self._backends.get(clean.alias)
         self._graph.upgraded_backends.pop(clean.alias, None)
         self._models[clean.alias] = entry
         self._backends[clean.alias] = backend
+        pricing_patch: dict[str, float | None] = {}
+        if input_cost_per_1m is not None:
+            pricing_patch["input_cost_per_1m"] = resolved_in
+        if output_cost_per_1m is not None:
+            pricing_patch["output_cost_per_1m"] = resolved_out
+        if cached_input_cost_per_1m is not None:
+            pricing_patch["cached_input_cost_per_1m"] = resolved_cached
+        if pricing_patch:
+            merged = dict(self._graph.catalog_pricing.get(clean.alias, {}))
+            merged.update(pricing_patch)
+            self._graph.catalog_pricing[clean.alias] = merged
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.upsert(clean)
+            _sync_catalog_pricing(
+                self._graph.catalog_store, self._graph.catalog_pricing
+            )
         if old is not None:
             await _close_one_backend(old)
         return self.for_specialist(
@@ -1158,12 +1729,16 @@ class RoutingModelProvider:
         if cleaned in self._backends and len(usable) <= 1:
             raise ValueError("cannot remove the last usable model")
         self._models.pop(cleaned, None)
+        self._graph.catalog_pricing.pop(cleaned, None)
         old = self._backends.pop(cleaned, None)
         self._graph.upgraded_backends.pop(cleaned, None)
         if self._graph.default_alias == cleaned:
             self._graph.default_alias = next(iter(self._backends), "")
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.remove(cleaned)
+            _sync_catalog_pricing(
+                self._graph.catalog_store, self._graph.catalog_pricing
+            )
         if self._route_store is not None:
             for role, mapped in self._route_store.all().items():
                 if mapped == cleaned:
@@ -1179,13 +1754,143 @@ class RoutingModelProvider:
         self._graph.default_alias = cleaned
         if self._graph.catalog_store is not None:
             self._graph.catalog_store.set_default(cleaned)
+            _sync_catalog_pricing(
+                self._graph.catalog_store, self._graph.catalog_pricing
+            )
         return self.catalog_info()
+
+    async def fetch_remote_models_detailed(
+        self, provider: str = ""
+    ) -> list[dict[str, Any]]:
+        """Fetch live remote models with display/context/vision metadata."""
+        cleaned = provider.strip()
+        named = self._graph.providers.get(cleaned) if cleaned else None
+        if cleaned == "chatgpt" and (
+            named is None or _is_chatgpt_provider(named)
+        ):
+            details = await fetch_chatgpt_models(self.auth_store)
+            return [d.to_dict() for d in details]
+        p_entry, api_key = self._provider_and_key(cleaned)
+        if _is_chatgpt_provider(p_entry):
+            details = await fetch_chatgpt_models(
+                self.auth_store, base_url=p_entry.base_url
+            )
+            return [d.to_dict() for d in details]
+        raw = await self._graph.remote_fetcher(p_entry, api_key)
+        known = {
+            m.model_id: m
+            for m in self._models.values()
+            if m.provider == p_entry.name
+        }
+        out: list[dict[str, Any]] = []
+        for model_id in sorted({m.strip() for m in raw if m.strip()}):
+            existing = known.get(model_id)
+            out.append(
+                {
+                    "id": model_id,
+                    "display_name": model_id,
+                    "context_window": (
+                        existing.context_window if existing is not None else None
+                    ),
+                    "vision": bool(existing and existing.vision),
+                }
+            )
+        return out
 
     async def fetch_remote_models(self, provider: str = "") -> list[str]:
         """Fetch live model IDs from the configured provider gateway."""
-        p_entry, api_key = self._provider_and_key(provider)
-        raw = await self._graph.remote_fetcher(p_entry, api_key)
-        return sorted({m.strip() for m in raw if m.strip()})
+        details = await self.fetch_remote_models_detailed(provider)
+        return [str(d["id"]) for d in details]
+
+    async def test_model(self, alias: str) -> dict[str, Any]:
+        """Send a minimal connectivity probe to one configured model alias."""
+        cleaned = alias.strip()
+        m_entry = self._models.get(cleaned)
+        if m_entry is None:
+            raise ValueError(f"unknown model alias '{alias}'")
+        if cleaned not in self._backends:
+            raise ValueError(
+                f"模型 '{cleaned}' 所属的连接尚未配置凭证或登录"
+            )
+        token_param: dict[str, Any] = {}
+        if not _is_chatgpt_backend(self._backends[cleaned]):
+            token_param = (
+                {"max_output_tokens": 16}
+                if self._backend_protocol(self._backends[cleaned])
+                == "openai-responses"
+                else {"max_tokens": 16}
+            )
+        probe = self.with_model(cleaned).with_parameters(token_param)
+        req = CandidateRequest(
+            session_id="model-connectivity-test",
+            turn=1,
+            step=1,
+            messages=(Message(role="user", content="Reply with: ok"),),
+            tools=(),
+        )
+        started = time.perf_counter()
+        try:
+            await probe.complete(req, attempt=1, cancel=asyncio.Event())
+        except (ProviderError, ChatGPTAuthError) as exc:
+            p_entry = self._graph.providers.get(m_entry.provider)
+            raw = str(exc)
+            code = getattr(exc, "code", "") or ""
+            status = int(code) if str(code).isdigit() else 0
+            message = (
+                translate_chatgpt_error(status, raw)
+                if p_entry is not None and _is_chatgpt_provider(p_entry)
+                else redact_error_text(raw)
+            )
+            return {"ok": False, "error": message}
+        except Exception as exc:
+            return {"ok": False, "error": redact_error_text(str(exc))}
+        finally:
+            await probe.close_overlays()
+        latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+        return {"ok": True, "latency_ms": latency_ms}
+
+    def routes_info(self, roles: Sequence[str]) -> list[dict[str, Any]]:
+        """Describe per-specialist model overrides and effective aliases."""
+        routes = (
+            self._route_store.all() if self._route_store is not None else {}
+        )
+        default_alias = self._graph.default_alias
+        base_default = self._graph.base_default
+        out: list[dict[str, Any]] = []
+        for role in roles:
+            configured = self.configured_alias(role)
+            override = routes.get(role, "")
+            if override in self._backends:
+                effective = override
+            elif configured != base_default:
+                effective = configured
+            elif default_alias in self._backends:
+                effective = default_alias
+            else:
+                effective = configured
+            entry = self._models.get(effective)
+            out.append(
+                {
+                    "specialist": role,
+                    "alias": override,
+                    "configured_alias": configured,
+                    "effective_alias": effective,
+                    "model_id": entry.model_id if entry is not None else "",
+                }
+            )
+        return out
+
+    def set_specialist_route(
+        self, specialist: str, alias: str, roles: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        cleaned_role = specialist.strip()
+        if not cleaned_role:
+            raise ValueError("specialist must be non-empty")
+        view = self.for_specialist(
+            cleaned_role, self.configured_alias(cleaned_role)
+        )
+        view.switch_model(alias)
+        return self.routes_info(roles)
 
     def has_usable_backend(self) -> bool:
         """Return whether this specialist has a callable model/backend chain."""
@@ -1220,24 +1925,55 @@ class RoutingModelProvider:
             alias = model.fallback
         return chain
 
+    def _usage_context_fields(
+        self, session_id: str
+    ) -> tuple[str, str, str, str, str]:
+        thread_key, task_id, watch_id = USAGE_LINEAGE.get()
+        extra = USAGE_CONTEXT.get() or {}
+        sid = str(extra.get("session_id") or session_id or "")
+        purpose = str(extra.get("purpose") or "inference").strip()
+        return thread_key, task_id, watch_id, sid, purpose or "inference"
+
     async def _record_usage(
-        self, model: ModelEntry, response: ModelResponse
+        self,
+        model: ModelEntry,
+        response: ModelResponse,
+        *,
+        backend: ModelProvider | None = None,
+        session_id: str = "",
+        ttft_ms: float = 0.0,
+        latency_ms: float = 0.0,
     ) -> None:
         if self._usage_recorder is None or response.usage is None:
             return
         usage = response.usage
-        thread_key, task_id, watch_id = USAGE_LINEAGE.get()
+        thread_key, task_id, watch_id, sid, purpose = (
+            self._usage_context_fields(session_id)
+        )
+        protocol = (
+            self._backend_protocol(backend)
+            if backend is not None
+            else self._protocol_for_model(model)
+        )
+        raw_in = max(0, int(usage.input_tokens or 0))
+        cached = max(0, int(usage.cached_input_tokens or 0))
+        total_in = raw_in + cached if protocol == "anthropic" else raw_in
         ev = UsageEvent(
             specialist=self._specialist,
             provider_name=model.provider,
             model_id=model.model_id,
-            input_tokens=usage.input_tokens or 0,
-            output_tokens=usage.output_tokens or 0,
-            cached_tokens=usage.cached_input_tokens or 0,
-            est_cost_usd=estimate_cost_usd(model, usage),
+            input_tokens=total_in,
+            output_tokens=max(0, int(usage.output_tokens or 0)),
+            cached_tokens=cached,
+            est_cost_usd=estimate_cost_usd(model, usage, protocol=protocol),
             thread_key=thread_key,
             task_id=task_id,
             watch_id=watch_id,
+            session_id=sid,
+            purpose=purpose,
+            status="success",
+            ttft_ms=max(0.0, float(ttft_ms)),
+            latency_ms=max(0.0, float(latency_ms)),
         )
         daily_total = await self._usage_recorder(ev)
         today_utc = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -1249,6 +1985,52 @@ class RoutingModelProvider:
         ):
             self._alerted_day[0] = today_utc
             await self._budget_alert(daily_total, self._daily_warn_usd)
+
+    def _protocol_for_model(self, model: ModelEntry) -> str:
+        backend = self._backends.get(model.alias)
+        if backend is not None:
+            return self._backend_protocol(backend)
+        entry = self._graph.providers.get(model.provider)
+        return (
+            _canonical_protocol(entry.protocol)
+            if entry is not None
+            else "openai"
+        )
+
+    async def _record_failure(
+        self,
+        model: ModelEntry,
+        *,
+        session_id: str,
+        latency_ms: float,
+        error_kind: str,
+    ) -> None:
+        if self._usage_recorder is None:
+            return
+        thread_key, task_id, watch_id, sid, purpose = (
+            self._usage_context_fields(session_id)
+        )
+        ev = UsageEvent(
+            specialist=self._specialist,
+            provider_name=model.provider,
+            model_id=model.model_id,
+            input_tokens=0,
+            output_tokens=0,
+            cached_tokens=0,
+            est_cost_usd=0.0,
+            thread_key=thread_key,
+            task_id=task_id,
+            watch_id=watch_id,
+            session_id=sid,
+            purpose=purpose,
+            status="error",
+            error_kind=error_kind,
+            latency_ms=max(0.0, float(latency_ms)),
+        )
+        try:
+            await self._usage_recorder(ev)
+        except Exception:  # noqa: BLE001
+            logger.debug("Failed to record provider error usage", exc_info=True)
 
     _backend_protocol = staticmethod(_backend_protocol)
 
@@ -1417,6 +2199,8 @@ class RoutingModelProvider:
         backend: ModelProvider,
         request: CandidateRequest,
     ) -> dict[str, Any]:
+        if _is_chatgpt_backend(backend):
+            return {}
         protocol = self._backend_protocol(backend)
         default_cap = model.max_output_tokens or default_max_output_tokens(
             model.context_window
@@ -1615,13 +2399,14 @@ class RoutingModelProvider:
         )
         target = self._target_with_params(backend, budget, drop=drop)
         try:
-            return await self._call_target(
+            raw_res = await self._call_target(
                 target,
                 request,
                 attempt=attempt,
                 cancel=cancel,
                 emit=emit,
             )
+            return _tag_usage_protocol(raw_res, protocol)
         except ProviderError as exc:
             if exc.partial_output:
                 raise
@@ -1740,7 +2525,7 @@ class RoutingModelProvider:
                 adjusted.cap,
             )
             self._graph.learned_output_limit_expiry.pop(cache_key, None)
-        return res
+        return _tag_usage_protocol(res, protocol)
 
     async def _run_with_fallback(
         self,
@@ -1757,6 +2542,7 @@ class RoutingModelProvider:
             )
         last_err: ProviderError | None = None
         for idx, (alias, model, backend) in enumerate(chain):
+            t0 = time.monotonic()
             try:
                 effective = self._responses_backend_for(alias, model, backend)
                 resp = await self._invoke(
@@ -1768,9 +2554,27 @@ class RoutingModelProvider:
                     emit=emit,
                     alias=alias,
                 )
-                await self._record_usage(model, resp)
+                latency_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+                step_ttft, _turn_ttft = CONTEXT_METERS.ttft_for(
+                    request.session_id, request.turn, request.step
+                )
+                await self._record_usage(
+                    model,
+                    resp,
+                    backend=backend,
+                    session_id=request.session_id,
+                    ttft_ms=float(step_ttft or 0.0),
+                    latency_ms=latency_ms,
+                )
                 return resp
             except ProviderError as exc:
+                latency_ms = max(0.0, (time.monotonic() - t0) * 1000.0)
+                await self._record_failure(
+                    model,
+                    session_id=request.session_id,
+                    latency_ms=latency_ms,
+                    error_kind=_classify_provider_error(exc),
+                )
                 last_err = exc
                 has_next = idx + 1 < len(chain)
                 if not exc.retryable or exc.partial_output or not has_next:
@@ -2207,7 +3011,7 @@ class VisionModelProvider:
                 **params,
                 "model": self._model_id,
                 "input": _responses_vision_input(request, idx, images),
-                "stream": False,
+                "stream": True,
             }
             if request.tools:
                 body["tools"] = _responses_tools(request)
@@ -2263,6 +3067,56 @@ class VisionModelProvider:
         async with httpx.AsyncClient(timeout=120.0) as client:
             return await client.post(url, json=body, headers=headers)
 
+    async def _stream_responses_vision(
+        self,
+        url: str,
+        body: dict[str, Any],
+        headers: dict[str, str],
+        *,
+        request: CandidateRequest,
+        cancel: asyncio.Event,
+        emit: Callable[[Mapping[str, Any]], None] | None,
+    ) -> ModelResponse:
+        client: httpx.AsyncClient
+        owned = False
+        if self._http is not None:
+            client = self._http
+        else:
+            owner = getattr(self._inner, "_clients", None)
+            if owner is not None:
+                client = await owner.client()
+            else:
+                client = httpx.AsyncClient(timeout=120.0)
+                owned = True
+        try:
+            if isinstance(self._inner, ChatGPTResponsesProvider):
+                return await self._inner.send_with_refresh(
+                    client,
+                    url,
+                    body,
+                    request,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            def _json_fallback(raw: Any) -> ModelResponse:
+                parsed = _parse_responses_vision(raw)
+                if emit is not None and parsed.content:
+                    emit({"channel": "content", "delta": parsed.content})
+                return parsed
+
+            return await stream_responses_body(
+                client,
+                url,
+                body,
+                headers,
+                cancel=cancel,
+                emit=emit,
+                json_fallback=_json_fallback,
+            )
+        finally:
+            if owned:
+                await client.aclose()
+
     async def _run(
         self,
         request: CandidateRequest,
@@ -2292,6 +3146,15 @@ class VisionModelProvider:
                 prepared, attempt=attempt, cancel=cancel, emit=emit
             )
         url, body, headers = self._payload(prepared, idx, images)
+        if self._protocol == "openai-responses":
+            return await self._stream_responses_vision(
+                url,
+                body,
+                headers,
+                request=prepared,
+                cancel=cancel,
+                emit=emit,
+            )
         resp = await self._post_vision(url, body, headers)
         if resp.status_code >= 400:
             code = resp.status_code

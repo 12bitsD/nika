@@ -292,15 +292,15 @@ def test_settling_one_task_keeps_remaining_active_specialist_label() -> None:
         "});\n"
         "process.stdout.write(JSON.stringify({ last: labels[labels.length - 1] }));"
     )
-    assert out["last"] in ("coder · running", "doc_research · running")
-    assert out["last"] != "main · running"
+    assert out["last"] in ("coder · 运行中", "doc_research · 运行中")
+    assert out["last"] != "main · 运行中"
 
 
 def test_set_running_ui_skips_unchanged_text_writes() -> None:
     out = _run_node(
         f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
         "const state = fakeDoc.getElementById('runState');\n"
-        "state.textContent = 'main · running';\n"
+        "state.textContent = 'main · 运行中';\n"
         "let writes = 0;\n"
         "let cur = state.textContent;\n"
         "Object.defineProperty(state, 'textContent', {\n"
@@ -1651,9 +1651,9 @@ def test_concurrent_specialists_delta_does_not_flicker_running_hook() -> None:
     )
     calls = out["calls"]
     assert calls == [
-        [True, "main · running"],
-        [True, "main · running"],
-        [True, "coder · running"],
+        [True, "main · 运行中"],
+        [True, "main · 运行中"],
+        [True, "coder · 运行中"],
         [False, ""],
     ]
 
