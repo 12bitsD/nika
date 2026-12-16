@@ -348,7 +348,7 @@ try {
   </div>
 </div>
 
-<div id="modelCfgOverlay" class="palette-overlay model-cfg-overlay hidden">
+<div id="modelCfgOverlay" class="palette-overlay model-cfg-overlay hidden" data-active-tab="model">
   <div class="model-cfg-card" role="dialog" aria-modal="true" aria-label="Nika 设置">
     <div class="model-cfg-head">
       <div>
@@ -358,74 +358,180 @@ try {
       <button type="button" id="modelCfgCloseBtn" class="icon-btn" aria-label="关闭设置">✕</button>
     </div>
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
-      <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
-      <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
-      <button type="button" id="settingsTabPlugins" class="settings-tab" role="tab" aria-selected="false">插件市场</button>
+      <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true" aria-controls="modelCfgBody" tabindex="0">模型配置</button>
+      <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false" aria-controls="skillsCfgPanel" tabindex="-1">技能</button>
+      <button type="button" id="settingsTabPlugins" class="settings-tab" role="tab" aria-selected="false" aria-controls="pluginsCfgPanel" tabindex="-1">插件市场</button>
     </div>
-    <div id="modelCfgBody" class="model-cfg-body">
-    <div class="model-cfg-form" id="dreamingModelCard">
-      <div class="model-cfg-row-head">
-        <span class="field-label">记忆整理模型 (Memory / Dreaming)</span>
-        <span id="dreamingModelCurrent" class="muted"></span>
-      </div>
-      <div class="model-cfg-row-head">
-        <select id="dreamingModelSelect" class="text-input" style="flex:1; min-width:0" aria-label="记忆整理模型"></select>
-        <button type="button" id="dreamingModelSaveBtn" class="primary-btn sm">保存</button>
-      </div>
-      <div class="muted">用于后台提炼、合并与体检长期记忆；保存后下一轮自动生效，无需重启</div>
-    </div>
-    <div class="model-cfg-form">
-      <div class="model-cfg-row-head">
-        <span class="field-label">新增 / 编辑模型别名</span>
-        <button type="button" id="modelCfgRemoteBtn" class="ghost-btn sm">从网关拉取模型列表</button>
-      </div>
+    <div id="modelCfgBody" class="model-cfg-body" role="tabpanel" aria-labelledby="settingsTabModel">
       <div id="modelCfgStatus" class="muted model-cfg-status" role="status"></div>
-      <div class="model-cfg-grid">
-        <label class="field-label model-cfg-id-field">模型 ID
-          <input id="modelCfgId" class="text-input" placeholder="选择或输入模型 ID，如 kimi-k3" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="modelCfgSuggest" aria-autocomplete="list" />
-          <div id="modelCfgSuggest" class="model-cfg-suggest hidden" role="listbox" aria-label="网关可选模型"></div>
-        </label>
-        <label class="field-label">别名（/model 切换用）
-          <input id="modelCfgAlias" class="text-input" placeholder="如 k3" autocomplete="off" />
-        </label>
-        <label class="field-label">Provider
-          <select id="modelCfgProvider" class="text-input"></select>
-        </label>
-        <label class="field-label">失败降级到
-          <select id="modelCfgFallback" class="text-input"></select>
-        </label>
-        <label class="field-label">上下文窗口（tokens，默认 970K）
-          <input id="modelCfgContextWindow" class="text-input" type="number" min="1024" step="1000" value="970000" placeholder="970000" inputmode="numeric" />
-        </label>
-      </div>
-      <div class="model-cfg-foot">
-        <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>
-        <button type="button" id="modelCfgSaveBtn" class="btn primary sm">保存模型</button>
-      </div>
+
+      <section class="mc-section" aria-labelledby="mcConnTitle">
+        <div class="mc-section-head">
+          <div>
+            <h3 id="mcConnTitle" class="mc-section-title">连接与账号</h3>
+            <p class="mc-section-desc">先连接 ChatGPT 订阅或模型 API，再一键挑选模型</p>
+          </div>
+          <button type="button" id="mcAddProviderBtn" class="ghost-btn sm">+ 添加 API 连接</button>
+        </div>
+
+        <div id="mcProviderForm" class="mc-subcard hidden">
+          <div class="mc-subcard-head">
+            <span id="mcProviderFormTitle" class="field-label">添加 API 连接</span>
+            <button type="button" id="mcProviderCancelBtn" class="ghost-btn sm">取消</button>
+          </div>
+          <div class="model-cfg-grid">
+            <label class="field-label">连接类型（预设）
+              <select id="mcProviderPreset" class="text-input">
+                <option value="openai-responses">OpenAI Responses</option>
+                <option value="openai">OpenAI 兼容 (Chat)</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="custom">自定义</option>
+              </select>
+            </label>
+            <label class="field-label">名称（英文标识）
+              <input id="mcProviderName" class="text-input" placeholder="如 openai" autocomplete="off" />
+            </label>
+            <label class="field-label mc-span-2">Base URL
+              <input id="mcProviderBaseUrl" class="text-input" placeholder="https://api.openai.com/v1" autocomplete="off" />
+            </label>
+            <label class="field-label mc-span-2">API Key（仅写入本机 secrets.env，不回显）
+              <input id="mcProviderApiKey" class="text-input" type="password" placeholder="sk-..." autocomplete="new-password" />
+            </label>
+          </div>
+          <div class="mc-form-foot">
+            <span id="mcProviderStatus" class="muted model-cfg-status" role="status"></span>
+            <button type="button" id="mcProviderSaveBtn" class="btn primary sm">保存连接</button>
+          </div>
+        </div>
+
+        <div id="mcChatgptCard" class="mc-conn-card">
+          <div class="mc-conn-main">
+            <div class="mc-conn-title-row">
+              <span id="mcChatgptDot" class="mc-dot" aria-hidden="true"></span>
+              <span class="mc-conn-title">ChatGPT 订阅</span>
+              <span id="mcChatgptBadge" class="mc-badge ok hidden">ChatGPT 套餐</span>
+            </div>
+            <div id="mcChatgptDesc" class="mc-conn-desc">直接登录 ChatGPT，使用 Plus / Pro / Business 套餐额度跑模型</div>
+          </div>
+          <div id="mcChatgptActions" class="mc-actions-row">
+            <button type="button" id="mcChatgptLoginBtn" class="btn primary sm">Continue with ChatGPT</button>
+          </div>
+        </div>
+        <div id="mcChatgptNotice" class="mc-notice ok hidden" role="status">
+          <span>You&#39;re using your ChatGPT plan · 符合条件的请求将消耗你的 ChatGPT 套餐额度，可随时在 ChatGPT 设置中管理限额。</span>
+          <button type="button" id="mcChatgptNoticeClose" class="ghost-btn sm">知道了</button>
+        </div>
+        <div id="mcChatgptWaiting" class="mc-subcard hidden">
+          <div class="mc-subcard-head">
+            <span id="mcChatgptWaitingText" class="field-label">等待浏览器授权…</span>
+            <div class="mc-actions-row">
+              <button type="button" id="mcChatgptReopenBtn" class="ghost-btn sm">重新打开授权页</button>
+              <button type="button" id="mcChatgptCancelBtn" class="ghost-btn sm">取消</button>
+            </div>
+          </div>
+          <details id="mcChatgptPasteDetails" class="mc-details">
+            <summary>远程服务器或浏览器无法跳转？粘贴回调链接</summary>
+            <div class="mc-paste-row">
+              <input id="mcChatgptCallbackUrl" class="text-input" placeholder="http://127.0.0.1:1455/auth/callback?code=..." autocomplete="off" aria-label="回调链接" />
+              <button type="button" id="mcChatgptCompleteBtn" class="btn primary sm">完成登录</button>
+            </div>
+          </details>
+        </div>
+
+        <div id="mcProviderList" class="mc-list"></div>
+      </section>
+
+      <section class="mc-section" aria-labelledby="mcModelsTitle">
+        <div class="mc-section-head">
+          <h3 id="mcModelsTitle" class="mc-section-title">已添加的模型 (<span id="mcModelCount">0</span>)</h3>
+          <div class="mc-head-tools">
+            <input id="mcModelFilter" class="text-input mc-search" type="search" placeholder="搜索别名或模型 ID…" aria-label="搜索已添加模型" />
+            <button type="button" id="mcAddModelBtn" class="btn primary sm">+ 添加模型</button>
+          </div>
+        </div>
+
+        <div id="mcPickerPanel" class="mc-subcard hidden">
+          <div class="mc-subcard-head">
+            <span class="field-label">选择连接，一键添加模型</span>
+            <div class="mc-actions-row">
+              <button type="button" id="modelCfgRemoteBtn" class="ghost-btn sm">刷新列表</button>
+              <button type="button" id="mcPickerCloseBtn" class="ghost-btn sm">收起</button>
+            </div>
+          </div>
+          <div id="mcConnChips" class="mc-chip-row" role="tablist" aria-label="模型来源连接"></div>
+          <input id="mcRemoteFilter" class="text-input" type="search" placeholder="搜索该连接下的模型…" aria-label="搜索可选模型" />
+          <div id="modelCfgRemoteSection" class="model-cfg-list-wrap hidden">
+            <div id="modelCfgRemoteList" class="model-cfg-list model-cfg-remote-list"></div>
+          </div>
+
+          <details id="mcAdvancedDetails" class="mc-details">
+            <summary id="mcAdvancedSummary">手动输入模型 ID / 高级设置</summary>
+            <div class="model-cfg-form mc-advanced-form">
+              <div class="model-cfg-grid">
+                <label class="field-label model-cfg-id-field">模型 ID
+                  <input id="modelCfgId" class="text-input" placeholder="如 gpt-5.2-codex" autocomplete="off" role="combobox" aria-expanded="false" aria-controls="modelCfgSuggest" aria-autocomplete="list" />
+                  <div id="modelCfgSuggest" class="model-cfg-suggest hidden" role="listbox" aria-label="可选模型"></div>
+                </label>
+                <label class="field-label">别名（/model 切换用）
+                  <input id="modelCfgAlias" class="text-input" placeholder="自动建议" autocomplete="off" />
+                </label>
+                <label class="field-label">连接 (Provider)
+                  <select id="modelCfgProvider" class="text-input"></select>
+                </label>
+                <label class="field-label">失败降级到
+                  <select id="modelCfgFallback" class="text-input"></select>
+                </label>
+                <label class="field-label">上下文窗口（tokens）
+                  <input id="modelCfgContextWindow" class="text-input" type="number" min="1024" step="1000" value="272000" inputmode="numeric" />
+                </label>
+              </div>
+              <div class="model-cfg-foot">
+                <label class="model-cfg-check"><input id="modelCfgVision" type="checkbox" /> 支持视觉（图片直通）</label>
+                <button type="button" id="modelCfgSaveBtn" class="btn primary sm">保存模型</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div id="modelCfgList" class="model-cfg-list"></div>
+      </section>
+
+      <section class="mc-section" aria-labelledby="mcRoutingTitle">
+        <div class="mc-section-head">
+          <div>
+            <h3 id="mcRoutingTitle" class="mc-section-title">模型分工</h3>
+            <p class="mc-section-desc">设置默认模型、记忆整理与各分身的专属模型</p>
+          </div>
+        </div>
+        <div class="mc-routing-card">
+          <div class="mc-routing-grid">
+            <label class="field-label">默认模型
+              <select id="mcDefaultModelSelect" class="text-input" aria-label="默认模型"></select>
+            </label>
+            <label class="field-label" id="dreamingModelCard">记忆整理 (Dreaming)
+              <select id="dreamingModelSelect" class="text-input" aria-label="记忆整理模型"></select>
+            </label>
+          </div>
+          <div class="mc-routing-meta">
+            <span id="dreamingModelCurrent" class="muted"></span>
+            <button type="button" id="dreamingModelSaveBtn" class="ghost-btn sm hidden">保存记忆模型</button>
+          </div>
+          <div class="mc-routing-subhead">各分身模型覆盖</div>
+          <div id="mcRoutesGrid" class="mc-routing-grid"></div>
+        </div>
+      </section>
     </div>
-    <div id="modelCfgRemoteSection" class="model-cfg-list-wrap hidden">
-      <div class="model-cfg-row-head">
-        <span class="field-label">网关可选模型</span>
-        <span class="muted">点击「＋ 添加」填入表单，保存后进入已配置列表</span>
-      </div>
-      <div id="modelCfgRemoteList" class="model-cfg-list model-cfg-remote-list"></div>
-    </div>
-    <div class="model-cfg-list-wrap">
-      <div class="field-label">已配置模型</div>
-      <div id="modelCfgList" class="model-cfg-list"></div>
-    </div>
-    </div>
-    <div id="skillsCfgPanel" class="model-cfg-body hidden">
+    <div id="skillsCfgPanel" class="model-cfg-body hidden" role="tabpanel" aria-labelledby="settingsTabSkills">
       <div class="model-cfg-form">
         <div class="model-cfg-row-head">
           <span class="field-label">技能与角色启用</span>
           <button type="button" id="skillsCfgRefreshBtn" class="ghost-btn sm">刷新</button>
         </div>
         <div id="skillsCfgStatus" class="muted model-cfg-status" role="status"></div>
-        <div id="skillsCfgList" class="im-checks" aria-label="技能列表"></div>
+        <div id="skillsCfgList" class="skill-cfg-list" role="region" aria-label="技能列表"></div>
       </div>
     </div>
-    <div id="pluginsCfgPanel" class="model-cfg-body hidden">
+    <div id="pluginsCfgPanel" class="model-cfg-body hidden" role="tabpanel" aria-labelledby="settingsTabPlugins">
       <div class="model-cfg-form">
         <div class="model-cfg-row-head">
           <span class="field-label">DSH format-1 插件市场</span>

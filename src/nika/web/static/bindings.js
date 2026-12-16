@@ -1,4 +1,5 @@
 import { isImeComposing } from './controls.js';
+import { bindSettingsTabs } from './model_settings.js';
 import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
 const SEARCH_DEBOUNCE_MS = 150;
@@ -251,15 +252,7 @@ export function bindConfigEvents(composer, palette, actions) {
     };
   }
   if (actions.openSettingsTab) {
-    doc.getElementById('settingsTabModel').onclick = () => {
-      actions.openSettingsTab('model');
-    };
-    doc.getElementById('settingsTabSkills').onclick = () => {
-      actions.openSettingsTab('skills');
-    };
-    doc.getElementById('settingsTabPlugins').onclick = () => {
-      actions.openSettingsTab('plugins');
-    };
+    bindSettingsTabs(doc, actions.openSettingsTab);
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');

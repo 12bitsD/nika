@@ -375,7 +375,7 @@ def test_watch_fsm_bfs_covers_once_and_cron_schedules() -> None:
                     assert nxt.state == "done"
                 if kind == "once" and snap.state == "need_decision":
                     if ev_name == "human_decide":
-                        assert nxt.state == "done" and nxt.lease == "running"
+                        assert nxt.state == "active" and nxt.lease == "running"
                         settled = step_watch(nxt, "settle_done").snap
                         assert settled.state == "done"
                         assert settled.lease == "none"
@@ -397,9 +397,7 @@ def test_watch_fsm_bfs_covers_once_and_cron_schedules() -> None:
                 queue.append(nxt)
         # Once reaches done+lease=none; cron reaches active+dirty+lease=running.
         if kind == "once":
-            assert any(
-                s.state == "done" and s.lease == "none" for s in seen
-            )
+            assert any(s.state == "done" and s.lease == "none" for s in seen)
         else:
             assert any(
                 s.state == "active" and s.dirty and s.lease == "running"

@@ -87,6 +87,8 @@ def step_watch(snap: WatchSnapshot, event: str) -> WatchTransition:
     state = snap.state
     if event == "event_dup":
         return WatchTransition(snap)
+    if state in TERMINAL_WATCH_STATES and event != "resume":
+        return WatchTransition(snap)
     if event in ("timer_tick", "event_new"):
         if state in TERMINAL_WATCH_STATES or state == "planning":
             return WatchTransition(snap)
@@ -105,11 +107,10 @@ def step_watch(snap: WatchSnapshot, event: str) -> WatchTransition:
                 replace(snap, state="need_decision"), notice="budget"
             )
         if state in WAKEABLE_WATCH_STATES and snap.lease in ("none", "done"):
-            claimed = "done" if snap.schedule_kind == "once" else "active"
             return WatchTransition(
                 replace(
                     snap,
-                    state=claimed,
+                    state="active",
                     dirty=False,
                     lease="running",
                     has_woken=True,
@@ -144,8 +145,7 @@ def step_watch(snap: WatchSnapshot, event: str) -> WatchTransition:
     if event == "human_decide":
         if state != "need_decision":
             return WatchTransition(snap)
-        resumed = "done" if snap.schedule_kind == "once" else "active"
-        return WatchTransition(replace(snap, state=resumed, lease="running"))
+        return WatchTransition(replace(snap, state="active", lease="running"))
     if event == "pause":
         if state in ("done", "failed", "paused"):
             return WatchTransition(snap)

@@ -2,13 +2,26 @@ import {
   PINNED,
   READING,
   DRAGGING,
+  initialBottomSettle,
   initialScrollState,
   shouldFollow,
+  stepBottomSettle,
   transitionScroll,
 } from './scroll_state.js';
 
 const PILL_BASE_CLASS = 'scroll-pill';
 const SCROLLBAR_TRACK_PX = 18;
+
+function nodeWithin(root, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === root) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
 
 export class SmartScrollController {
   constructor(doc, feedEl) {
@@ -21,16 +34,24 @@ export class SmartScrollController {
     this._progRaf = 0;
     this._progTimer = null;
     this._touchY = null;
-    this._smoothTarget = false;
+    this._touchStartY = null;
+    this._touchX = null;
+    this._touchStartX = null;
+    this._settle = { active: false };
+    this._settleRaf = 0;
+    this._observedChildren = new Set();
     this.pill = doc.createElement('button');
     this.pill.type = 'button';
     this.pill.className = PILL_BASE_CLASS + ' hidden';
     this.pill.textContent = '↓ 新消息';
-    this.pill.addEventListener('click', () => this.scrollToBottom(true));
+    this.pill.addEventListener('click', () =>
+      this.scrollToBottom({ settle: true }),
+    );
     this.feedEl.parentNode?.appendChild(this.pill);
     this.feedEl.addEventListener('scroll', () => this.onScroll());
     this.bindGestures();
     this._lastClientHeight = feedEl.clientHeight || 0;
+    this._lastScrollHeight = feedEl.scrollHeight || 0;
     if (typeof globalThis.ResizeObserver === 'function') {
       this._resizeObs = new globalThis.ResizeObserver(() => this.onViewportResize());
       this._resizeObs.observe(feedEl);
@@ -42,11 +63,21 @@ export class SmartScrollController {
   }
 
   set pinned(value) {
+    if (!value) {
+      this.unpin();
+      return;
+    }
     this.state = transitionScroll(this.state, {
       type: 'restore',
-      mode: value ? PINNED : READING,
+      mode: PINNED,
     });
     this.syncPill();
+  }
+
+  unpin() {
+    this.cancelAnchorSettle();
+    this.cancelBottomSettle();
+    this.applyAction({ type: 'unpin' });
   }
 
   get mode() {
@@ -56,17 +87,31 @@ export class SmartScrollController {
   bindGestures() {
     const el = this.feedEl;
     const win = this.doc.defaultView || globalThis;
+    const endDrag = () => {
+      if (this.state.mode === DRAGGING) {
+        this.applyAction({ type: 'drag-end', dist: this.distanceFromBottom() });
+        if (this.pinned) {
+          this.scrollToBottom();
+        }
+      }
+    };
     el.addEventListener(
       'wheel',
       (e) => {
+        // Horizontal trackpad swipes across code blocks/tables often carry
+        // sub-pixel vertical jitter; never treat them as vertical gestures.
+        if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) {
+          return;
+        }
+        endDrag();
         this.cancelAnchorSettle();
-        if (e.deltaY < -1) {
+        if (e.deltaY < 0) {
           this._clearProgrammatic();
           this.applyAction({
             type: 'wheel-up',
             canScrollUp: el.scrollTop > 1,
           });
-        } else if (e.deltaY > 1) {
+        } else if (e.deltaY > 0) {
           this._clearProgrammatic();
           this.applyAction({
             type: 'wheel-down',
@@ -79,32 +124,67 @@ export class SmartScrollController {
     el.addEventListener(
       'touchstart',
       (e) => {
-        this._touchY = e.touches?.[0]?.clientY ?? null;
+        endDrag();
+        const touch = e.touches?.[0];
+        const y = touch?.clientY ?? null;
+        const x = touch?.clientX ?? null;
+        this._touchY = y;
+        this._touchStartY = y;
+        this._touchX = x;
+        this._touchStartX = x;
       },
       { passive: true },
     );
     el.addEventListener(
       'touchmove',
       (e) => {
-        const y = e.touches?.[0]?.clientY;
+        const touch = e.touches?.[0];
+        const y = touch?.clientY;
+        const x = touch?.clientX;
         if (y === undefined || this._touchY === null) {
           return;
         }
         const dy = y - this._touchY;
+        const dx =
+          x !== undefined && this._touchX !== null ? x - this._touchX : 0;
         this._touchY = y;
-        if (Math.abs(dy) > 3) {
-          this.cancelAnchorSettle();
+        if (x !== undefined) {
+          this._touchX = x;
         }
-        if (dy > 3) {
+        // Require deliberate downward finger travel (>6px cumulative) so tap
+        // micro-jitter plus layout/scroll-anchoring shifts never unpin.
+        const totalUp =
+          this._touchStartY === null ? 0 : y - this._touchStartY;
+        const totalX =
+          x !== undefined && this._touchStartX !== null
+            ? x - this._touchStartX
+            : 0;
+        if (
+          Math.abs(dx) >= Math.abs(dy) ||
+          Math.abs(totalX) >= Math.abs(totalUp)
+        ) {
+          return;
+        }
+        if (dy > 0 && totalUp > 6) {
+          this.cancelAnchorSettle();
           this._clearProgrammatic();
           this.applyAction({ type: 'wheel-up', canScrollUp: el.scrollTop > 1 });
         } else if (dy < -3) {
+          this.cancelAnchorSettle();
           this._clearProgrammatic();
           this.applyAction({ type: 'wheel-down', dist: this.distanceFromBottom() });
         }
       },
       { passive: true },
     );
+    const endTouch = () => {
+      this._touchY = null;
+      this._touchStartY = null;
+      this._touchX = null;
+      this._touchStartX = null;
+    };
+    el.addEventListener('touchend', endTouch, { passive: true });
+    el.addEventListener('touchcancel', endTouch, { passive: true });
     el.addEventListener(
       'pointerdown',
       (e) => {
@@ -115,33 +195,59 @@ export class SmartScrollController {
           return;
         }
         const rect = el.getBoundingClientRect?.();
-        if (rect && typeof e.clientX === 'number' && e.clientX >= rect.right - SCROLLBAR_TRACK_PX) {
-          this.cancelAnchorSettle();
-          this._programmatic = false;
-          this.applyAction({ type: 'drag-start' });
+        const onTrack =
+          rect &&
+          typeof e.clientX === 'number' &&
+          e.clientX >= rect.right - SCROLLBAR_TRACK_PX;
+        if (!onTrack) {
+          endDrag();
+          return;
         }
+        if (el.scrollHeight - el.clientHeight <= 1) {
+          return;
+        }
+        this.cancelAnchorSettle();
+        this._clearProgrammatic();
+        this.applyAction({ type: 'drag-start' });
       },
       { passive: true },
     );
-    const endDrag = () => {
-      if (this.state.mode === DRAGGING) {
-        this.applyAction({ type: 'drag-end', dist: this.distanceFromBottom() });
-        if (this.pinned) {
-          this.scrollToBottom();
-        }
-      }
-    };
     win.addEventListener?.('pointerup', endDrag, { passive: true });
     win.addEventListener?.('pointercancel', endDrag, { passive: true });
+    win.addEventListener?.('pointermove', (e) => {
+      if (this.state.mode === DRAGGING && e.buttons === 0) {
+        endDrag();
+      }
+    }, { passive: true });
+    win.addEventListener?.('blur', endDrag);
+    this.doc.addEventListener?.('pointerup', endDrag, { passive: true });
+    el.addEventListener('lostpointercapture', endDrag);
     el.addEventListener('selectstart', (e) => {
       const t = e.target;
       if (t?.closest?.('input, textarea, button, a')) {
         return;
       }
+      this.cancelBottomSettle();
       this.applyAction({ type: 'select-text' });
     });
     this.doc.addEventListener?.('keydown', (e) => {
-      if (e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) {
+        return;
+      }
+      const target = e.target;
+      if (
+        target?.closest?.(
+          'input, textarea, select, [contenteditable="true"], button, a, summary, [role="button"], [role="treeitem"], [role="tab"], [role="menuitem"]',
+        )
+      ) {
+        return;
+      }
+      if (
+        target &&
+        target !== this.doc.body &&
+        target !== this.doc.documentElement &&
+        !nodeWithin(el, target)
+      ) {
         return;
       }
       const down =
@@ -167,9 +273,79 @@ export class SmartScrollController {
   }
 
   _clearProgrammatic() {
+    this.cancelBottomSettle();
+  }
+
+  observeContent() {
+    if (!this._resizeObs) {
+      return;
+    }
+    const next = new Set(Array.from(this.feedEl.children || []));
+    for (const el of this._observedChildren) {
+      if (!next.has(el)) {
+        this._resizeObs.unobserve?.(el);
+      }
+    }
+    for (const el of next) {
+      if (!this._observedChildren.has(el)) {
+        this._resizeObs.observe(el);
+      }
+    }
+    this._observedChildren = next;
+  }
+
+  cancelBottomSettle() {
+    this._settle = { active: false };
     this._programmatic = false;
-    this._smoothTarget = false;
     this._progQueue.length = 0;
+    if (this._settleRaf) {
+      const win = this.doc.defaultView || globalThis;
+      (win.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(
+        this._settleRaf,
+      );
+      this._settleRaf = 0;
+    }
+  }
+
+  startBottomSettle() {
+    this.cancelBottomSettle();
+    const win = this.doc.defaultView || globalThis;
+    const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+    if (typeof raf !== 'function' || !this.feedEl.isConnected) {
+      return;
+    }
+    const now = () =>
+      typeof win.performance?.now === 'function'
+        ? win.performance.now()
+        : Date.now();
+    this._settle = initialBottomSettle(now());
+    this._programmatic = true;
+    const tick = () => {
+      this._settleRaf = 0;
+      const el = this.feedEl;
+      const next = stepBottomSettle(this._settle, {
+        now: now(),
+        height: el.scrollHeight,
+        distance: this.distanceFromBottom(),
+        following: shouldFollow(this.state),
+      });
+      this._settle = next || { active: false };
+      if (next?.follow) {
+        this.runProgrammatic(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+      }
+      if (!next?.active) {
+        this._programmatic = false;
+        return;
+      }
+      // Keep programmatic protection for the whole settle window so layout
+      // shifts (content-visibility, long-reply collapse, scroll anchoring)
+      // cannot masquerade as user upward scrolls; only real gestures cancel.
+      this._programmatic = true;
+      this._settleRaf = raf(tick);
+    };
+    this._settleRaf = raf(tick);
   }
 
   applyAction(action) {
@@ -193,11 +369,17 @@ export class SmartScrollController {
 
   onViewportResize() {
     const ch = this.feedEl.clientHeight || 0;
-    if (ch === this._lastClientHeight) {
-      return;
-    }
+    const sh = this.feedEl.scrollHeight || 0;
+    const changed =
+      ch !== this._lastClientHeight || sh !== this._lastScrollHeight;
     this._lastClientHeight = ch;
-    if (shouldFollow(this.state)) {
+    this._lastScrollHeight = sh;
+    // Observed children (.feed-inner, .dispatch-board) fire here when async
+    // highlight, images, fonts, batched turns, or board rows change height.
+    if (
+      (changed || this.distanceFromBottom() > 2) &&
+      shouldFollow(this.state)
+    ) {
       this.scrollToBottom();
     }
     // READING / DRAGGING: feed top edge is unchanged when bottom chrome grows,
@@ -208,15 +390,14 @@ export class SmartScrollController {
     const top = this.feedEl.scrollTop;
     const deltaTop = top - this.lastTop;
     this.lastTop = top;
+    if (this._settle.active) {
+      return;
+    }
     const qIdx = this._progQueue.findIndex((t) => Math.abs(top - t) <= 1);
     if (qIdx >= 0) {
       this._progQueue.splice(0, qIdx + 1);
     }
     if (this._programmatic) {
-      if (this._smoothTarget && this.distanceFromBottom() <= 2) {
-        this._smoothTarget = false;
-        this._programmatic = false;
-      }
       if (qIdx < 0) {
         this._progQueue.length = 0;
       }
@@ -264,55 +445,47 @@ export class SmartScrollController {
       }
       if (typeof raf === 'function') {
         this._progRaf = raf(() => {
-          this._programmatic = false;
+          if (!this._settle.active) {
+            this._programmatic = false;
+          }
           this._progRaf = 0;
         });
-      } else {
+      } else if (!this._settle.active) {
         this._programmatic = false;
       }
       this._progTimer = setTimeout(() => {
-        this._programmatic = false;
+        if (!this._settle.active) {
+          this._programmatic = false;
+        }
         this._progTimer = null;
       }, 80);
     }
   }
 
-  scrollToBottom(smooth = false) {
+  scrollToBottom({ settle = false } = {}) {
+    // Automatic follow while already PINNED (streaming frames, image loads,
+    // viewport/content resize) must not interrupt an active click-settle.
     this.cancelAnchorSettle();
     this.applyAction({ type: 'pin' });
     const el = this.feedEl;
-    const useSmooth = Boolean(smooth && typeof el.scrollTo === 'function' && el.isConnected);
-    this._smoothTarget = useSmooth;
     this.runProgrammatic(() => {
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (useSmooth) {
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-        return;
-      }
       el.scrollTop = el.scrollHeight;
       if (!Number.isFinite(el.scrollTop) || el.scrollTop < target) {
         el.scrollTop = target;
       }
     });
-    if (useSmooth) {
-      if (this._progTimer !== null) {
-        clearTimeout(this._progTimer);
-      }
-      this._progTimer = setTimeout(() => {
-        this._smoothTarget = false;
-        this._programmatic = false;
-        this._progTimer = null;
-      }, 600);
+    if (settle) {
+      this.startBottomSettle();
     }
     this.hidePill();
   }
 
   restore(savedTop) {
-    this.applyAction({ type: 'restore', mode: READING });
+    this.unpin();
     this.runProgrammatic(() => {
       this.feedEl.scrollTop = Math.max(0, Number(savedTop) || 0);
     });
-    this.syncPill();
   }
 
   compensateDelta(dh) {
@@ -463,6 +636,7 @@ export class SmartScrollController {
 
   reset() {
     this.cancelAnchorSettle();
+    this.cancelBottomSettle();
     this._inFrame = false;
     this._frameAnchor = null;
     this._frameAnchorDirty = false;
