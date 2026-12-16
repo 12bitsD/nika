@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 
@@ -101,7 +101,7 @@ def _step(st: _State, action: str) -> tuple[_State, dict[str, Any]]:
             return st, eff
         return _bump_route(st, replace(st, dev="online")), eff
     if action == "dl_removed":
-        if st.dev == "online":
+        if st.dev in ("online", "offline"):
             return replace(st, dev="no_dl"), eff
         return st, eff
     if action == "env_offline":
@@ -286,13 +286,22 @@ async def _replay_trace_and_check(
 
     storage = build_ledger_store(tmp_path / f"bfs_{idx}.db")
     runtime = NikaToolRuntime()
-    active_runner = missing_runner if use_missing_dl else runner
     register_workspace_tools(
         runtime,
         WorkspaceMount(roots=(roots,), scratch_roots=(tmp_path / "scratch",)),
-        device_link=active_runner,
+        device_link=runner,
         ledger=storage.ledger,
     )
+    runtime.device_link = runner
+    toolset = cast(Any, runtime._registry)._handlers["bash"].__self__
+    dl_removed = False
+
+    def _remove_dl() -> None:
+        nonlocal dl_removed
+        dl_removed = True
+        # Simulate losing the dl binary / removing [device_link] AFTER binding.
+        runtime.device_link = missing_runner if use_missing_dl else None
+        toolset._device_link = missing_runner if use_missing_dl else None
 
     class _Sched:
         async def ingest_with_outcome(self, env: Any) -> Any:
@@ -404,10 +413,12 @@ async def _replay_trace_and_check(
                     )
                     if not row_before:
                         assert r.status_code == 404, r.text
-                    elif use_missing_dl:
+                    elif dl_removed and use_missing_dl:
                         assert r.status_code == 409, r.text
                     else:
                         assert r.status_code == 200, r.text
+                elif action == "dl_removed":
+                    _remove_dl()
                 elif action == "env_offline":
                     dl_state.node_online = False
                     # Expire catalog cache in-process by resetting the directory.
@@ -459,7 +470,7 @@ async def _replay_trace_and_check(
                         if row_now and row_now.execution_mode == "plan":
                             assert res.is_error, (trace, res.content)
                             assert "read-only" in res.content
-                        elif use_missing_dl or not dl_state.node_online:
+                        elif dl_removed or not dl_state.node_online:
                             assert res.is_error, (trace, res.content)
                             assert (
                                 "[device=" in res.content
@@ -558,18 +569,19 @@ async def test_bfs_replays_reachable_traces_against_real_app_and_bash(
             )
             replayed += 1
 
-    # Scenario B: dl binary missing while thread is bound to a remote device,
-    # plus offline remote node: chat must still work and bash must fail closed.
+    # Scenario B: create thread + bind online remote FIRST, then lose dl /
+    # go offline -> chat still works and default bash genuinely fails closed.
     extra_traces = [
-        (("dev_online", "send_msg"), "bash_default", True),
-        (("dev_online", "ws_alpha"), "bash_default", True),
-        (("dev_online", "ws_alpha"), "send_msg", True),
-        (("dev_online", "ws_alpha"), "bash_local", True),
-        (("dev_online", "env_offline", "ws_alpha"), "bash_default", False),
-        (("dev_online", "env_offline", "ws_alpha"), "send_msg", False),
-        (("dev_online", "env_offline", "ws_alpha"), "bash_local", False),
+        (("ws_alpha", "dev_online", "dl_removed"), "bash_default", True),
+        (("ws_alpha", "dev_online", "dl_removed"), "bash_default", False),
+        (("ws_alpha", "dev_online", "dl_removed"), "send_msg", True),
+        (("ws_alpha", "dev_online", "dl_removed"), "bash_local", True),
+        (("ws_alpha", "dev_online", "env_offline"), "bash_default", False),
+        (("ws_alpha", "dev_online", "env_offline"), "send_msg", False),
+        (("ws_alpha", "dev_online", "env_offline"), "bash_local", False),
     ]
     for trace, final, missing in extra_traces:
+        assert "dl_removed" in trace or "env_offline" in trace
         await _replay_trace_and_check(
             trace=trace,
             final_action=final,

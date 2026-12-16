@@ -680,7 +680,14 @@ class WorkspaceApi:
         payload, ok = _parse_json_object(raw_body)
         if not ok:
             return _json({"error": ERR_INVALID_JSON}, status_code=400)
-        raw_ws = payload.get("workspace")
+        if "workspace" not in payload:
+            return _json(
+                {"error": "invalid_workspace", "reason": "invalid_type"},
+                status_code=400,
+            )
+        raw_ws = payload["workspace"]
+        if raw_ws is None:
+            raw_ws = ""
         if not isinstance(raw_ws, str):
             return _json(
                 {"error": "invalid_workspace", "reason": "invalid_type"},

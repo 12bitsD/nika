@@ -787,6 +787,7 @@ def init_or_migrate(
         migrate_v17(conn)
     if version < 18:
         migrate_v18(conn)
-    migrate_v20(conn)
+    if version < 20:
+        migrate_v20(conn)
     if version < schema_version:
         conn.execute(f"PRAGMA user_version = {schema_version}")
