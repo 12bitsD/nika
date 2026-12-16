@@ -978,9 +978,9 @@ def verify_plain_talk(ws: Path, art: ExecutionArtifacts) -> ProbeReport:
 
 def setup_independent_review(ws: Path) -> dict[str, str]:
     diff_text = (
-        "diff --git a/src/nika/scheduler.py b/src/nika/scheduler.py\n"
-        "--- a/src/nika/scheduler.py\n"
-        "+++ b/src/nika/scheduler.py\n"
+        "diff --git a/src/nika/runtime/scheduler.py b/src/nika/runtime/scheduler.py\n"
+        "--- a/src/nika/runtime/scheduler.py\n"
+        "+++ b/src/nika/runtime/scheduler.py\n"
         "@@ -10,6 +10,8 @@\n"
         " async def dispatch(self, task):\n"
         "-    await self._queue.put(task)\n"

@@ -11,124 +11,126 @@ from pathlib import Path
 
 from nextloop import ModelProvider, SQLiteEventStore
 
-from .attachments import AttachmentStore
-from .config import NikaConfig
-from .config import load_nika_config as load_nika_config
-from .daemon.assembly import (
+from nika.config import NikaConfig
+from nika.config import load_nika_config as load_nika_config
+from nika.core.attachments import AttachmentStore
+from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _assemble_serve_tool_runtime as _assemble_serve_tool_runtime,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _build_feishu_ws_bridge as _build_feishu_ws_bridge,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _build_routing_provider_graph as _build_routing_provider_graph,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _configured_ws_bridge as _configured_ws_bridge,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _feishu_allowlist as _feishu_allowlist,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _lark_cli_available as _lark_cli_available,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _load_serve_packs as _load_serve_packs,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _register_configured_pocket_tools as _register_configured_pocket_tools,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _register_configured_wiki_tools as _register_configured_wiki_tools,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _select_feishu_transport as _select_feishu_transport,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _serve_available_tool_names as _serve_available_tool_names,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     _serve_specialist_tools as _serve_specialist_tools,
 )
-from .daemon.assembly import (
+from nika.daemon.assembly import (
     build_configured_serve_runtime as _build_configured_serve_runtime,
 )
-from .daemon.command import cmd_serve as _cmd_serve_impl
-from .daemon.lifecycle import (
+from nika.daemon.command import cmd_serve as _cmd_serve_impl
+from nika.daemon.dreaming import (
+    DreamingEngine as DreamingEngine,
+)
+from nika.daemon.dreaming import (
+    make_model_analyzer as make_model_analyzer,
+)
+from nika.daemon.export import (
+    _cmd_export as _cmd_export,
+)
+from nika.daemon.export import (
+    _redact_secrets as _redact_secrets,
+)
+from nika.daemon.export import (
+    _write_grouped_jsonl as _write_grouped_jsonl,
+)
+from nika.daemon.lifecycle import (
     ServeSpec,
     _ServeHooks,
 )
-from .daemon.lifecycle import (
+from nika.daemon.lifecycle import (
     _feishu_ws_connected as _feishu_ws_connected,
 )
-from .daemon.lifecycle import (
+from nika.daemon.lifecycle import (
     _memory_git_head as _memory_git_head,
 )
-from .daemon.lifecycle import (
+from nika.daemon.lifecycle import (
     _remove_owned_pid as _remove_owned_pid,
 )
-from .daemon.lifecycle import (
+from nika.daemon.lifecycle import (
     _wait_stop_signal as _wait_stop_signal,
 )
-from .daemon.lifecycle import (
+from nika.daemon.lifecycle import (
     serve_async as _serve_async_impl,
 )
-from .daemon.maintenance import (
+from nika.daemon.maintenance import (
     _build_dreaming_engine as _build_dreaming_engine_impl,
 )
-from .daemon.maintenance import (
+from nika.daemon.maintenance import (
     _ServeMaintenance as _ServeMaintenanceBase,
 )
-from .db import NikaLedger
-from .dreaming import (
-    DreamingEngine as DreamingEngine,
-)
-from .dreaming import (
-    make_model_analyzer as make_model_analyzer,
-)
-from .export import (
-    _cmd_export as _cmd_export,
-)
-from .export import (
-    _redact_secrets as _redact_secrets,
-)
-from .export import (
-    _write_grouped_jsonl as _write_grouped_jsonl,
-)
-from .fork_ops import fork_thread
-from .models import RoutingModelProvider
-from .ops import (
+from nika.memory.wiki_registry import WikiRegistry
+from nika.models.models import RoutingModelProvider
+from nika.ops import (
     _atomic_output as _atomic_output,
 )
-from .ops import (
+from nika.ops import (
     _CliEnv as _CliEnv,
 )
-from .ops import (
+from nika.ops import (
     _cmd_auth as _cmd_auth,
 )
-from .ops import (
+from nika.ops import (
     _cmd_backup as _cmd_backup,
 )
-from .ops import (
+from nika.ops import (
     _cmd_check as _cmd_check_impl,
 )
-from .ops import (
+from nika.ops import (
     _cmd_recover as _cmd_recover,
 )
-from .ops import (
+from nika.ops import (
     _cmd_reload as _cmd_reload,
 )
-from .ops import (
+from nika.ops import (
     _cmd_status as _cmd_status_impl,
 )
-from .ops import (
+from nika.ops import (
     _resolve_db_path as _resolve_db_path,
 )
-from .trace_tools import purge_eligible_threads as purge_eligible_threads
-from .wiki_registry import WikiRegistry
+from nika.runtime.fork_ops import fork_thread
+from nika.skills.trace_tools import (
+    purge_eligible_threads as purge_eligible_threads,
+)
+from nika.storage.db import NikaLedger
 
 _ServeSpec = ServeSpec
 _CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]

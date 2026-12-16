@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RegisterMode
-from ..suites.real_repo_probes import RealRepoCaseSpec, make_real_repo_cases
+from ..suites.real_repo_probes import (
+    RealRepoCaseSpec,
+    make_real_repo_cases,
+)
 
 PK_DATE_PY = (
     "from datetime import date\nfrom pocket_cloud.validators imp"

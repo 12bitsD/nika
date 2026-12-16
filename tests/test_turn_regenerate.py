@@ -6,11 +6,11 @@ import asyncio
 import json
 import re
 import sqlite3
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from nextloop import (
@@ -28,17 +28,7 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 from nextloop.events.pending import pending_inputs
-from support import (
-    STATIC_URI as _STATIC,
-)
-from support import (
-    build_ledger_store,
-    load_integration_packs,
-    run_web_module,
-)
 
-from nika.attachments import AttachmentStore, format_attachments_block
-from nika.auth import SingleUserAuth
 from nika.config import ModelEntry
 from nika.contracts import (
     IngressEnvelope,
@@ -49,18 +39,28 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import ChildTaskSpec, NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.events import OutputEventBus
-from nika.feishu import RecordedFeishuTransport
-from nika.fork_ops import _is_clean_prefix
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_client_api import _web_envelope
+from nika.core.attachments import AttachmentStore, format_attachments_block
+from nika.core.history_boundary import _is_clean_prefix
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
 from nika.model_routes import ModelRouteStore
-from nika.models import RoutingModelProvider
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.trace_tools import purge_eligible_threads
+from nika.models.models import RoutingModelProvider
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import ChildTaskSpec, NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_client_api import _web_envelope
+from tests.support import (
+    STATIC_URI as _STATIC,
+)
+from tests.support import (
+    build_ledger_store,
+    load_integration_packs,
+    run_web_module,
+)
 
 
 @dataclass
@@ -153,14 +153,14 @@ async def _make_stack(
     from nextloop import Completed, ToolContext, ToolSpec
 
     async def _dispatch_tool(
-        args: dict[str, Any], ctx: ToolContext
+        args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
         child = await ls.ledger.create_child_task(
             ChildTaskSpec(
-                parent_task_id=ctx.task_id,
-                origin_event_id=ctx.task_id,
-                origin_call_id=ctx.call_id,
-                thread_key=ctx.thread_key,
+                parent_task_id=cast(Any, ctx).task_id,
+                origin_event_id=cast(Any, ctx).task_id,
+                origin_call_id=cast(Any, ctx).call_id,
+                thread_key=cast(Any, ctx).thread_key,
                 kind=TaskKind.DISPATCH,
                 specialist=SpecialistId.CODER,
                 depth=1,
@@ -183,7 +183,7 @@ async def _make_stack(
                     turn,
                     0,
                     payload={
-                        "input_id": ctx.call_id or child.task_id,
+                        "input_id": cast(Any, ctx).call_id or child.task_id,
                         "content": child.prompt,
                     },
                 ),
@@ -200,7 +200,7 @@ async def _make_stack(
             ],
         )
         await bus.emit(
-            thread_key=ctx.thread_key,
+            thread_key=cast(Any, ctx).thread_key,
             task_id=child.task_id,
             session_id=child.session_id,
             specialist="coder",
@@ -226,8 +226,8 @@ async def _make_stack(
         _dispatch_tool,
         roles=["main"],
     )
-    sched._deps.packs.clear()
-    sched._deps.packs.update(load_integration_packs(runtime))
+    sched._deps.packs.clear()  # type: ignore[attr-defined]
+    sched._deps.packs.update(load_integration_packs(runtime))  # type: ignore[attr-defined]
     auth = SingleUserAuth.from_plaintext("pw")
     app = create_http_app(
         HttpDaemonDeps(
@@ -494,7 +494,7 @@ async def test_regenerate_turn_k_excludes_k_and_descendants_preserves_parent(
                 ),
             ],
         )
-        await stack.sched._deps.event_bus.emit(
+        await stack.sched._deps.event_bus.emit(  # type: ignore[union-attr]
             thread_key=tk,
             task_id=dp_child.task_id,
             session_id=dp_child.session_id,
@@ -1284,7 +1284,7 @@ async def test_clean_session_task_ids_keeps_handoff_alongside_direct_turn(
     tmp_path: Path,
 ) -> None:
     """Resident coder session with H1(handoff) + T2(direct) keeps both."""
-    from nika.fork_ops import _clean_session_task_ids, prepare_fork
+    from nika.runtime.fork_ops import _clean_session_task_ids, prepare_fork
 
     stack = await _make_stack(tmp_path)
     tk = "web:regen_handoff_mixed"
@@ -1636,9 +1636,11 @@ async def test_regenerate_attachment_block_matches_web_envelope_byte_for_byte(
         aud = stack.attachments.save_bytes(
             tk, "voice.opus", "audio/opus", b"OggS-parity"
         )
-        aud = stack.attachments.update_transcript(
+        aud_updated = stack.attachments.update_transcript(
             aud.attachment_id, "[语音转写] 检查 style.css | 第 2 行"
         )
+        assert aud_updated is not None
+        aud = aud_updated
         base_text = "带图和语音重跑"
         prompt = f"{base_text}\n\n" + format_attachments_block([img, aud])
         dec = await stack.ledger.accept_ingress(
@@ -1732,7 +1734,8 @@ async def test_regenerate_earlier_turn_rejected_while_later_turn_running(
 async def test_commit_regenerate_rejects_source_events_appended_after_snapshot(
     tmp_path: Path,
 ) -> None:
-    from nika.fork_ops import ForkBusyError, commit_fork, prepare_fork
+    from nika.core.history_boundary import ForkBusyError
+    from nika.runtime.fork_ops import commit_fork, prepare_fork
 
     stack = await _make_stack(tmp_path)
     tk = "web:regen_fence_max_seq"

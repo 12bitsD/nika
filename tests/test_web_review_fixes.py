@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_stream_resolves_reference_links_before_and_after_frontier() -> None:
@@ -227,7 +227,7 @@ def test_failed_grammar_import_is_retriable() -> None:
         "process.stdout.write(JSON.stringify({ goLoaded: isLanguageLoaded('go') }));"
     )
     assert out["goLoaded"] is False
-    hl_path = REPO_ROOT / "src/nika/static/highlight.js"
+    hl_path = REPO_ROOT / "src/nika/web/static/highlight.js"
     hl = hl_path.read_text(encoding="utf-8")
     catch_block = hl.split(".catch(")[-1]
     assert "loaded.add" not in catch_block, (
@@ -238,16 +238,16 @@ def test_failed_grammar_import_is_retriable() -> None:
 def test_vendor_immutable_cache_requires_version_fingerprint() -> None:
     """Important 4: immutable cache only when URL carries an explicit ?v= fingerprint."""
     for rel in ("markdown.js", "sanitize.js", "highlight.js"):
-        src = (REPO_ROOT / "src/nika/static" / rel).read_text(encoding="utf-8")
+        src = (REPO_ROOT / "src/nika/web/static" / rel).read_text(encoding="utf-8")
         assert "./vendor/" in src
         assert "?v=" in src, f"{rel} must fingerprint vendor import URLs"
-    web_ui = (REPO_ROOT / "src/nika/web_ui.py").read_text(encoding="utf-8")
+    web_ui = (REPO_ROOT / "src/nika/web/web_ui.py").read_text(encoding="utf-8")
     assert "query_string" in web_ui
 
 
 def test_feed_does_not_force_smooth_scroll_on_container() -> None:
     """Important 5: programmatic stream/history scrollTop must stay instant."""
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     feed_rule = css.split(".studio-feed {")[1].split("}")[0]
     assert "scroll-behavior: smooth" not in feed_rule
 
