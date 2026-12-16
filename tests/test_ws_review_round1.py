@@ -12,8 +12,9 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
@@ -122,7 +123,7 @@ def test_worktree_context_note_in_annotation_and_preview_drafts() -> None:
 
 def test_workspace_switch_clears_stale_preview_and_meta_inflight() -> None:
     """Item 5: switching workspace A -> B drops A's preview and in-flight meta."""
-    from test_web_preview import _DRAWER_SHIM
+    from tests.test_web_preview import _DRAWER_SHIM
 
     out = _run_node(
         _DRAWER_SHIM
@@ -247,11 +248,11 @@ async def test_readonly_bash_routes_to_worktree_and_explicit_ws(
     from nextloop import Completed, ToolContext
 
     from nika.contracts import SessionIdentity, TaskKind
-    from nika.db import NikaLedger
-    from nika.ledger_records import ChildTaskSpec
-    from nika.plan_mode import check_readonly_bash
-    from nika.tools import NikaToolRuntime
-    from nika.workspace import WorkspaceMount, _WorkspaceToolSet
+    from nika.core.tools import NikaToolRuntime
+    from nika.storage.db import NikaLedger
+    from nika.storage.ledger_records import ChildTaskSpec
+    from nika.workspace.plan_mode import check_readonly_bash
+    from nika.workspace.workspace import WorkspaceMount, _WorkspaceToolSet
 
     main_repo = tmp_path / "main_repo"
     sub_ws = main_repo / "sub_ws"
@@ -378,11 +379,11 @@ async def test_markdown_popout_renders_offline_katex_mermaid_and_local_svg(
     import httpx
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient
 
-    from nika.auth import SingleUserAuth
-    from nika.db import NikaLedger
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.storage.db import NikaLedger
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
 
     docs = tmp_path / "site" / "docs"
     docs.mkdir(parents=True)

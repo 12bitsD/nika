@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from shlex import quote as _sh_quote
 from types import SimpleNamespace
 from typing import Any
 
@@ -302,7 +303,10 @@ def test_main_report_suite_26_cases_non_tautological(tmp_path: Path) -> None:
 def test_doc_lint_and_doc_write_suite_30_cases_non_tautological(
     tmp_path: Path,
 ) -> None:
-    from nika.doc_lint import format_doc_lint_notice, lint_document_markdown
+    from nika.core.doc_lint import (
+        format_doc_lint_notice,
+        lint_document_markdown,
+    )
 
     clean_md = (
         "# 网关规范\n\n"
@@ -413,6 +417,14 @@ async def test_comm_harness_separates_agent_and_user_turns(
             cancel: object,
         ) -> ModelResponse:
             del attempt, cancel
+            if any(
+                m.role == "user"
+                and "[RuntimeContext: role=main " in (m.content or "")
+                for m in request.messages[:3]
+            ):
+                # Synthetic bench main caller: peer replies wake it via queue;
+                # main must end immediately instead of looping on report_task.
+                return ModelResponse(content="ok", finish_reason=FinishReason.STOP)
             last = request.messages[-1].content or ""
             if "from: 牢大" in last:
                 return ModelResponse(
@@ -527,7 +539,7 @@ def test_real_repo_bench_fail_closed_and_silent_regressions(
     repo05, _ = reports["RREAL_05"]
     host_ok = run_cmd_probe(
         "host_baseline",
-        "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_host_execution.py",
+        f"PYTHONPATH=src {_sh_quote(sys.executable)} -m pytest -q tests/test_host_execution.py",
         repo05,
     )
     assert host_ok.passed, host_ok.detail
@@ -539,7 +551,7 @@ def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
 
     from nika.contracts import TaskKind, TaskStatus
     from nika.eval.rsi.comm_harness import _turn_number_by_task
-    from nika.ledger_records import TaskRecord
+    from nika.storage.ledger_records import TaskRecord
 
     def _task(tid: str, call_id: str, created: str) -> TaskRecord:
         return TaskRecord(
@@ -780,7 +792,7 @@ def test_cloud_trace_suite_stratified_and_fail_closed(tmp_path: Path) -> None:
         )
 
     from nika.eval.rsi.suites.cloud_trace_common import _peer_shard_body
-    from nika.shard_merge import parse_shard_text
+    from nika.skills.shard_merge import parse_shard_text
 
     for idx, spec in enumerate(("doc_research", "top_talent", "coder", "eval")):
         body = _peer_shard_body(spec, idx)
@@ -931,7 +943,7 @@ async def test_tool_schema_isolation_hides_shard_merge_when_disabled(
     assert "message_peer" in exposed
 
 
-def test_agent_provider_has_no_judge_reasoning_effort_override(
+async def test_agent_provider_has_no_judge_reasoning_effort_override(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import httpx
@@ -946,7 +958,7 @@ def test_agent_provider_has_no_judge_reasoning_effort_override(
         ca_bundle="",
     )
     monkeypatch.delenv("NIKA_RSI_JUDGE_REASONING_EFFORT", raising=False)
-    with httpx.Client() as client:
+    async with httpx.AsyncClient() as client:
         agent_p = _build_rsi_provider(settings, client)
         judge_p = _build_rsi_provider(settings, client, judge=True)
         assert "reasoning_effort" not in agent_p.default_parameters
@@ -1041,6 +1053,12 @@ async def test_run_one_trial_routes_judge_calls_to_judge_provider() -> None:
     assert res["telemetry"]["judge"]["model_calls"] == judge.calls
 
 
+
+def _setup_fake_git_bin(ws: Path) -> dict[str, Any]:
+    (ws / "bin").mkdir()
+    (ws / "bin" / "git").write_text("#!/bin/sh\necho fake\n", encoding="utf-8")
+    return {}
+
 async def test_bash_path_only_prepends_marked_shim_bin(tmp_path: Path) -> None:
     from nika.eval.rsi.harness import execute_rsi_case
     from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
@@ -1055,11 +1073,7 @@ async def test_bash_path_only_prepends_marked_shim_bin(tmp_path: Path) -> None:
         turns=("check path",),
         rubric="n/a",
         tool_profile="coder_ws",
-        setup=lambda ws: (
-            (ws / "bin").mkdir(),
-            (ws / "bin" / "git").write_text("#!/bin/sh\necho fake\n", encoding="utf-8"),
-            {},
-        )[-1],
+        setup=_setup_fake_git_bin,
         verify=lambda ws, art: ProbeReport((), True, 45.0, "ok"),
     )
     art_plain, _ = await execute_rsi_case(

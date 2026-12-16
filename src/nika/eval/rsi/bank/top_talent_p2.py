@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RsiCase
-from ..suites.top_talent_common import TopTalentSpec, make_top_talent_case
+from ..suites.top_talent_common import (
+    TopTalentSpec,
+    make_top_talent_case,
+)
 
 _SPECS: tuple[TopTalentSpec, ...] = (
     TopTalentSpec(

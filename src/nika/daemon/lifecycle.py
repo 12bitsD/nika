@@ -18,41 +18,41 @@ from typing import Any
 import httpx
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..attachments import AttachmentStore
-from ..auth import SingleUserAuth
-from ..config import (
+from nika.config import (
     NikaConfig,
     ensure_nika_home,
     home_layout,
     load_nika_config,
     load_secrets_env,
 )
-from ..db import NikaLedger
-from ..delivery import SchedulerDeps
-from ..eval.runner import (
-    build_http_client,
-    build_openai_provider,
-    load_provider_settings,
-)
-from ..events import OutputEventBus
-from ..extensions import FilesystemExtensionEngine
-from ..feishu import FeishuTransport
-from ..feishu_live import (
+from nika.core.attachments import AttachmentStore
+from nika.core.wish_mode import WISH_SPECIALIST
+from nika.im.feishu import FeishuTransport
+from nika.im.feishu_live import (
     FeishuCliEventBridge,
     FeishuStateSyncListener,
     FeishuWsBridge,
 )
-from ..http_app import HttpDaemonDeps, NikaHttpServer
-from ..im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
-from ..local_jobs import LocalJobManager
-from ..memory_ops import register_memory_ops_tool
-from ..memory_prefix import TaskMemorySnapshotter
-from ..models import RoutingModelProvider
-from ..pocket import PocketAdapter
-from ..scheduler import NikaScheduler
-from ..schedules import ScheduleRunner
-from ..wiki_registry import WikiRegistry
-from ..wish_mode import WISH_SPECIALIST
+from nika.im.pocket import PocketAdapter
+from nika.memory.memory_ops import register_memory_ops_tool
+from nika.memory.memory_prefix import TaskMemorySnapshotter
+from nika.memory.wiki_registry import WikiRegistry
+from nika.models.models import (
+    RoutingModelProvider,
+    build_http_client,
+    build_openai_provider,
+    load_provider_settings,
+)
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.watch.schedules import ScheduleRunner
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.local_jobs import LocalJobManager
+
 from .assembly import (
     ConfiguredServeRuntime,
     _apply_boot_grants,
@@ -65,6 +65,7 @@ from .assembly import (
     _select_feishu_transport,
     build_configured_serve_runtime,
 )
+from .im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
 from .maintenance import _build_dreaming_engine, _ServeMaintenance
 
 logger = logging.getLogger(__name__)
@@ -595,9 +596,10 @@ async def serve_async(
                     ),
                     worktrees=getattr(runtime, "worktree_manager", None),
                     task_memory=task_memory,
+                    skill_routing=cfg.skill_routing,
                 )
             )
-            from ..watches import WatchRunner
+            from nika.watch.watches import WatchRunner
 
             watch_runner = WatchRunner(
                 ledger,
@@ -840,6 +842,7 @@ async def serve_async(
                     )
                     deps.task_memory = next_tm
                     sched._task_memory = next_tm
+                    deps.skill_routing = next_cfg.skill_routing
                     _apply_boot_grants(deps.runtime, next_cfg)
                     deps.skill_roots = (
                         spec.repo / "skills",
