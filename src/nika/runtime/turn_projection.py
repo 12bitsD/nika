@@ -227,6 +227,28 @@ def task_turn_ordinal_sync(
     return int(row[0]) if row is not None else 0
 
 
+def _reindex_thread_ordinals_sync(
+    conn: sqlite3.Connection, thread_key: str
+) -> None:
+    """Reassign materialized ordinals to match tasks (created_at, rowid) order."""
+    conn.execute(
+        "UPDATE turn_projections SET turn_ordinal = -turn_ordinal - 1 "
+        "WHERE thread_key = ?",
+        (thread_key,),
+    )
+    rows = conn.execute(
+        "SELECT t.task_id FROM tasks t JOIN turn_projections p "
+        "ON p.task_id = t.task_id WHERE t.thread_key = ? "
+        "ORDER BY t.created_at ASC, t.rowid ASC",
+        (thread_key,),
+    ).fetchall()
+    for ordinal, row in enumerate(rows):
+        conn.execute(
+            "UPDATE turn_projections SET turn_ordinal = ? WHERE task_id = ?",
+            (ordinal, str(row["task_id"])),
+        )
+
+
 def upsert_turn_projection_sync(
     conn: sqlite3.Connection,
     *,
@@ -237,6 +259,16 @@ def upsert_turn_projection_sync(
     built: BuiltProjection,
 ) -> None:
     """Persist a computed projection idempotently."""
+    conflict = conn.execute(
+        "SELECT task_id FROM turn_projections "
+        "WHERE thread_key = ? AND turn_ordinal = ?",
+        (thread_key, turn_ordinal),
+    ).fetchone()
+    if conflict is not None and str(conflict["task_id"]) != built.task_id:
+        # Ordinals shifted (e.g. restored history): re-index from authoritative
+        # tasks order instead of silently replacing another turn's projection.
+        _reindex_thread_ordinals_sync(conn, thread_key)
+        turn_ordinal = task_turn_ordinal_sync(conn, thread_key, built.task_id)
     conn.execute(
         "INSERT OR REPLACE INTO turn_projections("
         "thread_key, turn_ordinal, task_id, last_seq, task_updated_at, "

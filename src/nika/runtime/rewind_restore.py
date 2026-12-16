@@ -19,6 +19,7 @@ from nika.core.file_snapshot import (
 )
 from nika.core.history_boundary import DbTarget, connect_db, row_to_event
 from nika.storage.db import NikaLedger
+from nika.storage.db_migrations import THREAD_EPOCH_ROTATE_EXPR
 
 _KEEP_BACKUPS_PER_THREAD = 20
 
@@ -284,7 +285,8 @@ def _restore_thread_cursor(
         "UPDATE threads SET last_task_id = ?, last_session_id = ?, "
         "last_specialist = COALESCE(?, last_specialist), "
         "last_output_seq = COALESCE((SELECT MAX(seq) FROM output_events "
-        "WHERE thread_key = ?), 0), updated_at = ? WHERE thread_key = ?",
+        f"WHERE thread_key = ?), 0), epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
+        "updated_at = ? WHERE thread_key = ?",
         (
             th.get("last_task_id"),
             th.get("last_session_id"),
@@ -314,4 +316,11 @@ def restore_chat_snapshot(
     )
     _restore_sessions_and_watermark(conn, snap.get("session_events") or {})
     _restore_thread_cursor(conn, th)
+    if thread_key:
+        conn.execute(
+            "DELETE FROM turn_projections WHERE thread_key = ?", (thread_key,)
+        )
+        conn.execute(
+            "DELETE FROM task_delete_log WHERE thread_key = ?", (thread_key,)
+        )
     return len(tasks)

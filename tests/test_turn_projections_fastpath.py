@@ -295,18 +295,19 @@ async def test_history_panels_and_sync_endpoints(tmp_path: Path) -> None:
 
         h = (await client.get(f"/api/threads/{tk}/history")).json()
         assert sync_calls["n"] == 0, "first-screen history must skip panel queues"
-        assert h["epoch"]
+        assert h["epoch"] == ledger.get_db_epoch()
+        assert h["thread_epoch"]
         assert h["latest_seq"] > 0
 
         p = (await client.get(f"/api/threads/{tk}/panels")).json()
-        assert p["epoch"] == h["epoch"]
+        assert p["thread_epoch"] == h["thread_epoch"]
         assert "agents" in p and "dispatch_tasks" in p
         assert sync_calls["n"] <= 1, "panels must share one team_queue query"
 
         s0 = (
             await client.get(
                 f"/api/threads/{tk}/history/sync",
-                params={"epoch": h["epoch"], "since_seq": h["latest_seq"]},
+                params={"thread_epoch": h["thread_epoch"], "since_seq": h["latest_seq"], "since_task_rev": h["task_rev"]},
             )
         ).json()
         assert s0.get("unchanged") is True
@@ -314,18 +315,18 @@ async def test_history_panels_and_sync_endpoints(tmp_path: Path) -> None:
         bad = (
             await client.get(
                 f"/api/threads/{tk}/history/sync",
-                params={"epoch": "stale-epoch", "since_seq": 1},
+                params={"thread_epoch": "stale-epoch", "since_seq": 1},
             )
         ).json()
         assert bad.get("epoch_mismatch") is True
-        assert bad["epoch"] == h["epoch"]
+        assert bad["thread_epoch"] == h["thread_epoch"]
 
         tid1 = await _seed_turn(ledger, bus, tk, 1, terminal=True)
         await ledger.drain_projection_tasks()
         s1 = (
             await client.get(
                 f"/api/threads/{tk}/history/sync",
-                params={"epoch": h["epoch"], "since_seq": h["latest_seq"]},
+                params={"thread_epoch": h["thread_epoch"], "since_seq": h["latest_seq"], "since_task_rev": h["task_rev"]},
             )
         ).json()
         assert not s1.get("unchanged")

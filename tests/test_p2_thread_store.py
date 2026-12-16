@@ -549,7 +549,7 @@ async def test_backend_wal_snapshot_pins_watermark_before_business_reads(
                 assert payload["epoch"] == ledger.get_db_epoch()
             assert r_hist["db_epoch"] == ledger.get_db_epoch()
             th_w = await ledger.get_thread("web:w")
-            assert th_w is not None and r_hist["epoch"] == th_w.epoch
+            assert th_w is not None and r_hist["thread_epoch"] == th_w.epoch and r_hist["epoch"] == ledger.get_db_epoch()
             assert r_threads["threads"][0]["activity_state"] == "running"
             assert r_act["activity"]["web:w"]["running_count"] == 1
             assert r_hist["thread_activity"]["running"] == 1

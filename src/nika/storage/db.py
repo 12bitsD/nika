@@ -70,6 +70,7 @@ from .db_migrations import (
     _OUTBOX_TABLE_SQL,
     _TASKS_TABLE_BODY,
     _THREAD_GROUPS_TABLE_SQL,
+    THREAD_EPOCH_ROTATE_EXPR,
 )
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
@@ -368,8 +369,53 @@ CREATE TRIGGER IF NOT EXISTS threads_epoch_init
 AFTER INSERT ON threads
 WHEN NEW.epoch = ''
 BEGIN
-    UPDATE threads SET epoch = lower(hex(randomblob(16)))
+    UPDATE threads SET epoch = '1:' || lower(hex(randomblob(16)))
     WHERE rowid = NEW.rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS thread_task_watermarks (
+    thread_key TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS task_delete_log (
+    thread_key TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    PRIMARY KEY (thread_key, task_id)
+);
+CREATE INDEX IF NOT EXISTS task_delete_log_rev_idx
+    ON task_delete_log(thread_key, rev);
+CREATE INDEX IF NOT EXISTS tasks_thread_rev_idx
+    ON tasks(thread_key, rev);
+
+CREATE TRIGGER IF NOT EXISTS tasks_rev_ai
+AFTER INSERT ON tasks
+BEGIN
+    INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (NEW.thread_key, 1)
+    ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
+    UPDATE tasks SET rev = (
+        SELECT rev FROM thread_task_watermarks WHERE thread_key = NEW.thread_key
+    ) WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS tasks_rev_au
+AFTER UPDATE ON tasks
+WHEN NEW.rev = OLD.rev
+BEGIN
+    INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (NEW.thread_key, 1)
+    ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
+    UPDATE tasks SET rev = (
+        SELECT rev FROM thread_task_watermarks WHERE thread_key = NEW.thread_key
+    ) WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS tasks_rev_ad
+AFTER DELETE ON tasks
+BEGIN
+    INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (OLD.thread_key, 1)
+    ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
+    INSERT OR REPLACE INTO task_delete_log(thread_key, task_id, rev)
+    VALUES (OLD.thread_key, OLD.task_id, (
+        SELECT rev FROM thread_task_watermarks WHERE thread_key = OLD.thread_key
+    ));
 END;
 
 {_OUTBOX_TABLE_SQL}
@@ -3827,6 +3873,14 @@ class NikaLedger:
                         created_at=now,
                     )
                 )
+            if task_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO temp._terminal_task_dirty(thread_key, task_id) "
+                    "SELECT ?, ? WHERE EXISTS (SELECT 1 FROM tasks "
+                    "WHERE task_id = ? AND status IN "
+                    "('done', 'failed', 'interrupted', 'blocked'))",
+                    (thread_key, task_id, task_id),
+                )
             if touch_updated_at:
                 conn.execute(
                     "UPDATE threads SET last_output_seq = ?, updated_at = ? "
@@ -4587,7 +4641,7 @@ class NikaLedger:
                     (thread_key,),
                 )
                 conn.execute(
-                    "UPDATE threads SET epoch = lower(hex(randomblob(16))) "
+                    f"UPDATE threads SET epoch = {THREAD_EPOCH_ROTATE_EXPR} "
                     "WHERE thread_key = ?",
                     (thread_key,),
                 )
@@ -4599,6 +4653,7 @@ class NikaLedger:
 
         def _delete(conn: sqlite3.Connection) -> None:
             for table in (
+                "task_delete_log",
                 "turn_projections",
                 "output_events",
                 "tasks",
@@ -4610,7 +4665,7 @@ class NikaLedger:
                     f"DELETE FROM {table} WHERE thread_key = ?", (thread_key,)
                 )
             conn.execute(
-                "UPDATE threads SET epoch = lower(hex(randomblob(16))), "
+                f"UPDATE threads SET epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
                 "active_task_id = NULL, last_output_seq = 0 "
                 "WHERE thread_key = ?",
                 (thread_key,),
