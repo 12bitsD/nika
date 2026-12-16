@@ -91,6 +91,7 @@ def select_turn_window(
     """Return (kept_visible_tasks, total_visible, has_more)."""
     visible = [t for t in tasks if t.kind in _VISIBLE_KINDS]
     total = len(visible)
+    bounded = HISTORY_TURN_WINDOW if turn_limit <= 0 else turn_limit
     if before_turn:
         idx = next(
             (
@@ -100,18 +101,29 @@ def select_turn_window(
             ),
             0,
         )
-        start = 0 if turn_limit <= 0 else max(0, idx - turn_limit)
+        start = max(0, idx - bounded)
         kept = visible[start:idx]
         return kept, total, idx > len(kept)
-    if turn_limit <= 0 or total <= turn_limit:
+    if total <= bounded:
         return list(visible), total, False
-    tail = visible[-turn_limit:]
+    tail = visible[-bounded:]
     keep_ids = {t.task_id for t in tail}
-    for t in visible[:-turn_limit]:
+    for t in visible[:-bounded]:
         if t.status in _ACTIVE_STATUSES:
             keep_ids.add(t.task_id)
     kept = [t for t in visible if t.task_id in keep_ids]
     return kept, total, len(kept) < total
+
+
+_TRANSIENT_SYNC_STATES = frozenset({"queue_updated", "running"})
+
+
+def is_transient_replay_event(ev: OutputEvent) -> bool:
+    """True for state_sync frames overwritten by panels or turn metadata."""
+    return (
+        ev.kind == "state_sync"
+        and str(ev.payload.get("state") or "") in _TRANSIENT_SYNC_STATES
+    )
 
 
 def _final_body_task_ids(events: Sequence[OutputEvent]) -> set[str]:
@@ -132,7 +144,7 @@ def _skip_replay_event(
     if kept_task_ids is not None and ev.task_id:
         if ev.task_id not in kept_task_ids:
             return True
-    if ev.kind == "task_started":
+    if ev.kind == "task_started" or is_transient_replay_event(ev):
         return True
     if ev.kind == "text_delta":
         return ev.task_id in final_body_tasks
@@ -313,7 +325,7 @@ class TaskReplayCompactor:
             ev.payload.get("text") or ""
         ).strip():
             self._has_final_body = True
-        if ev.kind in ("task_started", "title_updated"):
+        if ev.kind == "task_started" or is_transient_replay_event(ev):
             return
         self._compactor.add(ev)
 
