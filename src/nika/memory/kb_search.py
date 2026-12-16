@@ -41,7 +41,7 @@ SKIP_DIRS = frozenset(
 _CJK_RE = re.compile(r"[一-鿿]+")
 _ASCII_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_+#.-]*")
 _SCOPE_ATOM_RE = re.compile(
-    r"<!--[^>]*?\bscope\s*:\s*([a-zA-Z0-9_.:+-]+)[^>]*?-->", re.IGNORECASE
+    r"<!--[^>]*?\bscope\s*:\s*([\w.:+-]+)[^>]*?-->", re.IGNORECASE
 )
 _STATUS_ATOM_RE = re.compile(r"\bstatus:(active|archived|superseded|draft)\b")
 

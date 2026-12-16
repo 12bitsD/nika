@@ -210,11 +210,11 @@ def _wiki_sources(mount: WikiMount, repo_filter: str) -> list[Any]:
 
 
 _ATOM_SCOPE_RE = re.compile(
-    r"<!--[^>]*?\|\s*scope\s*:\s*([a-zA-Z0-9_.:+-]+)\s*\|[^>]*?-->",
+    r"<!--[^>]*?\|\s*scope\s*:\s*([\w.:+-]+)\s*\|[^>]*?-->",
     re.IGNORECASE,
 )
 _TRAILING_SCOPE_RE = re.compile(
-    r"<!--\s*scope\s*:\s*([a-zA-Z0-9_.:+-]+)\s*-->\s*$", re.IGNORECASE
+    r"<!--\s*scope\s*:\s*([\w.:+-]+)\s*-->\s*$", re.IGNORECASE
 )
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 
