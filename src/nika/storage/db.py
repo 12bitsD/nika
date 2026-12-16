@@ -860,11 +860,15 @@ class NikaLedger:
             str(self.path), check_same_thread=False, isolation_level=None
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA busy_timeout=250")
-        # SQLite opens -wal lazily on first read; touch the schema now so
-        # steady-state fd usage is established at init, not under load.
-        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=250")
+            # SQLite opens -wal lazily on first read; touch the schema now so
+            # steady-state fd usage is established at init, not under load.
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     def _secure_db_files(self) -> None:
@@ -944,6 +948,7 @@ class NikaLedger:
                 if not closed:
                     self._pending_reads.add(cfut)
             if closed:
+                fut.cancel()
                 cfut.cancel()
                 raise RuntimeError("NikaLedger is closed")
 
