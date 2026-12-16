@@ -843,3 +843,47 @@ async def test_rewind_skips_missing_workspace_root_without_recreating_it(
         assert any("workspace missing" in p for p in res.conflicts)
     finally:
         await env.close()
+
+
+async def test_rewind_rotates_epoch_and_invalidates_turn_projections(
+    tmp_path: Path,
+) -> None:
+    from nika.runtime import rewind_ops as rw_mod
+
+    a = tmp_path / "ws" / "a.py"
+    env = _RewindEnv(
+        tmp_path,
+        [
+            _write_call("c1", a, "v1\n"),
+            "turn 1 done",
+            _edit_call("c2", a, "v1", "v2"),
+            "turn 2 done",
+        ],
+    )
+    try:
+        await env.turn(1)
+        t2 = await env.turn(2)
+        await env.ledger.drain_projection_tasks()
+        th_before = await env.ledger.get_thread("web:rw")
+        assert th_before is not None
+        assert env.ledger._conn.execute(
+            "SELECT 1 FROM turn_projections WHERE task_id = ?", (t2,)
+        ).fetchone()
+
+        reply = await rw_mod.handle_rewind_command(
+            "/rewind 2 chat",
+            ledger=env.ledger,
+            thread_key="web:rw",
+            store=env.store,
+            scheduler=env.sched,
+        )
+        assert "已回退" in reply
+        th_after = await env.ledger.get_thread("web:rw")
+        assert th_after is not None
+        assert th_after.epoch != th_before.epoch
+        assert env.ledger._conn.execute(
+            "SELECT 1 FROM turn_projections WHERE thread_key = 'web:rw' AND last_seq > ?",
+            (th_after.last_output_seq,),
+        ).fetchone() is None
+    finally:
+        await env.close()

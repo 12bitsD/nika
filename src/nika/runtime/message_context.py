@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 from enum import StrEnum
+from typing import TYPE_CHECKING
 
 from nika.contracts import SpecialistId, TaskKind
 from nika.core.wish_mode import WISH_SPECIALIST, is_wish_mission_call

@@ -933,7 +933,8 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
                         other.close()
                 return orig_read(conn, task, after_seq=after_seq)
 
-            tps.read_task_projection_sync = _spy_events  # type: ignore
+            spied_tps: Any = tps
+            spied_tps.read_task_projection_sync = _spy_events
             try:
                 body = (
                     await client.get("/api/threads/web:h/history?include_panels=1")
@@ -948,7 +949,7 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
                 assert nxt["thread_activity"]["running"] == 0
                 assert any(e["kind"] == "final" for e in nxt["events"])
             finally:
-                tps.read_task_projection_sync = orig_read  # type: ignore
+                spied_tps.read_task_projection_sync = orig_read
         finally:
             await client.aclose()
     finally:
@@ -1223,7 +1224,8 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
                 threads_seen.add(threading.get_ident())
                 return orig_win(*a, **k)
 
-            hca.read_projected_window_sync = _spy_win  # type: ignore
+            spied_hca: Any = hca
+            spied_hca.read_projected_window_sync = _spy_win
             loop_tid = threading.get_ident()
             tick_max = 0.0
             running = True
@@ -1246,7 +1248,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
             assert loop_tid not in threads_seen
             assert threads_seen
             assert tick_max < 0.05
-            hca.read_projected_window_sync = orig_win  # type: ignore
+            spied_hca.read_projected_window_sync = orig_win
         finally:
             await client.aclose()
     finally:
@@ -1371,7 +1373,8 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
                     can_finish.wait(timeout=5)
                 return orig_win2(*a, **k)
 
-            hca.read_projected_window_sync = _slow_tasks  # type: ignore
+            spied_hca2: Any = hca
+            spied_hca2.read_projected_window_sync = _slow_tasks
             hist_task = asyncio.create_task(
                 client.get("/api/threads/web:nl/history")
             )
@@ -1386,7 +1389,7 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
             )
             can_finish.set()
             r3 = await hist_task
-            hca.read_projected_window_sync = orig_win2  # type: ignore
+            spied_hca2.read_projected_window_sync = orig_win2
             assert r3.status_code == 200
             body = r3.json()
             seqs = [e["seq"] for e in body["events"]]
