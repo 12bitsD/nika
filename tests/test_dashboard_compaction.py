@@ -840,3 +840,51 @@ def test_compaction_api_lazy_loaded_only_when_tab_opened() -> None:
         "process.stdout.write(JSON.stringify({ beforeTab, afterTab }));"
     )
     assert out == {"beforeTab": 0, "afterTab": 2}
+
+
+def test_compaction_lazy_load_queues_reload_when_days_change_or_force_inflight() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const resolvers = [];\n"
+        "const requested = [];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/compactions/cases')) {\n"
+        "      return Promise.resolve({ ok: true, status: 200, json: async () => ({ cases: [], cli_command: '' }) });\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions')) {\n"
+        "      const days = new URL(url, 'http://x').searchParams.get('days');\n"
+        "      requested.push(days);\n"
+        "      return new Promise((resolve) => {\n"
+        "        resolvers.push(() => resolve({ ok: true, status: 200, json: async () => ({ days: Number(days), kpi: { total_count: Number(days) }, daily: [], specialists: [], recent: [] }) }));\n"
+        "      });\n"
+        "    }\n"
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({ overview: {}, usage_daily: [], specialists: [] }) });\n"
+        "  },\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.tab = 'compactions';\n"
+        "// Scenario 1: switch days while 14-day request is in flight.\n"
+        "const p1 = dash.ensureCompactionsLoaded();\n"
+        "dash.days = 30;\n"
+        "void dash.ensureCompactionsLoaded();\n"
+        "resolvers.shift()();\n"
+        "await p1;\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "resolvers.shift()();\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "const afterSwitch = { requested: [...requested], shown: dash.compactions?.days, loadedDays: dash.compactionsLoadedDays };\n"
+        "// Scenario 2: force refresh while another request is in flight.\n"
+        "const p2 = dash.ensureCompactionsLoaded({ force: true });\n"
+        "void dash.ensureCompactionsLoaded({ force: true });\n"
+        "resolvers.shift()();\n"
+        "await p2;\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "resolvers.shift()();\n"
+        "await new Promise((r) => setTimeout(r, 10));\n"
+        "process.stdout.write(JSON.stringify({ afterSwitch, totalCompCalls: requested.length, requested }));"
+    )
+    assert out["afterSwitch"]["shown"] == 30
+    assert out["afterSwitch"]["loadedDays"] == 30
+    assert out["requested"] == ["14", "30", "30", "30"]

@@ -200,6 +200,8 @@ export class DashboardController {
     this.compactionCli = '';
     this.compactionsLoadedDays = 0;
     this.compactionsLoading = false;
+    this.compactionsLoadingDays = 0;
+    this.compactionsPendingReload = false;
     this.compactionDetailCache = new Map();
     this.archiveDraftKey = '';
     this.automationFilters = this._loadAutomationFilters();
@@ -632,6 +634,9 @@ export class DashboardController {
 
   async ensureCompactionsLoaded({ force = false } = {}) {
     if (this.compactionsLoading) {
+      if (force || this.compactionsLoadingDays !== this.days) {
+        this.compactionsPendingReload = true;
+      }
       return;
     }
     if (!force && this.compactions && this.compactionsLoadedDays === this.days) {
@@ -639,6 +644,7 @@ export class DashboardController {
     }
     this.compactionsLoading = true;
     const requestedDays = this.days;
+    this.compactionsLoadingDays = requestedDays;
     try {
       const [compRes, casesRes] = await Promise.all([
         this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`),
@@ -651,11 +657,15 @@ export class DashboardController {
         compRes.json(),
         casesRes && casesRes.ok ? casesRes.json().catch(() => null) : null,
       ]);
-      this.compactions = compPayload || {};
-      this.compactionsLoadedDays = requestedDays;
-      if (casesPayload && Array.isArray(casesPayload.cases)) {
-        this.compactionCases = casesPayload.cases;
-        this.compactionCli = casesPayload.cli_command || '';
+      if (requestedDays === this.days) {
+        this.compactions = compPayload || {};
+        this.compactionsLoadedDays = requestedDays;
+        if (casesPayload && Array.isArray(casesPayload.cases)) {
+          this.compactionCases = casesPayload.cases;
+          this.compactionCli = casesPayload.cli_command || '';
+        }
+      } else {
+        this.compactionsPendingReload = true;
       }
       if (this.tab === 'compactions') {
         this.renderBody({ quiet: true });
@@ -669,6 +679,13 @@ export class DashboardController {
       }
     } finally {
       this.compactionsLoading = false;
+      if (
+        (this.compactionsPendingReload || this.compactionsLoadedDays !== this.days) &&
+        this.tab === 'compactions'
+      ) {
+        this.compactionsPendingReload = false;
+        void this.ensureCompactionsLoaded({ force: true });
+      }
     }
   }
 
@@ -1947,14 +1964,16 @@ export class DashboardController {
         throw new Error('archive failed');
       }
       this.archiveDraftKey = '';
+      const requestedDays = this.days;
       const [compRes, casesRes] = await Promise.all([
-        this.hooks.api(`/api/dashboard/compactions?days=${this.days}`).catch(() => null),
+        this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`).catch(() => null),
         this.hooks.api('/api/dashboard/compactions/cases').catch(() => null),
       ]);
-      if (compRes && compRes.ok) {
+      if (compRes && compRes.ok && requestedDays === this.days) {
         this.compactions = await compRes.json();
+        this.compactionsLoadedDays = requestedDays;
       }
-      if (casesRes && casesRes.ok) {
+      if (casesRes && casesRes.ok && requestedDays === this.days) {
         const cp = await casesRes.json();
         this.compactionCases = cp.cases || [];
         this.compactionCli = cp.cli_command || '';
