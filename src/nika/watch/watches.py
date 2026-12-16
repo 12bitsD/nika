@@ -37,6 +37,7 @@ from nika.contracts import (
 from nika.core.tool_actions import ActionSchema, ActionSpec
 from nika.core.tools import NikaToolRuntime
 from nika.proc import run_bounded_process
+from nika.redaction import redact_secrets
 from nika.runtime.events import OutputEventBus
 from nika.storage.db import NikaLedger, WatchEventRecord, WatchRecord
 from nika.storage.ledger_records import TaskRecord
@@ -77,9 +78,7 @@ _iso = iso_utc
 _parse_iso = parse_iso_utc
 
 
-def next_watch_check(
-    wake_spec: Mapping[str, Any], ref: datetime
-) -> str | None:
+def next_watch_check(wake_spec: Mapping[str, Any], ref: datetime) -> str | None:
     """Compute next timer wake (cron preferred, else interval_sec)."""
     if wake_spec.get("kind") == "once":
         return None
@@ -132,9 +131,7 @@ async def collect_watch_facts(
     if not argv or any("\x00" in a for a in argv):
         facts["exit_code"] = 127
         facts["data"] = watch.cursor.get("data")
-        facts["count"] = int(
-            watch.cursor.get("count", len(watch.work_keys))
-        )
+        facts["count"] = int(watch.cursor.get("count", len(watch.work_keys)))
         return facts
     timeout = min(
         _CHECK_MAX_SECONDS,
@@ -143,7 +140,11 @@ async def collect_watch_facts(
     cwd_raw = str(watch.check_spec.get("cwd") or "").strip()
     cwd = Path(cwd_raw) if cwd_raw else None
     check_env = _check_env(env if env is not None else os.environ)
-    if os.name == "nt" and argv[0].lower() in ("python", "python3", "python3.exe"):
+    if os.name == "nt" and argv[0].lower() in (
+        "python",
+        "python3",
+        "python3.exe",
+    ):
         if not getattr(sys, "frozen", False) and sys.executable:
             argv[0] = sys.executable
         else:
@@ -197,10 +198,7 @@ def build_wake_prompt(
         watch.step_prompt,
         "",
         "## 长期备注（standing notes）",
-        *(
-            [f"- {note}" for note in watch.standing_notes[-20:]]
-            or ["（无）"]
-        ),
+        *([f"- {note}" for note in watch.standing_notes[-20:]] or ["（无）"]),
         "",
         "## 进度游标（cursor）",
         json.dumps(watch.cursor, ensure_ascii=False)[:2000],
@@ -213,8 +211,10 @@ def build_wake_prompt(
     if events:
         for ev in reversed(events[-10:]):
             raw = json.dumps(ev.payload, ensure_ascii=False)[:_EVENT_TEXT_MAX]
-            body = raw.replace("&", "&amp;").replace("<", "&lt;").replace(
-                ">", "&gt;"
+            body = (
+                raw.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
             )
             src = re.sub(r"[^a-zA-Z0-9_.:-]", "_", ev.source)[:48]
             kind = re.sub(r"[^a-zA-Z0-9_.:-]", "_", ev.kind)[:48]
@@ -298,6 +298,7 @@ async def poll_due_schedules(
     reply_target_for: Callable[[WatchRecord], ReplyTarget],
     now: datetime,
     log: logging.Logger | None = None,
+    manual: bool = False,
 ) -> list[str]:
     """Claim, deliver, and advance due schedules via the Watch wake gate."""
     fired: list[str] = []
@@ -309,7 +310,11 @@ async def poll_due_schedules(
             continue
         target = reply_target_for(watch)
         task = await ledger.try_wake_watch(
-            watch.watch_id, "timer", watch.step_prompt, reply_target=target
+            watch.watch_id,
+            "manual:run_now" if manual else "timer",
+            watch.step_prompt,
+            reply_target=target,
+            manual=manual,
         )
         if task is None:
             continue
@@ -383,13 +388,20 @@ class WatchRunner:
             payload={"watch_id": watch.watch_id, **payload},
         )
 
-    async def wake_now(self, watch_id: str, reason: str) -> TaskRecord | None:
+    async def wake_now(
+        self, watch_id: str, reason: str, *, manual: bool = True
+    ) -> TaskRecord | None:
         """Build wake context, atomically claim lease, and launch the turn."""
         watch = await self._ledger.get_watch(watch_id)
         if watch is None:
             return None
+        is_manual = manual or not reason.startswith(
+            ("timer", "event", "webhook")
+        )
         if watch.schedule_id is not None:
-            return await self._wake_schedule_watch(watch, datetime.now(UTC))
+            return await self._wake_schedule_watch(
+                watch, datetime.now(UTC), manual=is_manual
+            )
         reasons = [*(watch.wake_reasons or []), reason]
         events = await self._ledger.list_watch_events(watch_id, limit=10)
         prompt = build_wake_prompt(watch, reasons, events)
@@ -399,7 +411,11 @@ class WatchRunner:
             if resolved.kind != ReplyKind.CRON_NOTIFY:
                 target = resolved
         task = await self._ledger.try_wake_watch(
-            watch_id, reason, prompt, reply_target=target
+            watch_id,
+            reason,
+            prompt,
+            reply_target=target,
+            manual=is_manual,
         )
         if task is None:
             after = await self._ledger.get_watch(watch_id)
@@ -453,7 +469,9 @@ class WatchRunner:
                 if summary:
                     lines.append(f"  {summary[:400]}")
         else:
-            lines.append(f"Watch 触发（{', '.join(watch.wake_reasons[-3:])}）。")
+            lines.append(
+                f"Watch 触发（{', '.join(watch.wake_reasons[-3:])}）。"
+            )
         envelope = IngressEnvelope(
             event_id=f"watch_notify:{watch.watch_id}:{watch.wake_count}",
             source=IngressSource.WEB,
@@ -472,7 +490,7 @@ class WatchRunner:
         ref = now or datetime.now(UTC)
         watches = await self._ledger.list_leased_watches()
         for watch in watches:
-            if watch.state in TERMINAL_WATCH_STATES and watch.state != "done":
+            if watch.state in TERMINAL_WATCH_STATES:
                 continue
             task = (
                 await self._ledger.get_task(watch.lease_task_id)
@@ -542,6 +560,8 @@ class WatchRunner:
                         next_check_at=(
                             watch.next_check_at if watch.schedule_id else None
                         ),
+                        lease_task_id=open_row.task_id,
+                        lease_until=_iso(ref + timedelta(minutes=30)),
                         dirty=watch.dirty,
                     )
                     continue
@@ -552,10 +572,22 @@ class WatchRunner:
     ) -> None:
         status: TaskStatus | None = task.status if task is not None else None
         interrupted = status is not None and status.value == "interrupted"
-        failed = status is None or status.value == "failed" or (
-            interrupted and watch.schedule_id is None
+        failed = (
+            status is None
+            or status.value == "failed"
+            or (interrupted and watch.schedule_id is None)
         )
         facts = await collect_watch_facts(watch, env=self._env)
+        current = await self._ledger.get_watch(watch.watch_id)
+        if (
+            current is None
+            or (
+                watch.schedule_id is None
+                and current.state in TERMINAL_WATCH_STATES
+            )
+            or current.lease_task_id != watch.lease_task_id
+        ):
+            return
         until_ok = bool(evaluate(watch.until_expr, facts))
         sched_kind = (
             str(watch.wake_spec.get("kind") or "") if watch.schedule_id else ""
@@ -589,7 +621,34 @@ class WatchRunner:
             and _parse_iso(watch.next_check_at) > ref
         ):
             nxt = watch.next_check_at
+        # Re-read the receipt AFTER any awaits: an explicit resume/pause/cancel
+        # issued while collect_watch_facts was running clears _manual_* in DB,
+        # and must not be undone by a pre-await snapshot.
         current = await self._ledger.get_watch(watch.watch_id)
+        live_receipt = (
+            current.last_receipt
+            if current is not None and isinstance(current.last_receipt, dict)
+            else watch.last_receipt
+        )
+        manual_receipt = (
+            live_receipt if isinstance(live_receipt, dict) else {}
+        )
+        manual_prev = (
+            str(manual_receipt.get("_manual_prev_state") or "")
+            if manual_receipt.get("_manual_lease_task_id")
+            == watch.lease_task_id
+            else ""
+        )
+        final_state = tr.snap.state
+        final_dirty = tr.snap.dirty
+        final_fails = tr.snap.fails
+        release_lease = tr.release_lease
+        if manual_prev in ("paused", "done", "failed"):
+            final_state = manual_prev
+            final_dirty = False
+            final_fails = int(manual_receipt.get("_manual_prev_fails") or 0)
+            nxt = None
+            release_lease = True
         live_tokens = (
             current.tokens_used if current is not None else watch.tokens_used
         )
@@ -606,12 +665,13 @@ class WatchRunner:
         }
         updated = await self._ledger.update_watch_state(
             watch.watch_id,
-            tr.snap.state,
+            final_state,
             next_check_at=nxt,
-            release_lease=tr.release_lease,
-            dirty=tr.snap.dirty,
+            release_lease=release_lease,
+            dirty=final_dirty,
             last_receipt=receipt,
-            consecutive_failures=tr.snap.fails,
+            consecutive_failures=final_fails,
+            expected_lease_task_id=watch.lease_task_id,
         )
         if updated is None:
             return
@@ -693,47 +753,112 @@ class WatchRunner:
         await self._ledger.update_watch_state(
             wid,
             tr.snap.state,
-            next_check_at=(
-                watch.next_check_at if watch.schedule_id else None
-            ),
+            next_check_at=(watch.next_check_at if watch.schedule_id else None),
             lease_task_id=task_id,
             lease_until=lease_exp,
         )
 
     async def control_watch(
-        self, watch_id: str, action: str
+        self,
+        watch_id: str,
+        action: str,
+        *,
+        add_wakes: int = 0,
+        add_token_budget: int = 0,
+        reset_tokens: bool = False,
     ) -> WatchRecord | None:
-        """Pause, resume, cancel, or immediately run a watch."""
+        """Pause, resume, cancel, adjust budget, or immediately run a watch."""
         watch = await self._ledger.get_watch(watch_id)
         if watch is None:
             return None
+        if action == "run_now":
+            await self.wake_now(watch_id, "manual:run_now", manual=True)
+            return await self._ledger.get_watch(watch_id)
+        if action in ("add_budget", "reset_usage"):
+            watch = (
+                await self._ledger.adjust_watch_budget(
+                    watch_id,
+                    add_wakes=add_wakes,
+                    add_token_budget=add_token_budget,
+                    reset_tokens=reset_tokens or action == "reset_usage",
+                )
+                or watch
+            )
+            budget_out = (
+                watch.max_wakes > 0 and watch.wake_count >= watch.max_wakes
+            ) or (
+                watch.token_budget > 0
+                and watch.tokens_used >= watch.token_budget
+            )
+            if watch.state != "need_decision" or budget_out:
+                return watch
+            add_wakes = 0
+            add_token_budget = 0
+            reset_tokens = False
+            action = "resume"
+        if action == "resume" and (
+            add_wakes > 0 or add_token_budget > 0 or reset_tokens
+        ):
+            watch = (
+                await self._ledger.adjust_watch_budget(
+                    watch_id,
+                    add_wakes=add_wakes,
+                    add_token_budget=add_token_budget,
+                    reset_tokens=reset_tokens,
+                )
+                or watch
+            )
         snap = WatchSnapshot(
             state=watch.state,
             dirty=watch.dirty,
             has_timer=self._has_timer(watch),
+            fails=watch.consecutive_failures,
         )
-        if action == "run_now":
-            if watch.state in ("done", "paused", "failed"):
-                await self._ledger.update_watch_state(watch_id, "sleeping")
-            await self.wake_now(watch_id, "manual:run_now")
-            return await self._ledger.get_watch(watch_id)
         event = {"pause": "pause", "resume": "resume", "cancel": "pause"}.get(
             action
         )
         if event is None:
             raise ValueError(f"unsupported watch control action: {action}")
         if action == "cancel":
-            await self._sched.stop(watch_thread_key(watch))
             await self._ledger.update_watch_state(
                 watch_id,
                 "done",
                 release_lease=True,
+                dirty=False,
+                consecutive_failures=watch.consecutive_failures,
                 last_receipt={"cancelled": True, "at": utc_now()},
             )
-            return await self._ledger.get_watch(watch_id)
-        if action == "pause":
             await self._sched.stop(watch_thread_key(watch))
+            return await self._ledger.get_watch(watch_id)
         tr = step_watch(snap, event)
+        cleaned_receipt: dict[str, Any] | None = None
+        if isinstance(watch.last_receipt, dict) and (
+            "_manual_prev_state" in watch.last_receipt
+        ):
+            cleaned_receipt = {
+                k: v
+                for k, v in watch.last_receipt.items()
+                if not k.startswith("_manual_")
+            }
+        if action == "resume" and not tr.wake and tr.snap.state == watch.state:
+            if cleaned_receipt is None:
+                # Already running/sleeping: do not release an active lease or
+                # wipe the schedule on a redundant resume.
+                return watch
+            # Explicit resume during a manual run from paused/done: clear the
+            # rollback marker so settle keeps the watch running afterwards.
+            resume_next = watch.next_check_at
+            if tr.snap.state == "sleeping" and resume_next is None:
+                resume_next = next_watch_check(
+                    watch.wake_spec, datetime.now(UTC)
+                )
+            updated = await self._ledger.update_watch_state(
+                watch_id,
+                tr.snap.state,
+                next_check_at=resume_next,
+                last_receipt=cleaned_receipt,
+            )
+            return updated or watch
         nxt = (
             next_watch_check(watch.wake_spec, datetime.now(UTC))
             if tr.snap.state == "sleeping"
@@ -744,21 +869,26 @@ class WatchRunner:
             tr.snap.state,
             next_check_at=nxt,
             release_lease=True,
-            consecutive_failures=tr.snap.fails,
+            dirty=tr.snap.dirty if action != "pause" else False,
+            consecutive_failures=(
+                watch.consecutive_failures
+                if action == "pause"
+                else tr.snap.fails
+            ),
+            last_receipt=cleaned_receipt,
         )
+        if action == "pause":
+            await self._sched.stop(watch_thread_key(watch))
         if tr.wake:
-            await self.wake_now(watch_id, f"manual:{action}")
+            await self.wake_now(watch_id, f"manual:{action}", manual=True)
             updated = await self._ledger.get_watch(watch_id)
         return updated
 
-    async def _poll_internal_all(
-        self, watches: Sequence[WatchRecord]
-    ) -> None:
+    async def _poll_internal_all(self, watches: Sequence[WatchRecord]) -> None:
         if not watches:
             return
         seqs = [
-            int(_poller_bookmarks(w).get("internal_seq") or 0)
-            for w in watches
+            int(_poller_bookmarks(w).get("internal_seq") or 0) for w in watches
         ]
         if self._internal_seq is None:
             self._internal_seq = min(seqs)
@@ -909,7 +1039,7 @@ class WatchRunner:
             await self._match_watch_events(fresh)
 
     async def _wake_schedule_watch(
-        self, watch: WatchRecord, ref: datetime
+        self, watch: WatchRecord, ref: datetime, *, manual: bool = False
     ) -> TaskRecord | None:
         fired = await poll_due_schedules(
             self._ledger,
@@ -917,6 +1047,7 @@ class WatchRunner:
             deliver=self._deliver_schedule,
             reply_target_for=self.reply_target_resolver,
             now=ref,
+            manual=manual,
         )
         if not fired:
             return None
@@ -1005,14 +1136,32 @@ class WatchRunner:
                         )
 
 
+def _redact_wire_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact_secrets(val)
+    if isinstance(val, Mapping):
+        return {str(k): _redact_wire_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_redact_wire_value(v) for v in val]
+    return val
+
+
 def watch_wire_dict(watch: WatchRecord) -> dict[str, Any]:
     """Serialize WatchRecord with decoded JSON fields for HTTP/UI."""
     default_target = "feishu_dm" if watch.schedule_id else "web"
-    return {
-        **asdict(watch),
-        "kind": "schedule" if watch.schedule_id else "watch",
-        "target_source": watch.target_source or default_target,
-    }
+    budget_exhausted = bool(
+        (watch.max_wakes > 0 and watch.wake_count >= watch.max_wakes)
+        or (watch.token_budget > 0 and watch.tokens_used >= watch.token_budget)
+    )
+    raw: dict[str, Any] = _redact_wire_value(asdict(watch))
+    raw.update(
+        {
+            "budget_exhausted": budget_exhausted,
+            "kind": "schedule" if watch.schedule_id else "watch",
+            "target_source": watch.target_source or default_target,
+        }
+    )
+    return raw
 
 
 WATCH_CTL_ACTION_SCHEMA = ActionSchema(

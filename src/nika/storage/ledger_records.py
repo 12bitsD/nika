@@ -22,7 +22,7 @@ from nika.contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"
@@ -303,7 +303,9 @@ def normalize_watch_target_source(
         raw = default
     if raw not in WATCH_TARGET_SOURCES:
         allowed = ", ".join(sorted(WATCH_TARGET_SOURCES))
-        raise ValueError(f"invalid watch target_source: {raw} (allowed: {allowed})")
+        raise ValueError(
+            f"invalid watch target_source: {raw} (allowed: {allowed})"
+        )
     return raw
 
 
@@ -527,9 +529,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             if "group_id" in keys and row["group_id"]
             else None
         ),
-        sort_order=(
-            int(row["sort_order"] or 0) if "sort_order" in keys else 0
-        ),
+        sort_order=(int(row["sort_order"] or 0) if "sort_order" in keys else 0),
         forked_from_thread_key=(
             row["forked_from_thread_key"]
             if "forked_from_thread_key" in keys
@@ -611,12 +611,21 @@ def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
         consecutive_failures=int(row["consecutive_failures"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
-        schedule_id=(
-            str(row["schedule_id"]) if row["schedule_id"] else None
-        ),
+        schedule_id=(str(row["schedule_id"]) if row["schedule_id"] else None),
         target_source=str(row["target_source"] or ""),
         last_run_at=row["last_run_at"],
     )
+
+
+def _schedule_pending(watch: WatchRecord) -> bool:
+    if watch.state in ("paused", "done", "failed"):
+        return False
+    once_fired = (
+        watch.wake_spec.get("kind") == "once"
+        and watch.wake_count > 0
+        and not watch.next_check_at
+    )
+    return not once_fired
 
 
 def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
@@ -628,7 +637,7 @@ def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
         expr=str(spec.get("expr") or ""),
         prompt=watch.step_prompt,
         target_source=watch.target_source or "feishu_dm",
-        enabled=watch.state not in ("paused", "done", "failed"),
+        enabled=_schedule_pending(watch),
         last_run_at=watch.last_run_at,
         next_run_at=watch.next_check_at or "",
         created_at=watch.created_at,

@@ -54,6 +54,7 @@ export class ThreadSession {
       pending.handlers.onLoadingChange?.(false);
     }
     this.generation += 1;
+    this.threadKey = '';
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;

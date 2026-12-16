@@ -515,8 +515,8 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
         async def _forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("store IO must not run on snapshot hit")
 
-        store.load_surface = _forbidden  # type: ignore[method-assign, method-assign, assignment]
-        store.load_recovery = _forbidden  # type: ignore[method-assign, method-assign, assignment]
+        store.load_surface = _forbidden  # type: ignore[method-assign, assignment]
+        store.load_recovery = _forbidden  # type: ignore[method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert brief == snap
     finally:
@@ -713,7 +713,7 @@ async def test_delivery_entry_survives_compaction_and_zero_sql_scan(
                 scanned.append(len(rows))
             return rows
 
-        store._read_rows_locked = _spy  # type: ignore[method-assign, method-assign, assignment]
+        store._read_rows_locked = _spy  # type: ignore[method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert scanned == []
         assert brief.scope == "git_host_push"
@@ -984,7 +984,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 18 and ver == 18
+        assert SCHEMA_VERSION == 19 and ver == 19
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")
