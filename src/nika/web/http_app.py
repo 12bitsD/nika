@@ -37,6 +37,7 @@ from .auth import SingleUserAuth
 from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
 from .http_client_api import ClientThreadApi
+from .http_compaction import CompactionDashboardApi
 from .http_dashboard import DashboardApi
 from .http_errors import CACHE_NO_CACHE
 from .http_im_api import ImSettingsApi
@@ -66,6 +67,7 @@ class HttpDaemonDeps:
     ledger: NikaLedger | None = None
     attachments: AttachmentStore | None = None
     memory_dir: Path | None = None
+    compaction_cases_dir: Path | None = None
     feishu_transport: Any | None = None
     feishu_allowlist: frozenset[str] = frozenset()
     model_router: Any | None = None
@@ -129,6 +131,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *SkillProposalApi(deps).routes(),
         *WatchApi(deps).routes(),
         *DashboardApi(deps).routes(),
+        *CompactionDashboardApi(deps).routes(),
     ]
     return Starlette(
         routes=routes,

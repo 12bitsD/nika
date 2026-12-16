@@ -1,0 +1,547 @@
+"""Dashboard Compaction analytics + Eval Case archive API and frontend tests."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import EventType, Message, NewEvent, SurfaceOp
+from nextloop.events.codec import message_to_data
+
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_compaction import (
+    SQL_PRECEDING_EVENTS,
+    SQL_RETAINED_BYTES,
+    SQL_SESSION_EPOCHS,
+    SQL_SINGLE_EPOCH,
+    SQL_TURN_START,
+)
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
+
+
+class _NoopSched:
+    _deps = type("D", (), {"memory_dir": None})()
+
+
+def _msg(role: str, content: str) -> dict[str, Any]:
+    return {"message": message_to_data(Message(role, content))}
+
+
+async def _seed_compaction_db(db_path: Path) -> dict[str, Any]:
+    ledger = NikaLedger(db_path)
+    store: Any = None
+    # SQLiteEventStore shares the same session_events schema as NikaLedger.
+    from nextloop import SQLiteEventStore
+
+    store = SQLiteEventStore(str(db_path))
+    now = datetime.now(UTC)
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8"
+    sids = {"v2": "sess_v2_dash", "v1": "sess_v1_dash"}
+    seqs: dict[str, int] = {}
+
+    raw = sqlite3.connect(db_path)
+    raw.executemany(
+        "INSERT INTO tasks(task_id, session_id, thread_key, kind, specialist, depth, "
+        "status, prompt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                "task_v2",
+                sids["v2"],
+                "web:card_v2",
+                "ingress",
+                "coder",
+                0,
+                "done",
+                "v2 work",
+                (now - timedelta(hours=2)).isoformat(),
+                (now - timedelta(hours=2)).isoformat(),
+            ),
+            (
+                "task_v1",
+                sids["v1"],
+                "web:card_v1",
+                "ingress",
+                "main",
+                0,
+                "done",
+                "v1 work",
+                (now - timedelta(hours=5)).isoformat(),
+                (now - timedelta(hours=5)).isoformat(),
+            ),
+        ],
+    )
+    raw.commit()
+    raw.close()
+
+    # Session 1: manual v2 compaction with structured telemetry.
+    sid1 = sids["v2"]
+    epoch1, _, _ = await store.attach_writer(sid1, force=True)
+    t1_iso = (now - timedelta(hours=2)).isoformat()
+    drafts1 = [
+        NewEvent(
+            EventType.TURN_START, 1, 0, payload={"trigger": "manual_compact"}
+        ),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            1,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg("user", f"在 /tmp/wt 工作，密钥 {secret} 请勿外泄"),
+        ),
+        NewEvent(
+            EventType.ASSISTANT_ATTEMPT,
+            1,
+            1,
+            attempt=1,
+            payload={
+                "status": "success",
+                "purpose": "compaction",
+                "finish_reason": "stop",
+                "usage": {
+                    "input_tokens": 120_000,
+                    "output_tokens": 1_800,
+                    "cached_input_tokens": 60_000,
+                },
+                "duration_ms": 9000.0,
+            },
+        ),
+        NewEvent(
+            EventType.COMPACTION,
+            1,
+            1,
+            surface_op=SurfaceOp.EPOCH,
+            payload={
+                "summary": f"当前在 /tmp/wt 工作，已配置 {secret}",
+                "ledger": "- [C001] 禁止写主目录\n- [C002] 不要泄露密钥",
+                "source_seqs": [[2, 2]],
+                "trigger": "manual",
+                "profile": "v2",
+                "pre_tokens": 120_000,
+                "post_tokens": 15_000,
+                "compression_ratio": 0.875,
+                "usage": {
+                    "input_tokens": 120_000,
+                    "output_tokens": 1_800,
+                    "cached_input_tokens": 60_000,
+                },
+                "duration_ms": 9000.0,
+                "finish_reason": "stop",
+                "retry_count": 0,
+                "ledger_item_count": 2,
+                "prev_compaction_seq": None,
+            },
+        ),
+        NewEvent(EventType.TURN_END, 1, 1, payload={"status": "succeeded"}),
+    ]
+    await store.append(sid1, epoch1, 1, drafts1)
+    # Backdate occurred_at on disk only inside the temp test DB so ordering is deterministic.
+    raw = sqlite3.connect(db_path)
+    raw.execute(
+        "UPDATE session_events SET occurred_at = ? WHERE session_id = ?",
+        (t1_iso, sid1),
+    )
+    seqs["v2"] = int(
+        raw.execute(
+            "SELECT seq FROM session_events WHERE session_id = ? AND event_type = 'compaction'",
+            (sid1,),
+        ).fetchone()[0]
+    )
+    raw.commit()
+    raw.close()
+
+    # Session 2: historical auto compaction without v2 telemetry.
+    sid2 = sids["v1"]
+    epoch2, _, _ = await store.attach_writer(sid2, force=True)
+    t2_iso = (now - timedelta(hours=5)).isoformat()
+    drafts2 = [
+        NewEvent(EventType.TURN_START, 4, 0, payload={}),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            4,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg("user", "整理一下旧会话"),
+        ),
+        NewEvent(
+            EventType.ASSISTANT_ATTEMPT,
+            4,
+            3,
+            attempt=1,
+            payload={
+                "status": "success",
+                "purpose": "compaction",
+                "finish_reason": "stop",
+                "usage": {
+                    "input_tokens": 450_000,
+                    "output_tokens": 2_200,
+                    "cached_input_tokens": 0,
+                },
+                "duration_ms": 45_000.0,
+            },
+        ),
+        NewEvent(
+            EventType.COMPACTION,
+            4,
+            3,
+            surface_op=SurfaceOp.EPOCH,
+            payload={
+                "summary": "旧版自动压缩摘要：多 PR 接力中",
+                "ledger": "- 不要 push 远端",
+                "source_seqs": [[2, 2]],
+                "retained_from_seq": 2,
+            },
+        ),
+        NewEvent(EventType.TURN_END, 4, 3, payload={"status": "succeeded"}),
+    ]
+    await store.append(sid2, epoch2, 1, drafts2)
+    raw = sqlite3.connect(db_path)
+    raw.execute(
+        "UPDATE session_events SET occurred_at = ? WHERE session_id = ?",
+        (t2_iso, sid2),
+    )
+    seqs["v1"] = int(
+        raw.execute(
+            "SELECT seq FROM session_events WHERE session_id = ? AND event_type = 'compaction'",
+            (sid2,),
+        ).fetchone()[0]
+    )
+    raw.commit()
+    raw.close()
+    store.close()
+    await ledger.close()
+    return {"sids": sids, "seqs": seqs, "secret": secret}
+
+
+def _make_app(db_path: Path, cases_dir: Path) -> tuple[Any, NikaLedger]:
+    ledger = NikaLedger(db_path)
+    auth = SingleUserAuth.from_plaintext("pw")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=_NoopSched(),  # type: ignore[arg-type]
+                allowlist=frozenset({"ou_owner"}),
+            ),
+            auth=auth,
+            ledger=ledger,
+            memory_dir=cases_dir / "no_mem",
+            compaction_cases_dir=cases_dir,
+        )
+    )
+    return app, ledger
+
+
+async def test_compaction_sql_uses_session_indexes_never_scans_events(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "comp_idx.db"
+    await _seed_compaction_db(db_path)
+    conn = sqlite3.connect(db_path)
+    try:
+        indexed_queries = [
+            (SQL_SESSION_EPOCHS, ("sess_v2_dash",)),
+            (SQL_PRECEDING_EVENTS, ("sess_v2_dash", 5)),
+            (SQL_SINGLE_EPOCH, ("sess_v2_dash", 4)),
+            (SQL_RETAINED_BYTES, ("sess_v2_dash", 2, 4)),
+            (SQL_TURN_START, ("sess_v2_dash", 1)),
+        ]
+        for sql, params in indexed_queries:
+            plan = [
+                str(r[3]) for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params)
+            ]
+            joined = " | ".join(plan)
+            assert "SCAN session_events" not in joined, joined
+            assert "SEARCH session_events USING" in joined, joined
+        epoch_plan = " | ".join(
+            str(r[3])
+            for r in conn.execute(
+                "EXPLAIN QUERY PLAN " + SQL_SESSION_EPOCHS, ("sess_v2_dash",)
+            )
+        )
+        assert "session_events_surface_idx" in epoch_plan, epoch_plan
+    finally:
+        conn.close()
+
+
+async def test_compaction_api_auth_cache_kpis_detail_archive_and_redaction(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "comp_api.db"
+    cases_dir = tmp_path / "cases_store"
+    seeded = await _seed_compaction_db(db_path)
+    app, ledger = _make_app(db_path, cases_dir)
+    sid2 = seeded["sids"]["v2"]
+    seq2 = seeded["seqs"]["v2"]
+    sid1 = seeded["sids"]["v1"]
+    seq1 = seeded["seqs"]["v1"]
+    secret = seeded["secret"]
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            for method, url in (
+                ("GET", "/api/dashboard/compactions"),
+                ("GET", f"/api/dashboard/compactions/detail?session_id={sid2}&seq={seq2}"),
+                ("POST", "/api/dashboard/compactions/archive"),
+                ("GET", "/api/dashboard/compactions/cases"),
+                ("GET", "/api/dashboard/compactions/cases/download?case_id=x"),
+            ):
+                r = await client.request(method, url)
+                assert r.status_code == 401, (method, url, r.status_code)
+
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+
+            statements: list[str] = []
+            if ledger._read_conn is not None:
+                ledger._read_conn.set_trace_callback(statements.append)
+
+            r = await client.get("/api/dashboard/compactions?days=30")
+            assert r.status_code == 200
+            payload = r.json()
+            assert len(statements) >= 2
+            for sql in statements:
+                if "FROM session_events" in sql:
+                    assert "WHERE session_id = " in sql, sql
+
+            # Second call within TTL must hit in-memory cache (zero SQL).
+            statements.clear()
+            r_cached = await client.get("/api/dashboard/compactions?days=30")
+            assert r_cached.status_code == 200
+            assert r_cached.json()["kpi"] == payload["kpi"]
+            assert statements == []
+
+            kpi = payload["kpi"]
+            assert kpi["total_count"] == 2
+            assert kpi["manual_count"] == 1
+            assert kpi["auto_count"] == 1
+            assert kpi["input_tokens"] == 570_000
+            assert kpi["output_tokens"] == 4_000
+            assert kpi["cached_input_tokens"] == 60_000
+            assert kpi["archived_cases"] == 0
+            assert len(payload["daily"]) == 30
+            specs = {s["specialist"]: s["count"] for s in payload["specialists"]}
+            assert specs == {"coder": 1, "main": 1}
+
+            recent = payload["recent"]
+            assert len(recent) == 2
+            assert recent[0]["session_id"] == sid2
+            assert recent[0]["trigger"] == "manual"
+            assert recent[0]["thread_key"] == "web:card_v2"
+            assert recent[0]["pre_tokens"] == 120_000
+            assert recent[0]["post_tokens"] == 15_000
+            assert recent[0]["tokens_estimated"] is False
+            assert recent[0]["ledger_item_count"] == 2
+            assert recent[0]["archived"] is False
+            assert secret not in recent[0]["summary_preview"]
+            assert "[REDACTED]" in recent[0]["summary_preview"]
+
+            assert recent[1]["trigger"] == "auto"
+            assert recent[1]["tokens_estimated"] is True
+            assert recent[1]["pre_tokens"] == 450_000
+            assert recent[1]["post_tokens"] > 0
+
+            # Detail endpoint.
+            det = await client.get(
+                f"/api/dashboard/compactions/detail?session_id={sid2}&seq={seq2}"
+            )
+            assert det.status_code == 200
+            detail = det.json()
+            assert "[REDACTED]" in detail["summary"]
+            assert secret not in detail["summary"]
+            assert "[C001]" in detail["ledger"]
+            assert (
+                await client.get(
+                    "/api/dashboard/compactions/detail?session_id=../../etc&seq=1"
+                )
+            ).status_code == 400
+            assert (
+                await client.get(
+                    f"/api/dashboard/compactions/detail?session_id={sid2}&seq=999999"
+                )
+            ).status_code == 404
+
+            # Archive validation + idempotency.
+            assert (
+                await client.post(
+                    "/api/dashboard/compactions/archive",
+                    json={"session_id": "../bad", "seq": seq2},
+                )
+            ).status_code == 400
+            assert (
+                await client.post(
+                    "/api/dashboard/compactions/archive",
+                    json={"session_id": sid2, "seq": -5},
+                )
+            ).status_code == 400
+            assert (
+                await client.post(
+                    "/api/dashboard/compactions/archive",
+                    json={"session_id": sid1, "seq": seq1, "notes": "第一版备注"},
+                )
+            ).status_code == 200
+
+            first_arch = (
+                await client.post(
+                    "/api/dashboard/compactions/archive",
+                    json={
+                        "session_id": sid2,
+                        "seq": seq2,
+                        "notes": "v2 正例",
+                        "tags": ["v2", "manual"],
+                    },
+                )
+            ).json()["case"]
+            second_arch = (
+                await client.post(
+                    "/api/dashboard/compactions/archive",
+                    json={
+                        "session_id": sid2,
+                        "seq": seq2,
+                        "notes": f"更新备注 {secret}",
+                        "tags": ["v2", "updated"],
+                    },
+                )
+            ).json()["case"]
+            assert first_arch["archived_at"] == second_arch["archived_at"]
+            assert "[REDACTED]" in second_arch["notes"]
+
+            case_file = cases_dir / f"{sid2}_{seq2}.json"
+            assert case_file.is_file()
+            assert (cases_dir / "cases.jsonl").is_file()
+            assert secret not in case_file.read_text(encoding="utf-8")
+            assert secret not in (cases_dir / "index.json").read_text(encoding="utf-8")
+
+            cases_resp = await client.get("/api/dashboard/compactions/cases")
+            assert cases_resp.status_code == 200
+            cases_payload = cases_resp.json()
+            # Two distinct compactions archived; sid2 re-archive updated in place.
+            assert len(cases_payload["cases"]) == 2
+            by_id = {c["case_id"]: c for c in cases_payload["cases"]}
+            assert by_id[f"{sid2}_{seq2}"]["tags"] == ["v2", "updated"]
+            assert "eval_compaction.py run --cases" in cases_payload["cli_command"]
+
+            dl = await client.get(
+                f"/api/dashboard/compactions/cases/download?case_id={sid2}_{seq2}"
+            )
+            assert dl.status_code == 200
+            assert "attachment" in dl.headers.get("content-disposition", "")
+            assert secret not in dl.text
+            assert (
+                await client.get(
+                    "/api/dashboard/compactions/cases/download?case_id=../index"
+                )
+            ).status_code == 400
+
+            refreshed = (
+                await client.get("/api/dashboard/compactions?days=30")
+            ).json()
+            assert refreshed["kpi"]["archived_cases"] == 2
+            assert refreshed["recent"][0]["archived"] is True
+            assert refreshed["recent"][1]["archived"] is True
+    finally:
+        await ledger.close()
+
+
+def test_compaction_dashboard_tab_renders_kpis_xss_inert_and_archives() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const calls = [];\n"
+        "let archived = false;\n"
+        "const rec = {\n"
+        "  session_id: 'sess_1', seq: 12, occurred_at: '2026-12-16T12:00:00Z',\n"
+        "  specialist: 'coder', thread_key: 'web:t1', trigger: 'manual', profile: 'v2',\n"
+        "  pre_tokens: 458000, post_tokens: 18000, compression_ratio: 0.96,\n"
+        "  input_tokens: 458000, output_tokens: 1800, cached_input_tokens: 12000,\n"
+        "  duration_ms: 47000, ledger_item_count: 6, archived: false,\n"
+        "  summary_preview: '<img src=x onerror=alert(1)> 处理 wave3',\n"
+        "};\n"
+        "const compPayload = () => ({\n"
+        "  days: 14,\n"
+        "  kpi: { total_count: 1, manual_count: 1, auto_count: 0, input_tokens: 458000, output_tokens: 1800, cached_input_tokens: 12000, cache_hit_rate: 0.026, avg_duration_ms: 47000, avg_compression_ratio: 0.96, archived_cases: archived ? 1 : 0 },\n"
+        "  daily: [{day:'2026-12-16', input_tokens:458000, output_tokens:1800, cached_input_tokens:12000, count:1}],\n"
+        "  specialists: [{specialist:'coder', count:1, input_tokens:458000, output_tokens:1800}],\n"
+        "  recent: [{...rec, archived}],\n"
+        "});\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  setMobilePage: () => {},\n"
+        "  api: async (url, opt) => {\n"
+        "    calls.push({url, method: opt?.method || 'GET', body: opt?.body || ''});\n"
+        "    if (url.startsWith('/api/dashboard/compactions/archive')) {\n"
+        "      archived = true;\n"
+        "      return { ok: true, status: 200, json: async () => ({ ok: true, case: { case_id: 'sess_1_12' } }) };\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions/cases')) {\n"
+        "      return { ok: true, status: 200, json: async () => ({ cases: archived ? [{ case_id: 'sess_1_12', session_id: 'sess_1', seq: 12, archived_at: '2026-12-16T12:05:00Z', notes: '<script>alert(2)</script> 正例', tags: ['v2'], size_bytes: 4500000 }] : [], cli_command: 'python scripts/eval_compaction.py run --cases /tmp/cases.jsonl' }) };\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions')) {\n"
+        "      return { ok: true, status: 200, json: async () => compPayload() };\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, status: 200, json: async () => ({ watches: [] }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => ({ overview: {}, usage_daily: [], specialists: [] }) };\n"
+        "  },\n"
+        "});\n"
+        "dash.open();\n"
+        "await new Promise((r) => setTimeout(r, 25));\n"
+        "dash.switchTab('compactions');\n"
+        "await new Promise((r) => setTimeout(r, 25));\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const kpiValues = body.querySelectorAll('.dash-kpi-value').map((n) => n.textContent);\n"
+        "const archiveBtn = body.querySelectorAll('.dash-comp-archive')[0];\n"
+        "const compItem = body.querySelectorAll('.dash-comp-item')[0];\n"
+        "const previewText = compItem.querySelectorAll('.dash-compact-sub')[0].textContent;\n"
+        "const previewHtml = compItem.querySelectorAll('.dash-compact-sub')[0].innerHTML;\n"
+        "await archiveBtn.onclick({ preventDefault() {}, stopPropagation() {} });\n"
+        "const noteInput = body.querySelectorAll('.dash-comp-note-input')[0];\n"
+        "noteInput.value = '保留在途 task_id';\n"
+        "const confirmBtn = body.querySelectorAll('button').find((b) => b.textContent === '确认收录');\n"
+        "await confirmBtn.onclick();\n"
+        "await new Promise((r) => setTimeout(r, 25));\n"
+        "const bodyAfter = fakeDoc.getElementById('dashboardBody');\n"
+        "const afterBtnText = bodyAfter.querySelectorAll('.dash-comp-archive')[0].textContent;\n"
+        "const caseNotesHtml = bodyAfter.querySelectorAll('.dash-comp-case-row')[0].innerHTML;\n"
+        "const caseNotesText = bodyAfter.querySelectorAll('.dash-comp-case-row')[0].textContent;\n"
+        "clearInterval(dash.timer);\n"
+        "process.stdout.write(JSON.stringify({ kpiValues, previewText, previewHtml, afterBtnText, caseNotesHtml, caseNotesText, calls }));"
+    )
+    assert out["kpiValues"][0] == "1"
+    assert "458k" in out["kpiValues"][1]
+    assert "<img" not in out["previewHtml"]
+    assert "<img src=x" in out["previewText"]
+    assert out["afterBtnText"] == "已收录"
+    assert "<script>" not in out["caseNotesHtml"]
+    assert "<script>alert(2)</script>" in out["caseNotesText"]
+    archive_calls = [
+        c
+        for c in out["calls"]
+        if c["url"] == "/api/dashboard/compactions/archive"
+    ]
+    assert len(archive_calls) == 1
+    assert json.loads(archive_calls[0]["body"]) == {
+        "session_id": "sess_1",
+        "seq": 12,
+        "notes": "保留在途 task_id",
+    }
+
+
+def test_compaction_daily_chart_svg_handles_empty_and_rich() -> None:
+    out = _run_node(
+        f"import * as C from '{_STATIC}dashboard_charts.js';\n"
+        "const empty = C.renderCompactionDailyChart([]);\n"
+        "const rich = C.renderCompactionDailyChart([\n"
+        "  {day:'2026-12-15', input_tokens:120000, output_tokens:1500, cached_input_tokens:5000, count:1},\n"
+        "  {day:'2026-12-16', input_tokens:450000, output_tokens:2200, cached_input_tokens:0, count:2},\n"
+        "]);\n"
+        "process.stdout.write(JSON.stringify({ emptyOk: empty.startsWith('<svg'), richOk: rich.startsWith('<svg') && !/NaN|Infinity/.test(rich), hits: (rich.match(/dash-hit/g) || []).length }));"
+    )
+    assert out == {"emptyOk": True, "richOk": True, "hits": 2}
