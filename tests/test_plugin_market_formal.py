@@ -914,3 +914,45 @@ process.stdout.write(JSON.stringify({ text: row.textContent }));
 """
     )
     assert '"a b"' in out["text"], out
+
+
+def test_mcp_install_ignores_table_headers_and_keys_inside_multiline_strings(
+    tmp_path: Path,
+) -> None:
+    prompt_ml = (
+        '"""Line 1 with [specialists.main] fake header\n'
+        'mcp = ["evil_from_string"]\n'
+        "another 'single' and \"double\" quote # not a comment\n"
+        'closing [mcp.fake] header"""'
+    )
+    literal_ml = (
+        "'''Literal block\n"
+        "[specialists.main]\n"
+        'mcp = ["also_fake"]\n'
+        "'''"
+    )
+    original = (
+        "# top comment\n"
+        "[models.kimi]\n"
+        f"system_prompt = {prompt_ml}\n"
+        f"notes = {literal_ml}\n\n"
+        '[specialists."main"]\n'
+        'model = "kimi"\n'
+        'mcp = [\n  "existing", # inline comment\n]\n'
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(original, encoding="utf-8")
+    mgr = ConversionManager(tmp_path)
+    review = mgr.review(_mcp_snapshot())
+    mgr.install(review["plan_id"], ["main"])
+    after = config.read_text(encoding="utf-8")
+    parsed = tomllib.loads(after)
+    before_parsed = tomllib.loads(original)
+    assert parsed["models"]["kimi"]["system_prompt"] == before_parsed["models"]["kimi"]["system_prompt"]
+    assert parsed["models"]["kimi"]["notes"] == before_parsed["models"]["kimi"]["notes"]
+    assert prompt_ml in after
+    assert literal_ml in after
+    assert sorted(parsed["specialists"]["main"]["mcp"]) == ["demo_mcp", "existing"], parsed["specialists"]
+    servers = parsed.get("mcp") or parsed.get("mcp_servers") or {}
+    assert "demo_mcp" in servers
+    assert "fake" not in servers
