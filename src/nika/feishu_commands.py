@@ -8,12 +8,15 @@ from collections.abc import Mapping
 from typing import Any, Protocol
 
 from .btw_mode import BTW_USAGE_TEXT
-from .contracts import ControlAction, ControlActionKind
+from .contracts import (
+    RESERVED_SLASH_NAMES,
+    ControlAction,
+    ControlActionKind,
+)
 from .error_view import queue_error_message
 from .ledger_records import display_thread_title
 from .plan_mode import invalidate_plan_cache
 from .progress import SPECIALIST_LABELS, specialist_label
-from .scheduler import _RESERVED_SLASH_NAMES
 from .wish_mode import WISH_SPECIALIST, WISH_USAGE_TEXT
 
 HELP_TEXT = (
@@ -522,7 +525,7 @@ async def handle_feishu_slash_command(
     skill_name = name[1:]
     if (
         skill_admin is not None
-        and skill_name not in _RESERVED_SLASH_NAMES
+        and skill_name not in RESERVED_SLASH_NAMES
         and _SKILL_NAME_RE.fullmatch(skill_name)
     ):
         role = (

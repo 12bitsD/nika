@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import threading
 import time
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nextloop import (
     Event,
@@ -24,6 +26,9 @@ from nextloop import (
 )
 
 from .error_view import redact_display_text
+
+if TYPE_CHECKING:
+    from .feishu import LiveStatusCardSession
 
 logger = logging.getLogger(__name__)
 
@@ -875,3 +880,95 @@ async def latest_turn_telemetry(
         logger.debug("Turn telemetry unavailable", exc_info=True)
         return ""
     return telemetry_from_traces(traces, elapsed_ms=elapsed_ms)
+
+
+class PreviewProgressBridge:
+    def __init__(
+        self,
+        card: LiveStatusCardSession,
+        *,
+        label: str = "",
+        can_finalize: Callable[[], bool] | None = None,
+        store: Any | None = None,
+        session_id: str = "",
+    ) -> None:
+        self.card = card
+        self._can_finalize = can_finalize
+        self._label = label
+        self._store = store
+        self._session_id = session_id
+        self._board_key = session_id or label or "main"
+        self._tracker = StepTracker(clock=card.clock)
+        self.card.steps_board.register(
+            self._board_key, self._tracker, label or "main"
+        )
+        self._loop = asyncio.get_running_loop()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._flushed = False
+        self._futures: list[Future[str]] = []
+
+    @property
+    def tracker(self) -> StepTracker:
+        return self._tracker
+
+    def steps_lines(self) -> tuple[str, ...]:
+        return self._tracker.lines()
+
+    def can_finalize(self) -> bool:
+        return self._can_finalize() if self._can_finalize is not None else True
+
+    async def _sync_traces(self) -> None:
+        if self._store is None or not self._session_id:
+            return
+        from nextloop import project_traces
+
+
+        try:
+            events = latest_turn_events(
+                await self._store.load_surface(self._session_id)
+            )
+            self._tracker.merge_traces(project_traces(events))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Step trace projection skipped: %s", exc)
+
+    async def _push_progress(self, *, with_traces: bool) -> str:
+        if with_traces:
+            await self._sync_traces()
+        fallback = self._tracker.status_line(self._label)
+        return await self.card.emit_progress(
+            self.card.steps_board.status_line(fallback)
+        )
+
+    def publish(self, event: PreviewEvent) -> None:
+        changed = self._tracker.feed(event)
+        if not changed:
+            return
+        with_traces = (
+            event.kind == PreviewKind.ATTEMPT_STARTED and event.step > 1
+        )
+        with self._lock:
+            if self._closed:
+                return
+            fut = asyncio.run_coroutine_threadsafe(
+                self._push_progress(with_traces=with_traces),
+                self._loop,
+            )
+            self._futures.append(fut)
+
+    async def flush(self) -> None:
+        with self._lock:
+            if self._flushed:
+                return
+            self._closed = True
+            tracked = list(self._futures)
+            self._futures.clear()
+        if tracked:
+            await asyncio.gather(
+                *(asyncio.wrap_future(f) for f in tracked),
+                return_exceptions=True,
+            )
+        await self._sync_traces()
+        self.card.steps_board.set_active(self._board_key, False)
+        await self.card.flush_progress()
+        self._flushed = True

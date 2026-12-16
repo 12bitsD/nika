@@ -19,15 +19,11 @@ import logging
 import mimetypes
 import re
 import secrets
-import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any, Protocol, cast, runtime_checkable
-
-from nextloop import PreviewEvent, PreviewKind
 
 from .attachments import DEFAULT_ATTACHMENT_MIME_TYPE, format_attachments_block
 from .contracts import (
@@ -39,7 +35,11 @@ from .contracts import (
     ReplyTarget,
     SpeakerContext,
 )
-from .progress import CardStepsBoard, StepTracker, agent_button_label
+from .progress import (
+    CardStepsBoard,
+    agent_button_label,
+)
+from .progress import PreviewProgressBridge as PreviewProgressBridge
 
 CARD_THROTTLE_SECONDS = 2.0
 
@@ -1352,99 +1352,6 @@ _PERMANENT_CARD_CODES = (
 def _is_permanent_card_error(exc: BaseException) -> bool:
     msg = str(exc)
     return any(code in msg for code in _PERMANENT_CARD_CODES)
-
-
-class PreviewProgressBridge:
-    def __init__(
-        self,
-        card: LiveStatusCardSession,
-        *,
-        label: str = "",
-        can_finalize: Callable[[], bool] | None = None,
-        store: Any | None = None,
-        session_id: str = "",
-    ) -> None:
-        self.card = card
-        self._can_finalize = can_finalize
-        self._label = label
-        self._store = store
-        self._session_id = session_id
-        self._board_key = session_id or label or "main"
-        self._tracker = StepTracker(clock=card.clock)
-        self.card.steps_board.register(
-            self._board_key, self._tracker, label or "main"
-        )
-        self._loop = asyncio.get_running_loop()
-        self._lock = threading.Lock()
-        self._closed = False
-        self._flushed = False
-        self._futures: list[Future[str]] = []
-
-    @property
-    def tracker(self) -> StepTracker:
-        return self._tracker
-
-    def steps_lines(self) -> tuple[str, ...]:
-        return self._tracker.lines()
-
-    def can_finalize(self) -> bool:
-        return self._can_finalize() if self._can_finalize is not None else True
-
-    async def _sync_traces(self) -> None:
-        if self._store is None or not self._session_id:
-            return
-        from nextloop import project_traces
-
-        from .progress import latest_turn_events
-
-        try:
-            events = latest_turn_events(
-                await self._store.load_surface(self._session_id)
-            )
-            self._tracker.merge_traces(project_traces(events))
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Step trace projection skipped: %s", exc)
-
-    async def _push_progress(self, *, with_traces: bool) -> str:
-        if with_traces:
-            await self._sync_traces()
-        fallback = self._tracker.status_line(self._label)
-        return await self.card.emit_progress(
-            self.card.steps_board.status_line(fallback)
-        )
-
-    def publish(self, event: PreviewEvent) -> None:
-        changed = self._tracker.feed(event)
-        if not changed:
-            return
-        with_traces = (
-            event.kind == PreviewKind.ATTEMPT_STARTED and event.step > 1
-        )
-        with self._lock:
-            if self._closed:
-                return
-            fut = asyncio.run_coroutine_threadsafe(
-                self._push_progress(with_traces=with_traces),
-                self._loop,
-            )
-            self._futures.append(fut)
-
-    async def flush(self) -> None:
-        with self._lock:
-            if self._flushed:
-                return
-            self._closed = True
-            tracked = list(self._futures)
-            self._futures.clear()
-        if tracked:
-            await asyncio.gather(
-                *(asyncio.wrap_future(f) for f in tracked),
-                return_exceptions=True,
-            )
-        await self._sync_traces()
-        self.card.steps_board.set_active(self._board_key, False)
-        await self.card.flush_progress()
-        self._flushed = True
 
 
 class StopAndIngestTarget(Protocol):

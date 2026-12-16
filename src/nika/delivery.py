@@ -48,7 +48,6 @@ from .feishu import (
     FeishuTransport,
     IdempotentCardTransport,
     OutboundMediaTransport,
-    PreviewProgressBridge,
 )
 from .ledger_records import (
     APPROVAL_SCOPES,
@@ -66,6 +65,7 @@ from .packs import SpecialistPack
 from .pocket import PocketCallbackNotice
 from .progress import (
     ApprovalBrief,
+    PreviewProgressBridge,
     build_approval_brief,
     encode_waiting_approval,
     latest_turn_telemetry,
