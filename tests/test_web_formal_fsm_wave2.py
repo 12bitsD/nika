@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-STATIC = (ROOT / "src" / "nika" / "static").as_uri() + "/"
-REPRO_WAVE2_JS = r"""const ROOT = process.argv[2] || '/root/.cache/nika-ui-formal-fix2/src/nika/static';
+STATIC = (ROOT / "src" / "nika" / "web" / "static").as_uri() + "/"
+REPRO_WAVE2_JS = r"""const ROOT = process.argv[2] || '/root/.cache/nika-ui-formal-fix2/src/nika/web/static';
 const S = 'file://' + ROOT + '/';
 const { ComposerController } = await import(S + 'composer.js');
 const { ThreadSession } = await import(S + 'session.js');
@@ -383,7 +383,7 @@ def test_composer_fifo_upload_gate_and_route_snapshot(tmp_path: Path) -> None:
     script = tmp_path / "repro.mjs"
     script.write_text(REPRO_WAVE2_JS, encoding="utf-8")
     proc = subprocess.run(
-        ["node", str(script), str(ROOT / "src" / "nika" / "static")],
+        ["node", str(script), str(ROOT / "src" / "nika" / "web" / "static")],
         capture_output=True,
         text=True,
         timeout=30,
@@ -443,7 +443,7 @@ def test_turns_resume_parent_rejects_cron_and_terminal_no_regress() -> None:
 
 
 def test_shell_ime_drop_overlay_fresh_skills_and_plan_queue() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ ComposerController }} from '{STATIC}composer.js';\n"

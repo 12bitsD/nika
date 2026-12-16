@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_composer_mode_toggle_persistence_and_keyboard_modes() -> None:
@@ -289,4 +289,4 @@ def test_queue_bar_shows_busy_elsewhere_hint() -> None:
         "await bar.refresh();\n"
         "process.stdout.write(JSON.stringify({ hint: bar.hintText() }));"
     )
-    assert "正忙其他会话" in out["hint"]
+    assert "等本卡当前任务收尾后按序执行" in out["hint"]

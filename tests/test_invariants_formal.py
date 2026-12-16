@@ -32,7 +32,6 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.auth import SESSION_COOKIE_NAME, SingleUserAuth
 from nika.config import WikiRepoConfig
 from nika.contracts import (
     ApprovalScope,
@@ -48,18 +47,19 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import ChildTaskSpec, NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.dreaming import DreamingEngine, DreamingProposal
-from nika.events import OutputEventBus
-from nika.feishu import RecordedFeishuTransport
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.packs import load_specialist_packs
-from nika.run_queue import RunQueue
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
-from nika.schedules import ScheduleRunner
-from nika.tools import NikaToolRuntime
-from nika.wiki_registry import WikiRegistry, register_wiki_registry_tools
+from nika.core.tools import NikaToolRuntime
+from nika.daemon.dreaming import DreamingEngine, DreamingProposal
+from nika.im.feishu import RecordedFeishuTransport
+from nika.memory.wiki_registry import WikiRegistry, register_wiki_registry_tools
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.run_queue import RunQueue
+from nika.runtime.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import ChildTaskSpec, NikaLedger
+from nika.watch.schedules import ScheduleRunner
+from nika.web.auth import SESSION_COOKIE_NAME, SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 # ===========================================================================
 # PART 1: FORMAL EXHAUSTIVE FINITE-STATE MODEL CHECKING
@@ -313,7 +313,7 @@ async def test_ce_2_1_recovery_resumes_queued_handoff_child(
         (specs_dir / name).mkdir()
         (specs_dir / name / "pack.toml").write_text(
             f'schema = "nika.specialist/v1"\nname = "{name}"\n'
-            'min_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
+            'min_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
         )
         (specs_dir / name / "AGENTS.md").write_text(f"{name}\n")
 
@@ -905,18 +905,18 @@ async def test_formal_skill_lifecycle_concrete_refinement(
     import shutil
 
     from nextloop import CandidateRequest, LoopConfig
-    from support import AckModelProvider
 
     from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
     from nika.contracts import SpecialistId, TaskStatus
     from nika.daemon.assembly import _load_serve_packs
-    from nika.db import NikaLedger
-    from nika.delivery import SchedulerDeps
-    from nika.events import OutputEventBus
-    from nika.feishu import RecordedFeishuTransport
-    from nika.packs import SpecialistPack
-    from nika.scheduler import NikaScheduler
-    from nika.skill_admin import SkillAdmin, register_skill_admin
+    from nika.im.feishu import RecordedFeishuTransport
+    from nika.runtime.delivery import SchedulerDeps
+    from nika.runtime.events import OutputEventBus
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.skills.packs import SpecialistPack
+    from nika.skills.skill_admin import SkillAdmin, register_skill_admin
+    from nika.storage.db import NikaLedger
+    from tests.support import AckModelProvider
 
     home = tmp_path / "home"
     ws = tmp_path / "ws"
@@ -1163,7 +1163,6 @@ async def test_formal_thread_queue_item_bfs_invariants(
 ) -> None:
     """Explore queue lifecycle transitions against real SQLite CAS methods."""
     from nextloop import FinishReason, ModelResponse
-    from support import build_ledger_store, make_scheduler_deps
 
     from nika.contracts import (
         QUEUE_DELETED_MARKER,
@@ -1174,8 +1173,9 @@ async def test_formal_thread_queue_item_bfs_invariants(
         ReplyTarget,
         TaskStatus,
     )
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     class _OkProvider:
         async def complete(

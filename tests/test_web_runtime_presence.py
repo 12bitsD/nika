@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 
-from support import REPO_ROOT, run_web_module
+from tests.support import REPO_ROOT, run_web_module
 
-_STATIC = (REPO_ROOT / "src/nika/static").as_uri() + "/"
+_STATIC = (REPO_ROOT / "src/nika/web/static").as_uri() + "/"
 
 
 def test_agent_bar_cross_card_busy_and_local_stop_preserves_remote() -> None:
@@ -22,7 +22,7 @@ def test_agent_bar_cross_card_busy_and_local_stop_preserves_remote() -> None:
         "    { specialist: 'coder', session_id: 's_c', status: 'queued',\n"
         "      busy_elsewhere: true, global_status: 'running',\n"
         "      running_thread_key: 'web:a', running_preview: 'heavy audit',\n"
-        "      queue_position: 2, ahead_count: 1, local_queued_count: 1 },\n"
+        "      queue_position: 1, ahead_count: 0, local_queued_count: 1 },\n"
         "    { specialist: 'eval', session_id: 's_e', status: 'running' },\n"
         "  ],\n"
         "});\n"
@@ -46,8 +46,8 @@ def test_agent_bar_cross_card_busy_and_local_stop_preserves_remote() -> None:
         "}));"
     )
     assert "◐" in out["busyText"]
-    assert "#2" in out["busyText"]
-    assert "正在其他会话执行" in out["busyTitle"]
+    assert "#1" in out["busyText"]
+    assert "本卡可并行 · 其他卡执行中" in out["busyTitle"]
     assert out["kept"] is True
     assert out["evalAfter"] == "done"
     assert out["afterStatus"] == "busy"

@@ -1,6 +1,6 @@
 schema = "nika.specialist/v1"
 name = "main"
-min_nextloop = "1.3.1"
+min_nextloop = "1.3.2"
 event_schema = "1.1"
 tools = [
   "wiki",
@@ -12,9 +12,10 @@ tools = [
   "pocket",
   "feishu_doc",
   "session_ctl",
+  "shard_merge",
   "message_peer",
   "team_ctl",
   "report_task",
   "consult_peer",
 ]
-skills = ["wiki", "feishu_doc", "team_ops"]
+skills = ["wiki", "feishu_doc", "team_ops", "shard_merge"]
