@@ -36,6 +36,7 @@ from nika.storage.db import NikaLedger
 from .auth import SingleUserAuth
 from .http_attachments import AttachmentApi
 from .http_auth import _auth_routes
+from .http_chatgpt_auth_api import ChatGPTAuthApi
 from .http_client_api import ClientThreadApi
 from .http_dashboard import DashboardApi
 from .http_errors import CACHE_NO_CACHE
@@ -78,6 +79,7 @@ class HttpDaemonDeps:
     workspace_roots: tuple[Path, ...] = ()
     worktree_root: Path | None = None
     scratch_root: Path | None = None
+    home_dir: Path | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
 
 
@@ -124,6 +126,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *WorkspaceApi(deps).routes(),
         *ClientThreadApi(deps).routes(),
         *ModelCatalogApi(deps).routes(),
+        *ChatGPTAuthApi(deps).routes(),
         *ImSettingsApi(deps).routes(),
         *SkillSettingsApi(deps).routes(),
         *SkillProposalApi(deps).routes(),
