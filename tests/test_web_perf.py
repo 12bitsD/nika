@@ -337,3 +337,53 @@ async def test_static_gzip_cache_avoids_recompressing_unchanged_assets(
     finally:
         mp.undo()
     assert counter["calls"] <= 1
+
+
+def test_chat_math_lazy_loads_once_and_reuses_settled_blocks() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ isKatexLoaded, loadKatex }} from '{_STATIC}math_render.js';\n"
+        "let lexedChars = 0;\n"
+        "let sanitizeCalls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (h) => { sanitizeCalls++; return h; },\n"
+        "  onLex: (n) => { lexedChars += n; },\n"
+        "});\n"
+        "const plainHost = new FakeEl('div');\n"
+        "const plainView = new MarkdownStreamView(fakeDoc, plainHost, { render });\n"
+        "plainView.finish('普通长消息 **加粗** `code`，价格 $100 和 $200。');\n"
+        "const loadedAfterPlain = isKatexLoaded();\n"
+        "plainView.dispose();\n"
+        "const parts = [];\n"
+        "for (let i = 0; i < 40; i++) {\n"
+        "  parts.push('## 第 ' + i + ' 节 $x_' + i + '$\\n\\n$$y_' + i + ' = ' + i + '$$\\n\\n');\n"
+        "}\n"
+        "const full = parts.join('') + '尾部持续追加文本。';\n"
+        "const host = new FakeEl('div');\n"
+        "const view = new MarkdownStreamView(fakeDoc, host, { render });\n"
+        "for (let pos = 0; pos < full.length; pos += 83) {\n"
+        "  view.update(full.slice(0, pos + 83), true);\n"
+        "}\n"
+        "const p1 = loadKatex();\n"
+        "const p2 = loadKatex();\n"
+        "const samePromise = p1 === p2;\n"
+        "await p1;\n"
+        "view.finish(full);\n"
+        "const firstEl = host.children[0];\n"
+        "const callsAtFinish = sanitizeCalls;\n"
+        "view.update(full + '再追加一段 $z$。', true);\n"
+        "const keptSettledDom = host.children[0] === firstEl;\n"
+        "const extraSettledSanitize = sanitizeCalls - callsAtFinish;\n"
+        "view.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  loadedAfterPlain, loadedAfterMath: isKatexLoaded(), samePromise,\n"
+        "  fullLen: full.length, lexedChars, keptSettledDom, extraSettledSanitize,\n"
+        "}));"
+    )
+    assert out["loadedAfterPlain"] is False
+    assert out["loadedAfterMath"] is True
+    assert out["samePromise"] is True
+    assert out["lexedChars"] < out["fullLen"] * 8
+    assert out["keptSettledDom"] is True
+    assert out["extraSettledSanitize"] <= 2

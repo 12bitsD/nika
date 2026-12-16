@@ -5,6 +5,7 @@ import {
   isLanguageLoaded,
   normalizeLang,
 } from './highlight.js';
+import { mathMarkedOptions, stepDisplayMathFence } from './math_render.js';
 import {
   SANITIZE_CONFIG,
   createDomPurifySanitizer,
@@ -100,6 +101,7 @@ function createMarked(escapeRawHtml) {
     gfm: true,
     breaks: true,
     renderer: buildRenderer({ escapeRawHtml }),
+    ...mathMarkedOptions(),
   });
 }
 
@@ -204,6 +206,12 @@ function stepTopLevelLine(state, line) {
     state.fenceIndent = lead.length;
     return;
   }
+  if (rest.includes('$') || rest.includes('\\[')) {
+    stepDisplayMathFence(state, rest);
+    if (state.mathEnd) {
+      return;
+    }
+  }
   if (!rest.startsWith('<')) {
     return;
   }
@@ -220,6 +228,8 @@ function stepFrontierLine(state, line) {
     if (closesFence(line, state)) {
       state.fence = '';
     }
+  } else if (state.mathEnd) {
+    stepDisplayMathFence(state, line);
   } else if (state.htmlEnd) {
     if (line.toLowerCase().includes(state.htmlEnd)) {
       state.htmlEnd = '';
@@ -251,12 +261,12 @@ function readLine(text, pos) {
 }
 
 function isSettledBoundary(state) {
-  return !state.fence && !state.htmlEnd && state.htmlDepth === 0;
+  return !state.fence && !state.mathEnd && !state.htmlEnd && state.htmlDepth === 0;
 }
 
 function findSafeFrontier(text, start) {
   const state = {
-    fence: '', fenceIndent: 0, htmlDepth: 0, htmlEnd: '', listActive: false,
+    fence: '', fenceIndent: 0, htmlDepth: 0, htmlEnd: '', mathEnd: '', listActive: false,
   };
   let pos = start;
   let candidate = -1;
@@ -349,6 +359,7 @@ function collectSliceRefs(slice, out = new Set()) {
       tok.type === 'codespan' ||
       tok.type === 'escape' ||
       tok.type === 'html' ||
+      tok.type === 'math' ||
       tok.type === 'def'
     ) {
       continue;
