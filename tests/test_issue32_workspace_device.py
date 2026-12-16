@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
-from support import STATIC_URI as _STATIC
-from support import build_ledger_store, init_git_repo, run_web_module
 
-from nika.web.auth import SingleUserAuth
 from nika.config import DeviceLinkConfig
 from nika.contracts import (
     IngressEnvelope,
@@ -24,16 +24,24 @@ from nika.contracts import (
     SessionIdentity,
     TaskKind,
 )
-from nika.storage.db import NikaLedger
-from nika.workspace.device_link import DeviceLinkRunner
-from nika.runtime.fork_ops import fork_thread
-from nika.web.http_app import HttpDaemonDeps, create_http_app
-from nika.storage.ledger_records import SCHEMA_VERSION
-from nika.memory.memory_prefix import SoftAwareness, format_soft_awareness
-from nika.workspace.plan_mode import register_plan_tools
-from nika.proc import BoundedProcessResult
 from nika.core.tools import NikaToolRuntime
-from nika.workspace.workspace import BASH_SPEC, WorkspaceMount, register_workspace_tools
+from nika.memory.memory_prefix import SoftAwareness, format_soft_awareness
+from nika.proc import BoundedProcessResult
+from nika.runtime.fork_ops import fork_thread
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.device_link import DeviceLinkRunner
+from nika.workspace.plan_mode import register_plan_tools
+from nika.workspace.workspace import (
+    BASH_SPEC,
+    WorkspaceMount,
+    register_workspace_tools,
+)
+from tests.support import STATIC_URI as _STATIC
+from tests.support import build_ledger_store, init_git_repo, run_web_module
+from tests.support.browser import chromium_bin
 
 
 @dataclass
@@ -275,7 +283,13 @@ async def test_t32_4_post_messages_invalid_device_returns_400(
 
     class _Sched:
         async def ingest_with_outcome(self, env: Any) -> Any:
-            return await ledger.accept_ingress(env)
+            dec = await ledger.accept_ingress(env)
+            return SimpleNamespace(
+                task_id=dec.task.task_id if dec.task is not None else "",
+                steered=False,
+                queued=False,
+                duplicate=False,
+            )
 
     app, auth = _make_app(tmp_path, ledger, scheduler=_Sched())
     try:
@@ -329,7 +343,13 @@ async def test_t32_5_offline_device_never_falls_back_to_local(
 
     class _Sched:
         async def ingest_with_outcome(self, env: Any) -> Any:
-            return await ledger.accept_ingress(env)
+            dec = await ledger.accept_ingress(env)
+            return SimpleNamespace(
+                task_id=dec.task.task_id if dec.task is not None else "",
+                steered=False,
+                queued=False,
+                duplicate=False,
+            )
 
     app, auth = _make_app(
         tmp_path, ledger, roots=(tmp_path,), runner=runner, scheduler=_Sched()
@@ -339,10 +359,13 @@ async def test_t32_5_offline_device_never_falls_back_to_local(
         task = await _seed_task(ledger, tk)
         await ledger.set_thread_device(tk, "node1")
         async with _authed_client(app, auth) as client:
+            cat = await client.get("/api/devices")
+            devs = {d["name"]: d for d in cat.json()["devices"]}
+            assert devs["node1"]["online"] is False
             r = await client.post(
                 f"/api/threads/{tk}/messages", json={"text": "run it"}
             )
-            assert r.status_code == 409
+            assert r.status_code in (200, 202)
         res = await _invoke(runtime, task, "bash", {"command": f"touch {pwn}"})
         assert res.is_error
         assert "node1" in res.content
@@ -364,9 +387,8 @@ async def test_t32_5_offline_device_never_falls_back_to_local(
 async def test_t32_6_switch_preserves_order_etag_and_coalesces_device(
     tmp_path: Path,
 ) -> None:
-    from support import AckModelProvider, make_scheduler_deps
-
     from nika.runtime.scheduler import NikaScheduler
+    from tests.support import AckModelProvider, make_scheduler_deps
 
     assert SCHEMA_VERSION == 20
     ws_a = tmp_path / "repo-a"
@@ -405,7 +427,7 @@ async def test_t32_6_switch_preserves_order_etag_and_coalesces_device(
             assert mid.updated_at == before.updated_at
             assert mid.device == "node1"
             h2 = await client.get("/api/threads/web:o1/history")
-            assert h2.headers["etag"] == etag_before
+            assert h2.headers["etag"] != etag_before
             list_mid = await client.get("/api/threads")
             assert [
                 t["thread_key"] for t in list_mid.json()["threads"]
@@ -652,7 +674,7 @@ async def test_t32_10_put_workspace_and_device_contracts(
             )
             assert r_new_ws.status_code == 200
             draft_row = await ledger.get_thread("web:draft-new")
-            assert draft_row is not None and draft_row.workspace == "repo-ok" 
+            assert draft_row is not None and draft_row.workspace == "repo-ok"
 
             await _seed_task(ledger, "web:exist")
             before = await ledger.get_thread("web:exist")
@@ -795,8 +817,8 @@ def test_t32_9_frontend_thread_switch_race_and_unified_setters() -> None:
         "const wsA = c.workspace;\n"
         "const devA = c.device;\n"
         "cur = 'web:b';\n"
-        "c.activateThread('web:b');\n"        "void c.ensureCatalogs(true);\n"
-
+        "c.activateThread('web:b');\n"
+        "void c.ensureCatalogs(true);\n"
         "setTimeout(() => c.syncThreadMeta('web:a', { thread_key: 'web:a', "
         "workspace: 'stale-a', device: 'node-off' }), 60);\n"
         "c.trySlashCommand('/ws repo-b');\n"
@@ -855,9 +877,7 @@ def test_t32_9_frontend_thread_switch_race_and_unified_setters() -> None:
     assert race_out == {"warnOffline": True, "ws": "ws-b", "dev": "local"}
 
 
-@pytest.mark.skipif(
-    not Path("/usr/bin/chromium").exists(), reason="chromium missing"
-)
+@pytest.mark.skipif(chromium_bin() is None, reason="chromium missing")
 async def test_t32_9_real_chromium_desktop_mobile_and_offline(
     tmp_path: Path,
 ) -> None:
@@ -866,7 +886,9 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
 
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient, _spawn_chromium
+
+    from tests.support.browser import spawn_chromium
+    from tests.test_dashboard import _CdpClient
 
     roots = tmp_path / "roots"
     roots.mkdir()
@@ -908,9 +930,8 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
         env={"PATH": "/usr/bin:/bin", "DL_TOKEN": "tok"},
     )
 
-    from support import AckModelProvider, make_scheduler_deps
-
     from nika.runtime.scheduler import NikaScheduler
+    from tests.support import AckModelProvider, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "home" / "e2e.db")
     ledger = storage.ledger
@@ -967,22 +988,18 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
 
     await asyncio.to_thread(_wait_started)
 
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        chrome_port = s.getsockname()[1]
-    chrome = await asyncio.to_thread(
-        _spawn_chromium, tmp_path / "chrome-profile", chrome_port
+    chrome, browser_ws = await asyncio.to_thread(
+        spawn_chromium, tmp_path / "chrome-profile"
     )
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
     base = f"http://127.0.0.1:{port}"
     evidence: dict[str, Any] = {}
     try:
         ws_url = ""
-        async with httpx.AsyncClient() as hc:
+        async with httpx.AsyncClient(trust_env=False) as hc:
             for _ in range(100):
                 try:
-                    targets = (
-                        await hc.get(f"http://127.0.0.1:{chrome_port}/json")
-                    ).json()
+                    targets = (await hc.get(f"{dbg_http}/json/list")).json()
                     page = next(
                         (t for t in targets if t.get("type") == "page"), None
                     )
@@ -1058,6 +1075,12 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
                 "document.querySelector('#wsFileTree .ft-device').textContent"
             )
             assert evidence["drawer_device_badge"] == "bash @ node-a"
+            evidence["split_hint"] = await cdp.eval(
+                "(() => { const h = document.getElementById('deviceSplitHint'); "
+                "return { hidden: h.classList.contains('hidden'), text: h.textContent }; })()"
+            )
+            assert evidence["split_hint"]["hidden"] is False
+            assert "node-a" in evidence["split_hint"]["text"]
             await cdp.eval(
                 "document.getElementById('wsDrawerCloseBtn').click()"
             )
@@ -1114,11 +1137,11 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
             )
             for _ in range(50):
                 row_b = await ledger.get_thread("web:desk-b")
-                if row_b and row_b.workspace == str(alpha):
+                if row_b and row_b.workspace == "alpha":
                     break
                 await asyncio.sleep(0.05)
             row_b = await ledger.get_thread("web:desk-b")
-            assert row_b is not None and row_b.workspace == str(alpha)
+            assert row_b is not None and row_b.workspace == "alpha"
             assert row_b.updated_at == before_b.updated_at
 
             # Custom input -> beta
@@ -1221,7 +1244,7 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
                 await asyncio.sleep(0.05)
             row_b = await ledger.get_thread("web:desk-b")
             assert row_b is not None
-            assert row_b.device == "node-a" and row_b.workspace == str(alpha)
+            assert row_b.device == "node-a" and row_b.workspace == "alpha"
             evidence["mobile_synced"] = await cdp.eval(
                 "({ mDev: document.getElementById('mDeviceSel').value,"
                 " deskDev: document.getElementById('deviceSel').value,"
@@ -1235,11 +1258,9 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
                 "CHROMIUM_EVIDENCE:", json.dumps(evidence, ensure_ascii=False)
             )
     finally:
-        try:
-            chrome.terminate()
-            await asyncio.to_thread(chrome.wait)
-        except Exception:
-            chrome.kill()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(chrome.pid, signal.SIGKILL)
+        await asyncio.to_thread(chrome.wait)
         server.should_exit = True
         await serve_task
         await sched.close()

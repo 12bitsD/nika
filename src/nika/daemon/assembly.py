@@ -322,9 +322,7 @@ def _feishu_sender_and_message(
     raw_event = payload.get("event")
     event = raw_event if isinstance(raw_event, Mapping) else payload
     sender = event.get("sender")
-    sender_id = (
-        sender.get("sender_id") if isinstance(sender, Mapping) else None
-    )
+    sender_id = sender.get("sender_id") if isinstance(sender, Mapping) else None
     actor_id = (
         str(sender_id.get("open_id", "")).strip()
         if isinstance(sender_id, Mapping)
@@ -669,9 +667,7 @@ def _register_configured_wiki_tools(
             runtime,
             WikiMount(
                 work=(
-                    cfg.wikis["work"].root_path
-                    if "work" in cfg.wikis
-                    else None
+                    cfg.wikis["work"].root_path if "work" in cfg.wikis else None
                 ),
                 personal=(
                     cfg.wikis["personal"].root_path
@@ -738,9 +734,13 @@ def _configured_device_link_runner(
         resolved = str(explicit.resolve())
     else:
         resolved = shutil.which(dl_cfg.binary)
-    if not resolved:
-        return None
-    return DeviceLinkRunner(replace(dl_cfg, binary=resolved), env=env)
+    # Keep a runner even when `dl` is missing so threads bound to remote
+    # devices fail closed instead of short-circuiting to local execution.
+    return DeviceLinkRunner(
+        replace(dl_cfg, binary=resolved or str(explicit)),
+        env=env,
+        binary_available=resolved is not None,
+    )
 
 
 def _assemble_serve_tool_runtime(
@@ -955,9 +955,7 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = strip_custom_specialist_tools(
-            name, frozenset(route.tools)
-        )
+        configured = strip_custom_specialist_tools(name, frozenset(route.tools))
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})

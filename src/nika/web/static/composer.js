@@ -393,6 +393,7 @@ export class ComposerController {
       opts.push({ value: '__custom__', label: '自定义…', disabled: false });
       this._setSelectOptions(this.mWsSelect, opts, this.workspace || '');
     }
+    this._syncSplitHint();
   }
 
   updateDeviceUi() {
@@ -413,6 +414,18 @@ export class ComposerController {
         ? '当前绑定设备 ' + this.device + ' 已离线，请切回本机或在线节点'
         : 'bash 默认执行设备（文件工具仍操作本机工作区）';
     }
+    this._syncSplitHint();
+  }
+
+  _syncSplitHint() {
+    const hint = this.doc.getElementById('deviceSplitHint');
+    if (!hint) return;
+    const remote = Boolean(this.device && this.device !== 'local');
+    const show = remote && Boolean(this.workspace);
+    hint.classList.toggle('hidden', !show);
+    hint.textContent = show
+      ? 'bash 在远端 ' + this.device + ' 执行 · 文件工具仍在本地工作区'
+      : '';
   }
 
   toggleWsMenu(force) {
@@ -468,13 +481,15 @@ export class ComposerController {
   commitWorkspace() {
     const val = this.wsInput.value.trim();
     this.wsInput.classList.add('hidden');
+    if (this.hooks.tryBindWorkspace) {
+      void Promise.resolve(this.hooks.tryBindWorkspace(val)).catch(() => {});
+      return;
+    }
     if (this.hooks.openPalette) {
       this.hooks.openPalette('workspace', { query: val });
       return;
     }
-    if (this.hooks.tryBindWorkspace) {
-      void Promise.resolve(this.hooks.tryBindWorkspace(val)).catch(() => {});
-    }
+    this.setWorkspace(val);
   }
 
   cancelWorkspace() {
