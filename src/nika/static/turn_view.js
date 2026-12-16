@@ -27,6 +27,46 @@ function nodeContains(root, target) {
   return false;
 }
 
+export const USER_INPUT_SOURCE = Object.freeze({
+  kind: 'ingress',
+  sender: 'user',
+  role: 'user',
+  senderSpecialist: '',
+});
+
+/**
+ * Classify a turn from structured wire metadata (kind / sender / origin_call_id),
+ * never from prompt text. Handoffs forward the user's own prompt; peer_reply,
+ * dispatch, consult, and wish turns originate from specialists.
+ */
+export function resolveTurnSource(meta = {}) {
+  const kind = String(meta.kind || '').trim();
+  const callId = String(meta.origin_call_id || '');
+  let sender = String(meta.sender || '').trim();
+  if (!sender) {
+    if (kind === 'consult') {
+      sender = 'consult';
+    } else if (kind === 'dispatch') {
+      if (callId.startsWith('peer_reply_')) {
+        sender = 'peer_reply';
+      } else if (
+        meta.parent_task_id &&
+        callId === 'handoff_' + String(meta.parent_task_id)
+      ) {
+        sender = 'handoff';
+      } else {
+        sender = 'agent';
+      }
+    } else if (kind === 'ingress') {
+      sender = 'user';
+    }
+  }
+  const role =
+    !sender || sender === 'user' || sender === 'handoff' ? 'user' : 'peer';
+  const senderSpecialist = String(meta.sender_specialist || '').trim();
+  return { kind, sender, role, senderSpecialist };
+}
+
 export class TurnView {
   constructor(doc, taskId, specialist) {
     this.doc = doc;
@@ -40,6 +80,8 @@ export class TurnView {
     this.createdAt = '';
     this.steerBalance = new Map();
     this.userInputs = [];
+    this.source = resolveTurnSource();
+    this.promptText = '';
     this.longExpanded = false;
     this.body = null;
     this.longToggle = null;
@@ -172,6 +214,28 @@ export class TurnView {
       this.onPreserveAnchor(mount);
     } else {
       mount();
+    }
+  }
+
+  setSourceMeta(meta = {}) {
+    if (!meta) {
+      return;
+    }
+    const next = resolveTurnSource(meta);
+    if (next.kind || next.sender) {
+      this.source = {
+        kind: next.kind || this.source.kind,
+        sender: next.sender || this.source.sender,
+        role: next.role,
+        senderSpecialist: next.senderSpecialist || this.source.senderSpecialist,
+      };
+    } else if (next.senderSpecialist && !this.source.senderSpecialist) {
+      this.source = { ...this.source, senderSpecialist: next.senderSpecialist };
+    }
+    for (const input of this.userInputs) {
+      if (!input.explicitSource && !input.source.kind && !input.source.sender) {
+        input.source = { ...this.source };
+      }
     }
   }
 
@@ -800,7 +864,14 @@ export class TurnView {
     content.className = 'user-line-text';
     content.textContent = text;
     el.append(sign, content);
-    const entry = { el, text: String(text || ''), isSteer, copyBtn: null };
+    const entry = {
+      el,
+      text: String(text || ''),
+      isSteer,
+      copyBtn: null,
+      source: opts.source ? { ...opts.source } : { ...this.source },
+      explicitSource: Boolean(opts.source),
+    };
     if (!isSteer && this.isTopLevel) {
       const copyBtn = this.doc.createElement('button');
       copyBtn.type = 'button';

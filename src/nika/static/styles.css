@@ -640,6 +640,65 @@ a:hover { border-bottom-color: var(--accent); }
   overflow: hidden;
   overflow-wrap: anywhere;
 }
+.prompt-nav-peer {
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
+  padding: 4px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 44%;
+}
+.prompt-nav-peer-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
+}
+.prompt-nav-peer-toggle:hover { background: var(--surface-2); color: var(--fg-dim); }
+.prompt-nav-peer-label { flex: 1; min-width: 0; }
+.prompt-nav-peer-chev { font-size: 10px; color: var(--muted); }
+.prompt-nav-peer-count {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.prompt-nav-peer-list {
+  overflow-y: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.prompt-nav-item.is-peer { padding: 6px 8px; font-size: 11.5px; }
+.prompt-nav-from {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+  background: var(--surface-2);
+  border-radius: 4px;
+  padding: 1px 5px;
+  flex-shrink: 0;
+  max-width: 78px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.prompt-nav-item.is-peer.active .prompt-nav-from { color: var(--accent); background: var(--surface); }
 #promptNavBtn.active { color: var(--accent); background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 .boot-banner {
   padding: 32px 28px;
@@ -2985,7 +3044,8 @@ mark.find-hit.active,
   overflow-anchor: none;
   transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out);
 }
-.dispatch-card.is-located {
+.dispatch-card.is-located,
+.dispatch-card.is-anchor-target {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
