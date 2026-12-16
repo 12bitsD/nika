@@ -589,3 +589,171 @@ def test_idb_debounced_write_does_not_resurrect_after_invalidate() -> None:
         """
     )
     assert out == {"hasKey": False, "fresh": False}, out
+
+
+def _formal_running_history_revalidate_sse_case(
+    tid: str, raw_events: list, sse_tail: list
+) -> dict:
+    from types import SimpleNamespace
+
+    from nika.contracts import TaskKind, TaskStatus
+    from nika.runtime.events import _event_wire_dict
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+    from nika.web.http_sse import _merge_delta_run
+
+    HISTORY_CACHE.clear()
+    task = SimpleNamespace(
+        task_id=tid,
+        kind=TaskKind.INGRESS,
+        status=TaskStatus.RUNNING,
+        updated_at="2026-05-06T00:00:10+00:00",
+    )
+    hist_events = merge_windowed_events([task], raw_events)
+    sse_frame = _event_wire_dict(_merge_delta_run(sse_tail))
+    HISTORY_CACHE.clear()
+    turn = {
+        "task_id": tid,
+        "kind": "ingress",
+        "specialist": "main",
+        "session_id": f"s_{tid}",
+        "status": "running",
+        "prompt": "q",
+        "first_seq": raw_events[0].seq,
+        "last_seq": raw_events[-1].seq,
+    }
+    latest_seq = raw_events[-1].seq
+    out = run_web_module(
+        _TRACE_RUNNER_JS
+        + f"""
+const staticBase = {str(STATIC_URI)!r};
+const tag = '?reval=' + Math.random().toString(36).slice(2);
+const [{{ HistoryCache }}, {{ ThreadSession }}, {{ ThreadNavigator }}, {{ ThreadListModel }}, {{ FeedView }}] =
+  await Promise.all([
+    import(staticBase + 'history_cache.js' + tag),
+    import(staticBase + 'session.js' + tag),
+    import(staticBase + 'thread_nav.js' + tag),
+    import(staticBase + 'sidebar.js' + tag),
+    import(staticBase + 'turns.js' + tag),
+  ]);
+const cache = new HistoryCache();
+let pending = [];
+let source = null;
+const noop = () => {{}};
+const feed = new FeedView(fakeDoc, fakeDoc.createElement('div'), {{
+  bootStarters: () => [], onUserPrompt: noop, onRunning: noop,
+  onApproval: noop, onSettled: noop, currentThread: () => 'web:a',
+}});
+feed.reset();
+const session = new ThreadSession({{
+  cache,
+  fetchImpl: (url) => new Promise((resolve) => {{ pending.push({{ url, resolve }}); }}),
+  eventSourceFactory: () => {{ source = {{ close() {{}} }}; return source; }},
+}});
+const nav = new ThreadNavigator('web:a', {{
+  doc: fakeDoc, feed, session, agentBar: null,
+  api: async () => ({{ ok: true, headers: {{ get: () => null }}, json: async () => ({{}}) }}),
+  model: new ThreadListModel(),
+  sidebar: {{ renderContainer() {{}}, updateThreadTitle() {{}} }},
+  composer: {{ activateThread() {{}}, focus() {{}}, drafts: {{ saved: new Map(), failed: new Map() }} }},
+  isMobile: () => false,
+}});
+const settleTick = () => new Promise((r) => setImmediate(r));
+const histBody = {{
+  epoch: 'ep1', activity_seq: {latest_seq}, latest_seq: {latest_seq}, last_read_seq: 0,
+  has_more_turns: false, turns: [{json.dumps(turn)}], events: {json.dumps(hist_events)},
+}};
+// Cold open -> serves /history snapshot of the running task.
+void nav.open('web:a');
+await settleTick(); await settleTick();
+pending.shift()?.resolve({{
+  ok: true, status: 200, headers: {{ get: () => '"h1"' }},
+  json: async () => histBody,
+}});
+await settleTick(); await settleTick(); await settleTick();
+// Warm re-open -> serves cached snapshot then revalidates over HTTP (200).
+void nav.open('web:a');
+await settleTick(); await settleTick();
+while (pending.length) {{
+  pending.shift()?.resolve({{
+    ok: true, status: 200, headers: {{ get: () => '"h2"' }},
+    json: async () => histBody,
+  }});
+  await settleTick();
+}}
+await settleTick(); await settleTick(); await settleTick();
+const afterRevalidate = feed.turns.get({json.dumps(tid)})?._rawText || '';
+// SSE reconnect replays a coalesced delta run straddling the history watermark.
+source?.onmessage?.({{ data: JSON.stringify({json.dumps(sse_frame)}) }});
+await settleTick();
+const afterSse = feed.turns.get({json.dumps(tid)})?._rawText || '';
+session.close();
+process.stdout.write(JSON.stringify({{ afterRevalidate, afterSse }}));
+"""
+    )
+    return out
+
+
+def test_formal_running_multistep_revalidate_then_merged_sse_no_duplicate() -> (
+    None
+):
+    from nika.contracts import OutputEvent
+
+    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq,
+            thread_key="web:a",
+            task_id="t_fmulti",
+            session_id="s_t_fmulti",
+            specialist="main",
+            kind=kind,
+            payload=payload,
+            created_at="2026-05-06T00:00:00+00:00",
+        )
+
+    raw = [
+        _ev(20, "task_started", {"prompt": "q", "kind": "ingress"}),
+        _ev(21, "step", {"step": 1, "status": "running", "attempt": 1}),
+        _ev(22, "text_delta", {"step": 1, "attempt": 1, "delta": "First."}),
+        _ev(23, "step", {"step": 2, "status": "running", "attempt": 1}),
+        _ev(24, "text_delta", {"step": 2, "attempt": 1, "delta": "Second."}),
+    ]
+    tail = [
+        _ev(24, "text_delta", {"step": 2, "attempt": 1, "delta": "Second."}),
+        _ev(26, "text_delta", {"step": 2, "attempt": 1, "delta": " More."}),
+    ]
+    out = _formal_running_history_revalidate_sse_case("t_fmulti", raw, tail)
+    assert out["afterRevalidate"] == "First.\n\nSecond.", out
+    assert out["afterSse"] == "First.\n\nSecond. More.", out
+
+
+def test_formal_running_retry_attempt_revalidate_then_merged_sse_no_duplicate() -> (
+    None
+):
+    from nika.contracts import OutputEvent
+
+    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq,
+            thread_key="web:a",
+            task_id="t_fretry",
+            session_id="s_t_fretry",
+            specialist="main",
+            kind=kind,
+            payload=payload,
+            created_at="2026-05-06T00:00:00+00:00",
+        )
+
+    raw = [
+        _ev(10, "task_started", {"prompt": "q", "kind": "ingress"}),
+        _ev(11, "step", {"step": 1, "status": "running", "attempt": 1}),
+        _ev(12, "text_delta", {"step": 1, "attempt": 1, "delta": "ab"}),
+        _ev(13, "step", {"step": 1, "status": "retry", "attempt": 2}),
+        _ev(14, "text_delta", {"step": 1, "attempt": 2, "delta": "ab"}),
+    ]
+    tail = [
+        _ev(14, "text_delta", {"step": 1, "attempt": 2, "delta": "ab"}),
+        _ev(15, "text_delta", {"step": 1, "attempt": 2, "delta": "ef"}),
+    ]
+    out = _formal_running_history_revalidate_sse_case("t_fretry", raw, tail)
+    assert out["afterRevalidate"] == "abab", out
+    assert out["afterSse"] == "ababef", out
