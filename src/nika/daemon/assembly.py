@@ -12,38 +12,29 @@ from typing import Any, cast
 import httpx
 from nextloop import ModelProvider, SQLiteEventStore, ToolConfig
 
-from ..attachments import (
+from nika.config import NikaConfig
+from nika.contracts import ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS
+from nika.core.attachments import (
     AsrTranscriber,
     AttachmentStore,
     OpenAiWhisperTranscriber,
 )
-from ..auth import SingleUserAuth
-from ..config import NikaConfig
-from ..db import NikaLedger
-from ..device_link import (
-    DEVICE_LINK_SPEC,
-    DEVICE_TRANSFER_SPEC,
-    DeviceLinkRunner,
-    register_device_link_tools,
-    register_device_transfer_tools,
-)
-from ..events import OutputEventBus
-from ..extensions import FilesystemExtensionEngine
-from ..feishu import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     FeishuTransport,
     LarkApiFeishuTransport,
     RecordedFeishuTransport,
 )
-from ..feishu_doc import (
+from nika.im.feishu_doc import (
     FEISHU_DOC_SPEC,
     FeishuDocTransport,
     LarkCliFeishuDocTransport,
     register_feishu_doc_tools,
 )
-from ..feishu_hydrate import enrich_feishu_inbound_context
-from ..feishu_live import (
+from nika.im.feishu_hydrate import enrich_feishu_inbound_context
+from nika.im.feishu_live import (
     FeishuAppCredentials,
     FeishuCliEventBridge,
     FeishuWsBridge,
@@ -51,67 +42,82 @@ from ..feishu_live import (
     parse_feishu_multimodal_message,
     parse_lark_card_action,
 )
-from ..host_git import GIT_HOST_PUSH_SPEC, register_host_git_tools
-from ..http_app import HttpDaemonDeps, NikaHttpServer
-from ..lark_tools import LARK_FULL_SPEC, LARK_READ_SPEC, register_lark_cli_tools
-from ..local_jobs import (
-    JOB_CTL_SPEC,
-    LocalJobManager,
-    register_local_job_tools,
+from nika.im.lark_tools import (
+    LARK_FULL_SPEC,
+    LARK_READ_SPEC,
+    register_lark_cli_tools,
 )
-from ..mcp_bridge import build_nextloop_mcp_configs
-from ..memory_ops import MEMORY_CTL_SPEC
-from ..models import RoutingModelProvider, configured_model_alias
-from ..orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
-from ..packs import (
-    SpecialistPack,
-    load_specialist_packs,
-    strip_custom_specialist_tools,
-)
-from ..pocket import (
+from nika.im.pocket import (
     POCKET_TOOL_SPEC,
     PocketAdapter,
     PocketAdapterDeps,
     PocketRpcClient,
     register_pocket_tools,
 )
-from ..scheduler import (
-    MESSAGE_PEER_SPEC,
-    ORCHESTRATION_TOOLS,
-    TEAM_CTL_SPEC,
-    NikaScheduler,
-)
-from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
-from ..sessions import SESSION_CTL_SPEC, register_session_tools
-from ..skill_admin import (
-    SKILL_MANAGE_SPEC,
-    SkillAdmin,
-    register_skill_admin,
-)
-from ..tool_admin import (
-    TOOL_MANAGE_SPEC,
-    ToolGrantStore,
-    apply_tool_grants,
-    register_tool_admin,
-)
-from ..tools import NikaToolRuntime
-from ..trace_tools import SEARCH_TRACE_SPEC, register_trace_tools
-from ..watches import WATCH_CTL_SPEC, register_watch_tools
-from ..wiki import (
+from nika.memory.memory_ops import MEMORY_CTL_SPEC
+from nika.memory.wiki import (
     READ_TOOL_SPEC,
     WIKI_TOOL_SPEC,
     WikiMount,
     register_read_tool,
     register_wiki_tool,
 )
-from ..wiki_registry import (
+from nika.memory.wiki_registry import (
     WIKI_LOCATE_SPEC,
     WIKI_PROPOSE_SPEC,
     WIKI_READ_SPEC,
     WikiRegistry,
     register_wiki_registry_tools,
 )
-from ..workspace import (
+from nika.models.models import RoutingModelProvider, configured_model_alias
+from nika.runtime.events import OutputEventBus
+from nika.runtime.orchestration import CONSULT_PEER_SPEC, REPORT_TASK_SPEC
+from nika.runtime.scheduler import (
+    MESSAGE_PEER_SPEC,
+    ORCHESTRATION_TOOLS,
+    TEAM_CTL_SPEC,
+    NikaScheduler,
+)
+from nika.runtime.sessions import SESSION_CTL_SPEC, register_session_tools
+from nika.skills.mcp_bridge import build_nextloop_mcp_configs
+from nika.skills.packs import (
+    SpecialistPack,
+    load_specialist_packs,
+    strip_custom_specialist_tools,
+)
+from nika.skills.shard_merge import SHARD_MERGE_SPEC, register_shard_merge_tool
+from nika.skills.skill_admin import (
+    SKILL_MANAGE_SPEC,
+    SkillAdmin,
+    register_skill_admin,
+)
+from nika.skills.tool_admin import (
+    TOOL_MANAGE_SPEC,
+    ToolGrantStore,
+    apply_tool_grants,
+    register_tool_admin,
+)
+from nika.skills.trace_tools import SEARCH_TRACE_SPEC, register_trace_tools
+from nika.storage.db import NikaLedger
+from nika.watch.schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
+from nika.watch.watches import WATCH_CTL_SPEC, register_watch_tools
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.workspace.device_link import (
+    DEVICE_LINK_SPEC,
+    DEVICE_TRANSFER_SPEC,
+    DeviceLinkRunner,
+    register_device_link_tools,
+    register_device_transfer_tools,
+)
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.host_git import GIT_HOST_PUSH_SPEC, register_host_git_tools
+from nika.workspace.local_jobs import (
+    JOB_CTL_SPEC,
+    LocalJobManager,
+    register_local_job_tools,
+)
+from nika.workspace.workspace import (
     BASH_SPEC,
     EDIT_SPEC,
     GREP_SPEC,
@@ -119,7 +125,7 @@ from ..workspace import (
     WorkspaceMount,
     register_workspace_tools,
 )
-from ..worktrees import (
+from nika.workspace.worktrees import (
     WORKTREE_CTL_SPEC,
     WorktreeManager,
     register_worktree_tools,
@@ -141,6 +147,7 @@ _DECLARED_TOOL_SPECS = (
     LARK_FULL_SPEC,
     POCKET_TOOL_SPEC,
     SESSION_CTL_SPEC,
+    SHARD_MERGE_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
     WATCH_CTL_SPEC,
@@ -156,7 +163,6 @@ _DECLARED_TOOL_SPECS = (
     JOB_CTL_SPEC,
     MEMORY_CTL_SPEC,
 )
-ALL_DECLARED_TOOLS = tuple(spec.name for spec in _DECLARED_TOOL_SPECS)
 
 logger = logging.getLogger(__name__)
 
@@ -355,7 +361,7 @@ def _build_feishu_ws_bridge(
     burst_window_ms: int = 800,
     im_settings_store: Any | None = None,
 ) -> FeishuWsBridge | FeishuCliEventBridge:
-    from ..feishu_burst import FeishuBurstBatcher
+    from nika.im.feishu_burst import FeishuBurstBatcher
 
     adapter = FeishuAdapter(
         scheduler=scheduler,
@@ -392,7 +398,7 @@ def _build_feishu_ws_bridge(
     is_cli = ws_transport.strip().lower() == "lark_cli_event"
 
     async def _on_message(payload: Mapping[str, Any]) -> None:
-        from ..feishu_live import parse_cli_inbound_with_transport
+        from nika.im.feishu_live import parse_cli_inbound_with_transport
 
         actor_id, message = _feishu_sender_and_message(payload)
         if not actor_id or actor_id not in allowlist or message is None:
@@ -610,8 +616,8 @@ def _unusable_backend_reason(
 def _build_routing_provider_graph(
     config: NikaConfig, env: Mapping[str, str], ledger: NikaLedger
 ) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
-    from ..model_catalog import ModelCatalogStore
-    from ..model_routes import ModelRouteStore
+    from nika.model_catalog import ModelCatalogStore
+    from nika.model_routes import ModelRouteStore
 
     main = RoutingModelProvider.from_config(
         config,
@@ -752,9 +758,9 @@ def _assemble_serve_tool_runtime(
     )
     register_trace_tools(runtime, ledger)
     register_schedule_tools(runtime, ledger)
-    from ..bash_guard import register_bash_guard
-    from ..btw_mode import register_btw_guard
-    from ..plan_mode import register_plan_tools
+    from nika.runtime.btw_mode import register_btw_guard
+    from nika.workspace.bash_guard import register_bash_guard
+    from nika.workspace.plan_mode import register_plan_tools
 
     register_plan_tools(runtime, ledger)
     register_btw_guard(runtime)
@@ -773,17 +779,19 @@ def _assemble_serve_tool_runtime(
     jobs = local_jobs or LocalJobManager(
         cfg.runtime.home_dir, ledger, base_env=env
     )
+    mount = WorkspaceMount(
+        roots=cfg.workspace.roots,
+        scratch_roots=scratch_roots,
+        denied_write_roots=(cfg.runtime.home_dir / "specialists",),
+    )
     register_workspace_tools(
         runtime,
-        WorkspaceMount(
-            roots=cfg.workspace.roots,
-            scratch_roots=scratch_roots,
-            denied_write_roots=(cfg.runtime.home_dir / "specialists",),
-        ),
+        mount,
         base_env=env,
         device_link=dl_runner,
         local_jobs=jobs,
     )
+    register_shard_merge_tool(runtime, mount)
     wt_manager = WorktreeManager(
         cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
     )

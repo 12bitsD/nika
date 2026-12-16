@@ -8,20 +8,20 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
 )
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_sse import _global_activity_snapshot
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_sse import _global_activity_snapshot
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 class _NoopScheduler:
@@ -1140,7 +1140,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
     bus = OutputEventBus(ledger)
     try:
         from nika.contracts import TaskKind
-        from nika.ledger_records import ChildTaskSpec
+        from nika.storage.ledger_records import ChildTaskSpec
 
         parent_id = await _seed_ingress(ledger, "web:snap", "p1", "parent")
         await ledger.mark_task_running(parent_id)
@@ -1212,7 +1212,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
                     task_id=tid,
                     session_id="s1",
                     specialist="main",
-                    items=items,
+                    items=items,  # type: ignore[arg-type]
                 )
                 await ledger.settle_delivered(tid, f"fm_{i}", "done")
 
