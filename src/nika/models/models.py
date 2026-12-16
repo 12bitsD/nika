@@ -29,6 +29,7 @@ from nextloop import (
     AnthropicProvider,
     CandidateRequest,
     FinishReason,
+    Message,
     ModelProvider,
     ModelResponse,
     ModelUsage,
@@ -148,15 +149,79 @@ def _normalize_request_parameters(
     return params
 
 
+_INTERRUPTED_TOOL_RESULT = (
+    "[interrupted: tool result was not recorded before process restart]"
+)
+
+
+def _interrupted_tool_results(pending: Mapping[str, str]) -> list[Message]:
+    return [
+        Message(
+            role="tool",
+            content=_INTERRUPTED_TOOL_RESULT,
+            name=name,
+            tool_call_id=call_id,
+        )
+        for call_id, name in pending.items()
+    ]
+
+
+def _ensure_tool_response_pairing(
+    messages: tuple[Message, ...],
+) -> tuple[Message, ...]:
+    """Pair dangling assistant tool_calls with explicit interrupted outputs.
+
+    OpenAI Chat Completions and Responses both reject the whole request with
+    HTTP 400 when any assistant tool_call lacks a matching tool response (e.g.
+    a turn interrupted mid-tool-batch). Healthy transcripts are returned as the
+    exact same tuple so canonical bytes and KV-cache prefixes are untouched.
+    """
+    out: list[Message] = []
+    pending: dict[str, str] = {}
+    for msg in messages:
+        if msg.role == "tool":
+            if msg.tool_call_id:
+                pending.pop(msg.tool_call_id, None)
+        else:
+            out.extend(_interrupted_tool_results(pending))
+            pending.clear()
+            if msg.role == "assistant":
+                pending.update(
+                    (call.call_id, call.name)
+                    for call in msg.tool_calls
+                    if call.call_id
+                )
+        out.append(msg)
+    out.extend(_interrupted_tool_results(pending))
+    return tuple(out) if len(out) != len(messages) else messages
+
+
+def _with_paired_tool_responses(
+    request: CandidateRequest, *, purpose: str = "request"
+) -> CandidateRequest:
+    paired = _ensure_tool_response_pairing(request.messages)
+    if paired is request.messages:
+        return request
+    logger.warning(
+        "Synthesized %d missing tool response(s) for %s in session %s turn %s",
+        len(paired) - len(request.messages),
+        purpose,
+        request.session_id,
+        request.turn,
+    )
+    return replace(request, messages=paired)
+
+
 def _adapt_request_for_protocol(
     target: ModelProvider, request: CandidateRequest
 ) -> CandidateRequest:
+    adapted = _with_paired_tool_responses(request)
     params = _normalize_request_parameters(
-        _backend_protocol(target), request.parameters
+        _backend_protocol(target), adapted.parameters
     )
-    if params == request.parameters:
-        return request
-    return replace(request, parameters=params)
+    if params == adapted.parameters:
+        return adapted
+    return replace(adapted, parameters=params)
 
 
 def _is_reasoning_param_400(exc: ProviderError) -> bool:
@@ -2221,7 +2286,10 @@ class VisionModelProvider:
             return await self._delegate(
                 request, attempt=attempt, cancel=cancel, emit=emit
             )
-        url, body, headers = self._payload(request, idx, images)
+        prepared = _with_paired_tool_responses(
+            request, purpose="vision request"
+        )
+        url, body, headers = self._payload(prepared, idx, images)
         resp = await self._post_vision(url, body, headers)
         if resp.status_code >= 400:
             code = resp.status_code

@@ -81,11 +81,41 @@ def iter_surface_messages(
     return out
 
 
+def _turn_outcome_note(ev: Event) -> str:
+    status = str(ev.payload.get("status", "")).strip()
+    if not status or status == "completed":
+        return ""
+    error = " ".join(str(ev.payload.get("error", "")).split())[:200]
+    if error:
+        return f"[{status}: {error}]"
+    return f"[{status}: turn ended before assistant reply]"
+
+
+def _turn_outcome_notes(events: Sequence[Event]) -> dict[int, str]:
+    notes: dict[int, str] = {}
+    tool_turns: set[int] = set()
+    closed_turns: set[int] = set()
+    for ev in events:
+        if ev.event_type == EventType.TOOL_CALL:
+            tool_turns.add(ev.turn)
+        elif ev.event_type == EventType.TURN_END:
+            closed_turns.add(ev.turn)
+            note = _turn_outcome_note(ev)
+            if note:
+                notes[ev.turn] = note
+    for turn in tool_turns - closed_turns:
+        notes.setdefault(
+            turn, "[interrupted: tool call has no recorded turn end]"
+        )
+    return notes
+
+
 def _extract_turns(events: Sequence[Event]) -> list[tuple[str, str, str]]:
     """Group surface messages into ordered (timestamp, user, assistant) tuples."""
     user_texts: dict[int, str] = {}
     assistant_texts: dict[int, str] = {}
     timestamps: dict[int, str] = {}
+    turn_notes = _turn_outcome_notes(events)
     for turn, ts, role, content in iter_surface_messages(events):
         timestamps[turn] = ts
         text = content.strip()
@@ -98,7 +128,7 @@ def _extract_turns(events: Sequence[Event]) -> list[tuple[str, str, str]]:
         (
             timestamps.get(t, ""),
             user_texts.get(t, ""),
-            assistant_texts.get(t, ""),
+            assistant_texts.get(t, "") or turn_notes.get(t, ""),
         )
         for t in turns
     ]
