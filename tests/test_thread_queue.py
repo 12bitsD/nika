@@ -1263,7 +1263,9 @@ async def test_watch_steer_state_sync_carries_origin_event_id(
     try:
         tid = await sched.ingest(_env("ev_watch_base", "T1_RUNNING"))
         await asyncio.wait_for(provider.first_started.wait(), timeout=2)
-        async with deps.event_bus.subscribe("web:q24") as bus:
+        event_bus = deps.event_bus
+        assert event_bus is not None
+        async with event_bus.subscribe("web:q24") as bus:
             steered_tid = await sched.ingest(
                 _env("watch_notify:w42:3", "Watch 触发：目标已更新")
             )
