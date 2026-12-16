@@ -609,6 +609,23 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
                     "consult_peer",
                 ],
             )
+            if scale == "small":
+                # Isolate the disclosure-size threshold from main's built-in tool count.
+                heavy_tools = {
+                    "shard_merge",
+                    "session_ctl",
+                    "feishu_doc",
+                    "worktree_ctl",
+                    "job_ctl",
+                    "tool_manage",
+                    "message_peer",
+                    "team_ctl",
+                    "spec_card",
+                    "prove_audit",
+                }
+                for spec in runtime.catalog():
+                    if spec.name in heavy_tools:
+                        runtime.revoke_role(spec.name, "main")
             sched = NikaScheduler(
                 SchedulerDeps(
                     ledger=ledger,

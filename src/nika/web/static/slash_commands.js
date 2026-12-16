@@ -48,6 +48,17 @@ export class SlashCommandRouter {
       this.hooks.notify('用法: /wish <愿望或目标文件>');
       return 'prefill';
     }
+    if (name.toLowerCase() === '/prove') {
+      if (arg) {
+        return false;
+      }
+      if (canPrefill) {
+        this.composer?.setInputValue?.('/prove ');
+        this.composer?.focus?.();
+      }
+      this.hooks.notify('用法: /prove <任务>（按分级形式化验证节拍执行）');
+      return 'prefill';
+    }
     if (name.toLowerCase() === '/rewind') {
       return false;
     }
