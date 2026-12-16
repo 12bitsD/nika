@@ -106,6 +106,7 @@ class SchedulerDeps:
     workspace_roots: Sequence[Path] = ()
     worktrees: Any | None = None
     task_memory: Any | None = None
+    skill_routing: Any | None = None
 
 
 @dataclass(frozen=True)
