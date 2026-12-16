@@ -41,15 +41,15 @@ from nextloop.execute.result_read import with_result_reads
 
 from nika.contracts import (
     _BTW_SESSIONS,
-    BTW_USAGE_TEXT as BTW_USAGE_TEXT,
     BtwBusyError,
     BtwClosedError,
     SessionIdentity,
     TaskKind,
-    extract_btw_body as extract_btw_body,
-    is_btw_prompt as is_btw_prompt,
     is_btw_session,
 )
+from nika.contracts import BTW_USAGE_TEXT as BTW_USAGE_TEXT
+from nika.contracts import extract_btw_body as extract_btw_body
+from nika.contracts import is_btw_prompt as is_btw_prompt
 from nika.core.tools import NikaToolRuntime, PreToolHook
 from nika.core.wish_mode import render_context_snapshot
 from nika.error_view import redact_display_text

@@ -466,6 +466,7 @@ def _snapshot_search_backlog_tx(
             last_rowid=tail_rowid,
             tasks_by_sid={},
             accepted_by_sid={},
+            prior_calls={},
         )
     bounded: list[tuple[Any, ...]] = []
     total_bytes = 0

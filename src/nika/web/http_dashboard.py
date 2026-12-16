@@ -896,7 +896,7 @@ def _build_summary_payload(
             if ref_ts is not None
             else 0
         )
-        item = {
+        item: dict[str, Any] = {
             "task_id": str(r["task_id"]),
             "thread_key": str(r["thread_key"]),
             "specialist": str(r["specialist"]),
@@ -1347,7 +1347,7 @@ _USAGE_SELECT_SQL = (
 )
 
 
-def _local_day_for_row(row: sqlite3.Row, tz_offset_min: int) -> str:
+def _local_day_for_row(row: Mapping[str, Any], tz_offset_min: int) -> str:
     ts = _parse_iso_ts(row["created_at"])
     if ts is None:
         return str(row["day_local"] or row["day_utc"] or "")
@@ -1810,7 +1810,7 @@ def _memory_inventory(root: Path | None) -> dict[str, Any]:
             "atom_count": 0,
             "conflicts": [],
         }
-    from .memory_store import list_all_atoms
+    from nika.memory.memory_store import list_all_atoms
 
     l0_path = _resolve_contained_file(root, root / "MEMORY.md")
     l0_bytes = 0

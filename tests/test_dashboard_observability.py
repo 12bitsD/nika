@@ -6,7 +6,7 @@ import asyncio
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -20,26 +20,30 @@ from nextloop import (
     ProviderError,
     SurfaceOp,
 )
-from support import AckModelProvider, build_ledger_store, make_scheduler_deps
 
-from nika.auth import SingleUserAuth
 from nika.config import ModelEntry, load_nika_config
-from nika.context_meter import SessionContextMeter, cache_hit_rate
 from nika.contracts import TaskStatus
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION
+from nika.core.context_meter import SessionContextMeter, cache_hit_rate
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
 from nika.model_catalog import ModelCatalogStore
-from nika.models import (
+from nika.models.models import (
     USAGE_LINEAGE,
     RoutingModelProvider,
     UsageEvent,
     estimate_cost_usd,
 )
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.watches import WatchRunner, watch_wire_dict
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION
+from nika.watch.watches import WatchRunner, watch_wire_dict
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import (
+    AckModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -60,7 +64,7 @@ def _make_app(
     return create_http_app(
         HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=scheduler or _NoopSched(),
+                scheduler=cast(Any, scheduler or _NoopSched()),
                 allowlist=frozenset({"ou_owner"}),
             ),
             auth=auth,
@@ -407,7 +411,7 @@ async def test_btw_and_compact_purpose_and_hud_consistency(
         step=1,
         attempt=1,
         event_type=EventType.ASSISTANT_ATTEMPT,
-        writer_epoch="w1",
+        writer_epoch=1,
         surface_op=SurfaceOp.NONE,
         occurred_at="2026-12-13T00:00:00Z",
         payload={
@@ -465,8 +469,8 @@ async def test_btw_and_compact_purpose_and_hud_consistency(
         from nextloop import Message, NewEvent
         from nextloop.events.codec import message_to_data
 
-        from nika.compact_ops import _execute_compact
         from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+        from nika.runtime.compact_ops import _execute_compact
 
         dec = await storage.ledger.accept_ingress(
             IngressEnvelope(

@@ -20,19 +20,17 @@ from nextloop import (
     SQLiteEventStore,
     SurfaceOp,
 )
-from support import chat_message_payload, record_session_turn
 
-from nika.attachments import AttachmentStore
-from nika.auth import SingleUserAuth
 from nika.config import ModelEntry
-from nika.context_meter import SessionContextMeter, cache_hit_rate
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
     TaskStatus,
 )
-from nika.dreaming import (
+from nika.core.attachments import AttachmentStore
+from nika.core.context_meter import SessionContextMeter, cache_hit_rate
+from nika.daemon.dreaming import (
     CandidateAtom,
     DreamingEngine,
     DreamingProposal,
@@ -40,13 +38,15 @@ from nika.dreaming import (
     filter_extracted_proposal,
     make_model_analyzer,
 )
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.memory_store import apply_ops, load_domain
-from nika.models import (
+from nika.memory.memory_store import apply_ops, load_domain
+from nika.models.models import (
     _tag_usage_protocol,
     estimate_cost_usd,
 )
-from nika.watches import watch_wire_dict
+from nika.watch.watches import watch_wire_dict
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import chat_message_payload, record_session_turn
 
 
 class _FakeProvider(ModelProvider):
@@ -252,8 +252,8 @@ def _init_git(mem: Path) -> None:
 async def test_dreaming_lint_degrades_and_persists_run_and_diff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika import dreaming as dream_mod
-    from nika.db import NikaLedger
+    from nika.daemon import dreaming as dream_mod
+    from nika.storage.db import NikaLedger
 
     db_path = tmp_path / "t.db"
     ledger = NikaLedger(db_path)
@@ -311,7 +311,7 @@ async def test_dreaming_lint_degrades_and_persists_run_and_diff(
     login = await auth.login_async("127.0.0.1", "pw-123456")
     app = create_http_app(
         HttpDaemonDeps(
-            feishu_adapter=None,
+            feishu_adapter=None,  # type: ignore[arg-type]
             ledger=ledger,
             auth=auth,
             memory_dir=mem,
@@ -344,8 +344,8 @@ async def test_dreaming_lint_degrades_and_persists_run_and_diff(
 async def test_unified_search_approvals_attachments_multiline_and_purge(
     tmp_path: Path,
 ) -> None:
-    from nika.db import NikaLedger
-    from nika.search_index import _extract_event_text, _prepare_doc_text
+    from nika.storage.db import NikaLedger
+    from nika.storage.search_index import _extract_event_text, _prepare_doc_text
 
     b64 = "iVBORw0KGgoAAAANSUhEUg" * 1200
     payload = {
@@ -391,7 +391,7 @@ async def test_unified_search_approvals_attachments_multiline_and_purge(
     login = await auth.login_async("127.0.0.1", "pw-123456")
     app = create_http_app(
         HttpDaemonDeps(
-            feishu_adapter=None,
+            feishu_adapter=None,  # type: ignore[arg-type]
             ledger=ledger,
             auth=auth,
             attachments=att_store,
@@ -515,7 +515,7 @@ async def test_unified_search_approvals_attachments_multiline_and_purge(
             assert "backlog" in ml.json() and "lagging" in ml.json()
 
         # Purged thread docs must never be resurrected by _commit_search_batch
-        from nika.search_index import (
+        from nika.storage.search_index import (
             _commit_search_batch,
             _SearchSnapshot,
             _TaskOwner,
@@ -630,7 +630,7 @@ _FAKE_SK = "sk-" + "1234567890abcdefghij"
 
 
 def test_watch_wire_dict_redacts_all_json_blobs() -> None:
-    from nika.ledger_records import WatchRecord
+    from nika.storage.ledger_records import WatchRecord
 
     rec = WatchRecord(
         watch_id="watch_1",

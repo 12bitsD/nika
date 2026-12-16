@@ -185,10 +185,9 @@ class WatchApi:
         await runner.wake_now(
             watch.watch_id, "kickoff:plan" if plan_first else "owner:create"
         )
-        fresh = await self._deps.ledger.get_watch(watch.watch_id)
         return JSONResponse(
             {
-                "watch": watch_wire_dict(fresh or watch),
+                "watch": watch_wire_dict(watch),
                 "requires_approval": needs_approval,
             },
             status_code=201,
@@ -217,17 +216,22 @@ class WatchApi:
             add_wakes = _nonneg_int_field(payload, "add_wakes")
             add_tokens = _nonneg_int_field(payload, "add_token_budget")
             reset_tokens = bool(payload.get("reset_tokens", False))
-            kwargs = {
-                "add_wakes": add_wakes,
-                "add_token_budget": add_tokens,
-                "reset_tokens": reset_tokens,
-            }
-            updated = await runner.control_watch(wid, action, **kwargs)
+            updated = await runner.control_watch(
+                wid,
+                action,
+                add_wakes=add_wakes,
+                add_token_budget=add_tokens,
+                reset_tokens=reset_tokens,
+            )
             if updated is None:
                 by_sched = await self._deps.ledger.get_watch_by_schedule(wid)
                 if by_sched is not None:
                     updated = await runner.control_watch(
-                        by_sched.watch_id, action, **kwargs
+                        by_sched.watch_id,
+                        action,
+                        add_wakes=add_wakes,
+                        add_token_budget=add_tokens,
+                        reset_tokens=reset_tokens,
                     )
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)

@@ -62,6 +62,7 @@ from nika.core.wish_mode import (
     wish_requests_fix,
 )
 from nika.core.write_journal import JournalEntry
+from nika.redaction import redact_secrets
 from nika.timing import observe
 
 from . import db_migrations, watch_store
@@ -153,7 +154,6 @@ from .ledger_records import (
     normalize_custom_title,
     normalize_group_name,
 )
-from .redaction import redact_secrets
 from .search_index import (
     SEARCH_SCHEMA_SQL,
     clean_query,

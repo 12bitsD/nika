@@ -475,7 +475,7 @@ def _sync_catalog_pricing(
                 cur_alias = match.group(1)
             out.append(line)
             continue
-        if cur_alias in pricing:
+        if cur_alias is not None and cur_alias in pricing:
             key = stripped.split("=", 1)[0].strip() if "=" in stripped else ""
             if key in price_keys:
                 if key in pricing[cur_alias]:
