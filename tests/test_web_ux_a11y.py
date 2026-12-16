@@ -246,11 +246,21 @@ def test_approval_keyboard_shortcut_triggers_decide_once() -> None:
         "  onHashThread() {}, onDecide: (d) => decisions.push(d),\n"
         "});\n"
         "showApprovalUi(doc, { id: 'a1', text: 'push?' });\n"
+        "const bar = doc.getElementById('decisionBar');\n"
+        "const note = doc.getElementById('decisionNote');\n"
+        "bar.appendChild(note);\n"
+        "let composerPrevented = false;\n"
+        "listeners.keydown({\n"
+        "  target: doc.getElementById('msgInput'),\n"
+        "  key: 'Enter', metaKey: true,\n"
+        "  preventDefault() { composerPrevented = true; },\n"
+        "});\n"
         "let prevented = false;\n"
         "listeners.keydown({\n"
+        "  target: note,\n"
         "  key: 'Enter', metaKey: true,\n"
         "  preventDefault() { prevented = true; },\n"
         "});\n"
-        "process.stdout.write(JSON.stringify({ decisions, prevented }));"
+        "process.stdout.write(JSON.stringify({ decisions, prevented, composerPrevented }));"
     )
-    assert out == {"decisions": ["approve"], "prevented": True}
+    assert out == {"decisions": ["approve"], "prevented": True, "composerPrevented": False}
