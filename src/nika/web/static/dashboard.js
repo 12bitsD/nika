@@ -198,6 +198,8 @@ export class DashboardController {
     this.compactions = null;
     this.compactionCases = [];
     this.compactionCli = '';
+    this.compactionsLoadedDays = 0;
+    this.compactionsLoading = false;
     this.compactionDetailCache = new Map();
     this.archiveDraftKey = '';
     this.automationFilters = this._loadAutomationFilters();
@@ -402,37 +404,24 @@ export class DashboardController {
     this.abortCtrl = ctrl;
     const reqOpt = ctrl ? { signal: ctrl.signal } : {};
     try {
-      const [dashRes, watchRes, imRes, compRes, compCasesRes] = await Promise.all([
+      const [dashRes, watchRes, imRes] = await Promise.all([
         this.hooks.api(`/api/dashboard?days=${this.days}&include_memory=0`, reqOpt),
         this.hooks.api('/api/watches', reqOpt),
         this.hooks.api('/api/im/status', reqOpt).catch(() => null),
-        this.hooks.api(`/api/dashboard/compactions?days=${this.days}`, reqOpt).catch(() => null),
-        this.tab === 'compactions'
-          ? this.hooks.api('/api/dashboard/compactions/cases', reqOpt).catch(() => null)
-          : null,
       ]);
       if (!dashRes.ok || !watchRes.ok) {
         throw new Error(`HTTP ${dashRes.status}/${watchRes.status}`);
       }
-      const [dash, watchPayload, imPayload, compPayload, compCasesPayload] = await Promise.all([
+      const [dash, watchPayload, imPayload] = await Promise.all([
         dashRes.json(),
         watchRes.json(),
         imRes && imRes.ok ? imRes.json().catch(() => null) : null,
-        compRes && compRes.ok ? compRes.json().catch(() => null) : null,
-        compCasesRes && compCasesRes.ok ? compCasesRes.json().catch(() => null) : null,
       ]);
       if (seq !== this.refreshSeq || (ctrl && this.abortCtrl !== ctrl)) {
         return;
       }
       const prevMemory = this.data?.memory;
       this.data = dash || {};
-      if (compPayload && compPayload.kpi) {
-        this.compactions = compPayload;
-      }
-      if (compCasesPayload && Array.isArray(compCasesPayload.cases)) {
-        this.compactionCases = compCasesPayload.cases;
-        this.compactionCli = compCasesPayload.cli_command || '';
-      }
       if (!this.data.memory && prevMemory) {
         this.data.memory = prevMemory;
       }
@@ -462,6 +451,9 @@ export class DashboardController {
         this.renderChrome();
       }
       this.renderBody({ quiet });
+      if (this.tab === 'compactions') {
+        void this.ensureCompactionsLoaded({ force: true });
+      }
     } catch (err) {
       if (err?.name === 'AbortError' || seq !== this.refreshSeq || quiet) {
         return;
@@ -629,6 +621,54 @@ export class DashboardController {
     }
     if (this.tab === 'memory' && !this.data?.memory) {
       void this.ensureMemoryLoaded();
+    }
+    if (
+      this.tab === 'compactions' &&
+      (!this.compactions || this.compactionsLoadedDays !== this.days)
+    ) {
+      void this.ensureCompactionsLoaded();
+    }
+  }
+
+  async ensureCompactionsLoaded({ force = false } = {}) {
+    if (this.compactionsLoading) {
+      return;
+    }
+    if (!force && this.compactions && this.compactionsLoadedDays === this.days) {
+      return;
+    }
+    this.compactionsLoading = true;
+    const requestedDays = this.days;
+    try {
+      const [compRes, casesRes] = await Promise.all([
+        this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`),
+        this.hooks.api('/api/dashboard/compactions/cases'),
+      ]);
+      if (!compRes || !compRes.ok) {
+        throw new Error(`HTTP ${compRes ? compRes.status : 0}`);
+      }
+      const [compPayload, casesPayload] = await Promise.all([
+        compRes.json(),
+        casesRes && casesRes.ok ? casesRes.json().catch(() => null) : null,
+      ]);
+      this.compactions = compPayload || {};
+      this.compactionsLoadedDays = requestedDays;
+      if (casesPayload && Array.isArray(casesPayload.cases)) {
+        this.compactionCases = casesPayload.cases;
+        this.compactionCli = casesPayload.cli_command || '';
+      }
+      if (this.tab === 'compactions') {
+        this.renderBody({ quiet: true });
+      }
+    } catch {
+      if (this.tab === 'compactions' && !this.compactions) {
+        const body = this.bodyEl();
+        body?.replaceChildren(
+          this.el('div', 'dash-empty', '压缩统计加载失败，请稍后点击刷新重试。'),
+        );
+      }
+    } finally {
+      this.compactionsLoading = false;
     }
   }
 
@@ -804,29 +844,6 @@ export class DashboardController {
     }
     bottomRow.appendChild(actCard);
     body.appendChild(bottomRow);
-
-    const compKpi = this.compactions?.kpi;
-    if (compKpi && compKpi.total_count > 0) {
-      const compCard = this.sectionCard(
-        '上下文压缩',
-        `近 ${this.days} 天 ${compKpi.total_count} 次 · 查看详情 →`,
-        'compactions',
-      );
-      const recentComps = (this.compactions.recent || []).slice(0, 3);
-      const list = this.el('div', 'dash-compact-list');
-      recentComps.forEach((r) => {
-        const row = this.el('button', 'dash-compact-row');
-        row.type = 'button';
-        row.append(
-          this.el('div', 'dash-compact-title', `${r.specialist} · ${r.trigger === 'manual' ? '手动' : '自动'} · ${formatCompactTokens(r.pre_tokens)} → ${formatCompactTokens(r.post_tokens)}`),
-          this.el('div', 'dash-compact-sub', `${formatTaskTime(r.occurred_at)} · 耗时 ${(Number(r.duration_ms || 0) / 1000).toFixed(1)}s`),
-        );
-        row.onclick = () => this.switchTab('compactions');
-        list.appendChild(row);
-      });
-      compCard.appendChild(list);
-      body.appendChild(compCard);
-    }
   }
 
   bindChartHover(wrap, tooltip) {
@@ -1864,6 +1881,7 @@ export class DashboardController {
     const key = `${rec.session_id}_${rec.seq}`;
     if (!this.compactionDetailCache.has(key)) {
       container.replaceChildren(this.el('div', 'dash-empty sm', '加载压缩详情…'));
+      let entry;
       try {
         const res = await this.hooks.api(
           `/api/dashboard/compactions/detail?session_id=${encodeURIComponent(rec.session_id)}&seq=${encodeURIComponent(rec.seq)}`,
@@ -1871,11 +1889,18 @@ export class DashboardController {
         if (!res || !res.ok) {
           throw new Error(`HTTP ${res ? res.status : 0}`);
         }
-        const detail = await res.json();
-        this.compactionDetailCache.set(key, detail);
+        entry = await res.json();
       } catch {
-        this.compactionDetailCache.set(key, { error: true });
+        entry = { error: true };
       }
+      // Bound in-memory detail cache to 30 entries to avoid unbounded growth.
+      if (this.compactionDetailCache.size >= 30) {
+        const oldest = this.compactionDetailCache.keys().next().value;
+        if (oldest !== undefined) {
+          this.compactionDetailCache.delete(oldest);
+        }
+      }
+      this.compactionDetailCache.set(key, entry);
     }
     const detail = this.compactionDetailCache.get(key) || {};
     container.replaceChildren();

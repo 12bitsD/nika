@@ -805,3 +805,38 @@ async def test_archive_body_cap_ratio_fallback_and_offloop_redaction(
             assert all("MainThread" not in name for name in thread_names)
     finally:
         await ledger.close()
+
+
+def test_compaction_api_lazy_loaded_only_when_tab_opened() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const urls = [];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  setMobilePage: () => {},\n"
+        "  api: async (url) => {\n"
+        "    urls.push(url);\n"
+        "    if (url.startsWith('/api/dashboard/compactions/cases')) {\n"
+        "      return { ok: true, status: 200, json: async () => ({ cases: [], cli_command: '' }) };\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions')) {\n"
+        "      return { ok: true, status: 200, json: async () => ({ kpi: { total_count: 0 }, daily: [], specialists: [], recent: [] }) };\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, status: 200, json: async () => ({ watches: [] }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => ({ overview: {}, usage_daily: [], specialists: [] }) };\n"
+        "  },\n"
+        "});\n"
+        "dash.open();\n"
+        "await new Promise((r) => setTimeout(r, 25));\n"
+        "const beforeTab = urls.filter((u) => u.includes('/compactions')).length;\n"
+        "dash.switchTab('compactions');\n"
+        "await new Promise((r) => setTimeout(r, 25));\n"
+        "dash.renderBody({ quiet: true });\n"
+        "await new Promise((r) => setTimeout(r, 25));\n"
+        "const afterTab = urls.filter((u) => u.includes('/compactions')).length;\n"
+        "clearInterval(dash.timer);\n"
+        "process.stdout.write(JSON.stringify({ beforeTab, afterTab }));"
+    )
+    assert out == {"beforeTab": 0, "afterTab": 2}
