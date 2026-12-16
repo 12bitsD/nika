@@ -505,15 +505,71 @@ def _section_path(header_inner: str) -> tuple[str, ...]:
     return tuple(parts)
 
 
+def _scan_toml(text: str) -> tuple[bytearray, list[int]]:
+    """Mark code characters (outside strings/comments) and bracket depth."""
+    n = len(text)
+    code = bytearray(n)
+    depth_at = [0] * n
+    depth = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            basic = quote[0] == '"'
+            i += 3
+            while i < n:
+                if basic and text[i] == "\\":
+                    i += 2
+                    continue
+                if text.startswith(quote, i):
+                    i += 3
+                    while i < n and text[i] == quote[0]:
+                        i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"' or ch == "'":
+            basic = ch == '"'
+            quote = ch
+            i += 1
+            while i < n:
+                c = text[i]
+                if basic and c == "\\":
+                    i += 2
+                    continue
+                if c == quote or c == "\n":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        code[i] = 1
+        depth_at[i] = depth
+        i += 1
+    return code, depth_at
+
+
 def _table_spans(text: str) -> list[tuple[tuple[str, ...], int, int]]:
     """Return (table_path, body_start_offset, body_end_offset) for each table."""
+    code, depth_at = _scan_toml(text)
     lines = text.splitlines(keepends=True)
     headers: list[tuple[tuple[str, ...], int, int]] = []
     offset = 0
     for line in lines:
         m = _SECTION_RE.match(line)
         if m:
-            headers.append((_section_path(m.group(1)), offset, offset + len(line)))
+            bracket_col = line.find("[")
+            pos = offset + bracket_col
+            if bracket_col >= 0 and code[pos] and depth_at[pos] == 1:
+                headers.append((_section_path(m.group(1)), offset, offset + len(line)))
         offset += len(line)
     spans: list[tuple[tuple[str, ...], int, int]] = []
     for idx, (path, _h_start, body_start) in enumerate(headers):
@@ -524,39 +580,21 @@ def _table_spans(text: str) -> list[tuple[tuple[str, ...], int, int]]:
 
 def _replace_key_in_span(body: str, key: str, new_line: str) -> str | None:
     """Replace a top-level key (including multi-line arrays) inside a table body."""
+    code, depth_at = _scan_toml(body)
     pattern = re.compile(rf"(?m)^(\s*){re.escape(key)}\s*=")
-    m = pattern.search(body)
-    if m is None:
+    match: re.Match[str] | None = None
+    for candidate in pattern.finditer(body):
+        key_pos = candidate.start() + len(candidate.group(1))
+        if code[key_pos] and depth_at[key_pos] == 0:
+            match = candidate
+            break
+    if match is None:
         return None
+    m = match
     pos = m.end()
-    depth = 0
-    in_str = False
-    escaped = False
     while pos < len(body):
-        ch = body[pos]
-        if in_str:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "#":
-                nl = body.find("\n", pos)
-                if nl < 0:
-                    pos = len(body)
-                    break
-                pos = nl
-                continue
-            elif ch in "[{":
-                depth += 1
-            elif ch in "]}":
-                depth -= 1
-            elif ch == "\n" and depth <= 0:
-                break
+        if code[pos] and body[pos] == "\n" and depth_at[pos] == 0:
+            break
         pos += 1
     end = pos + 1 if pos < len(body) and body[pos] == "\n" else pos
     indent = m.group(1)
