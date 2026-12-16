@@ -79,6 +79,8 @@ export function transitionScroll(state, action) {
         : { ...state, pillVisible: true };
     case 'pin':
       return { ...state, mode: PINNED, pillVisible: false };
+    case 'unpin':
+      return { ...state, mode: READING, pillVisible: true, lastGesture: 'NONE' };
     case 'restore':
       return action.mode === READING
         ? { ...state, mode: READING, pillVisible: true }
@@ -158,22 +160,22 @@ export function stepBottomSettle(
   { now, height, distance, following = true },
 ) {
   if (!settle?.active || !following) {
-    return { active: false, follow: false, done: true };
+    return null;
   }
   const changed = height !== settle.lastHeight;
+  const follow = distance > 2;
   const next = {
-    ...settle,
+    active: true,
+    startedAt: settle.startedAt,
     lastHeight: height,
     lastChangeAt: changed ? now : settle.lastChangeAt,
+    follow,
   };
   if (now - next.startedAt >= BOTTOM_SETTLE_MAX_MS) {
-    return { active: false, follow: distance > 2, done: true };
+    return follow ? { ...next, active: false } : null;
   }
-  if (distance > 2) {
-    return { ...next, follow: true, done: false };
+  if (!follow && now - next.lastChangeAt >= BOTTOM_SETTLE_QUIET_MS) {
+    return null;
   }
-  if (now - next.lastChangeAt >= BOTTOM_SETTLE_QUIET_MS) {
-    return { active: false, follow: false, done: true };
-  }
-  return { ...next, follow: false, done: false };
+  return next;
 }

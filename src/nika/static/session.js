@@ -2,6 +2,7 @@ import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_HISTORY_RETRIES = 5;
 
 function makeContext(session, threadKey, handlers) {
   return Object.freeze({
@@ -75,8 +76,15 @@ export class ThreadSession {
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
-    // Keep the initial loading indicator steady across retry backoff instead
-    // of clearing and re-flashing it on every attempt; close() / settle ends it.
+    // Keep the initial loading indicator steady across bounded retry backoff;
+    // terminal failure or close() ends it and leaves the error notice visible.
+    this.retryFailures += 1;
+    if (this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES) {
+      this._endLoading(ctx);
+      ctx.handlers.onConnState('连接失败');
+      ctx.handlers.onError(message + '（已停止自动重试，可重新打开会话重试）');
+      return;
+    }
     ctx.handlers.onConnState('retry…');
     if (!isRetry) {
       ctx.handlers.onError(message);
@@ -84,7 +92,6 @@ export class ThreadSession {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    this.retryFailures += 1;
     const backoff = Math.min(this.retryFailures - 1, 3);
     const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
@@ -97,7 +104,9 @@ export class ThreadSession {
         this.connect(ctx);
         return;
       }
-      void this.open(ctx.threadKey, ctx.handlers, true);
+      // Internal history retry: reuse ctx so retryFailures and backoff keep
+      // advancing instead of being reset by open()/begin().
+      void this.openHistory(ctx, true);
     }, delay);
   }
 
