@@ -180,7 +180,7 @@ def test_multi_specialist_streaming_no_flip_and_dirty_attrs() -> None:
         "}));"
     )
     assert out["finalLabel"] in (
-        "main · running", "coder · running"
+        "main · 运行中", "coder · 运行中"
     ) or "coder" in out["finalLabel"]
     assert out["extraRunningCalls"] <= 2
     assert out["streamAttrWrites"] == 0
@@ -568,7 +568,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "document.readyState === 'complete' && document.getElementById('appView') && !document.getElementById('appView').classList.contains('hidden')"
             )
             await cdp.wait_for(
-                "document.getElementById('connState').textContent === 'live'"
+                "document.getElementById('connState').textContent === '已连接'"
             )
             await cdp.eval(
                 f"window.__cid = {json.dumps(cdp_child.task_id)};"
@@ -628,13 +628,13 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 {"state": "queued", "mode": "async", "queue_position": 2},
             )
             await cdp.wait_for(
-                "document.getElementById('runState').textContent.includes('main · running')",
+                "document.getElementById('runState').textContent.includes('main · 运行中')",
                 max_wait=30.0,
             )
             main_view_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
-            assert main_view_lbl == "main · running", main_view_lbl
+            assert main_view_lbl == "main · 运行中", main_view_lbl
             await emit(
                 "state_sync",
                 {"state": "switched", "specialist": "coder", "source": "dispatch"},
@@ -697,7 +697,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "document.querySelector(`.turn[data-task-id=${window.__cid}] .steps-toggle`).textContent"
             )
             assert "第 2 次重试" in retry2_lbl
-            assert "· running" not in retry2_lbl
+            assert "· 运行中" not in retry2_lbl
 
             await emit(
                 "step", {"step": 2, "channel": "tool_call", "name": "bash"}
@@ -730,7 +730,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "document.readyState === 'complete' && document.getElementById('appView') && !document.getElementById('appView').classList.contains('hidden')"
             )
             await cdp.wait_for(
-                "document.getElementById('connState').textContent === 'live'"
+                "document.getElementById('connState').textContent === '已连接'"
             )
             await emit(
                 "state_sync",
@@ -903,7 +903,7 @@ def test_filtered_visible_running_not_stolen_by_hidden_waiting() -> None:
         "feed.syncRunning({ force: true });\n"
         "process.stdout.write(JSON.stringify({ mainFiltered, coderFiltered: label }));"
     )
-    assert out["mainFiltered"] == "main · running"
+    assert out["mainFiltered"] == "main · 运行中"
     assert "coder · 全局排队 #2" in out["coderFiltered"]
 
 

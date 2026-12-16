@@ -1,5 +1,11 @@
 import { postControl } from './controls.js';
+import {
+  createTouchPickerState,
+  describeAgentTab,
+  stepTouchPicker,
+} from './orchestration_state.js';
 import { HIDDEN_AGENTS, transitionAgentFocus } from './session_state.js';
+import { AGENTS } from './store.js';
 import {
   TERMINAL_RUN_STATUSES,
   isResumePayload,
@@ -12,13 +18,6 @@ const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
 const LIFECYCLE_KINDS = new Set([
   'task_started', 'final', 'error', 'agent_report', 'need_decision', 'state_sync',
 ]);
-
-const STATUS_MARKS = Object.freeze({
-  running: ' ●',
-  waiting: ' !',
-  busy: ' ◐',
-  queued: ' ◌',
-});
 
 function presenceOf(agent) {
   return {
@@ -61,6 +60,9 @@ export class AgentBar {
     this.agentsReqSeq = 0;
     this.renderedSig = null;
     this.buttons = new Map();
+    this.moreBtn = null;
+    this.pickerSheet = null;
+    this.pickerState = createTouchPickerState();
   }
 
   reset(threadKey) {
@@ -77,8 +79,71 @@ export class AgentBar {
     this.lifecycleSeq = 0;
     this.agentsReqSeq += 1;
     this.buttons.clear();
+    this.closePicker();
     this.render();
     this.hooks.onFocus(this.focus);
+  }
+
+  dispose() {
+    this.closePicker();
+    this.buttons.clear();
+  }
+
+  closePicker() {
+    if (this.pickerSheet) {
+      this.pickerSheet.remove();
+      this.pickerSheet = null;
+    }
+    this.pickerState = stepTouchPicker(this.pickerState, { type: 'close_sheet' });
+    this.moreBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  togglePicker() {
+    if (this.pickerSheet) {
+      this.closePicker();
+      return;
+    }
+    this.pickerState = stepTouchPicker(this.pickerState, { type: 'tap_more_agents' });
+    const doc = this.doc;
+    const sheet = doc.createElement('div');
+    sheet.className = 'agent-picker-sheet';
+    sheet.setAttribute('role', 'menu');
+    sheet.setAttribute('aria-label', '选择分身');
+    const catalog = (this.hooks.availableAgents?.() || AGENTS).filter(
+      (a) => !HIDDEN_AGENTS.has(a),
+    );
+    for (const spec of catalog) {
+      const item = doc.createElement('button');
+      item.type = 'button';
+      item.className = 'agent-picker-item' + (this.agents.has(spec) ? ' is-bound' : '');
+      item.setAttribute('role', 'menuitem');
+      const d = describeAgentTab({
+        specialist: spec,
+        status: visualStatus(this.agents.get(spec) || 'idle', this.presence.get(spec)),
+        localQueuedCount: this.presence.get(spec)?.localQueuedCount || 0,
+      });
+      item.textContent = d.shortLabel + (spec === this.focus ? ' · 当前' : '');
+      item.setAttribute('aria-label', d.fullLabel);
+      item.onclick = () => {
+        this.pickerState = stepTouchPicker(this.pickerState, {
+          type: 'pick_agent',
+          specialist: spec,
+        });
+        this.closePicker();
+        void this.switchTo(spec);
+      };
+      sheet.appendChild(item);
+    }
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'agent-picker-close';
+    closeBtn.textContent = '关闭';
+    closeBtn.onclick = () => this.closePicker();
+    sheet.appendChild(closeBtn);
+    const host = this.el.parentNode || doc.body;
+    host?.appendChild(sheet);
+    this.pickerSheet = sheet;
+    this.moreBtn?.setAttribute('aria-expanded', 'true');
   }
 
   activeSessionId() {
@@ -555,7 +620,7 @@ export class AgentBar {
         const raw = this.agents.get(k);
         const p = this.presence.get(k);
         const pv = p
-          ? `${p.busyElsewhere ? 1 : 0}:${p.queuePosition}:${p.aheadCount}:${p.localQueuedCount}`
+          ? `${p.busyElsewhere ? 1 : 0}:${p.queuePosition}:${p.aheadCount}:${p.localQueuedCount}:${String(p.runningPreview || '').slice(0, 24)}`
           : '';
         return `${k}:${raw}:${visualStatus(raw, p)}:${pv}`;
       })
@@ -568,6 +633,8 @@ export class AgentBar {
     this.el.classList.toggle('hidden', !show);
     if (!show) {
       this.buttons.clear();
+      this.moreBtn = null;
+      this.closePicker();
       this.el.replaceChildren();
       return;
     }
@@ -600,12 +667,20 @@ export class AgentBar {
         };
         this.buttons.set(spec, btn);
       }
+      const desc = describeAgentTab({
+        specialist: spec,
+        status,
+        localQueuedCount: presence?.localQueuedCount || 0,
+        queuePosition: presence?.queuePosition || 0,
+        aheadCount: presence?.aheadCount || 0,
+        runningPreview: presence?.runningPreview || '',
+      });
       const cls = 'agent-tab' + (active ? ' active' : '');
       if (btn.className !== cls) {
         btn.className = cls;
       }
-      if (btn.dataset.status !== status) {
-        btn.dataset.status = status;
+      if (btn.dataset.status !== desc.cls) {
+        btn.dataset.status = desc.cls;
       }
       const sel = active ? 'true' : 'false';
       if (btn.getAttribute('aria-selected') !== sel) {
@@ -615,35 +690,14 @@ export class AgentBar {
       if (btn.tabIndex !== tabIdx) {
         btn.tabIndex = tabIdx;
       }
-      let mark = STATUS_MARKS[status] || '';
-      const hints = [];
-      if (status === 'running') {
-        hints.push('正在本卡执行');
-      } else if (status === 'waiting') {
-        hints.push('等待拍板');
-      } else if (status === 'busy') {
-        hints.push('本卡可并行 · 其他卡执行中');
-        if (presence?.runningPreview) {
-          hints.push(presence.runningPreview);
-        }
+      if (btn.title !== desc.fullLabel) {
+        btn.title = desc.fullLabel;
       }
-      if ((presence?.localQueuedCount || 0) > 0 || rawStatus === 'queued') {
-        const pos = presence?.queuePosition || 1;
-        const ahead = presence?.aheadCount || 0;
-        mark += ` #${pos}`;
-        hints.push(
-          ahead > 0
-            ? `本卡排队 #${pos}（前面还有 ${ahead} 单）`
-            : '本卡排队下一单执行',
-        );
+      if (btn.getAttribute('aria-label') !== desc.fullLabel) {
+        btn.setAttribute('aria-label', desc.fullLabel);
       }
-      const title = hints.length ? spec + '：' + hints.join(' · ') : '';
-      if (btn.title !== title) {
-        btn.title = title;
-      }
-      const label = spec + mark;
-      if (btn.textContent !== label) {
-        btn.textContent = label;
+      if (btn.textContent !== desc.shortLabel) {
+        btn.textContent = desc.shortLabel;
       }
       desired.push(btn);
       if (this.el.children[idx] !== btn) {
@@ -657,6 +711,21 @@ export class AgentBar {
           this.el.removeChild(btn);
         }
       }
+    }
+    if (!this.moreBtn) {
+      const more = this.doc.createElement('button');
+      more.type = 'button';
+      more.className = 'agent-bar-more';
+      more.textContent = '＋';
+      more.title = '选择或切换到其他分身';
+      more.setAttribute('aria-label', '全部分身');
+      more.setAttribute('aria-haspopup', 'menu');
+      more.setAttribute('aria-expanded', 'false');
+      more.onclick = () => this.togglePicker();
+      this.moreBtn = more;
+    }
+    if (this.el.children[specs.length] !== this.moreBtn) {
+      this.el.appendChild(this.moreBtn);
     }
   }
 }
