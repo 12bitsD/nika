@@ -694,7 +694,9 @@ def test_mypy_gate_fails_closed_when_killed_by_signal_after_summary(
     import json
 
     entries = json.loads(
-        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(encoding="utf-8")
+        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(
+            encoding="utf-8"
+        )
     )["entries"]
     first = entries[0]
     known = (
