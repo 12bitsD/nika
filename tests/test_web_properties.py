@@ -11,8 +11,8 @@ import json
 import random
 import string
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def _rand_text(rng: random.Random, alphabet: str, lo: int, hi: int) -> str:

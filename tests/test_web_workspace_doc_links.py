@@ -6,13 +6,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
-from nika.auth import SingleUserAuth, write_auth_hash
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_parse_workspace_href_accepts_relative_docs_and_rejects_unsafe() -> (
@@ -24,7 +24,7 @@ def test_parse_workspace_href_accepts_relative_docs_and_rejects_unsafe() -> (
         "  'docs/design/memory-wiki-watch-evaluation.md',\n"
         "  './README.md',\n"
         "  'docs/design/report.md#L12-L30',\n"
-        "  'src/nika/db.py:42',\n"
+        "  'src/nika/storage/db.py:42',\n"
         "  'docs/设计汇总.md#首版独立回放结论',\n"
         "].map(parseWorkspaceHref);\n"
         "const rejected = [\n"
@@ -61,7 +61,7 @@ def test_parse_workspace_href_accepts_relative_docs_and_rejects_unsafe() -> (
         "preview": False,
     }
     assert out["accepted"][3] == {
-        "path": "src/nika/db.py",
+        "path": "src/nika/storage/db.py",
         "line": 42,
         "endLine": 0,
         "anchor": "",
@@ -95,7 +95,7 @@ def test_chat_anchor_links_open_preview_and_keep_external_links() -> None:
         "  '设计、版本与评测结果汇总');\n"
         "const extA = mkA('https://example.com/spec.md', '外部规范');\n"
         "const attA = mkA('/api/attachments/att_9', '附件');\n"
-        "const codeA = mkA('src/nika/outbound.py:42', 'outbound.py:42');\n"
+        "const codeA = mkA('src/nika/im/outbound.py:42', 'outbound.py:42');\n"
         "linkifyWorkspaceAnchors(host, fakeDoc);\n"
         "const previews = [];\n"
         "const opened = [];\n"
@@ -136,7 +136,7 @@ def test_chat_anchor_links_open_preview_and_keep_external_links() -> None:
         ["docs/design/memory-wiki-watch-evaluation.md", {}]
     ]
     assert out["opened"] == [
-        ["src/nika/outbound.py", {"line": 42, "endLine": 0}]
+        ["src/nika/im/outbound.py", {"line": 42, "endLine": 0}]
     ]
 
 
@@ -197,7 +197,7 @@ async def test_workspace_file_api_requires_auth_and_denies_escape(
         "# Memory、Wiki、Watch\n\n正文内容\n", encoding="utf-8"
     )
     (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
-    ledger = NikaLedger(tmp_path / "db" / "nika.db")
+    ledger = NikaLedger(tmp_path / "db" / "nika.storage.db")
     try:
         await ledger.ensure_thread(thread_key="web:doc_link", source="web")
         await ledger.set_thread_workspace("web:doc_link", str(ws))

@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +30,8 @@ from nextloop import (
     ToolSpec,
     TurnContext,
 )
+
+from nika.workspace.rsi_sandbox import SandboxProfile, bash_wrapper_for
 
 from .harness_tools import (
     MainSandboxState,
@@ -293,11 +295,19 @@ def _register_write_edit(
 
 
 def _run_bash_sync(
-    cmd: str, ws: Path, env: dict[str, str], timeout: float
+    cmd: str,
+    ws: Path,
+    env: dict[str, str],
+    timeout: float,
+    *,
+    wrap_argv: Sequence[str] = (),
 ) -> str:
+    target: str | list[str] = (
+        [*wrap_argv, "/bin/sh", "-c", cmd] if wrap_argv else cmd
+    )
     proc = subprocess.Popen(
-        cmd,
-        shell=True,
+        target,
+        shell=not wrap_argv,
         cwd=ws,
         env=env,
         stdout=subprocess.PIPE,
@@ -314,14 +324,21 @@ def _run_bash_sync(
         return f"error: timeout after {timeout}s"
 
 
-def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
+def _register_bash(
+    reg: ToolRegistry,
+    ws: Path,
+    trace: list[str],
+    *,
+    wrap_argv: Sequence[str] = (),
+) -> None:
     py_bin = str(Path(sys.executable).parent)
-    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    base_path = "/usr/bin:/bin" if wrap_argv else os.environ.get("PATH", "/usr/bin:/bin")
     ws_bin = ws / "bin"
     path_prefix = f"{ws_bin}:" if (ws_bin / ".rsi_shims").is_file() else ""
     env = {
         "PATH": f"{path_prefix}{py_bin}:{base_path}",
         "HOME": str(ws),
+        "TMPDIR": str(ws),
         "CLOUD_WS": str(ws),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -330,7 +347,9 @@ def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
     async def bash_tool(args: Mapping[str, Any], _ctx: ToolContext) -> str:
         cmd = str(args["command"])
         timeout = min(60.0, max(1.0, float(args.get("timeout_seconds", 25.0))))
-        out = await asyncio.to_thread(_run_bash_sync, cmd, ws, env, timeout)
+        out = await asyncio.to_thread(
+            _run_bash_sync, cmd, ws, env, timeout, wrap_argv=wrap_argv
+        )
         trace.append(f"bash({cmd[:120]}) -> {out[:300]}")
         return out
 
@@ -416,6 +435,46 @@ class _SelectableRegistry(ToolRegistry):
         super().register(spec, handler, **kwargs)
 
 
+_SUITE_ROLE_MAP = {
+    "main_collab": "main",
+    "main_report": "main",
+    "peer_comm_hard": "main",
+    "real_repo_bench": "main",
+    "cloud_trace": "main",
+    "doc_write": "doc_research",
+    "peer_comm": "coder",
+}
+
+
+def pack_role_for_specialist(specialist: str) -> str:
+    """Map suite-level specialist aliases to the underlying specialist pack."""
+    return _SUITE_ROLE_MAP.get(specialist, specialist)
+
+
+def _resolve_allowed_skills(
+    repo_root: Path | None, specialist: str, allowed_skills: Sequence[str] | None
+) -> tuple[str, ...]:
+    if allowed_skills is not None:
+        return tuple(sorted(set(allowed_skills)))
+    root = (repo_root or _DEFAULT_REPO_ROOT) / "specialists"
+    if not root.is_dir():
+        return ()
+    from nika.daemon.assembly import ALL_DECLARED_TOOLS
+    from nika.skills.packs import load_specialist_packs
+
+    packs = load_specialist_packs(root, available_tools=ALL_DECLARED_TOOLS)
+    role = pack_role_for_specialist(specialist)
+    pack = packs.get(role)
+    return tuple(sorted(pack.skills)) if pack is not None else ()
+
+
+def _advertised_skills(system_prompt: str) -> list[str]:
+    if "Available Skills:" not in system_prompt:
+        return []
+    section = system_prompt.split("Available Skills:", 1)[1].split("\n\n", 1)[0]
+    return re.findall(r"(?m)^- ([a-z0-9][a-z0-9_-]{0,62}):", section)
+
+
 def _build_tools(
     profile: str,
     ws: Path,
@@ -425,35 +484,51 @@ def _build_tools(
     main_state: MainSandboxState,
     *,
     repo_root: Path | None = None,
+    skills_dir: Path | None = None,
+    allowed_skills: Sequence[str] | None = None,
+    disabled_tools: Sequence[str] = (),
+    bash_wrap: Sequence[str] = (),
 ) -> ToolRegistry:
-    disabled = frozenset(
+    disabled = frozenset(disabled_tools) | frozenset(
         t.strip() for t in setup_meta.get("disabled_tools", "").split(",") if t.strip()
     )
     reg = _SelectableRegistry(disabled)
     _register_read_grep(reg, ws, trace)
+    register_main_skill_view(
+        reg,
+        repo_root,
+        trace,
+        main_state,
+        skills_dir=skills_dir,
+        allowed_skills=allowed_skills,
+    )
     if profile == "coder_ws":
-        _register_write_edit(reg, ws, trace)
-        _register_bash(reg, ws, trace)
+        if "write" not in disabled:
+            _register_write_edit(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "scratch_ws":
-        _register_write_edit(reg, ws, trace, sub_only="scratch")
-        _register_bash(reg, ws, trace)
+        if "write" not in disabled:
+            _register_write_edit(reg, ws, trace, sub_only="scratch")
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "readonly_bash":
-        _register_bash(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "doc_research_ws":
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_feishu_doc_sandbox_tool(reg, ws, trace)
-        register_main_skill_view(reg, repo_root, trace, main_state)
-        _register_bash(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
-        from ...shard_merge import SHARD_MERGE_SPEC, run_shard_merge
+        from nika.skills.shard_merge import SHARD_MERGE_SPEC, run_shard_merge
 
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_main_orch_tools(reg, setup_meta, trace, main_state, ws=ws)
-        register_main_skill_view(reg, repo_root, trace, main_state)
 
         def _shard_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Any:
             res = run_shard_merge(args, read_roots=(ws,), write_roots=(ws,))
@@ -464,7 +539,8 @@ def _build_tools(
             return res
 
         reg.register(SHARD_MERGE_SPEC, _shard_tool)
-        _register_bash(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace, main_handoff_only=True)
     else:
         raise ValueError(f"unknown tool profile: {profile}")
@@ -495,6 +571,9 @@ async def execute_rsi_case(
     max_steps: int = 20,
     turn_timeout: float = 600.0,
     repo_root: Path | None = None,
+    skills_dir: Path | None = None,
+    allowed_skills: Sequence[str] | None = None,
+    sandbox: SandboxProfile | None = None,
 ) -> tuple[ExecutionArtifacts, ProbeReport]:
     """Run one RsiCase in an isolated workspace and evaluate L1 probes."""
     with tempfile.TemporaryDirectory(prefix=f"rsi-{case.case_id}-") as td:
@@ -536,6 +615,10 @@ async def execute_rsi_case(
         trace: list[str] = []
         reports: list[dict[str, str]] = []
         main_state = MainSandboxState([], [], [], [], [])
+        visible_skills = _resolve_allowed_skills(
+            repo_root, case.specialist, allowed_skills
+        )
+        advertised = _advertised_skills(system_prompt)
         tools = _build_tools(
             case.tool_profile,
             ws,
@@ -544,6 +627,10 @@ async def execute_rsi_case(
             reports,
             main_state,
             repo_root=repo_root,
+            skills_dir=skills_dir,
+            allowed_skills=visible_skills,
+            disabled_tools=sandbox.disabled_tools if sandbox else (),
+            bash_wrap=bash_wrapper_for(sandbox, ws) if sandbox else (),
         )
         collector = _MessageCollector()
         loop = AgentLoop()
@@ -608,6 +695,21 @@ async def execute_rsi_case(
             )
             merged_meta["skill_view_calls_json"] = json.dumps(
                 main_state.skill_view_calls, ensure_ascii=False
+            )
+            merged_meta["skill_view_denied_json"] = json.dumps(
+                main_state.skill_view_denied, ensure_ascii=False
+            )
+            merged_meta["skill_allowed_json"] = json.dumps(
+                list(visible_skills), ensure_ascii=False
+            )
+            merged_meta["skill_advertised_json"] = json.dumps(
+                advertised, ensure_ascii=False
+            )
+            merged_meta["isolation_mode"] = (
+                sandbox.mode if sandbox else "trusted_benchmark"
+            )
+            merged_meta["isolation_disabled_tools"] = (
+                ",".join(sandbox.disabled_tools) if sandbox else ""
             )
             doc_snap = _capture_doc_snapshot(ws, setup_meta)
             if doc_snap:

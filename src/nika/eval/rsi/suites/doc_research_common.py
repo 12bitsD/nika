@@ -6,7 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ....wiki import git_head_sha
+from nika.memory.wiki import git_head_sha
+
 from ...fixtures import init_git_repo
 from ..schema import (
     CaseTier,
