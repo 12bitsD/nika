@@ -843,8 +843,6 @@ class NikaLedger:
         self._snapshot_lock = threading.Lock()
         self._daily_cost_cache: dict[str, float] = {}
         self._dirty_terminal_tasks: set[tuple[str, str]] = set()
-        self._queued_projection_keys: set[tuple[str, str]] = set()
-        self._projection_tasks: set[asyncio.Task[Any]] = set()
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
             with suppress(OSError):
@@ -940,60 +938,45 @@ class NikaLedger:
                 (str(r["thread_key"]), str(r["task_id"])) for r in rows
             )
 
-    def _track_projection_task(
-        self, coro: Any
-    ) -> asyncio.Task[Any]:
-        task = asyncio.create_task(coro)
-        self._projection_tasks.add(task)
-        task.add_done_callback(self._projection_tasks.discard)
-        return task
+    def _materialize_dirty_terminal_on_worker(self) -> None:
+        """Compact newly terminal turns on the ledger thread (off event loop).
 
-    def _schedule_projection_materialization(self) -> None:
-        fresh = self._dirty_terminal_tasks - self._queued_projection_keys
+        Runs after the triggering write tx committed, holding the SQLite write
+        lock only for the short final upsert.
+        """
+        batch = sorted(self._dirty_terminal_tasks)
         self._dirty_terminal_tasks.clear()
-        if not fresh:
-            return
-        self._queued_projection_keys.update(fresh)
-        self._track_projection_task(self._materialize_queued_projections())
-
-    async def _materialize_queued_projections(self) -> None:
-        """Read raw events off-loop, then persist projections in short writes."""
-        while self._queued_projection_keys and not self._is_closed_for_caller():
-            batch = sorted(self._queued_projection_keys)[:32]
-            self._queued_projection_keys.difference_update(batch)
-            try:
-                _, computed = await self.read_snapshot_locked(
-                    lambda conn, _seq, b=batch: compute_terminal_projections_sync(conn, b)
-                )
-                if computed and not self._is_closed_for_caller():
-                    await self._run_write(
-                        lambda conn, items=computed: persist_computed_projections_sync(conn, items)
-                    )
-            except Exception:  # noqa: BLE001
-                logger.warning("Turn projection materialization failed", exc_info=True)
+        try:
+            computed = compute_terminal_projections_sync(self._conn, batch)
+            if computed:
+                with self._write_tx() as conn:
+                    persist_computed_projections_sync(conn, computed)
+        except Exception:  # noqa: BLE001
+            logger.warning("Turn projection materialization failed", exc_info=True)
 
     async def drain_projection_tasks(self) -> None:
-        """Wait until all scheduled projection writes have settled."""
-        while self._projection_tasks:
-            await asyncio.gather(*tuple(self._projection_tasks), return_exceptions=True)
+        """Barrier: wait for all previously queued ledger-thread writes."""
+        await self._submit(lambda: None)
 
     def schedule_projection_persistence(
         self, items: Sequence[PendingProjection]
     ) -> None:
-        """Persist read-through projections asynchronously after a read snapshot."""
-        if not items or self._is_closed_for_caller():
+        """Persist read-through projections on the ledger worker thread."""
+        if not items or self._close_task is not None:
             return
         copied = list(items)
 
-        async def _write() -> None:
+        def _write() -> None:
             try:
-                await self._run_write(
-                    lambda conn: persist_pending_projections_sync(conn, copied)
-                )
+                with self._write_tx() as conn:
+                    persist_pending_projections_sync(conn, copied)
             except Exception:  # noqa: BLE001
                 logger.warning("Read-through projection write failed", exc_info=True)
 
-        self._track_projection_task(_write())
+        # If the executor is already shutting down, the derived cache is
+        # rebuilt lazily on the next read.
+        with suppress(RuntimeError):
+            self._executor.submit(_write)
 
     async def backfill_thread_projections(
         self, thread_key: str, *, only_missing: bool = True
@@ -1048,13 +1031,12 @@ class NikaLedger:
             except BaseException as exc:
                 loop.call_soon_threadsafe(_deliver, (False, exc))
             else:
+                if self._dirty_terminal_tasks:
+                    self._materialize_dirty_terminal_on_worker()
                 loop.call_soon_threadsafe(_deliver, (True, res))
 
         self._executor.submit(_work)
-        result = await fut
-        if self._dirty_terminal_tasks and not self._is_closed_for_caller():
-            self._schedule_projection_materialization()
-        return result
+        return await fut
 
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
@@ -1586,12 +1568,6 @@ class NikaLedger:
         await asyncio.shield(self._close_task)
 
     async def _close_impl(self) -> None:
-        pending_proj = tuple(self._projection_tasks)
-        for task in pending_proj:
-            task.cancel()
-        if pending_proj:
-            await asyncio.gather(*pending_proj, return_exceptions=True)
-
         def _close() -> None:
             try:
                 self._secure_db_files()

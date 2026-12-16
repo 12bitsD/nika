@@ -97,7 +97,7 @@ def test_schema_v15_columns_receipts_and_record_defaults(
             assert ledger._conn.execute("PRAGMA user_version").fetchone()[
                 0
             ] == (SCHEMA_VERSION)
-            assert SCHEMA_VERSION == 19
+            assert SCHEMA_VERSION == 20
             cols = {
                 r[1] for r in ledger._conn.execute("PRAGMA table_info(tasks)")
             }

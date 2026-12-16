@@ -364,7 +364,7 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
             data = r.json()
             assert len(data["dispatch_tasks"]) == 2
             assert data["thread_activity"]["running"] == 1
-            rh = await client.get(f"/api/threads/{tk}/history")
+            rh = await client.get(f"/api/threads/{tk}/history?include_panels=1")
             assert rh.status_code == 200
             hd = rh.json()
             assert len(hd["dispatch_tasks"]) == 2

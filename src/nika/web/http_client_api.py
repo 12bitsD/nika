@@ -20,7 +20,6 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from nika.contracts import (
-    QUEUE_TOMBSTONE_MARKERS,
     BtwBusyError,
     BtwClosedError,
     ControlAction,
@@ -58,11 +57,9 @@ from nika.im.webhook_ingress import (
 from nika.runtime.btw_mode import BtwHandle
 from nika.runtime.dispatch_view import (
     _AGENT_QUEUE_LIMIT,
-    _BOARD_QUEUE_LIMIT,
     _is_hidden_spec,
     build_card_agents,
     build_dispatch_board,
-    dispatch_preview,
     recover_dispatch_brief,
 )
 from nika.runtime.events import _SSE_REPLAY_PAGE_SIZE, _clip, _event_wire_dict
@@ -78,7 +75,7 @@ from nika.runtime.history_view import (
     select_turn_window,
     uncached_window_task_ids,
 )
-from nika.runtime.message_context import sender_kind
+from nika.runtime.turn_projection import turn_wire_dict
 from nika.skills.packs import is_hidden_specialist
 from nika.storage.ledger_records import (
     ThreadActivity,
@@ -86,11 +83,15 @@ from nika.storage.ledger_records import (
     _row_to_thread,
     auto_title_from_prompt,
     display_thread_title,
-    task_prompt_preview,
 )
 from nika.storage.search_index import (
     SEARCH_KINDS,
     _escape_like,
+)
+from nika.storage.turn_projection_store import (
+    read_incremental_sync,
+    read_older_open_tasks_sync,
+    read_projected_window_sync,
 )
 from nika.timing import observe
 
@@ -134,71 +135,7 @@ def _split_trailing_attachments(prompt: str) -> tuple[str, str]:
     return prompt, ""
 
 
-def _prompt_is_truncated(task: Any, limit: int) -> bool:
-    if task.kind == TaskKind.CONSULT:
-        return len(task_prompt_preview(task, limit=limit + 2)) > limit + 1
-    return len(str(task.prompt).strip()) > limit
-
-
-def _turn_wire_dict(
-    task: Any,
-    *,
-    started: Mapping[str, Any] | None = None,
-    parent_specialist: str = "",
-    started_at: str = "",
-    first_seq: int | None = None,
-    last_seq: int | None = None,
-) -> dict[str, Any]:
-    limit = 2000 if task.kind == TaskKind.INGRESS else 800
-    prompt_truncated = _prompt_is_truncated(task, limit)
-    summary = redact_display_text(str(task.summary or "").strip()[:512])[:400]
-    sender_spec = parent_specialist
-    persisted_dispatch: Mapping[str, Any] | None = None
-    if started is not None:
-        sender_spec = str(started.get("sender_specialist") or "") or sender_spec
-        raw_d = started.get("dispatch")
-        if isinstance(raw_d, Mapping):
-            persisted_dispatch = raw_d
-    out: dict[str, Any] = {
-        "task_id": task.task_id,
-        "session_id": task.session_id,
-        "kind": task.kind.value,
-        "sender": sender_kind(task).value,
-        "sender_specialist": sender_spec,
-        "prompt": redact_display_text(task_prompt_preview(task, limit=limit)),
-        "prompt_truncated": prompt_truncated,
-        "specialist": str(task.specialist),
-        "created_at": task.created_at,
-        "updated_at": task.updated_at,
-        "status": task.status.value,
-        "parent_task_id": task.parent_task_id or "",
-        "origin_event_id": task.origin_event_id or "",
-        "origin_call_id": task.origin_call_id or "",
-        "report_status": (
-            task.report_status.value if task.report_status else ""
-        ),
-        "summary_preview": summary,
-        "first_seq": first_seq,
-        "last_seq": last_seq,
-    }
-    if started_at:
-        out["started_at"] = started_at
-    if (
-        task.status == TaskStatus.FAILED
-        and task.summary in QUEUE_TOMBSTONE_MARKERS
-    ):
-        out["queue_state"] = task.summary
-    if task.kind == TaskKind.DISPATCH:
-        out["dispatch"] = (
-            dict(persisted_dispatch)
-            if persisted_dispatch is not None
-            else dispatch_preview(
-                task.prompt,
-                mode="async" if task.async_wait else "sync",
-                truncated=prompt_truncated,
-            )
-        )
-    return out
+_turn_wire_dict = turn_wire_dict
 
 
 def _queue_counts(tasks: Sequence[TaskRecord]) -> dict[str, int]:
@@ -1014,25 +951,64 @@ class ClientThreadApi:
             headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
-    def _history_cache_headers(
-        self, request: Request, thread: Any, tk: str
-    ) -> tuple[dict[str, str], int, int, bool, str]:
+    @staticmethod
+    def _parse_window_params(
+        request: Request,
+    ) -> tuple[int, int | None, str, bool, int, bool]:
         qp = request.query_params
-        after = _parse_after_seq(request)
         compact = qp.get("compact", "1") not in ("0", "false")
-        raw_limit = _parse_ascii_uint(qp.get("turn_limit", ""))
-        turn_limit = HISTORY_TURN_WINDOW if raw_limit is None else raw_limit
+        raw_turn_limit = _parse_ascii_uint(qp.get("turn_limit", ""))
+        raw_limit = (
+            raw_turn_limit
+            if raw_turn_limit is not None
+            else _parse_ascii_uint(qp.get("limit", ""))
+        )
+        if not raw_limit:
+            # turn_limit=0 previously degraded loadEarlier into an unbounded
+            # full-card scan; compact history is always bounded. Raw compact=0
+            # keeps 0 = full raw stream for offline inspection.
+            turn_limit = (
+                0 if (raw_limit == 0 and not compact) else HISTORY_TURN_WINDOW
+            )
+        else:
+            turn_limit = min(raw_limit, 200) if compact else raw_limit
+        raw_ord = qp.get("before_ordinal", "").strip()
+        before_ordinal: int | None = None
+        if raw_ord:
+            parsed_ord = _parse_ascii_uint(raw_ord)
+            if parsed_ord is not None:
+                before_ordinal = parsed_ord
         before_turn = qp.get("before_turn", "").strip()
+        include_panels = qp.get("include_panels", "0") in ("1", "true")
+        after = _parse_after_seq(request)
+        return (
+            turn_limit,
+            before_ordinal,
+            before_turn,
+            compact,
+            after,
+            include_panels,
+        )
+
+    def _history_cache_headers(
+        self,
+        request: Request,
+        thread: Any,
+        tk: str,
+        params: tuple[int, int | None, str, bool, int, bool],
+    ) -> dict[str, str]:
+        turn_limit, before_ordinal, before_turn, compact, after, panels = params
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = thread.updated_at if thread is not None else ""
         read_seq = thread.last_read_seq if thread is not None else 0
+        thread_epoch = (thread.epoch if thread is not None else "") or ""
         etag_src = (
-            f"v3|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
-            f"|{turn_limit}|{before_turn}|lr:{read_seq}"
+            f"v4|{tk}|{thread_epoch}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"|{turn_limit}|{before_ordinal}|{before_turn}|{int(panels)}"
+            f"|lr:{read_seq}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
-        headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
-        return headers, latest_seq, turn_limit, compact, before_turn
+        return {"ETag": etag, "Cache-Control": "private, no-cache"}
 
     async def _turns_with_started(
         self,
@@ -1162,6 +1138,8 @@ class ClientThreadApi:
                 if t.kind in kinds
                 and (visible is None or t.task_id in visible)
             ]
+            if turn_limit > 0 and not after and len(selected) > turn_limit:
+                selected = selected[-turn_limit:]
             total_turns = len(selected)
             has_more = False
             wire_mode = False
@@ -1276,92 +1254,264 @@ class ClientThreadApi:
             "agent_queues": queues,
         }
 
-    async def _read_history_bundle(
-        self,
+    @staticmethod
+    def _read_panels_sync(
+        ledger: NikaLedger,
+        conn: Any,
         tk: str,
-        *,
-        after: int,
-        compact: bool,
-        turn_limit: int,
-        before_turn: str,
         hidden: frozenset[str],
-    ) -> tuple[int, dict[str, Any]]:
-        assert self._deps.ledger is not None
-        ledger = self._deps.ledger
-
-        def _read(conn: Any, _seq: int) -> dict[str, Any]:
-            snap_agents = self._read_agents_sync(ledger, conn, tk, hidden)
-            t_row = snap_agents["t_row"]
-            thread = snap_agents["thread"]
-            card_agents = snap_agents["card_agents"]
-            agent_queues = snap_agents["agent_queues"]
-            tasks = ledger._read_tasks_sync(
+    ) -> dict[str, Any]:
+        """Read card agents + dispatch board sharing one team_queue query."""
+        row = conn.execute(
+            "SELECT * FROM threads WHERE thread_key = ?", (tk,)
+        ).fetchone()
+        thread = _row_to_thread(row) if row is not None else None
+        card_agents = ledger._read_card_agents_sync(conn, tk)
+        open_tasks = ledger._read_tasks_sync(
+            conn, ledger._OPEN_CARD_TASKS_SQL, (tk,)
+        )
+        specs = sorted(
+            {
+                str(t.specialist)
+                for t in (*card_agents, *open_tasks)
+                if t.kind != TaskKind.CONSULT
+                and str(t.specialist) != "main"
+                and not _is_hidden_spec(str(t.specialist), hidden)
+            }
+        )
+        queues = (
+            ledger._read_team_queue_sync(
                 conn,
-                "SELECT * FROM tasks WHERE thread_key = ? "
-                "ORDER BY created_at ASC",
+                ledger._team_queue_sql(specs),
+                specs,
+                (*specs, _AGENT_QUEUE_LIMIT),
+            )
+            if specs
+            else {}
+        )
+        q_rows = conn.execute(
+            "SELECT specialist, COUNT(*) AS n FROM tasks "
+            "WHERE thread_key = ? AND status = 'queued' AND kind = 'ingress' "
+            "GROUP BY specialist",
+            (tk,),
+        ).fetchall()
+        queue_counts = {str(r["specialist"]): int(r["n"]) for r in q_rows}
+        auto_title = ""
+        if thread is not None and not thread.custom_title:
+            first = conn.execute(
+                "SELECT prompt FROM tasks WHERE thread_key = ? "
+                "AND kind = 'ingress' ORDER BY created_at ASC, rowid ASC LIMIT 1",
                 (tk,),
-            )
-            open_tasks = ledger._read_tasks_sync(
-                conn,
-                ledger._OPEN_CARD_TASKS_SQL,
-                (tk,),
-            )
-            board_specs = sorted(
-                {
-                    str(t.specialist)
-                    for t in open_tasks
-                    if t.kind != TaskKind.CONSULT
-                    and not _is_hidden_spec(str(t.specialist), hidden)
-                }
-            )
-            board_queues = (
-                ledger._read_team_queue_sync(
-                    conn,
-                    ledger._team_queue_sql(board_specs),
-                    board_specs,
-                    (*board_specs, _BOARD_QUEUE_LIMIT),
+            ).fetchone()
+            if first is not None:
+                auto_title = auto_title_from_prompt(
+                    redact_display_text(str(first["prompt"] or ""))
                 )
-                if board_specs
-                else {}
-            )
-            auto_title = ""
-            for t in tasks:
-                if t.kind.value == "ingress":
-                    auto_title = auto_title_from_prompt(
-                        redact_display_text(t.prompt or "")
-                    )
-                    break
-            thread_wire = (
+        return {
+            "thread": thread,
+            "thread_wire": (
                 _thread_wire_dict(thread, auto_title)
                 if thread is not None
                 else None
+            ),
+            "card_agents": card_agents,
+            "queues": queues,
+            "open_tasks": open_tasks,
+            "queue_counts": queue_counts,
+            "execution_mode": (
+                str(row["execution_mode"] or "normal")
+                if row is not None
+                else "normal"
+            ),
+        }
+
+    async def _panels_payload(
+        self,
+        tk: str,
+        activity_seq: int,
+        snap: Mapping[str, Any],
+        *,
+        packs: Mapping[Any, Any] | None,
+        hidden: frozenset[str],
+    ) -> dict[str, Any]:
+        assert self._deps.ledger is not None
+        thread = snap["thread"]
+        focus = thread.focus_specialist if thread is not None else "main"
+        agents = await _card_agents_payload(
+            self._deps.ledger,
+            tk=tk,
+            focus=focus,
+            packs=packs,
+            prefetched_card_agents=snap["card_agents"],
+            prefetched_queues=snap["queues"],
+        )
+        board = await build_dispatch_board(
+            self._deps.ledger,
+            tk,
+            hidden_specialists=hidden,
+            prefetched_queues=snap["queues"],
+            prefetched_open_tasks=snap["open_tasks"],
+        )
+        return {
+            "epoch": (thread.epoch if thread is not None else "") or "",
+            "db_epoch": self._deps.ledger.get_db_epoch(),
+            "activity_seq": activity_seq,
+            "latest_seq": thread.last_output_seq if thread is not None else 0,
+            "thread_exists": thread is not None or bool(snap["card_agents"]),
+            "agents": agents,
+            "focus_specialist": focus,
+            "queue_counts": snap["queue_counts"],
+            "dispatch_tasks": board["dispatch_tasks"],
+            "thread_activity": board["thread_activity"],
+        }
+
+    @staticmethod
+    def _thread_watermark_sync(conn: Any, tk: str) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM output_events WHERE thread_key = ?",
+            (tk,),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    async def get_panels(self, request: Request) -> Response:
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
+        tk = str(request.path_params["thread_key"])
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        packs = getattr(sched_deps, "packs", None)
+        hidden = _hidden_specs(packs)
+        ledger = deps.ledger
+        activity_seq, snap = await ledger.read_snapshot_locked(
+            lambda conn, _seq: self._read_panels_sync(ledger, conn, tk, hidden)
+        )
+        payload = await self._panels_payload(
+            tk, activity_seq, snap, packs=packs, hidden=hidden
+        )
+        return JSONResponse(payload, headers={"Cache-Control": CACHE_NO_CACHE})
+
+    async def get_history_sync(self, request: Request) -> Response:
+        """Incremental sync against persistent thread epoch + seq watermark."""
+        deps = self._deps
+        deny = _require_web_auth(deps, request)
+        if deny is not None:
+            return deny
+        if deps.ledger is None:
+            return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
+        ledger = deps.ledger
+        tk = str(request.path_params["thread_key"])
+        qp = request.query_params
+        client_epoch = qp.get("epoch", "").strip()
+        raw_since = qp.get("since_seq", qp.get("after_seq", "0")).strip()
+        try:
+            since_seq = int(raw_since) if raw_since else 0
+        except ValueError:
+            return JSONResponse({"error": "invalid_since_seq"}, status_code=400)
+        raw_limit = _parse_ascii_uint(qp.get("limit", qp.get("turn_limit", "")))
+        turn_limit = min(raw_limit, 200) if raw_limit else HISTORY_TURN_WINDOW
+
+        def _read(conn: Any, _seq: int) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT * FROM threads WHERE thread_key = ?", (tk,)
+            ).fetchone()
+            thread = _row_to_thread(row) if row is not None else None
+            latest_seq = self._thread_watermark_sync(conn, tk)
+            server_epoch = (thread.epoch if thread is not None else "") or ""
+            mismatch = (
+                thread is None
+                or not client_epoch
+                or client_epoch != server_epoch
+                or since_seq < 0
+                or since_seq > latest_seq
             )
+            if mismatch:
+                win = read_projected_window_sync(conn, tk, turn_limit=turn_limit)
+                return {
+                    "mismatch": True,
+                    "thread": thread,
+                    "epoch": server_epoch,
+                    "latest_seq": latest_seq,
+                    "win": win,
+                    "inc": None,
+                }
+            open_row = conn.execute(
+                "SELECT 1 FROM tasks WHERE thread_key = ? AND status NOT IN "
+                "('done', 'failed', 'interrupted', 'blocked') LIMIT 1",
+                (tk,),
+            ).fetchone()
+            if since_seq == latest_seq and open_row is None:
+                return {
+                    "mismatch": False,
+                    "thread": thread,
+                    "epoch": server_epoch,
+                    "latest_seq": latest_seq,
+                    "win": None,
+                    "inc": None,
+                }
+            inc = read_incremental_sync(conn, tk, since_seq=since_seq)
             return {
+                "mismatch": False,
                 "thread": thread,
-                "thread_wire": thread_wire,
-                "card_agents": card_agents,
-                "agent_queues": agent_queues,
-                "tasks": tasks,
-                "open_tasks": open_tasks,
-                "board_queues": board_queues,
-                "execution_mode": (
-                    str(t_row["execution_mode"] or "normal")
-                    if t_row is not None
-                    else "normal"
-                ),
-                "win": self._read_turn_window_sync(
-                    ledger,
-                    conn,
-                    tk,
-                    tasks,
-                    after=after,
-                    compact=compact,
-                    turn_limit=turn_limit,
-                    before_turn=before_turn,
-                ),
+                "epoch": server_epoch,
+                "latest_seq": latest_seq,
+                "win": None,
+                "inc": inc,
             }
 
-        return await ledger.read_snapshot_locked(_read)
+        activity_seq, snap = await ledger.read_snapshot_locked(_read)
+        thread = snap["thread"]
+        common: dict[str, Any] = {
+            "epoch": snap["epoch"],
+            "db_epoch": ledger.get_db_epoch(),
+            "activity_seq": activity_seq,
+            "latest_seq": snap["latest_seq"],
+            "last_read_seq": thread.last_read_seq if thread is not None else 0,
+        }
+        if snap["mismatch"]:
+            win = snap["win"]
+            ledger.schedule_projection_persistence(win.pending)
+            return JSONResponse(
+                {
+                    **common,
+                    "epoch_mismatch": True,
+                    "reset": True,
+                    "unchanged": False,
+                    "turns": win.turns,
+                    "events": win.events,
+                    "total_turns": win.total_turns,
+                    "has_more_turns": win.has_more,
+                    "oldest_ordinal": win.window_start_ordinal,
+                    "next_before_ordinal": win.next_before_ordinal,
+                },
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
+        inc = snap["inc"]
+        if inc is None or (not inc.events and not inc.turns):
+            return JSONResponse(
+                {
+                    **common,
+                    "epoch_mismatch": False,
+                    "reset": False,
+                    "unchanged": True,
+                },
+                headers={"Cache-Control": CACHE_NO_CACHE},
+            )
+        ledger.schedule_projection_persistence(inc.pending)
+        return JSONResponse(
+            {
+                **common,
+                "epoch_mismatch": False,
+                "reset": False,
+                "unchanged": False,
+                "events": inc.events,
+                "turns": inc.turns,
+                "replace_events": inc.replace_events,
+            },
+            headers={"Cache-Control": CACHE_NO_CACHE},
+        )
 
     async def get_history(self, request: Request) -> Response:
         with observe("history.api"):
@@ -1382,19 +1532,22 @@ class ClientThreadApi:
                     "last_read_seq": 0,
                 }
             )
+        ledger = deps.ledger
         tk = str(request.path_params["thread_key"])
-        after = _parse_after_seq(request)
         qp = request.query_params
-        compact = qp.get("compact", "1") not in ("0", "false")
-        raw_limit = _parse_ascii_uint(qp.get("turn_limit", ""))
-        turn_limit = HISTORY_TURN_WINDOW if raw_limit is None else raw_limit
-        before_turn = qp.get("before_turn", "").strip()
+        params = self._parse_window_params(request)
+        (
+            turn_limit,
+            before_ordinal,
+            before_turn,
+            compact,
+            after,
+            include_panels,
+        ) = params
         sched_deps = getattr(deps.scheduler, "_deps", None)
         packs = getattr(sched_deps, "packs", None)
-        epoch = deps.ledger.get_db_epoch()
         hidden = _hidden_specs(packs)
         if qp.get("agents_only") in ("1", "true"):
-            ledger = deps.ledger
 
             def _read_agents(conn: Any, _seq: int) -> dict[str, Any]:
                 return self._read_agents_sync(ledger, conn, tk, hidden)
@@ -1414,7 +1567,8 @@ class ClientThreadApi:
             )
             return JSONResponse(
                 {
-                    "epoch": epoch,
+                    "epoch": (thread.epoch if thread is not None else "") or "",
+                    "db_epoch": ledger.get_db_epoch(),
                     "activity_seq": activity_seq,
                     "thread_exists": thread is not None or bool(snap["card_agents"]),
                     "agents": agents,
@@ -1422,73 +1576,195 @@ class ClientThreadApi:
                 },
                 headers={"Cache-Control": CACHE_NO_CACHE},
             )
-        thread = await deps.ledger.get_thread(tk)
-        focus = thread.focus_specialist if thread is not None else "main"
-        headers, _, turn_limit, compact, before_turn = (
-            self._history_cache_headers(request, thread, tk)
-        )
+        thread = await ledger.get_thread(tk)
+        headers = self._history_cache_headers(request, thread, tk, params)
         inm = request.headers.get("if-none-match", "")
         etag = headers["ETag"]
         if inm and (inm == "*" or etag in inm):
             return Response(status_code=304, headers=headers)
-        hidden = _hidden_specs(packs)
-        activity_seq, snap = await self._read_history_bundle(
-            tk,
-            after=after,
-            compact=compact,
-            turn_limit=turn_limit,
-            before_turn=before_turn,
-            hidden=hidden,
-        )
-        agents = await _card_agents_payload(
-            deps.ledger,
-            tk=tk,
-            focus=focus,
-            packs=packs,
-            prefetched_card_agents=snap["card_agents"],
-            prefetched_queues=snap["agent_queues"],
-        )
-        snap_thread = snap["thread"] or thread
-        tasks = snap["tasks"]
-        evs, turns, total_turns, has_more = await self._format_turn_window(
-            tk, tasks, snap["win"]
-        )
-        board = await build_dispatch_board(
-            deps.ledger,
-            tk,
-            hidden_specialists=hidden,
-            prefetched_queues=snap["board_queues"],
-            prefetched_open_tasks=snap["open_tasks"],
-        )
-        return JSONResponse(
-            {
-                "epoch": epoch,
-                "activity_seq": activity_seq,
-                "thread_exists": snap_thread is not None or bool(snap["card_agents"]),
-                "thread": snap.get("thread_wire"),
+
+        if compact and not after:
+
+            def _read_projected(conn: Any, activity_seq: int) -> dict[str, Any]:
+                row = conn.execute(
+                    "SELECT * FROM threads WHERE thread_key = ?", (tk,)
+                ).fetchone()
+                snap_thread = _row_to_thread(row) if row is not None else None
+                latest_seq = self._thread_watermark_sync(conn, tk)
+                win = read_projected_window_sync(
+                    conn,
+                    tk,
+                    turn_limit=turn_limit or HISTORY_TURN_WINDOW,
+                    before_ordinal=before_ordinal,
+                    before_turn=before_turn,
+                )
+                older_turns: list[dict[str, Any]] = []
+                older_evs: list[dict[str, Any]] = []
+                if before_ordinal is None and not before_turn:
+                    older_turns, older_evs = read_older_open_tasks_sync(
+                        conn,
+                        tk,
+                        win.window_start_ordinal,
+                        {str(t["task_id"]) for t in win.turns},
+                        win.pending,
+                    )
+                panels_snap = (
+                    self._read_panels_sync(ledger, conn, tk, hidden)
+                    if include_panels
+                    else None
+                )
+                return {
+                    "activity_seq": activity_seq,
+                    "latest_seq": latest_seq,
+                    "thread": snap_thread,
+                    "win": win,
+                    "older_turns": older_turns,
+                    "older_evs": older_evs,
+                    "panels": panels_snap,
+                }
+
+            snap = await ledger.read_snapshot_locked(_read_projected)
+            bundle = snap[1]
+            win = bundle["win"]
+            ledger.schedule_projection_persistence(win.pending)
+            snap_thread = bundle["thread"] or thread
+            evs = [*bundle["older_evs"], *win.events]
+            if bundle["older_evs"]:
+                evs.sort(key=lambda e: int(e["seq"]))
+            turns = [*bundle["older_turns"], *win.turns]
+            focus = (
+                snap_thread.focus_specialist if snap_thread is not None else "main"
+            )
+            payload: dict[str, Any] = {
+                "contract_version": 1,
+                "epoch": (
+                    snap_thread.epoch if snap_thread is not None else ""
+                )
+                or "",
+                "db_epoch": ledger.get_db_epoch(),
+                "activity_seq": bundle["activity_seq"],
+                "thread_exists": snap_thread is not None or bool(turns),
+                "thread": (
+                    _thread_wire_dict(snap_thread, "")
+                    if snap_thread is not None
+                    else None
+                ),
                 "events": evs,
                 "turns": turns,
-                "agents": agents,
                 "focus_specialist": focus,
-                "latest_seq": (
-                    snap_thread.last_output_seq
-                    if snap_thread is not None
-                    else 0
-                ),
-                "total_turns": total_turns,
-                "has_more_turns": has_more,
+                "latest_seq": bundle["latest_seq"],
+                "total_turns": win.total_turns,
+                "has_more_turns": win.has_more,
+                "window_start_ordinal": win.window_start_ordinal,
+                "oldest_ordinal": win.window_start_ordinal,
+                "next_before_ordinal": win.next_before_ordinal,
                 "last_read_seq": (
-                    snap_thread.last_read_seq
-                    if snap_thread is not None
-                    else 0
+                    snap_thread.last_read_seq if snap_thread is not None else 0
                 ),
-                "execution_mode": snap["execution_mode"],
-                "queue_counts": _queue_counts(tasks),
-                "dispatch_tasks": board["dispatch_tasks"],
-                "thread_activity": board["thread_activity"],
-            },
-            headers=headers,
+                "execution_mode": (
+                    snap_thread.execution_mode
+                    if snap_thread is not None
+                    else "normal"
+                ),
+            }
+            if include_panels and bundle["panels"] is not None:
+                panels_payload = await self._panels_payload(
+                    tk,
+                    bundle["activity_seq"],
+                    bundle["panels"],
+                    packs=packs,
+                    hidden=hidden,
+                )
+                payload["thread"] = bundle["panels"]["thread_wire"]
+                for key in (
+                    "agents",
+                    "queue_counts",
+                    "dispatch_tasks",
+                    "thread_activity",
+                ):
+                    payload[key] = panels_payload[key]
+            else:
+                payload["agents"] = []
+                payload["queue_counts"] = {}
+                payload["dispatch_tasks"] = []
+                payload["thread_activity"] = None
+            return JSONResponse(payload, headers=headers)
+
+        def _read_raw(conn: Any, activity_seq: int) -> dict[str, Any]:
+            tasks = ledger._read_tasks_sync(
+                conn,
+                "SELECT * FROM tasks WHERE thread_key = ? "
+                "ORDER BY created_at ASC",
+                (tk,),
+            )
+            panels_snap = (
+                self._read_panels_sync(ledger, conn, tk, hidden)
+                if include_panels
+                else None
+            )
+            return {
+                "activity_seq": activity_seq,
+                "tasks": tasks,
+                "panels": panels_snap,
+                "win": self._read_turn_window_sync(
+                    ledger,
+                    conn,
+                    tk,
+                    tasks,
+                    after=after,
+                    compact=compact,
+                    turn_limit=turn_limit,
+                    before_turn=before_turn,
+                ),
+            }
+
+        _, raw_snap = await ledger.read_snapshot_locked(_read_raw)
+        snap_thread = thread
+        tasks = raw_snap["tasks"]
+        evs, turns, total_turns, has_more = await self._format_turn_window(
+            tk, tasks, raw_snap["win"]
         )
+        focus = snap_thread.focus_specialist if snap_thread is not None else "main"
+        raw_payload: dict[str, Any] = {
+            "epoch": (snap_thread.epoch if snap_thread is not None else "") or "",
+            "db_epoch": ledger.get_db_epoch(),
+            "activity_seq": raw_snap["activity_seq"],
+            "thread_exists": snap_thread is not None,
+            "events": evs,
+            "turns": turns,
+            "focus_specialist": focus,
+            "latest_seq": (
+                snap_thread.last_output_seq if snap_thread is not None else 0
+            ),
+            "total_turns": total_turns,
+            "has_more_turns": has_more,
+            "last_read_seq": (
+                snap_thread.last_read_seq if snap_thread is not None else 0
+            ),
+            "execution_mode": (
+                snap_thread.execution_mode if snap_thread is not None else "normal"
+            ),
+            "agents": [],
+            "queue_counts": {},
+            "dispatch_tasks": [],
+            "thread_activity": None,
+        }
+        if include_panels and raw_snap["panels"] is not None:
+            panels_payload = await self._panels_payload(
+                tk,
+                raw_snap["activity_seq"],
+                raw_snap["panels"],
+                packs=packs,
+                hidden=hidden,
+            )
+            for key in (
+                "agents",
+                "queue_counts",
+                "dispatch_tasks",
+                "thread_activity",
+            ):
+                raw_payload[key] = panels_payload[key]
+        return JSONResponse(raw_payload, headers=headers)
 
     async def _dispatch_detail(self, task: TaskRecord) -> dict[str, Any]:
         mode = "async" if task.async_wait else "sync"
@@ -2624,8 +2900,18 @@ class ClientThreadApi:
             Route("/api/search", self.get_search, methods=["GET"]),
             Route("/api/threads", self.list_threads, methods=["GET"]),
             Route(
+                "/api/threads/{thread_key:path}/history/sync",
+                self.get_history_sync,
+                methods=["GET"],
+            ),
+            Route(
                 "/api/threads/{thread_key:path}/history",
                 self.get_history,
+                methods=["GET"],
+            ),
+            Route(
+                "/api/threads/{thread_key:path}/panels",
+                self.get_panels,
                 methods=["GET"],
             ),
             Route(

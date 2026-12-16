@@ -246,6 +246,7 @@ async def test_terminal_materialization_and_read_through(
         r1 = await client.get("/api/threads/web:proj/history")
         assert r1.status_code == 200
         assert len(r1.json()["turns"]) == 2
+        await ledger2.drain_projection_tasks()
         raw = sqlite3.connect(db_path)
         try:
             cnt = raw.execute(

@@ -540,12 +540,16 @@ async def test_backend_wal_snapshot_pins_watermark_before_business_reads(
             r_act = (
                 await client.get("/api/threads?fields=activity")
             ).json()
-            r_hist = (await client.get("/api/threads/web:w/history")).json()
+            r_hist = (await client.get("/api/threads/web:w/history?include_panels=1")).json()
             expected_seq = await ledger.max_global_output_seq()
             assert expected_seq > 0
             for payload in (r_threads, r_act, r_hist):
-                assert payload["epoch"] == ledger.get_db_epoch()
                 assert payload["activity_seq"] == expected_seq
+            for payload in (r_threads, r_act):
+                assert payload["epoch"] == ledger.get_db_epoch()
+            assert r_hist["db_epoch"] == ledger.get_db_epoch()
+            th_w = await ledger.get_thread("web:w")
+            assert th_w is not None and r_hist["epoch"] == th_w.epoch
             assert r_threads["threads"][0]["activity_state"] == "running"
             assert r_act["activity"]["web:w"]["running_count"] == 1
             assert r_hist["thread_activity"]["running"] == 1
@@ -635,12 +639,13 @@ async def test_backend_memory_and_in_transaction_snapshot_no_nested_begin(
             slim = (
                 await client.get("/api/threads?fields=activity")
             ).json()
-            hist = (await client.get("/api/threads/web:m/history")).json()
+            hist = (await client.get("/api/threads/web:m/history?include_panels=1")).json()
             assert full["activity_seq"] == seq_in_tx
             assert slim["activity_seq"] == seq_in_tx
             assert hist["activity_seq"] == seq_in_tx
             assert hist["thread_activity"]["running"] == 1
             assert full["epoch"] == ledger.get_db_epoch()
+            assert hist["db_epoch"] == ledger.get_db_epoch()
         finally:
             await client.aclose()
 
@@ -898,16 +903,12 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
         app = _make_app(ledger, bus)
         client = await _authed_client(app)
         try:
-            orig_win = ledger._read_events_for_tasks_sync
+            from nika.storage import turn_projection_store as tps
+
+            orig_read = tps.read_task_projection_sync
             fired = {"hit": False}
 
-            def _spy_events(
-                conn: sqlite3.Connection,
-                thread_key: str,
-                task_ids: Any,
-                *,
-                include_thread_events: bool = True,
-            ) -> Any:
+            def _spy_events(conn: sqlite3.Connection, task: Any, *, after_seq: int = 0) -> Any:
                 if not fired["hit"]:
                     fired["hit"] = True
                     # Settle the running task + append final on another conn
@@ -925,32 +926,29 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
                             " kind, payload_json, created_at) "
                             "VALUES (?, ?, 's1', 'main', 'final', "
                             "'{\"text\":\"late\"}', '2026-12-12T12:00:00Z')",
-                            (thread_key, tid),
+                            (task.thread_key, tid),
                         )
                         other.commit()
                     finally:
                         other.close()
-                return orig_win(
-                    conn,
-                    thread_key,
-                    task_ids,
-                    include_thread_events=include_thread_events,
-                )
+                return orig_read(conn, task, after_seq=after_seq)
 
-            ledger._read_events_for_tasks_sync = _spy_events  # type: ignore
-            body = (
-                await client.get("/api/threads/web:h/history")
-            ).json()
-            assert fired["hit"] is True
-            assert body["thread_activity"]["running"] == 1
-            assert body["latest_seq"] == body["activity_seq"]
-            assert all(e["kind"] != "final" for e in body["events"])
-            nxt = (
-                await client.get("/api/threads/web:h/history")
-            ).json()
-            assert nxt["activity_seq"] == body["activity_seq"] + 1
-            assert nxt["thread_activity"]["running"] == 0
-            assert any(e["kind"] == "final" for e in nxt["events"])
+            tps.read_task_projection_sync = _spy_events  # type: ignore
+            try:
+                body = (
+                    await client.get("/api/threads/web:h/history?include_panels=1")
+                ).json()
+                assert fired["hit"] is True
+                assert body["thread_activity"]["running"] == 1
+                assert all(e["kind"] != "final" for e in body["events"])
+                nxt = (
+                    await client.get("/api/threads/web:h/history?include_panels=1")
+                ).json()
+                assert nxt["latest_seq"] == body["latest_seq"] + 1
+                assert nxt["thread_activity"]["running"] == 0
+                assert any(e["kind"] == "final" for e in nxt["events"])
+            finally:
+                tps.read_task_projection_sync = orig_read  # type: ignore
         finally:
             await client.aclose()
     finally:
@@ -1182,7 +1180,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
         app = _make_app(ledger, bus)
         client = await _authed_client(app)
         try:
-            body = (await client.get("/api/threads/web:snap/history")).json()
+            body = (await client.get("/api/threads/web:snap/history?include_panels=1")).json()
             assert settled["hit"] is True
             coder = next(
                 a for a in body["agents"] if a["specialist"] == "coder"
@@ -1216,14 +1214,16 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
                 )
                 await ledger.settle_delivered(tid, f"fm_{i}", "done")
 
+            from nika.web import http_client_api as hca
+
             threads_seen: set[int] = set()
-            orig_win = ledger._read_events_for_tasks_sync
+            orig_win = hca.read_projected_window_sync
 
             def _spy_win(*a: Any, **k: Any) -> Any:
                 threads_seen.add(threading.get_ident())
                 return orig_win(*a, **k)
 
-            ledger._read_events_for_tasks_sync = _spy_win  # type: ignore
+            hca.read_projected_window_sync = _spy_win  # type: ignore
             loop_tid = threading.get_ident()
             tick_max = 0.0
             running = True
@@ -1246,6 +1246,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
             assert loop_tid not in threads_seen
             assert threads_seen
             assert tick_max < 0.05
+            hca.read_projected_window_sync = orig_win  # type: ignore
         finally:
             await client.aclose()
     finally:
@@ -1348,7 +1349,7 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
                 return orig(conn, tk)
 
             ledger._read_card_agents_sync = _spy  # type: ignore
-            r1 = await client.get("/api/threads/web:nl/history")
+            r1 = await client.get("/api/threads/web:nl/history?include_panels=1")
             r2 = await client.get(
                 "/api/threads/web:nl/history?agents_only=1"
             )
@@ -1358,18 +1359,19 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
             assert lock_states == [False, False]
 
             # Writer can commit on ledger thread while WAL snapshot is open.
-            orig_tasks = ledger._read_tasks_sync
+            from nika.web import http_client_api as hca
+
+            orig_win2 = hca.read_projected_window_sync
             wrote = threading.Event()
             can_finish = threading.Event()
 
             def _slow_tasks(*a: Any, **k: Any) -> Any:
-                res = orig_tasks(*a, **k)
                 if not wrote.is_set():
                     wrote.set()
                     can_finish.wait(timeout=5)
-                return res
+                return orig_win2(*a, **k)
 
-            ledger._read_tasks_sync = _slow_tasks  # type: ignore
+            hca.read_projected_window_sync = _slow_tasks  # type: ignore
             hist_task = asyncio.create_task(
                 client.get("/api/threads/web:nl/history")
             )
@@ -1384,6 +1386,7 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
             )
             can_finish.set()
             r3 = await hist_task
+            hca.read_projected_window_sync = orig_win2  # type: ignore
             assert r3.status_code == 200
             body = r3.json()
             seqs = [e["seq"] for e in body["events"]]

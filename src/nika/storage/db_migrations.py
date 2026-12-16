@@ -758,36 +758,6 @@ def migrate_v19(
     conn.executescript(_V19_OBSERVABILITY_TABLES_SQL)
 
 
-_V20_TURN_PROJECTIONS_SQL = """
-CREATE TABLE IF NOT EXISTS turn_projections (
-    thread_key      TEXT NOT NULL,
-    turn_ordinal    INTEGER NOT NULL,
-    task_id         TEXT NOT NULL UNIQUE,
-    last_seq        INTEGER NOT NULL,
-    task_updated_at TEXT NOT NULL,
-    is_terminal     INTEGER NOT NULL,
-    turn_json       TEXT NOT NULL,
-    events_json     TEXT NOT NULL,
-    PRIMARY KEY (thread_key, turn_ordinal)
-);
-CREATE INDEX IF NOT EXISTS turn_projections_tail_idx
-    ON turn_projections(thread_key, turn_ordinal DESC);
-CREATE INDEX IF NOT EXISTS output_events_task_started_idx
-    ON output_events(thread_key, task_id, seq)
-    WHERE kind = 'task_started';
-CREATE INDEX IF NOT EXISTS tasks_thread_open_idx
-    ON tasks(thread_key, created_at)
-    WHERE status NOT IN ('done', 'failed', 'interrupted', 'blocked');
-CREATE TRIGGER IF NOT EXISTS threads_epoch_init
-AFTER INSERT ON threads
-WHEN NEW.epoch = ''
-BEGIN
-    UPDATE threads SET epoch = lower(hex(randomblob(16)))
-    WHERE rowid = NEW.rowid;
-END;
-"""
-
-
 def migrate_v20(conn: sqlite3.Connection) -> None:
     """Persist per-thread epochs and add materialized turn projections."""
     thread_cols = {
@@ -802,7 +772,9 @@ def migrate_v20(conn: sqlite3.Connection) -> None:
             "UPDATE threads SET epoch = lower(hex(randomblob(16))) "
             "WHERE epoch = ''"
         )
-    conn.executescript(_V20_TURN_PROJECTIONS_SQL)
+    # turn_projections, partial indexes, and threads_epoch_init are created by
+    # SCHEMA_SQL right after legacy column migrations (output_events may not
+    # exist yet when upgrading minimal legacy schemas).
 
 
 
