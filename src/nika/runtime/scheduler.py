@@ -78,7 +78,7 @@ from nika.core.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
-from nika.core.prove_mode import PROVE_MODE_MARKER, expand_prove_prompt
+from nika.core.prove_mode import expand_prove_prompt
 from nika.core.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
@@ -89,6 +89,7 @@ from nika.core.wish_mode import (
     wish_mission_call_id,
 )
 from nika.error_view import redact_display_text
+from nika.formal.gates import is_prove_task_prompt
 from nika.im.feishu import (
     ActionCardTransport,
     CardMeta,
@@ -2076,21 +2077,27 @@ class NikaScheduler:
                         "[WorktreeContext] 当前绑定工作区不是可用的非裸 Git 仓库，"
                         "未启用独立 worktree（直接在工作区读写）。\n\n"
                     )
-            if is_prove_prompt(task.prompt) or PROVE_MODE_MARKER in task.prompt:
-                from nika.formal.gates import install_prove_guard
-
-                prove_root = (
-                    wt_info.path
-                    if wt_info is not None
-                    else Path(thread.workspace)
-                    if thread is not None and thread.workspace
-                    else Path.cwd()
+            parent_is_prove = False
+            if task.parent_task_id:
+                parent_task = await self._deps.ledger.get_task(task.parent_task_id)
+                parent_is_prove = bool(
+                    parent_task is not None
+                    and is_prove_prompt(parent_task.prompt.strip())
                 )
+            if is_prove_task_prompt(task.prompt, parent_is_prove=parent_is_prove):
+                from nika.formal.gates import install_prove_guard
+                from nika.workspace.workspace import WorkspaceMount
+
                 if self._prove_keeper is None:
                     self._prove_keeper = install_prove_guard(
-                        self._deps.runtime, prove_root
+                        self._deps.runtime,
+                        WorkspaceMount(
+                            roots=tuple(self._deps.workspace_roots) or (Path.cwd(),)
+                        ),
                     )
-                self._prove_keeper.mark_prove_task(task.task_id)
+                self._prove_keeper.mark_prove_task(
+                    task.task_id, task.session_id, role=str(task.specialist)
+                )
             initial_input = await self._drain_initial_prompt(task)
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"

@@ -49,6 +49,8 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "tool_manage",
         "skill_manage",
         "state_check",
+        "spec_card",
+        "prove_audit",
     }
 )
 CONSULT_GUARDED_TOOLS = frozenset(

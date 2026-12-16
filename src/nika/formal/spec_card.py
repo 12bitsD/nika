@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -67,43 +67,119 @@ def load_spec_card(task_id: str, root: Path) -> dict[str, Any] | None:
     return dict(raw) if isinstance(raw, Mapping) else None
 
 
+_TIER_RANK = {"low": 0, "medium": 1, "high": 2}
+_HIGH_RISK_HINTS = (
+    "storage/",
+    "models/",
+    "plan_mode.py",
+    "bash_guard.py",
+    "scheduler.py",
+    "daemon/",
+    "watch_fsm.py",
+)
+
+
+def compute_effective_tier(declared: str, paths: Sequence[str]) -> str:
+    """Enforce a minimum risk tier from touched/declared code paths."""
+    cleaned = [p.replace("\\", "/").strip() for p in paths if p and p.strip()]
+    if any(any(h in p for h in _HIGH_RISK_HINTS) for p in cleaned):
+        return "high"
+    code_paths = [
+        p
+        for p in cleaned
+        if p.endswith((".py", ".js", ".ts"))
+        and not p.startswith(("docs/", "minutes/", "scratch/", "tests/"))
+    ]
+    if code_paths and _TIER_RANK.get(declared, 1) < 1:
+        return "medium"
+    return declared
+
+
+def _normalize_invariants(raw_invs: Sequence[Any], root: Path) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    default_refs = sorted(
+        str(p.relative_to(root))
+        for p in (root / "tests").glob("test_*.py")
+    ) + sorted(p.name for p in root.glob("test_*.py"))
+    for idx, item in enumerate(raw_invs):
+        if isinstance(item, str):
+            out.append(
+                {
+                    "id": f"INV-{idx + 1}",
+                    "kind": "safety",
+                    "expr": item,
+                    "check_ref": default_refs[0] if default_refs else "",
+                }
+            )
+        else:
+            out.append(dict(item))
+    return out
+
+
 def init_spec_card(
     args: Mapping[str, Any], *, root: Path, default_task_id: str = ""
 ) -> dict[str, Any]:
     task_id = validate_task_id(str(args.get("task_id") or default_task_id))
-    tier = str(args.get("tier") or "medium").strip().lower()
-    if tier not in _TIERS:
+    declared = str(
+        args.get("tier") or args.get("risk_tier") or "medium"
+    ).strip().lower()
+    if declared not in _TIERS:
         raise ValueError(f"spec_card tier must be one of {_TIERS}")
     scope_raw = args.get("scope") or {}
-    if not isinstance(scope_raw, Mapping):
-        raise ValueError("spec_card scope must be an object")
+    if isinstance(scope_raw, str):
+        scope_map: Mapping[str, Any] = {
+            "entrypoints": [
+                str(p.relative_to(root))
+                for p in sorted(root.glob("src/**/*.py"))[:8]
+            ],
+            "assumptions": [scope_raw] if scope_raw.strip() else [],
+        }
+    elif isinstance(scope_raw, Mapping):
+        scope_map = scope_raw
+    else:
+        raise ValueError("spec_card scope must be an object or string")
+    non_goals = str(args.get("non_goals") or "").strip()
+    unmodeled = [str(x) for x in scope_map.get("unmodeled") or ()]
+    if non_goals and non_goals not in unmodeled:
+        unmodeled.append(non_goals)
     scope = {
-        "entrypoints": [str(x) for x in scope_raw.get("entrypoints") or ()],
-        "unmodeled": [str(x) for x in scope_raw.get("unmodeled") or ()],
-        "assumptions": [str(x) for x in scope_raw.get("assumptions") or ()],
-        "state_machine": str(scope_raw.get("state_machine") or ""),
+        "entrypoints": [str(x) for x in scope_map.get("entrypoints") or ()],
+        "unmodeled": unmodeled,
+        "assumptions": [str(x) for x in scope_map.get("assumptions") or ()],
+        "state_machine": str(scope_map.get("state_machine") or ""),
     }
-    if tier != "low" and not scope["entrypoints"]:
-        raise ValueError("medium/high spec_card requires scope.entrypoints")
-    layers = [dict(x) for x in args.get("information_layers") or ()]
-    invariants = [dict(x) for x in args.get("invariants") or ()]
-    if tier != "low" and not invariants:
-        raise ValueError("medium/high spec_card requires >=1 invariant")
+    tier = compute_effective_tier(declared, scope["entrypoints"])
+    layers_raw = args.get("information_layers") or ()
+    layers = (
+        [{"layer": layers_raw}]
+        if isinstance(layers_raw, str) and layers_raw.strip()
+        else [dict(x) for x in layers_raw]
+        if not isinstance(layers_raw, str)
+        else []
+    )
+    invariants = _normalize_invariants(args.get("invariants") or (), root)
     opt_raw = args.get("optimality_contract") or {}
     if not isinstance(opt_raw, Mapping):
         raise ValueError("optimality_contract must be an object")
     level = str(opt_raw.get("level") or "trace").strip().lower()
     if level not in _LEVELS:
         raise ValueError(f"optimality_contract.level must be one of {_LEVELS}")
-    metrics = [str(m) for m in opt_raw.get("metrics") or ("loc",)]
-    budget = str(opt_raw.get("budget") or "no regression vs baseline").strip()
+    opt_metric = str(args.get("optimality_metric") or "").strip()
+    metrics = [str(m) for m in opt_raw.get("metrics") or ((opt_metric,) if opt_metric else ("loc",))]
+    budget = str(
+        opt_raw.get("budget")
+        or (f"{opt_metric} minimized" if opt_metric else "no regression vs baseline")
+    ).strip()
+    budgets = [dict(b) for b in opt_raw.get("budgets") or () if isinstance(b, Mapping)]
     cap = _DEFAULT_STOP_ROUNDS[tier]
     stop_rounds = min(
         max(1, int(opt_raw.get("stop_rounds") or cap)), cap
     )
     card = {
         "task_id": task_id,
+        "declared_tier": declared,
         "tier": tier,
+        "non_goals": non_goals or "; ".join(unmodeled),
         "verification_budget": (
             "lightweight" if tier == "low" else "standard" if tier == "medium" else "deep"
         ),
@@ -114,6 +190,7 @@ def init_spec_card(
             "level": level,
             "metrics": metrics,
             "budget": budget,
+            "budgets": budgets,
             "stop_rounds": stop_rounds,
         },
         "metrics_locked": True,
@@ -125,17 +202,15 @@ def init_spec_card(
     write_json_atomic(dest, card)
     ProveGateKeeper(root).record_spec(task_id, card)
     return {
+        **card,
         "ok": True,
-        "task_id": task_id,
-        "tier": tier,
-        "verification_budget": card["verification_budget"],
-        "stop_rounds": stop_rounds,
-        "metrics_locked": True,
         "spec_path": str(dest),
     }
 
 
-def audit_spec_card(task_id: str, *, root: Path) -> dict[str, Any]:
+def audit_spec_card(
+    task_id: str, *, root: Path, touched_paths: Sequence[str] = ()
+) -> dict[str, Any]:
     card = load_spec_card(task_id, root)
     if card is None:
         return {
@@ -150,6 +225,33 @@ def audit_spec_card(task_id: str, *, root: Path) -> dict[str, Any]:
             "invariants_status": {},
         }
     findings: list[dict[str, str]] = []
+    scope = card.get("scope") or {}
+    paths = [*(scope.get("entrypoints") or ()), *touched_paths]
+    tier = compute_effective_tier(str(card.get("tier") or "medium"), paths)
+    declared = str(card.get("declared_tier") or card.get("tier") or "medium")
+    if _TIER_RANK[tier] > _TIER_RANK.get(str(card.get("tier")), 1) or (
+        _TIER_RANK[tier] > _TIER_RANK.get(declared, 1)
+    ):
+        findings.append(
+            {
+                "code": "TIER_TOO_LOW_FOR_SCOPE",
+                "detail": f"paths require tier>={tier}, card declared {declared}",
+            }
+        )
+    if tier != "low" and not (card.get("invariants") or ()):
+        findings.append(
+            {
+                "code": "MISSING_INVARIANTS",
+                "detail": f"tier={tier} requires >=1 invariant",
+            }
+        )
+    if tier != "low" and not (scope.get("entrypoints") or ()):
+        findings.append(
+            {
+                "code": "MISSING_ENTRYPOINTS",
+                "detail": f"tier={tier} requires scope.entrypoints",
+            }
+        )
     inv_status: dict[str, str] = {}
     for idx, inv in enumerate(card.get("invariants") or ()):
         inv_id = str(inv.get("id") or f"INV-{idx + 1}")
@@ -176,7 +278,6 @@ def audit_spec_card(task_id: str, *, root: Path) -> dict[str, Any]:
         else:
             inv_status[inv_id] = "BOUND"
     opt = card.get("optimality_contract") or {}
-    scope = card.get("scope") or {}
     if opt.get("level") == "det":
         has_model = bool(scope.get("state_machine")) or any(
             (root / ".nika" / "formal_receipts" / f"{task_id}.json").is_file()
@@ -199,7 +300,7 @@ def audit_spec_card(task_id: str, *, root: Path) -> dict[str, Any]:
     return {
         "ok": not findings,
         "task_id": task_id,
-        "tier": card.get("tier"),
+        "tier": tier,
         "findings": findings,
         "invariants_status": inv_status,
     }
@@ -208,7 +309,7 @@ def audit_spec_card(task_id: str, *, root: Path) -> dict[str, Any]:
 def run_spec_card(
     args: Mapping[str, Any], *, root: Path, default_task_id: str = ""
 ) -> dict[str, Any]:
-    action = str(args.get("action") or "").strip()
+    action = str(args.get("action") or "init").strip()
     task_id = validate_task_id(str(args.get("task_id") or default_task_id))
     if action == "init":
         return init_spec_card(args, root=root, default_task_id=task_id)

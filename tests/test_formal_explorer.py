@@ -790,22 +790,20 @@ async def test_arm_b_bench_adapter_mounts_real_state_check(tmp_path: Path) -> No
         ledger=ledger,
     )
     assert "state_check" in {s.name for s in reg.catalog()}
+    (tmp_path / "toy_fsm.py").write_text(
+        "def step(s, ev):\n    return {'on': True} if ev == 'go' else s\n"
+        "def inv(s, ev, ns):\n    return ns['on'] if ev == 'go' else True\n",
+        encoding="utf-8",
+    )
     payload = {
         "lang": "python",
-        "module": "src/nika/storage/watch_fsm.py",
-        "step_fn": "step_watch",
-        "state_of": "tests.test_formal_explorer:_watch_snap",
-        "initials": [{"state": "sleeping", "schedule_kind": "once"}],
-        "initial_factory": "tests.test_formal_explorer:_watch_initials",
-        "events": ["claim_wake", "settle_done"],
-        "key_of": "tests.test_formal_explorer:_watch_key",
-        "invariants": {"INV_terminal": "tests.test_formal_explorer:_watch_terminal_inv"},
+        "module": "toy_fsm.py",
+        "step_fn": "step",
+        "initials": [{"on": False}],
+        "events": ["go"],
+        "invariants": {"INV": "toy_fsm.py:inv"},
         "mutants": [
-            {
-                "name": "lease_leak",
-                "when": {"state": "done"},
-                "set_fields": {"lease": "running"},
-            }
+            {"name": "stuck", "when": {"event": "go"}, "mode": "identity"}
         ],
     }
     out = await reg.execute(
@@ -819,4 +817,21 @@ async def test_arm_b_bench_adapter_mounts_real_state_check(tmp_path: Path) -> No
     assert isinstance(out, Completed)
     assert out.is_error is False, out
     assert json.loads(str(out.content))["ok"] is True
-    assert "bench_task" in ledger["receipts"]
+    assert ledger["state_checks"][-1]["states"] == 2
+    assert ledger["state_checks"][-1]["mutants_killed"] == "1/1"
+
+    # Sandbox read_roots must NOT include the outer experimental repository.
+    escaped = await reg.execute(
+        ToolCall(
+            "b2",
+            "state_check",
+            json.dumps({"lang": "python", "module": str(REPO_ROOT / "src/nika/storage/watch_fsm.py")}),
+        ),
+        {"lang": "python", "module": str(REPO_ROOT / "src/nika/storage/watch_fsm.py")},
+        session_id="s_b",
+        turn=1,
+        step=2,
+        cancel=asyncio.Event(),
+    )
+    assert isinstance(escaped, Completed)
+    assert escaped.is_error is True
