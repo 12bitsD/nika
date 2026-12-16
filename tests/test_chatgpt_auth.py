@@ -274,17 +274,17 @@ async def test_callback_port_fallback_and_pasted_url(tmp_path: Path) -> None:
         started = await mgr.start(preferred_port=busy_port)
         used_port = int(urlsplit(started["redirect_uri"]).port or 0)
         assert used_port != busy_port
-        bad = await mgr.complete_callback_url(
-            f"{started['redirect_uri']}?code=x&state=wrong"
-        )
-        assert bad["ok"] is False
-        assert bad["status"] == "error"
+        with pytest.raises(ChatGPTAuthError) as bad_state:
+            await mgr.complete_callback_url(
+                f"{started['redirect_uri']}?code=x&state=wrong"
+            )
+        assert bad_state.value.code == "state_mismatch"
+        assert mgr.snapshot()["status"] == "waiting"
         assert store.load() is None
 
-        started2 = await mgr.start(preferred_port=0)
-        q2 = dict(parse_qsl(urlsplit(started2["authorize_url"]).query))
+        q2 = dict(parse_qsl(urlsplit(started["authorize_url"]).query))
         good = await mgr.complete_callback_url(
-            f"{started2['redirect_uri']}?code=ok&state={q2['state']}"
+            f"{started['redirect_uri']}?code=ok&state={q2['state']}"
             "&client_id=oaiapp_issued_1"
         )
         assert good["ok"] is True

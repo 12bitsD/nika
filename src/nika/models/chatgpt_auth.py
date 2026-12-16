@@ -24,10 +24,11 @@ import secrets
 import socket
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping
-from contextlib import suppress
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -192,41 +193,74 @@ def generate_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
+def _safe_compare(got: str, expected: str) -> bool:
+    """Constant-time comparison safe for arbitrary Unicode input."""
+    if not got or not expected:
+        return False
+    return hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8"))
+
+
 class _CrossProcessLock:
-    """Blocking cross-process advisory lock compatible with POSIX and Windows."""
+    """Non-blocking polled cross-process lock with timeout + cancel support."""
 
     def __init__(self, path: Path, timeout_seconds: float = 30.0) -> None:
         self._path = path
         self._timeout = timeout_seconds
         self._fd: int | None = None
 
-    def acquire(self) -> None:
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
-        self._fd = fd
+    @staticmethod
+    def _try_lock(fd: int) -> bool:
         if sys.platform == "win32":
             import msvcrt
 
-            if os.fstat(fd).st_size == 0:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return True
+            except OSError:
+                return False
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+
+    def acquire(self, cancel_event: threading.Event | None = None) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + self._timeout
+        try:
+            if sys.platform == "win32" and os.fstat(fd).st_size == 0:
                 os.write(fd, b"\0")
-            deadline = time.monotonic() + self._timeout
             while True:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError
+                if self._try_lock(fd):
+                    if cancel_event is not None and cancel_event.is_set():
+                        self._unlock_fd(fd)
+                        raise asyncio.CancelledError
+                    self._fd = fd
                     return
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        os.close(fd)
-                        self._fd = None
-                        raise TimeoutError(
-                            "Timed out waiting for auth lock"
-                        ) from exc
-                    time.sleep(0.05)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Timed out waiting for auth lock")
+                time.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    @staticmethod
+    def _unlock_fd(fd: int) -> None:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_UN)
 
     def release(self) -> None:
         fd = self._fd
@@ -234,15 +268,7 @@ class _CrossProcessLock:
         if fd is None:
             return
         try:
-            if sys.platform == "win32":
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_UN)
+            self._unlock_fd(fd)
         finally:
             os.close(fd)
 
@@ -312,6 +338,9 @@ def _parse_scopes(raw: Any) -> tuple[str, ...]:
 class ChatGPTAuthStore:
     """File-backed ChatGPT credential store with serialized auto-refresh."""
 
+    _MEM_CACHE: dict[str, ChatGPTCredentials] = {}
+    _MEM_LOCK = threading.RLock()
+
     def __init__(
         self,
         home_dir: Path | None = None,
@@ -336,24 +365,74 @@ class ChatGPTAuthStore:
         self._refresh_lock = asyncio.Lock()
         self._jwks_cache: tuple[float, dict[str, Any]] | None = None
 
+    def _cache_key(self) -> str:
+        return str(self.path.resolve())
+
+    def _remember(self, creds: ChatGPTCredentials) -> None:
+        with self._MEM_LOCK:
+            self._MEM_CACHE[self._cache_key()] = creds
+
+    def _cached(self) -> ChatGPTCredentials | None:
+        with self._MEM_LOCK:
+            return self._MEM_CACHE.get(self._cache_key())
+
     def load(self) -> ChatGPTCredentials | None:
         _guard_not_symlink(self.path)
-        if not self.path.is_file():
-            return None
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+        cached = self._cached()
+        try:
+            if not self.path.is_file():
+                return None
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except OSError:
+            # Transient read failure: prefer newer in-memory creds if present.
+            return cached
         if not isinstance(raw, Mapping) or not raw.get("access_token"):
-            return None
-        return ChatGPTCredentials.from_dict(raw)
+            return cached
+        disk = ChatGPTCredentials.from_dict(raw)
+        if cached is not None and cached.saved_at > disk.saved_at:
+            # A previous refresh updated memory but could not flush to disk.
+            return cached
+        self._remember(disk)
+        return disk
 
     def save(self, creds: ChatGPTCredentials) -> None:
         _atomic_write(
             self.path,
             json.dumps(creds.to_dict(), ensure_ascii=False, indent=2) + "\n",
         )
+        self._remember(creds)
 
     def clear(self) -> None:
         _guard_not_symlink(self.path)
         self.path.unlink(missing_ok=True)
+        with self._MEM_LOCK:
+            self._MEM_CACHE.pop(self._cache_key(), None)
+
+    @asynccontextmanager
+    async def _locked(self) -> AsyncIterator[None]:
+        """Hold the cross-process lock without leaking FDs on cancellation."""
+        lock = _CrossProcessLock(self.path.with_suffix(".lock"))
+        cancel_event = threading.Event()
+        acquire_task = asyncio.create_task(
+            asyncio.to_thread(lock.acquire, cancel_event)
+        )
+        try:
+            await asyncio.shield(acquire_task)
+        except asyncio.CancelledError:
+            cancel_event.set()
+            with suppress(BaseException):
+                await acquire_task
+            if (
+                acquire_task.done()
+                and not acquire_task.cancelled()
+                and acquire_task.exception() is None
+            ):
+                lock.release()
+            raise
+        try:
+            yield
+        finally:
+            lock.release()
 
     async def _discover_revocation_endpoint(self) -> str:
         try:
@@ -372,27 +451,22 @@ class ChatGPTAuthStore:
     async def revoke_and_clear(self) -> dict[str, Any]:
         """Best-effort remote refresh_token revocation under the auth lock,
         always clearing local credentials afterwards."""
-        async with self._refresh_lock:
-            lock = _CrossProcessLock(self.path.with_suffix(".lock"))
-            await asyncio.to_thread(lock.acquire)
-            try:
-                creds = self.load()
-                confirmed = True
-                message = ""
-                if creds is not None and creds.refresh_token:
-                    confirmed = await self._revoke_remote(creds)
-                    if not confirmed:
-                        message = (
-                            "已清除本机登录凭据，但未能确认远端授权已吊销；"
-                            "如有需要可在 ChatGPT「设置 → 安全」中手动断开应用。"
-                        )
-                self.clear()
-                return {
-                    "revocation_confirmed": confirmed,
-                    "message": message,
-                }
-            finally:
-                await asyncio.to_thread(lock.release)
+        async with self._refresh_lock, self._locked():
+            creds = self.load()
+            confirmed = True
+            message = ""
+            if creds is not None and creds.refresh_token:
+                confirmed = await self._revoke_remote(creds)
+                if not confirmed:
+                    message = (
+                        "已清除本机登录凭据，但未能确认远端授权已吊销；"
+                        "如有需要可在 ChatGPT「设置 → 安全」中手动断开应用。"
+                    )
+            self.clear()
+            return {
+                "revocation_confirmed": confirmed,
+                "message": message,
+            }
 
     async def _revoke_remote(self, creds: ChatGPTCredentials) -> bool:
         endpoint = await self._discover_revocation_endpoint()
@@ -449,15 +523,47 @@ class ChatGPTAuthStore:
             and creds.expires_at - self._clock() > REFRESH_SKEW_SECONDS
         )
 
-    async def get_valid_access_token(self) -> str:
-        """Return a fresh access token, refreshing under a file lock if due."""
-        creds = self.load()
-        if creds is None:
+    def _require_disk_credentials(self) -> ChatGPTCredentials:
+        disk = self.load()
+        if disk is None:
             raise ChatGPTAuthError(
                 "尚未登录 ChatGPT，请先在模型设置中登录。",
                 code="not_connected",
                 status_code=401,
             )
+        return disk
+
+    async def _refresh_and_persist(
+        self, current: ChatGPTCredentials
+    ) -> ChatGPTCredentials:
+        """Complete refresh -> memory update -> atomic write even if cancelled."""
+        persist_task = asyncio.create_task(self._refresh_write(current))
+        try:
+            return await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            # Never abandon a consumed refresh_token before it is recorded.
+            with suppress(BaseException):
+                await persist_task
+            raise
+
+    async def _refresh_write(
+        self, current: ChatGPTCredentials
+    ) -> ChatGPTCredentials:
+        refreshed = await self._request_refresh(current)
+        self._remember(refreshed)
+        try:
+            self.save(refreshed)
+        except OSError as exc:
+            logger.warning(
+                "Could not persist refreshed ChatGPT credentials (%s); "
+                "using in-memory copy to avoid replaying old refresh_token",
+                exc,
+            )
+        return refreshed
+
+    async def get_valid_access_token(self) -> str:
+        """Return a fresh access token, refreshing under a file lock if due."""
+        creds = self._require_disk_credentials()
         if self._is_fresh(creds):
             return creds.access_token
         if not creds.refresh_token:
@@ -467,51 +573,46 @@ class ChatGPTAuthStore:
                 status_code=401,
             )
         async with self._refresh_lock:
-            current = self.load() or creds
+            current = self._require_disk_credentials()
             if self._is_fresh(current):
                 return current.access_token
-            lock = _CrossProcessLock(self.path.with_suffix(".lock"))
-            await asyncio.to_thread(lock.acquire)
-            try:
+            async with self._locked():
                 # Another process may have rotated the single-use refresh
-                # token while we waited on the lock; never replay an old one.
-                disk = self.load()
-                if disk is not None and (
-                    disk.refresh_token != current.refresh_token
-                ):
+                # token (or logged out) while we waited on the lock.
+                disk = self._require_disk_credentials()
+                if disk.refresh_token != current.refresh_token:
                     if self._is_fresh(disk) or not disk.refresh_token:
                         return disk.access_token
                     current = disk
-                refreshed = await self._request_refresh(current)
-                self.save(refreshed)
+                if not current.refresh_token:
+                    raise ChatGPTAuthError(
+                        "ChatGPT 登录已过期，请重新登录。",
+                        code="refresh_missing",
+                        status_code=401,
+                    )
+                refreshed = await self._refresh_and_persist(current)
                 return refreshed.access_token
-            finally:
-                await asyncio.to_thread(lock.release)
 
-    async def force_refresh_access_token(self) -> str:
-        """Force a token refresh after a 401, adopting any newer disk token."""
-        creds = self.load()
-        if creds is None or not creds.refresh_token:
-            raise ChatGPTAuthError(
-                "ChatGPT 登录已失效，请在模型设置中重新登录。",
-                code="refresh_missing",
-                status_code=401,
-            )
-        async with self._refresh_lock:
-            lock = _CrossProcessLock(self.path.with_suffix(".lock"))
-            await asyncio.to_thread(lock.acquire)
-            try:
-                disk = self.load() or creds
-                if (
-                    disk.access_token != creds.access_token
-                    and self._is_fresh(disk)
-                ):
-                    return disk.access_token
-                refreshed = await self._request_refresh(disk)
-                self.save(refreshed)
-                return refreshed.access_token
-            finally:
-                await asyncio.to_thread(lock.release)
+    async def force_refresh_access_token(
+        self, rejected_access_token: str
+    ) -> str:
+        """Refresh after a 401 on rejected_access_token, at most once per token."""
+        async with self._refresh_lock, self._locked():
+            disk = self._require_disk_credentials()
+            if (
+                rejected_access_token
+                and disk.access_token != rejected_access_token
+                and self._is_fresh(disk)
+            ):
+                return disk.access_token
+            if not disk.refresh_token:
+                raise ChatGPTAuthError(
+                    "ChatGPT 登录已失效，请在模型设置中重新登录。",
+                    code="refresh_missing",
+                    status_code=401,
+                )
+            refreshed = await self._refresh_and_persist(disk)
+            return refreshed.access_token
 
     async def _request_refresh(
         self, creds: ChatGPTCredentials
@@ -651,14 +752,21 @@ class ChatGPTAuthStore:
                 "ID token 签名算法不受支持（要求 RS256）。",
                 code="invalid_id_token_alg",
             )
-        jwks_data = await self._get_jwks()
-        key_set = jwt.PyJWKSet.from_dict(jwks_data)
         kid = str(header.get("kid") or "")
-        signing_key = next(
-            (k for k in key_set.keys if k.key_id == kid), None
-        )
-        if signing_key is None and len(key_set.keys) == 1 and not kid:
-            signing_key = key_set.keys[0]
+        signing_key: Any = None
+        for attempt in range(2):
+            jwks_data = await self._get_jwks()
+            key_set = jwt.PyJWKSet.from_dict(jwks_data)
+            signing_key = next(
+                (k for k in key_set.keys if k.key_id == kid), None
+            )
+            if signing_key is None and len(key_set.keys) == 1 and not kid:
+                signing_key = key_set.keys[0]
+            if signing_key is not None:
+                break
+            if attempt == 0:
+                # Key rotation: unknown kid forces one fresh JWKS fetch.
+                self._jwks_cache = None
         if signing_key is None:
             raise ChatGPTAuthError(
                 "未找到匹配的 OpenAI JWKS 签名公钥。",
@@ -677,7 +785,7 @@ class ChatGPTAuthStore:
             raise ChatGPTAuthError(
                 f"ID token 校验失败：{exc}", code="id_token_verification_failed"
             ) from exc
-        if nonce is not None and not hmac.compare_digest(
+        if nonce is not None and not _safe_compare(
             str(claims.get("nonce") or ""), nonce
         ):
             raise ChatGPTAuthError(
@@ -852,6 +960,11 @@ class ChatGPTLoginManager:
             raise ChatGPTAuthError(
                 "回调 URL 中缺少授权参数。", code="invalid_callback_url"
             )
+        if not _safe_compare(params.get("state", ""), self._state):
+            raise ChatGPTAuthError(
+                "OAuth state 校验失败，请重新发起登录。",
+                code="state_mismatch",
+            )
         self._deliver_params(params)
         return await asyncio.shield(self._done_future)
 
@@ -905,9 +1018,7 @@ class ChatGPTLoginManager:
         verifier = self._verifier
         redirect_uri = self._redirect_uri
         got_state = params.get("state", "")
-        if not expected_state or not hmac.compare_digest(
-            got_state, expected_state
-        ):
+        if not _safe_compare(got_state, expected_state):
             raise ChatGPTAuthError(
                 "OAuth state 校验失败，请重新发起登录。",
                 code="state_mismatch",
@@ -930,11 +1041,25 @@ class ChatGPTLoginManager:
         saved = (
             self._store.load() if self._store.has_credentials() else None
         )
-        issued_client_id = (
-            params.get("client_id", "").strip()
-            or (saved.client_id if saved is not None else "")
-            or DYNAMIC_CLIENT_ID
-        )
+        callback_client_id = params.get("client_id", "").strip()
+        saved_client_id = saved.client_id.strip() if saved is not None else ""
+        if saved_client_id:
+            if callback_client_id and not _safe_compare(
+                callback_client_id, saved_client_id
+            ):
+                raise ChatGPTAuthError(
+                    "回调返回的 client_id 与当前已保存连接不一致；"
+                    "请先断开连接后重新登录。",
+                    code="client_id_mismatch",
+                )
+            issued_client_id = saved_client_id
+        else:
+            if not callback_client_id:
+                raise ChatGPTAuthError(
+                    "授权回调缺少已签发的 client_id，请重新发起登录。",
+                    code="missing_client_id",
+                )
+            issued_client_id = callback_client_id
         token_data = await self._store._post_token_form(
             {
                 "grant_type": "authorization_code",
@@ -954,7 +1079,7 @@ class ChatGPTLoginManager:
             saved is not None
             and saved.subject
             and new_subject
-            and not hmac.compare_digest(new_subject, saved.subject)
+            and not _safe_compare(new_subject, saved.subject)
         ):
             raise ChatGPTAuthError(
                 "本次登录的 ChatGPT 账号与当前已连接账号不一致；"
@@ -1018,9 +1143,7 @@ class ChatGPTLoginManager:
                     if parsed.path == "/auth/callback":
                         params = dict(parse_qsl(parsed.query))
                         got_state = params.get("state", "")
-                        if not self._state or not hmac.compare_digest(
-                            got_state, self._state
-                        ):
+                        if not _safe_compare(got_state, self._state):
                             status_line = "400 Bad Request"
                             title = "OAuth state 校验失败"
                             body = (
@@ -1501,10 +1624,14 @@ class ChatGPTResponsesProvider(OpenAIResponsesProvider):
             out["prompt_cache_key"] = f"nika:{request.session_id}"
         return out
 
-    async def _token_or_provider_error(self, *, force: bool = False) -> str:
+    async def _token_or_provider_error(
+        self, *, rejected_access_token: str | None = None
+    ) -> str:
         try:
-            if force:
-                token = await self.auth_store.force_refresh_access_token()
+            if rejected_access_token is not None:
+                token = await self.auth_store.force_refresh_access_token(
+                    rejected_access_token
+                )
             else:
                 token = await self.auth_store.get_valid_access_token()
         except ChatGPTAuthError as exc:
@@ -1538,7 +1665,9 @@ class ChatGPTResponsesProvider(OpenAIResponsesProvider):
             )
         except ProviderError as exc:
             if (exc.code or "") == "401" and not exc.partial_output:
-                fresh = await self._token_or_provider_error(force=True)
+                fresh = await self._token_or_provider_error(
+                    rejected_access_token=token
+                )
                 headers["Authorization"] = f"Bearer {fresh}"
                 try:
                     return await stream_responses_body(
