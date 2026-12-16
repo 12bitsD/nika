@@ -665,3 +665,34 @@ def test_prompt_nav_replay_guard_modal_keys_instant_jump_and_class_isolation() -
     assert out["findClassKept"] is True
     assert out["promptClassAdded"] is True
     assert out["modalChecks"] == {"cfgTarget": False, "modalFlag": False}
+
+
+def test_prompt_nav_resolves_distant_steer_within_same_rendered_turn() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        "const root = new FakeEl('main');\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'running', prompt: '顶部首条输入', first_seq: 1, last_seq: 1 },\n"
+        "  { task_id: 'u2', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '更下方的输入', first_seq: 5, last_seq: 5 },\n"
+        "], []);\n"
+        "feed.handleSteerSync({ task_id: 'u1', specialist: 'main' }, { state: 'steered', source: 'web', text: '同轮 3000px 下的插话' }, 'u1', 'sm');\n"
+        "nav.sync(feed);\n"
+        "const v1 = feed.turns.get('u1');\n"
+        "v1.root.getBoundingClientRect = () => ({ top: -520, width: 700, height: 3400 });\n"
+        "v1.userInputs[0].el.getBoundingClientRect = () => ({ top: -500, width: 640, height: 40 });\n"
+        "v1.userInputs[1].el.getBoundingClientRect = () => ({ top: 2500, width: 640, height: 30 });\n"
+        "feed.turns.get('u2').root.getBoundingClientRect = () => ({ top: 3600, width: 700, height: 300 });\n"
+        "feed.scroller.pinned = false;\n"
+        "nav.updateSpy();\n"
+        "const anchorOnFirstInput = nav.activeIdx;\n"
+        "const jumped = [];\n"
+        "nav.items.forEach((item, i) => { item.flashEl.scrollIntoView = () => jumped.push(i); });\n"
+        "nav.step(1);\n"
+        "process.stdout.write(JSON.stringify({ anchorOnFirstInput, jumped }));"
+    )
+    assert out["anchorOnFirstInput"] == 0
+    assert out["jumped"] == [1, 1]
