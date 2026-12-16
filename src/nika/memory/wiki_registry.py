@@ -245,8 +245,7 @@ class WikiRegistry:
 
     def locate_sync(self, repo: str, query: str, *, limit: int = 8) -> str:
         """Search one or all repos and return compact metadata + H2 cards."""
-        terms = [t.lower() for t in re.split(r"\s+", query.strip()) if t]
-        if not terms:
+        if not query.strip():
             raise ValueError("query must be non-empty")
         targets = (
             list(self._repos.values())
@@ -256,15 +255,18 @@ class WikiRegistry:
         scored: list[tuple[int, str]] = []
         for cfg in targets:
             self._run_pre_read_hook(cfg)
-            scored.extend(self._scan_repo(cfg, terms))
+            scored.extend(self._scan_repo(cfg, query))
         scored.sort(key=lambda item: item[0], reverse=True)
         if not scored:
             return f"No Wiki matches for query: {query}"
         return "\n\n".join(card for _, card in scored[:limit])
 
     def _scan_repo(
-        self, cfg: WikiRepoConfig, terms: Sequence[str]
+        self, cfg: WikiRepoConfig, query: str
     ) -> list[tuple[int, str]]:
+        from nika.memory.kb_search import lexical_similarity
+
+        terms = [t.lower() for t in re.split(r"\s+", query.strip()) if t]
         root = cfg.root_path.expanduser().resolve()
         if not root.is_dir():
             return []
@@ -276,7 +278,8 @@ class WikiRegistry:
             rel = str(md.relative_to(root))
             hay = f"{rel.lower()}\n{text.lower()}"
             hits = sum(1 for t in terms if t in hay)
-            if hits == 0:
+            lex = lexical_similarity(query, f"{rel}\n{text}")
+            if hits == 0 and lex < 0.25:
                 continue
             state, updated, title = _extract_meta(text)
             outline = "; ".join(_h2_outline(text.splitlines())[:6])
@@ -285,7 +288,7 @@ class WikiRegistry:
                 f"[{cfg.name}:{rel}] {title or md.stem} ({meta})\n"
                 f"  H2: {outline or '(none)'}"
             )
-            out.append((hits, card))
+            out.append((hits * 100 + round(lex * 100), card))
         return out
 
     def read_sync(

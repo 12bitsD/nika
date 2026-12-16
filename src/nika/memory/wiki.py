@@ -55,12 +55,15 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 @dataclass(frozen=True)
 class WikiMount:
-    """Mounted Wiki repositories and optional scratch read roots."""
+    """Mounted Wiki repositories and optional scratch/knowledge read roots."""
 
     work: Path | None = None
     personal: Path | None = None
     scratch_roots: tuple[Path, ...] = ()
     repos: Mapping[str, Path] = field(default_factory=dict)
+    memory_dir: Path | None = None
+    skill_admin: Any | None = None
+    cache_dir: Path | None = None
 
     def repo_map(self) -> dict[str, Path]:
         mapped = {
@@ -184,6 +187,188 @@ def _search_repos(mount: WikiMount, repo_filter: str, query: str) -> Completed:
     if not scored:
         return Completed(f"No Wiki matches for query: {query}")
     return Completed("\n\n".join(text for _, text in scored[:8]))
+
+
+def _wiki_sources(mount: WikiMount, repo_filter: str) -> list[Any]:
+    from nika.memory.kb_search import SearchSource
+
+    repos = mount.repo_map()
+    if repo_filter == "all":
+        selected = sorted(repos.items())
+    elif repo_filter in repos:
+        selected = [(repo_filter, repos[repo_filter])]
+    else:
+        known = ", ".join(repos) or "none configured"
+        raise ValueError(
+            f"Unknown Wiki repo '{repo_filter}' (available: {known})"
+        )
+    return [
+        SearchSource(label=name, scope="wiki", root=root)
+        for name, root in selected
+        if root.is_dir()
+    ]
+
+
+def _workspace_slug(workspace: str) -> str:
+    cleaned = workspace.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    name = cleaned.rsplit("/", 1)[-1]
+    return re.sub(r"[^\w.+-]+", "-", name).strip("-").lower()[:64]
+
+
+def _memory_source(
+    memory_dir: Path | None, role: str, workspace: str
+) -> Any | None:
+    from nika.memory.kb_search import _SCOPE_ATOM_RE, SearchSource
+    from nika.memory.memory_prefix import _resolve_contained_file
+
+    if memory_dir is None:
+        return None
+    root = memory_dir.expanduser().resolve()
+    if not root.is_dir():
+        return None
+    candidates: list[Path] = []
+    for sub in ("MEMORY.md",):
+        p = _resolve_contained_file(root, root / sub)
+        if p is not None and p.is_file():
+            candidates.append(p)
+    for subdir in ("domains", "topics"):
+        base = root / subdir
+        if base.is_dir() and not base.is_symlink():
+            for md in sorted(base.glob("*.md")):
+                p = _resolve_contained_file(root, md)
+                if p is not None and p.is_file():
+                    candidates.append(p)
+    if role and re.fullmatch(r"[a-z0-9_-]+", role):
+        rp = _resolve_contained_file(root, root / "roles" / f"{role}.md")
+        if rp is not None and rp.is_file():
+            candidates.append(rp)
+
+    allowed_scopes = {"global", "", role}
+    ws_slug = _workspace_slug(workspace)
+    if ws_slug:
+        allowed_scopes.add(f"workspace:{ws_slug}")
+
+    def _allowed(_fp: Path, _lno: int, text: str) -> bool:
+        m = _SCOPE_ATOM_RE.search(text)
+        return m is None or m.group(1) in allowed_scopes
+
+    return SearchSource(
+        label="memory",
+        scope="memory",
+        root=root,
+        files=tuple(candidates),
+        line_allowed=_allowed,
+    )
+
+
+def _skill_sources(skill_admin: Any | None, role: str) -> list[Any]:
+    from nika.memory.kb_search import SearchSource
+
+    if skill_admin is None:
+        return []
+    available = skill_admin.available_for_role(role)
+    names = [str(s["name"]) for s in available.get("skills", ())]
+    paths = skill_admin.skill_paths(names, role=role)
+    sources: list[Any] = []
+    for raw in paths:
+        skill_md = Path(raw).resolve()
+        skill_dir = skill_md.parent
+        if not skill_dir.is_dir():
+            continue
+        docs = tuple(walk_safe_files(skill_dir, suffix=".md"))
+        sources.append(
+            SearchSource(
+                label=f"skill:{skill_dir.name}",
+                scope="skill",
+                root=skill_dir,
+                files=docs or (skill_md,),
+            )
+        )
+    return sources
+
+
+def search_knowledge(
+    mount: WikiMount,
+    *,
+    query: str,
+    repo_filter: str = "all",
+    scope: str = "wiki",
+    mode: str = "hybrid",
+    regex: bool = False,
+    ignore_case: bool = False,
+    context: int = 2,
+    limit: int = 0,
+    offset: int = 0,
+    role: str = "main",
+    workspace: str = "",
+) -> Completed:
+    """Search authorized Wiki / Memory / Skill sources with literal + semantic."""
+    from nika.memory.kb_search import (
+        LiteralOptions,
+        collect_chunks,
+        format_kb_report,
+        literal_search,
+        rank_chunks,
+    )
+
+    if not query.strip():
+        return Completed("query must be non-empty", is_error=True)
+    if scope not in ("wiki", "memory", "skill", "all"):
+        return Completed(f"Unknown search scope: {scope}", is_error=True)
+    if mode not in ("hybrid", "literal"):
+        return Completed(f"Unknown search mode: {mode}", is_error=True)
+    if context < 0 or limit < 0 or offset < 0:
+        return Completed(
+            "context, limit and offset must be >= 0", is_error=True
+        )
+    try:
+        sources = []
+        if scope in ("wiki", "all"):
+            sources.extend(_wiki_sources(mount, repo_filter))
+        if scope in ("memory", "all"):
+            mem = _memory_source(mount.memory_dir, role, workspace)
+            if mem is not None:
+                sources.append(mem)
+        if scope in ("skill", "all"):
+            sources.extend(_skill_sources(mount.skill_admin, role))
+        opts = LiteralOptions(
+            regex=regex, ignore_case=ignore_case, context=context
+        )
+        literal_hits, engine = literal_search(query, sources, opts)
+    except ValueError as exc:
+        return Completed(str(exc), is_error=True)
+
+    sem_hits: list[Any] = []
+    sem_avail = False
+    sem_note = "disabled"
+    if mode == "hybrid" and sources:
+        cache_root = (
+            mount.cache_dir
+            if mount.cache_dir is not None
+            else Path.home() / ".nika" / "cache" / "kb_search"
+        )
+        chunks, vectors, _ = collect_chunks(
+            sources, cache_root=cache_root, role=role, use_vectors=True
+        )
+        sem_hits, sem_avail, sem_note = rank_chunks(
+            query, chunks, vectors, limit=8
+        )
+    text = format_kb_report(
+        query,
+        literal_hits,
+        sem_hits,
+        mode=mode,
+        literal_engine=engine,
+        semantic_available=sem_avail,
+        semantic_note=sem_note,
+        limit=limit,
+        offset=offset,
+    )
+    return Completed(
+        text, structured={"semantic_available": sem_avail}
+    )
 
 
 def _git_run(cwd: Path, args: Sequence[str]) -> str:
@@ -592,19 +777,55 @@ def format_read_slice(
     return "\n".join(selected)
 
 
+_SEARCH_PARAM_PROPS: dict[str, Any] = {
+    "query": {
+        "type": "string",
+        "description": "检索词、固定字符串、正则（regex=true）或自然语言问题",
+    },
+    "repo": {
+        "type": "string",
+        "enum": ["all", "work", "personal"],
+        "description": "Wiki 库过滤（仅 scope=wiki 时生效），默认 all",
+    },
+    "scope": {
+        "type": "string",
+        "enum": ["wiki", "memory", "skill", "all"],
+        "description": "知识源范围：wiki(默认) / memory(当前角色可见记忆) / skill(当前角色可见技能) / all",
+    },
+    "mode": {
+        "type": "string",
+        "enum": ["hybrid", "literal"],
+        "description": "hybrid(默认：字面行号 + H2 小节语义/分词相关度) 或 literal(仅字面精确行号)",
+    },
+    "regex": {
+        "type": "boolean",
+        "description": "true 按正则匹配字面行；false(默认) 按固定字符串匹配",
+    },
+    "ignore_case": {"type": "boolean", "description": "字面匹配忽略大小写"},
+    "context": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 10,
+        "description": "字面命中前后上下文行数，默认 2",
+    },
+    "limit": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "字面命中每页条数，默认 0 表示不按条数截断（超安全字节会自动分页并给出 offset）",
+    },
+    "offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "字面命中分页偏移（配合分页提示继续读取），默认 0",
+    },
+}
+
 WIKI_ACTION_SCHEMA = ActionSchema(
     field="action",
     actions={
         "search": ActionSpec(
             required=("query",),
-            properties={
-                "query": {"type": "string", "description": "搜索关键词"},
-                "repo": {
-                    "type": "string",
-                    "enum": ["all", "work", "personal"],
-                    "description": "搜索范围，默认 all",
-                },
-            },
+            properties=_SEARCH_PARAM_PROPS,
         ),
         "upsert": ActionSpec(
             required=("repo", "path", "content"),
@@ -638,7 +859,7 @@ WIKI_ACTION_SCHEMA = ActionSchema(
 
 WIKI_TOOL_SPEC = ToolSpec(
     name="wiki",
-    description="检索或更新工作/个人知识库（回复需保留 Git rev 回执）",
+    description="检索或更新知识库：search 支持 Wiki/Memory/Skill 语义检索与精确行号",
     parameters={
         "type": "object",
         "properties": {
@@ -647,12 +868,7 @@ WIKI_TOOL_SPEC = ToolSpec(
                 "enum": ["search", "upsert", "revert"],
                 "description": "search 检索，upsert 写入，revert 撤回",
             },
-            "repo": {
-                "type": "string",
-                "enum": ["all", "work", "personal"],
-                "description": "目标知识库，search 默认 all",
-            },
-            "query": {"type": "string"},
+            **_SEARCH_PARAM_PROPS,
             "path": {"type": "string"},
             "content": {"type": "string"},
             "message": {"type": "string"},
@@ -830,8 +1046,31 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
         action = str(args["action"])
         repo_name = str(args.get("repo", "all"))
         if action == "search":
+            ident = runtime.get_identity(ctx.session_id)
+            role = str(ident.specialist) if ident is not None else "main"
+            ws_mount = getattr(runtime, "workspace_mount", None)
+            ws_roots: Sequence[Path] = getattr(ws_mount, "roots", ())
+            ws = (
+                await _session_explicit_workspace(
+                    runtime, ctx.session_id, ws_roots
+                )
+                if ws_roots
+                else None
+            )
             return await asyncio.to_thread(
-                _search_repos, mount, repo_name, str(args.get("query", ""))
+                search_knowledge,
+                mount,
+                query=str(args.get("query", "")),
+                repo_filter=repo_name,
+                scope=str(args.get("scope", "wiki")),
+                mode=str(args.get("mode", "hybrid")),
+                regex=bool(args.get("regex", False)),
+                ignore_case=bool(args.get("ignore_case", False)),
+                context=int(args.get("context", 2)),
+                limit=int(args.get("limit", 0)),
+                offset=int(args.get("offset", 0)),
+                role=role,
+                workspace=str(ws) if ws is not None else "",
             )
         if repo_name == "all":
             return Completed(
