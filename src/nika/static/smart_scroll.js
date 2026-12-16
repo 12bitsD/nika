@@ -23,6 +23,8 @@ export class SmartScrollController {
     this._progRaf = 0;
     this._progTimer = null;
     this._touchY = null;
+    this._touchStartY = null;
+    this._touchStartScrollTop = null;
     this._settle = { active: false };
     this._settleRaf = 0;
     this._observedChildren = new Set();
@@ -76,6 +78,11 @@ export class SmartScrollController {
     el.addEventListener(
       'wheel',
       (e) => {
+        // Horizontal trackpad swipes across code blocks/tables often carry
+        // sub-pixel vertical jitter; never treat them as vertical gestures.
+        if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) {
+          return;
+        }
         this.cancelAnchorSettle();
         if (e.deltaY < 0) {
           this._clearProgrammatic();
@@ -96,7 +103,10 @@ export class SmartScrollController {
     el.addEventListener(
       'touchstart',
       (e) => {
-        this._touchY = e.touches?.[0]?.clientY ?? null;
+        const y = e.touches?.[0]?.clientY ?? null;
+        this._touchY = y;
+        this._touchStartY = y;
+        this._touchStartScrollTop = el.scrollTop;
       },
       { passive: true },
     );
@@ -109,7 +119,14 @@ export class SmartScrollController {
         }
         const dy = y - this._touchY;
         this._touchY = y;
-        if (dy > 0 && (this._settle.active || dy > 3)) {
+        // Distinguish a deliberate slow upward drag from 1-2px tap jitter:
+        // require >6px accumulated travel OR an actual upward scrollTop move.
+        const totalUp =
+          this._touchStartY === null ? 0 : y - this._touchStartY;
+        const scrolledUp =
+          this._touchStartScrollTop !== null &&
+          el.scrollTop < this._touchStartScrollTop - 0.5;
+        if ((dy > 0 && totalUp > 6) || scrolledUp) {
           this.cancelAnchorSettle();
           this._clearProgrammatic();
           this.applyAction({ type: 'wheel-up', canScrollUp: el.scrollTop > 1 });
@@ -121,6 +138,13 @@ export class SmartScrollController {
       },
       { passive: true },
     );
+    const endTouch = () => {
+      this._touchY = null;
+      this._touchStartY = null;
+      this._touchStartScrollTop = null;
+    };
+    el.addEventListener('touchend', endTouch, { passive: true });
+    el.addEventListener('touchcancel', endTouch, { passive: true });
     el.addEventListener(
       'pointerdown',
       (e) => {
@@ -164,6 +188,9 @@ export class SmartScrollController {
       this.applyAction({ type: 'select-text' });
     });
     this.doc.addEventListener?.('keydown', (e) => {
+      if (e.defaultPrevented) {
+        return;
+      }
       if (e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) {
         return;
       }

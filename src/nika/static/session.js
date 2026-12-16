@@ -110,17 +110,14 @@ export class ThreadSession {
     }, delay);
   }
 
-  open(threadKey, handlers, isRetry = false) {
-    const hadHistory = isRetry && this.lastSeq > 0;
+  open(threadKey, handlers) {
     const next = makeContext(this, threadKey, handlers);
-    if (!hadHistory) {
-      const continuing = Boolean(this._loadingCtx);
-      this._loadingCtx = next;
-      if (!continuing) {
-        handlers.onLoadingChange?.(true);
-      }
+    const continuing = Boolean(this._loadingCtx);
+    this._loadingCtx = next;
+    if (!continuing) {
+      handlers.onLoadingChange?.(true);
     }
-    return this.openHistory(next, isRetry);
+    return this.openHistory(next, false);
   }
 
   async openHistory(ctx, isRetry) {
