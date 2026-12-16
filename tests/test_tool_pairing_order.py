@@ -1164,8 +1164,57 @@ def test_overflow_head_real_output_stays_local_tail_recovered_goes_prior(
     assert out[a_idx[1] + 1].content == "t2 real output b.py"
 
 
-def test_partial_local_block_with_prior_turn_recovered_tail() -> None:
-    """A2 wrote call_0 locally; trailing recovered call_1 belongs to A1."""
+def test_non_overflow_block_never_split_even_with_recovered_prefix() -> None:
+    """Decision: non-overflow blocks (len <= K) are always bound locally.
+
+    Message order alone cannot distinguish "this turn's complete block" from
+    "a prior turn's recovered placeholder appended after a partial block".
+    Splitting non-overflow blocks risks stealing a healthy turn's real log
+    file whose first line starts with [UNCERTAIN_EFFECT_HANGING]; keeping
+    them whole never loses real tool output.
+    """
+    msgs = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"a.py"}'),),
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant",
+            tool_calls=(
+                ToolCall("call_0", "read", '{"p":"b.py"}'),
+                ToolCall("call_1", "read", '{"p":"c.py"}'),
+            ),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_1",
+            name="read",
+            content="contents of c.py",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content=_RECOVERED_PREFIX + "real log line from b.py",
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+    assert out[a_idx[0] + 1].content == _INTERRUPTED
+    t2_tools = {
+        m.tool_call_id: m.content for m in out[a_idx[1] + 1 : a_idx[1] + 3]
+    }
+    assert t2_tools == {
+        "call_0": _RECOVERED_PREFIX + "real log line from b.py",
+        "call_1": "contents of c.py",
+    }
+
+
+def test_overflow_block_binds_real_head_and_defers_recovered_tail() -> None:
+    """T1 + T2 crashed; recover appended T1 then T2 placeholders (3 > K=2)."""
     msgs = (
         Message(role="user", content="turn 1"),
         Message(
@@ -1190,16 +1239,24 @@ def test_partial_local_block_with_prior_turn_recovered_tail() -> None:
             role="tool",
             tool_call_id="call_1",
             name="bash",
-            content=_RECOVERED_PREFIX + "deploy.sh hanging",
+            content=_RECOVERED_PREFIX + "t1 deploy.sh hanging",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_1",
+            name="bash",
+            content=_RECOVERED_PREFIX + "t2 ls hanging",
         ),
     )
     out = _ensure_tool_response_pairing(msgs)
     _validate_all_protocols(out)
     a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
-    assert out[a_idx[0] + 1].content == _RECOVERED_PREFIX + "deploy.sh hanging"
+    assert out[a_idx[0] + 1].content == (
+        _RECOVERED_PREFIX + "t1 deploy.sh hanging"
+    )
     assert out[a_idx[0] + 1].name == "bash"
     assert out[a_idx[1] + 1].content == "contents of x"
-    assert out[a_idx[1] + 2].content == _INTERRUPTED
+    assert out[a_idx[1] + 2].content == _RECOVERED_PREFIX + "t2 ls hanging"
 
 
 def test_known_boundary_recovered_prefix_inside_overflow_block() -> None:

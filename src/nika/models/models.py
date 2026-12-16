@@ -204,23 +204,6 @@ def _bind_block_slice(
     )
 
 
-_PriorSlots = tuple[Counter[str], Counter[tuple[str, str]]]
-
-
-def _claim_prior_slot_for_tail(tool: Message, prior: _PriorSlots) -> bool:
-    """Reserve an earlier unfilled slot when a recovered tail matches it."""
-    cid = tool.tool_call_id or ""
-    key = (cid, tool.name or "")
-    if tool.name and prior[1][key] > 0:
-        prior[1][key] -= 1
-        prior[0][cid] -= 1
-        return True
-    if not tool.name and prior[0][cid] > 0:
-        prior[0][cid] -= 1
-        return True
-    return False
-
-
 _RECOVERED_HANGING_PREFIX = "[UNCERTAIN_EFFECT_HANGING]\n"
 
 
@@ -232,31 +215,21 @@ def _real_head_length(block: Sequence[Message]) -> int:
 
 
 def _bind_with_recovery_split(
-    calls: Sequence[ToolCall],
-    block: Sequence[Message],
-    offset: int,
-    prior: _PriorSlots,
+    calls: Sequence[ToolCall], block: Sequence[Message], offset: int
 ) -> list[int]:
-    """Bind synchronous head outputs locally; defer recovered tail to priors.
+    """Bind an overflow block's synchronous head; defer tail to Stage 2.
 
-    When a block starts with recovered placeholders, keep normal-sized blocks
-    local (a single recovered turn or a real file starting with the prefix),
-    but defer whole overflow blocks (multiple interrupted turns recovered in
-    sequence) to Stage 2's chronological FIFO matcher.
+    Synchronous execution writes at most len(calls) results right after the
+    assistant, so len(block) > len(calls) proves later Loop.recover() results
+    spilled in. Leading real outputs belong to this turn; if the block starts
+    with recovered placeholders (several interrupted turns recovered in turn
+    order), leave the whole block for Stage 2's chronological FIFO matcher.
     """
     head_len = _real_head_length(block)
     if head_len == 0:
-        if len(block) > len(calls):
-            return []
-        items = list(enumerate(block, start=offset))
-        return _bind_block_slice(calls, items)
+        return []
     head = list(enumerate(block[:head_len], start=offset))
-    tail = [
-        (offset + pos, tool)
-        for pos, tool in enumerate(block[head_len:], start=head_len)
-        if not _claim_prior_slot_for_tail(tool, prior)
-    ]
-    return _bind_block_slice(calls, head + tail)
+    return _bind_block_slice(calls, head)
 
 
 def _unfilled_call_names(
@@ -279,23 +252,17 @@ def _tool_block_end(messages: tuple[Message, ...], start: int) -> int:
     return end
 
 
-def _bind_one_turn_block(
-    msg: Message, block: Sequence[Message], offset: int, prior: _PriorSlots
-) -> list[int]:
-    if not prior[0] and len(block) <= len(msg.tool_calls):
-        items = list(enumerate(block, start=offset))
-        return _bind_block_slice(msg.tool_calls, items)
-    return _bind_with_recovery_split(msg.tool_calls, block, offset, prior)
-
-
 def _bind_adjacent_blocks(
     messages: tuple[Message, ...],
 ) -> tuple[dict[int, list[int]], set[int], dict[int, Counter[str]]]:
-    """Stage 1: bind local tool blocks and compute remaining call quotas."""
+    """Stage 1: bind local tool blocks and compute remaining call quotas.
+
+    Non-overflow blocks are always bound whole without inspecting content;
+    only overflow blocks split real head outputs from a recovered tail.
+    """
     claimed: dict[int, list[int]] = {}
     bound: set[int] = set()
     quotas: dict[int, Counter[str]] = {}
-    prior: _PriorSlots = (Counter(), Counter())
     i = 0
     while i < len(messages):
         msg = messages[i]
@@ -303,12 +270,15 @@ def _bind_adjacent_blocks(
             i += 1
             continue
         end = _tool_block_end(messages, i + 1)
-        hits = _bind_one_turn_block(msg, messages[i + 1 : end], i + 1, prior)
+        block = messages[i + 1 : end]
+        if len(block) > len(msg.tool_calls):
+            hits = _bind_with_recovery_split(msg.tool_calls, block, i + 1)
+        else:
+            items = list(enumerate(block, start=i + 1))
+            hits = _bind_block_slice(msg.tool_calls, items)
         left = _call_quotas(msg.tool_calls)
         left.subtract(messages[t].tool_call_id or "" for t in hits)
         quotas[i] = +left
-        prior[0].update(quotas[i])
-        prior[1].update(_unfilled_call_names(i, msg.tool_calls, quotas))
         if hits:
             claimed[i] = hits
             bound.update(hits)
