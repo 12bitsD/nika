@@ -21,6 +21,7 @@ from typing import Any
 from .memory_store import (
     SCOPE_TAG_RE,
     list_all_atoms,
+    memory_md_is_hand_edited,
     render_l0,
     sanitize_l0_text,
     scope_visible,
@@ -163,6 +164,10 @@ class FrozenPrefixAssembler:
             and dom_dir.is_dir()
             and any(dom_dir.glob("*.md"))
         ):
+            if mem_path.is_file():
+                canonical = render_l0(root, specialist="main", write=False)
+                if memory_md_is_hand_edited(root, canonical):
+                    return _read_scoped_memory(mem_path, specialist=role)
             rendered = render_l0(root, specialist=role, write=False)
             lines = [
                 SCOPE_TAG_RE.sub("", ln).rstrip()

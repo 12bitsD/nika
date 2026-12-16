@@ -1,0 +1,167 @@
+"""Regressions for L0 preference visibility, hand-edited MEMORY.md, and SP truth."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from nika.daemon.assembly import ALL_DECLARED_TOOLS
+from nika.memory import memory_store as ms
+from nika.memory.memory_prefix import FrozenPrefixAssembler
+from nika.skills.packs import load_specialist_packs
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_main_sees_all_20_preferences_and_keeps_domain_index(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    domains = (
+        "user_profile",
+        "collab_workflow",
+        "dev_env_toolchain",
+        "eval_benchmarks",
+        "security_redlines",
+    )
+    scopes = ("global", "coder", "eval", "main")
+    rules = (
+        "所有报错先写成失败回归测试再修复",
+        "合入 main 前必须经过独立会话评审与零上下文盲审",
+        "先讲人话结论再按复杂度给足证据与精确数字",
+        "不篡改用户明确要求的数量范围格式或交付物",
+        "飞书默认只推最终回复与必要审批或错误通知",
+        "没跑过的全量检查如实说明绝不编造测试证据",
+        "多分身并行开发使用独立 git worktree 避免互相污染",
+        "本地 main 由自动更新跟踪切勿提交未推送 commit",
+        "整理考纲时用中文讲透逻辑并保留英文专业术语",
+        "备考课件偏好黑白极简自包含 HTML 与几何示意图",
+        "考点拆解必须以原卷和官方解答为依据严禁编造原题",
+        "知识库写入默认仅写草稿未经确认不得标为正式",
+        "子进程启动要独立会话并在退出时清理进程组防孤儿",
+        "长输出模型保存必须显式透传最大输出 token 上限",
+        "写入层核验发言人身份仅本人原话可写全局偏好",
+        "跨轮工具调用按轮次步骤与调用编号精确配对归属",
+        "云端复盘不要硬卡字数压成黑话或用动物外号",
+        "新增代码必须通过静态检查且无未使用的死导出",
+        "改动提示词与记忆链路必须联动设计并跑对照评测",
+        "派单回执直接写根因改动坐标与实测命令退出码",
+    )
+    idx = 0
+    for dom in domains:
+        for scope in scopes:
+            ms.apply_ops(
+                mem,
+                dom,
+                [
+                    {
+                        "op": "ADD",
+                        "kind": "preference",
+                        "scope": scope,
+                        "text": f"{rules[idx]}（约定编号 {idx:02d}）",
+                    }
+                ],
+            )
+            idx += 1
+    for n in range(30):
+        ms.apply_ops(
+            mem,
+            "session_fork_kernel",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "lesson",
+                    "scope": "coder",
+                    "text": f"coder 私有排障细节 {n:02d}："
+                    + "内核字段说明与缓存细节" * 4,
+                }
+            ],
+        )
+
+    main_l0 = ms.render_l0(mem, specialist="main", write=False)
+    for i in range(20):
+        assert f"约定编号 {i:02d}" in main_l0, f"missing pref {i} for main"
+    assert "coder 私有排障细节" not in main_l0
+    assert "## 领域记忆索引（按需 read）" in main_l0
+    assert "`domains/user_profile.md`" in main_l0
+    assert len(main_l0.encode("utf-8")) <= ms.L0_MAX_BYTES
+
+    eval_l0 = ms.render_l0(mem, specialist="eval", write=False)
+    assert "约定编号 01" not in eval_l0
+    assert "约定编号 02" in eval_l0
+
+
+def test_hand_edited_memory_md_is_served_and_not_overwritten(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "原始自动提取偏好",
+            }
+        ],
+    )
+    ms.render_l0(mem, write=True)
+    mem_md = mem / "MEMORY.md"
+    original = mem_md.read_text(encoding="utf-8")
+    mem_md.write_text(
+        original + "\n## 手写补充\n- 人工新增核心约定：先看回执再推进\n",
+        encoding="utf-8",
+    )
+    st = mem_md.stat()
+    os.utime(mem_md, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    assembler = FrozenPrefixAssembler(mem)
+    sp = assembler.assemble(
+        session_id="s_manual", base_system_prompt="BASE", specialist="main"
+    )
+    assert "人工新增核心约定：先看回执再推进" in sp
+
+    ms.render_l0(mem, write=True)
+    assert "人工新增核心约定：先看回执再推进" in mem_md.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_system_prompt_wiki_capability_reflects_mounted_repos() -> None:
+    no_wiki = load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        wiki_repos=(),
+    )
+    sp_unmounted = no_wiki["main"].loop_config.system_prompt
+    assert "wiki_rev" not in sp_unmounted
+    assert "本机挂载的 Git Wiki" not in sp_unmounted
+    assert "{{" not in sp_unmounted
+
+    with_wiki = load_specialist_packs(
+        REPO_ROOT / "specialists",
+        available_tools=ALL_DECLARED_TOOLS,
+        wiki_repos=("personal", "work"),
+    )
+    sp_mounted = with_wiki["main"].loop_config.system_prompt
+    assert "personal" in sp_mounted and "work" in sp_mounted
+    assert "wiki_rev" in sp_mounted
+    assert "{{" not in sp_mounted
+
+
+def test_skill_metadata_module_enriches_drafts_without_router() -> None:
+    from nika.skills.metadata import (
+        enrich_skill_draft_metadata,
+        parse_skill_metadata,
+    )
+
+    raw = "---\nname: lecture-notes\ndescription: 整理课程期末复习讲义与公式拆解\n---\n# Notes\n"
+    enriched = enrich_skill_draft_metadata(
+        raw, title="期末复习讲义", trigger="期末复习、整理考纲"
+    )
+    meta = parse_skill_metadata(enriched)
+    assert meta.name == "lecture-notes"
+    assert meta.triggers
+    assert "course" in meta.scenes

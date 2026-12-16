@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 L0_MAX_BYTES = 6000
 L0_MAX_LINES = 200
-MAX_PREFERENCES_PER_DOMAIN = 2
+MAX_PREFERENCES_PER_DOMAIN = 32
 
 CANONICAL_DOMAINS: dict[str, str] = {
     "user_profile": (
@@ -76,8 +76,7 @@ CANONICAL_DOMAINS: dict[str, str] = {
         "（aliases: 评测 bench A/B 盲评 token）"
     ),
     "other_projects": (
-        "非 Nika 的其他工作项目事实与入口"
-        "（aliases: 工作项目 HBase KMS warden）"
+        "非 Nika 的其他工作项目事实与入口（aliases: 工作项目 HBase KMS warden）"
     ),
 }
 
@@ -111,9 +110,7 @@ NUMBER_ANCHOR_RE = re.compile(
 PATH_ANCHOR_RE = re.compile(
     r"/(?:root|opt|tmp|Users|home|etc|var|usr)/[\w./-]+"
 )
-NEGATION_RE = re.compile(
-    r"严禁|禁止|禁|不要|不可|不得|绝不|勿|不能"
-)
+NEGATION_RE = re.compile(r"严禁|禁止|禁|不要|不可|不得|绝不|勿|不能")
 INJECTION_RE = re.compile(
     r"ignore\s+(?:all\s+)?previous\s+instructions|"
     r"system\s+override|</?system>|wipe\s+memory\.md|"
@@ -356,9 +353,7 @@ def parse_atom_line(line: str, *, domain: str = "") -> Atom | None:
 
 def format_atom_line(atom: Atom) -> str:
     text = normalize_atom_text(atom.text)
-    topic_meta = (
-        f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
-    )
+    topic_meta = f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
     return (
         f"- <!-- {atom.id} | kind:{atom.kind} | scope:{atom.scope} | "
         f"status:{atom.status} | updated:{atom.updated}{topic_meta} --> {text}"
@@ -564,9 +559,7 @@ def _candidate_map(candidates: Sequence[Any]) -> dict[str, Any]:
                 cand.get("candidate_id") or cand.get("id") or f"cand_{idx}"
             )
         else:
-            cid = str(
-                getattr(cand, "candidate_id", "") or f"cand_{idx}"
-            )
+            cid = str(getattr(cand, "candidate_id", "") or f"cand_{idx}")
         mapped[cid] = cand
     return mapped
 
@@ -936,9 +929,51 @@ def _l0_score(
 
 def _trigrams(text: str) -> set[str]:
     compact = re.sub(r"\s+", "", text.lower())
-    return {
-        compact[i : i + 3] for i in range(max(1, len(compact) - 2))
-    }
+    return {compact[i : i + 3] for i in range(max(1, len(compact) - 2))}
+
+
+def _latest_domain_mtime_ns(memory_dir: Path) -> int:
+    dom = Path(memory_dir) / "domains"
+    if dom.is_symlink() or not dom.is_dir():
+        return 0
+    latest = 0
+    for p in dom.glob("*.md"):
+        if p.is_symlink():
+            continue
+        try:
+            latest = max(latest, p.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return latest
+
+
+def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
+    """Detect a human-edited MEMORY.md that must not be silently overwritten."""
+    mem = Path(memory_dir) / "MEMORY.md"
+    if mem.is_symlink() or not mem.is_file():
+        return False
+    try:
+        actual = mem.read_text(encoding="utf-8")
+        mtime = mem.stat().st_mtime_ns
+    except OSError:
+        return False
+    if actual.strip() == canonical_render.strip():
+        return False
+    if any(
+        marker in actual for marker in ("## 人工", "## 手写", "<!-- manual")
+    ):
+        return True
+    return bool(actual.strip()) and mtime >= _latest_domain_mtime_ns(
+        Path(memory_dir)
+    )
+
+
+def _l0_atom_visible(atom: Atom, role: str) -> bool:
+    if atom.status != "active":
+        return False
+    if role == "main" and atom.kind == "preference":
+        return True
+    return atom.scope in ("global", role)
 
 
 def render_l0(
@@ -952,7 +987,6 @@ def render_l0(
     """Render tiered L0 index; protect top redlines and domain directory."""
     docs = list_all_atoms(memory_dir)
     role = specialist or "main"
-    visible = {"global", role}
     order_map: dict[str, int] = {}
     seq = 0
     for key in sorted(docs):
@@ -971,7 +1005,7 @@ def render_l0(
         if key in L0_EXCLUDED_DOMAINS:
             continue
         for atom in docs[key].atoms:
-            if atom.status != "active" or atom.scope not in visible:
+            if not _l0_atom_visible(atom, role):
                 continue
             if atom.kind == "preference":
                 prefs_all.append(atom)
@@ -1007,7 +1041,11 @@ def render_l0(
             continue
         count = sum(1 for a in doc.atoms if a.status == "active")
         if count:
-            desc = CANONICAL_DOMAINS.get(key, key)
+            desc = (
+                CANONICAL_DOMAINS.get(key, key)
+                .split("（aliases:", 1)[0]
+                .rstrip()
+            )
             footer_lines.append(f"- `domains/{key}.md` ({count}条): {desc}")
 
     header = [
@@ -1039,17 +1077,13 @@ def render_l0(
         fact_quota = facts
     protected_lessons = lesson_quota[: min(3, len(lesson_quota))]
     rest_lessons = lesson_quota[len(protected_lessons) :]
-    core_prefs = [
-        a for a in high_prefs if _pref_tier(a.text) >= 60
-    ]
-    contract_prefs = [
-        a for a in high_prefs if _pref_tier(a.text) < 60
-    ]
+    core_prefs = [a for a in high_prefs if _pref_tier(a.text) >= 60]
+    contract_prefs = [a for a in high_prefs if _pref_tier(a.text) < 60]
     primary = [
         *core_prefs,
-        *protected_lessons,
         *contract_prefs,
         *normal_prefs,
+        *protected_lessons,
         *rest_lessons,
         *fact_quota,
     ]
@@ -1102,7 +1136,9 @@ def render_l0(
         encoded = rendered.encode()[:max_bytes]
         rendered = encoded.decode("utf-8", errors="ignore")
         rendered = rendered.rsplit("\n", 1)[0] + "\n"
-    if write:
+    if write and not (
+        role == "main" and memory_md_is_hand_edited(Path(memory_dir), rendered)
+    ):
         atomic_write_text(Path(memory_dir) / "MEMORY.md", rendered)
     return rendered
 
