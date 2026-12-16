@@ -2,13 +2,16 @@ import {
   PINNED,
   READING,
   DRAGGING,
+  initialBottomSettle,
   initialScrollState,
   shouldFollow,
+  stepBottomSettle,
   transitionScroll,
 } from './scroll_state.js';
 
 const PILL_BASE_CLASS = 'scroll-pill';
 const SCROLLBAR_TRACK_PX = 18;
+const SMOOTH_JUMP_MAX_PX = 1600;
 
 export class SmartScrollController {
   constructor(doc, feedEl) {
@@ -22,11 +25,16 @@ export class SmartScrollController {
     this._progTimer = null;
     this._touchY = null;
     this._smoothTarget = false;
+    this._settle = { active: false };
+    this._settleRaf = 0;
+    this._observedInner = null;
     this.pill = doc.createElement('button');
     this.pill.type = 'button';
     this.pill.className = PILL_BASE_CLASS + ' hidden';
     this.pill.textContent = '↓ 新消息';
-    this.pill.addEventListener('click', () => this.scrollToBottom(true));
+    this.pill.addEventListener('click', () =>
+      this.scrollToBottom(true, { settle: true }),
+    );
     this.feedEl.parentNode?.appendChild(this.pill);
     this.feedEl.addEventListener('scroll', () => this.onScroll());
     this.bindGestures();
@@ -42,6 +50,11 @@ export class SmartScrollController {
   }
 
   set pinned(value) {
+    if (!value) {
+      this.cancelBottomSettle();
+      this._programmatic = false;
+      this._smoothTarget = false;
+    }
     this.state = transitionScroll(this.state, {
       type: 'restore',
       mode: value ? PINNED : READING,
@@ -117,7 +130,7 @@ export class SmartScrollController {
         const rect = el.getBoundingClientRect?.();
         if (rect && typeof e.clientX === 'number' && e.clientX >= rect.right - SCROLLBAR_TRACK_PX) {
           this.cancelAnchorSettle();
-          this._programmatic = false;
+          this._clearProgrammatic();
           this.applyAction({ type: 'drag-start' });
         }
       },
@@ -138,6 +151,7 @@ export class SmartScrollController {
       if (t?.closest?.('input, textarea, button, a')) {
         return;
       }
+      this.cancelBottomSettle();
       this.applyAction({ type: 'select-text' });
     });
     this.doc.addEventListener?.('keydown', (e) => {
@@ -167,9 +181,72 @@ export class SmartScrollController {
   }
 
   _clearProgrammatic() {
+    this.cancelBottomSettle();
     this._programmatic = false;
     this._smoothTarget = false;
     this._progQueue.length = 0;
+  }
+
+  observeContent(inner) {
+    if (!this._resizeObs || !inner || inner === this._observedInner) {
+      return;
+    }
+    if (this._observedInner) {
+      this._resizeObs.unobserve?.(this._observedInner);
+    }
+    this._observedInner = inner;
+    this._resizeObs.observe(inner);
+  }
+
+  cancelBottomSettle() {
+    this._settle = { active: false };
+    if (this._settleRaf) {
+      const win = this.doc.defaultView || globalThis;
+      (win.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(
+        this._settleRaf,
+      );
+      this._settleRaf = 0;
+    }
+  }
+
+  startBottomSettle() {
+    this.cancelBottomSettle();
+    const win = this.doc.defaultView || globalThis;
+    const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+    if (typeof raf !== 'function' || !this.feedEl.isConnected) {
+      return;
+    }
+    const now = () =>
+      typeof win.performance?.now === 'function'
+        ? win.performance.now()
+        : Date.now();
+    this._settle = initialBottomSettle(now());
+    this._programmatic = true;
+    const tick = () => {
+      this._settleRaf = 0;
+      const el = this.feedEl;
+      const step = stepBottomSettle(this._settle, {
+        now: now(),
+        height: el.scrollHeight,
+        distance: this.distanceFromBottom(),
+        following: shouldFollow(this.state),
+      });
+      this._settle = step;
+      if (step.follow) {
+        this.runProgrammatic(() => {
+          el.scrollTop = el.scrollHeight;
+        });
+        this._programmatic = true;
+      }
+      if (step.done || !this._settle.active) {
+        this._settle = { active: false };
+        this._programmatic = false;
+        this._smoothTarget = false;
+        return;
+      }
+      this._settleRaf = raf(tick);
+    };
+    this._settleRaf = raf(tick);
   }
 
   applyAction(action) {
@@ -192,12 +269,20 @@ export class SmartScrollController {
   }
 
   onViewportResize() {
-    const ch = this.feedEl.clientHeight || 0;
-    if (ch === this._lastClientHeight) {
-      return;
+    const inner = this.feedEl.querySelector?.('.feed-inner');
+    if (inner && inner !== this._observedInner) {
+      this.observeContent(inner);
     }
+    const ch = this.feedEl.clientHeight || 0;
+    const viewportChanged = ch !== this._lastClientHeight;
     this._lastClientHeight = ch;
-    if (shouldFollow(this.state)) {
+    // Content growth (async highlight, images, fonts, content-visibility
+    // materialization, batched turns) also fires this observer via .feed-inner.
+    if (
+      (viewportChanged || this.distanceFromBottom() > 2) &&
+      shouldFollow(this.state) &&
+      !this._settle.active
+    ) {
       this.scrollToBottom();
     }
     // READING / DRAGGING: feed top edge is unchanged when bottom chrome grows,
@@ -221,6 +306,9 @@ export class SmartScrollController {
         this._progQueue.length = 0;
       }
       return;
+    }
+    if (qIdx < 0 && deltaTop < -1) {
+      this.cancelBottomSettle();
     }
     this.applyAction({
       type: qIdx >= 0 ? 'program-scroll' : 'scroll',
@@ -277,11 +365,33 @@ export class SmartScrollController {
     }
   }
 
-  scrollToBottom(smooth = false) {
+  scrollToBottom(smooth = false, { settle = false } = {}) {
+    if (!settle) {
+      this.cancelBottomSettle();
+    }
     this.cancelAnchorSettle();
     this.applyAction({ type: 'pin' });
     const el = this.feedEl;
-    const useSmooth = Boolean(smooth && typeof el.scrollTo === 'function' && el.isConnected);
+    const inner = el.querySelector?.('.feed-inner');
+    if (inner && inner !== this._observedInner) {
+      this.observeContent(inner);
+    }
+    const win = this.doc.defaultView || globalThis;
+    const reducedMotion = Boolean(
+      win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
+    );
+    // Long jumps through content-visibility:auto placeholders materialize
+    // dozens of offscreen turns mid-glide; jump straight to the tail instead.
+    // Keep distanceFromBottom behind smooth so the streaming hot path does no
+    // extra scrollHeight layout reads.
+    const useSmooth = Boolean(
+      smooth &&
+        !reducedMotion &&
+        typeof el.scrollTo === 'function' &&
+        el.isConnected &&
+        this.distanceFromBottom() <=
+          Math.max(SMOOTH_JUMP_MAX_PX, (el.clientHeight || 0) * 1.5),
+    );
     this._smoothTarget = useSmooth;
     this.runProgrammatic(() => {
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
@@ -300,9 +410,14 @@ export class SmartScrollController {
       }
       this._progTimer = setTimeout(() => {
         this._smoothTarget = false;
-        this._programmatic = false;
+        if (!this._settle.active) {
+          this._programmatic = false;
+        }
         this._progTimer = null;
       }, 600);
+    }
+    if (settle) {
+      this.startBottomSettle();
     }
     this.hidePill();
   }
@@ -463,6 +578,7 @@ export class SmartScrollController {
 
   reset() {
     this.cancelAnchorSettle();
+    this.cancelBottomSettle();
     this._inFrame = false;
     this._frameAnchor = null;
     this._frameAnchorDirty = false;

@@ -135,3 +135,45 @@ export function resolveRestoredScroll(saved) {
   }
   return { mode: PINNED, top: null };
 }
+
+const BOTTOM_SETTLE_MAX_MS = 2500;
+const BOTTOM_SETTLE_QUIET_MS = 220;
+
+/**
+ * Bounded post-click settle window for long conversations: content-visibility
+ * placeholders, async syntax highlighting, images, and fonts can change
+ * scrollHeight over several frames after the initial jump to the bottom.
+ */
+export function initialBottomSettle(now = 0) {
+  return {
+    active: true,
+    startedAt: now,
+    lastHeight: -1,
+    lastChangeAt: now,
+  };
+}
+
+export function stepBottomSettle(
+  settle,
+  { now, height, distance, following = true },
+) {
+  if (!settle?.active || !following) {
+    return { active: false, follow: false, done: true };
+  }
+  const changed = height !== settle.lastHeight;
+  const next = {
+    ...settle,
+    lastHeight: height,
+    lastChangeAt: changed ? now : settle.lastChangeAt,
+  };
+  if (now - next.startedAt >= BOTTOM_SETTLE_MAX_MS) {
+    return { active: false, follow: distance > 2, done: true };
+  }
+  if (distance > 2) {
+    return { ...next, follow: true, done: false };
+  }
+  if (now - next.lastChangeAt >= BOTTOM_SETTLE_QUIET_MS) {
+    return { active: false, follow: false, done: true };
+  }
+  return { ...next, follow: false, done: false };
+}

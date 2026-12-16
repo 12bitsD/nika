@@ -123,6 +123,9 @@ export class FeedView {
     this.scrollCache = new Map();
     this.viewKey = '';
     this.domReady = false;
+    this._loadToken = 0;
+    this._loadTimer = null;
+    this.loadingEl = null;
     this.scroller = new SmartScrollController(doc, feedEl);
     feedEl.addEventListener?.(
       'load',
@@ -273,8 +276,57 @@ export class FeedView {
     ) {
       return;
     } else {
-      this.scroller.scrollToBottom();
+      this.scroller.scrollToBottom(false, { settle: true });
     }
+  }
+
+  setHistoryLoading(active) {
+    const token = ++this._loadToken;
+    if (this._loadTimer !== null) {
+      clearTimeout(this._loadTimer);
+      this._loadTimer = null;
+    }
+    const clearIndicator = () => {
+      this.loadingEl?.remove();
+      this.loadingEl = null;
+      this.feedEl.classList?.remove('is-history-loading');
+      this.feedEl.removeAttribute?.('aria-busy');
+    };
+    if (!active) {
+      clearIndicator();
+      return;
+    }
+    // Background reloads with turns already on screen stay undisturbed.
+    if (this.turns.size > 0) {
+      return;
+    }
+    const win = this.doc.defaultView || globalThis;
+    const setTimer = win.setTimeout || globalThis.setTimeout;
+    this._loadTimer = setTimer(() => {
+      this._loadTimer = null;
+      if (token !== this._loadToken || this.turns.size > 0 || !this.inner) {
+        return;
+      }
+      clearIndicator();
+      this.feedEl.classList?.add('is-history-loading');
+      this.feedEl.setAttribute?.('aria-busy', 'true');
+      const el = this.doc.createElement('div');
+      el.className = 'feed-loading';
+      el.setAttribute?.('role', 'status');
+      el.setAttribute?.('aria-live', 'polite');
+      const dots = this.doc.createElement('span');
+      dots.className = 'feed-loading-dots';
+      dots.setAttribute?.('aria-hidden', 'true');
+      for (let i = 0; i < 3; i += 1) {
+        dots.appendChild(this.doc.createElement('i'));
+      }
+      const label = this.doc.createElement('span');
+      label.textContent = '正在加载会话…';
+      el.append(dots, label);
+      this.inner.appendChild(el);
+      this.loadingEl = el;
+    }, 180);
+    this._loadTimer?.unref?.();
   }
 
   handleImageLoad(img, prevH = 0) {
@@ -314,6 +366,7 @@ export class FeedView {
 
   reset() {
     this.domReady = false;
+    this.setHistoryLoading(false);
     this.historyMeta = {};
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
@@ -356,6 +409,7 @@ export class FeedView {
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
+    this.scroller.observeContent?.(this.inner);
   }
 
   consumeResumeLatch(view) {
@@ -839,6 +893,7 @@ export class FeedView {
   finishHistory(
     preserveScroll = false, dispatchTasks = null, historicalOnly = false,
   ) {
+    this.setHistoryLoading(false);
     const placed = new Set(this.turns.values());
     const cards = [];
     for (const view of placed) {

@@ -1203,6 +1203,7 @@ export class ThreadNavigator {
         }
       },
       onError: (msg) => feed.setConnectionNotice?.(msg),
+      onLoadingChange: (active) => feed.setHistoryLoading?.(active),
     };
   }
 
