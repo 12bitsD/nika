@@ -373,16 +373,7 @@ _KB_SEARCH_GUIDANCE = (
 
 
 def _role_system_prompt(system_prompt: str, tools: frozenset[str]) -> str:
-    has_wiki = "wiki" in tools
-    if "{{WIKI_LOOKUP_NOTE}}" in system_prompt:
-        lookup = (
-            "项目文档和决策原文在本机挂载的 Git Wiki；需要出处或细节时，"
-            "用 wiki 工具先定位页面，再读相关章节。"
-            if has_wiki
-            else "项目文档和决策原文请使用本轮实际可用的检索/读取工具查阅。"
-        )
-        system_prompt = system_prompt.replace("{{WIKI_LOOKUP_NOTE}}", lookup)
-    if has_wiki and 'wiki(action="search"' not in system_prompt:
+    if "wiki" in tools and 'wiki(action="search"' not in system_prompt:
         return f"{system_prompt}\n{_KB_SEARCH_GUIDANCE}"
     return system_prompt
 

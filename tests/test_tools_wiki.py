@@ -2002,20 +2002,16 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
     ledger = NikaLedger(tmp_path / "wiki_single.db")
     store = SQLiteEventStore(str(tmp_path / "wiki_single.db"))
     async with httpx.AsyncClient() as client:
-        try:
-            runtime = _assemble_serve_tool_runtime(
-                cfg=cfg,
-                store=store,
-                ledger=ledger,
-                wiki_registry=WikiRegistry(cfg.wikis),
-                extension_engine=FilesystemExtensionEngine(tmp_path / "ext"),
-                env={},
-                callback_http=client,
-                lark_cli_available=False,
-            )
-        finally:
-            store.close()
-            await ledger.close()
+        runtime = _assemble_serve_tool_runtime(
+            cfg=cfg,
+            store=store,
+            ledger=ledger,
+            wiki_registry=WikiRegistry(cfg.wikis),
+            extension_engine=FilesystemExtensionEngine(tmp_path / "ext"),
+            env={},
+            callback_http=client,
+            lark_cli_available=False,
+        )
 
     names = [spec.name for spec in runtime.catalog()]
     assert names.count("wiki") == 1
@@ -2074,6 +2070,8 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
         "read", {"path": f"{missing}:notes/doc.md"}
     )
     assert bad_read.is_error is True
+    store.close()
+    await ledger.close()
 
 
 async def test_wiki_tool_reserves_all_for_search_only(tmp_path: Path) -> None:
