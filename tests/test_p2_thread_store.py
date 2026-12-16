@@ -605,7 +605,7 @@ async def test_backend_memory_and_in_transaction_snapshot_no_nested_begin(
     ledger = NikaLedger(":memory:")
     bus = OutputEventBus(ledger)
     try:
-        assert ledger._read_conn is None
+        assert ledger._read_conns == []
         tid = await _seed_ingress(ledger, "web:m", "m1", "memory run")
         await ledger.mark_task_running(tid)
         await bus.emit(

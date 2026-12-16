@@ -280,20 +280,23 @@ for (let i = 0; i < 9; i += 1) {{
   }}
 }}
 const loadingAfterBurst = loading.slice();
-const timersStillScheduled = session.reconnectTimer !== null;
+const abortedAfterBurst = abortedCount;
 recovered = true;
-timers.advance(30000);
+timers.advance(20000);
+await flush();
+timers.advance(35000);
 await flush();
 console.error = origError;
 console.log(JSON.stringify({{
-  abortedCount, states, loading: loadingAfterBurst,
-  errors, historyLoaded, timersStillScheduled,
+  abortedCount: abortedAfterBurst, states, loading: loadingAfterBurst,
+  errors, historyLoaded,
 }}));
 """
     )
-    assert out["abortedCount"] >= 1, "Hung /history fetch was never timed out"
+    assert out["abortedCount"] >= 8, (
+        "Retries stopped permanently instead of continuing with capped backoff"
+    )
     assert out["loading"] == [True, False]
-    assert out["timersStillScheduled"], "Retries stopped permanently after 5 failures"
     assert out["historyLoaded"] == 1, "Session did not self-heal after recovery"
     assert out["states"][-1] == "live"
 

@@ -2,6 +2,7 @@ import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_RETRY_MS = 30000;
 const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
 const SSE_CONNECT_TIMEOUT_MS = 15000;
@@ -88,30 +89,37 @@ export class ThreadSession {
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
-    // Keep the initial loading indicator steady across bounded retry backoff;
-    // terminal failure or close() ends it and leaves the error notice visible.
+    // Keep the initial loading indicator steady across the first few retries;
+    // after that, unblock the feed and keep retrying with capped backoff so
+    // the session self-heals once the server recovers.
     this.retryFailures += 1;
-    if (this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES) {
+    const exhaustedInitial = (
+      this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES
+    );
+    if (exhaustedInitial) {
       this._endLoading(ctx);
-      ctx.handlers.onConnState('连接失败');
-      ctx.handlers.onError(message + '（已停止自动重试，可重新打开会话重试）');
-      return;
-    }
-    ctx.handlers.onConnState('retry…');
-    if (!isRetry) {
-      ctx.handlers.onError(message);
+      ctx.handlers.onConnState('offline');
+      if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
+        ctx.handlers.onError(message + '（将持续自动重连）');
+      }
+    } else {
+      ctx.handlers.onConnState('retry…');
+      if (!isRetry) {
+        ctx.handlers.onError(message);
+      }
     }
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    const backoff = Math.min(this.retryFailures - 1, 3);
-    const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
+    const backoff = Math.min(this.retryFailures - 1, 5);
+    const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.isCurrent(ctx)) {
         return;
       }
       if (this.lastSeq > 0) {
+        this._endLoading(ctx);
         ctx.handlers.onConnState('connecting…');
         this.connect(ctx);
         return;

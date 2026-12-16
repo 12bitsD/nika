@@ -47,9 +47,12 @@ SPECS = ("main", "coder", "top_talent", "doc_research", "eval")
 def _seed_dashboard_db(db_path: Path) -> dict[str, int]:
     seed = NikaLedger(db_path)
     seed._executor.shutdown(wait=False)
+    seed._read_executor.shutdown(wait=False)
     seed._conn.close()
-    if seed._read_conn is not None:
-        seed._read_conn.close()
+    for conn in seed._read_conns:
+        conn.close()
+    if seed._snapshot_conn is not None:
+        seed._snapshot_conn.close()
     raw = sqlite3.connect(db_path)
     now = datetime.now(UTC)
     today = now.strftime("%Y-%m-%d")
@@ -254,8 +257,8 @@ async def test_dashboard_api_aggregates_redaction_and_index_plans(
             client.cookies.set("nika_session", login.cookies["nika_session"])
 
             statements: list[str] = []
-            if ledger._read_conn is not None:
-                ledger._read_conn.set_trace_callback(statements.append)
+            for conn in ledger._read_conns:
+                conn.set_trace_callback(statements.append)
             latencies: list[float] = []
             payload: dict[str, Any] = {}
             for _ in range(25):
