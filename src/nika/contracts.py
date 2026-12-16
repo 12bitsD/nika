@@ -170,7 +170,6 @@ class PeerMessageRequest:
     acceptance: str = ""
     wait: bool = False
     cancel_task_id: str = ""
-    scene_skills: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         message = self.message.strip()
@@ -529,6 +528,12 @@ class UsageEvent:
     thread_key: str = ""
     task_id: str = ""
     watch_id: str = ""
+    session_id: str = ""
+    purpose: str = "inference"
+    status: str = "success"
+    error_kind: str = ""
+    ttft_ms: float = 0.0
+    latency_ms: float = 0.0
 
 
 BTW_USAGE_TEXT = "用法: /btw <问题>（只读旁路快问，不打断当前主任务）"
