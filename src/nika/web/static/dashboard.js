@@ -634,7 +634,7 @@ export class DashboardController {
 
   async ensureCompactionsLoaded({ force = false } = {}) {
     if (this.compactionsLoading) {
-      if (force || this.compactionsLoadingDays !== this.days) {
+      if (force) {
         this.compactionsPendingReload = true;
       }
       return;
@@ -643,6 +643,7 @@ export class DashboardController {
       return;
     }
     this.compactionsLoading = true;
+    this.compactionsPendingReload = false;
     const requestedDays = this.days;
     this.compactionsLoadingDays = requestedDays;
     let succeeded = false;

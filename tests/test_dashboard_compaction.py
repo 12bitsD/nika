@@ -932,3 +932,38 @@ def test_compaction_lazy_load_failure_does_not_storm_or_reload_when_closed() -> 
         "process.stdout.write(JSON.stringify({ callsOn503, callsAfterClose: compCalls }));"
     )
     assert out == {"callsOn503": 1, "callsAfterClose": 2}
+
+
+def test_compaction_lazy_load_days_flip_back_inflight_does_not_duplicate_fetch() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const requested = [];\n"
+        "let pendingResolve = null;\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/compactions/cases')) {\n"
+        "      return Promise.resolve({ ok: true, status: 200, json: async () => ({ cases: [] }) });\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions')) {\n"
+        "      const days = new URL(url, 'http://x').searchParams.get('days');\n"
+        "      requested.push(days);\n"
+        "      return new Promise((resolve) => { pendingResolve = resolve; });\n"
+        "    }\n"
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });\n"
+        "  },\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "const p = dash.ensureCompactionsLoaded();\n"
+        "dash.days = 7;\n"
+        "void dash.ensureCompactionsLoaded();\n"
+        "dash.days = 14;\n"
+        "void dash.ensureCompactionsLoaded();\n"
+        "pendingResolve({ ok: true, status: 200, json: async () => ({ days: 14, kpi: {}, recent: [] }) });\n"
+        "await p;\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "process.stdout.write(JSON.stringify({ requested, loadedDays: dash.compactionsLoadedDays }));"
+    )
+    assert out == {"requested": ["14"], "loadedDays": 14}
