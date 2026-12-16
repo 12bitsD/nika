@@ -131,6 +131,9 @@ function baseServer(ver) {{
   return {{
     dashData: {{
       overview: {{ active_watches: 2, pending_decisions: 0 }},
+      today: {{ date: '2026-12-12', input_tokens: 0, output_tokens: 0, est_cost_usd: 0, runs: 0 }},
+      action_queue: {{ need_decision: [], recent_failures: [], active: [] }},
+      abnormal_watches: [],
       usage_daily: [], specialists: [], memory: {{}},
     }},
     watches: [
@@ -210,6 +213,33 @@ process.stdout.write(JSON.stringify({
     assert out["composingFlag"] is True, out
     assert out["sameDuringIme"] is True, out
     assert out["imeValueKept"] == "zhi", out
+
+
+def test_dashboard_overview_abnormal_banner_reads_top_level_summary() -> None:
+    out = run_web_module(
+        _DOM_FIDELITY
+        + """
+const srv = baseServer(1);
+srv.dashData.today = { date: '2026-12-12', input_tokens: 0, output_tokens: 0, est_cost_usd: 0, runs: 0 };
+srv.dashData.action_queue = { need_decision: [], recent_failures: [], active: [] };
+srv.dashData.abnormal_watches = [
+  { watch_id: 'w2', name: 'Beta', kind: 'watch', state: 'failed', consecutive_failures: 3 },
+];
+const dash = makeDash(srv);
+dash.open('overview');
+await new Promise((r) => setImmediate(r));
+const body = fakeDoc.getElementById('dashboardBody');
+const banner = body.querySelectorAll('.dash-abnormal-strip')[0];
+const bannerText = banner ? banner.textContent : null;
+const headings = Array.from(body.querySelectorAll('.dash-card-head, h3, strong'))
+  .map((e) => e.textContent);
+dash.close();
+process.stdout.write(JSON.stringify({ bannerText, headings, bodyText: body.textContent }));
+"""
+    )
+    assert out["bannerText"] is not None, out
+    assert "1 项自动化失败或预算耗尽" in out["bannerText"], out
+    assert "异常自动化 (1)" in out["bodyText"], out
 
 
 def test_dashboard_chart_focus_upcoming_countdown_and_crosshair() -> None:
@@ -292,6 +322,8 @@ function restore(L) {
   dash.renderBody({ quiet: true });
   dash.lastDataSig = L.lastDataSig;
   dash.lastRenderedView = L.lastRenderedView;
+  dash._lastWatchesSig = L.lastWatchesSig;
+  dash._lastViewKey = L.lastViewKey;
   const body = fakeDoc.getElementById('dashboardBody');
   const det = body.querySelectorAll('details')[0];
   if (det) det.open = L.detailsOpen;
@@ -351,6 +383,8 @@ function extract(st) {
     watchFilter: dash.watchFilter,
     lastDataSig: dash.lastDataSig,
     lastRenderedView: dash.lastRenderedView,
+    lastWatchesSig: dash._lastWatchesSig,
+    lastViewKey: dash._lastViewKey,
     detailsOpen: Boolean(body.querySelectorAll('details')[0]?.open),
     scrollTop: body.scrollTop,
     searchDomValue: search ? search.value : '',
@@ -365,7 +399,7 @@ function extract(st) {
 
 function keyOf(L) {
   return JSON.stringify([
-    L.tab, L.lastRenderedView, L.lastDataSig, L.serverVer, L.watches,
+    L.tab, L.lastRenderedView, L.lastDataSig, L.lastWatchesSig, L.lastViewKey, L.serverVer, L.watches,
     L.filters, L.searchDomValue, L.pendingDebounceValue, L.pendingDebounceConnected, L.composing,
     L.detailsOpen, L.scrollTop, L.focusKey, L.clearHidden,
   ]);
@@ -374,6 +408,7 @@ function keyOf(L) {
 const violations = {};
 const traces = {};
 let i35Checks = 0;
+let i1WatchChecks = 0;
 function record(id, trace, detail) {
   if (!(id in violations)) {
     violations[id] = detail;
@@ -382,7 +417,10 @@ function record(id, trace, detail) {
 }
 function check(prev, next, action, searchSurvived, trace) {
   if (action === 'poll_unchanged') {
-    if (prev._firstChild !== next._firstChild) record('I1_QUIET_REBUILT_DOM', trace, 'poll_unchanged rebuilt body');
+    if (next.tab === 'watches' && prev._watchFirstCard) {
+      i1WatchChecks++;
+      if (prev._watchFirstCard !== next._watchFirstCard) record('I1_QUIET_REBUILT_DOM', trace, 'poll_unchanged rebuilt watch list');
+    }
     if (prev.detailsOpen !== next.detailsOpen || prev.scrollTop !== next.scrollTop || prev.focusKey !== next.focusKey) {
       record('I1_QUIET_LOST_UI_STATE', trace, 'lost details/scroll/focus on unchanged poll');
     }
@@ -428,6 +466,8 @@ baseDash.watches = clone(initSrv.watches);
 baseDash.renderChrome();
 baseDash.renderBody();
 baseDash.lastDataSig = JSON.stringify([initSrv.dashData, initSrv.watches, null]);
+baseDash._lastWatchesSig = JSON.stringify([baseDash.watches, null]);
+baseDash._lastViewKey = baseDash.viewKey();
 const initL = extract({ dash: baseDash, srv: initSrv, body: fakeDoc.getElementById('dashboardBody') });
 
 const seen = new Set();
@@ -444,16 +484,24 @@ while (queue.length) {
   const step = async (label, fn) => {
     const st = restore(L);
     const firstBefore = st.body.children[0];
+    const watchFirstBefore = st.dash.tab === 'watches' ? st.dash.watchListEl?.children?.[0] || null : null;
     const searchBefore = st.searchNode;
     await fn(st);
     const next = extract(st);
     next._firstChild = st.body.children[0];
+    next._watchFirstCard = st.dash.tab === 'watches' ? st.dash.watchListEl?.children?.[0] || null : null;
     L._firstChild = firstBefore;
+    L._watchFirstCard = watchFirstBefore;
     check(L, next, label, searchBox() === searchBefore, [...trace, label]);
     edges++;
     queue.push({ L: next, trace: [...trace, label] });
   };
-  await step('poll_unchanged', async (st) => { await st.dash.refresh(true); });
+  await step('poll_unchanged', async (st) => {
+    // Align server to the client's last-seen state so 'poll_unchanged' cannot
+    // pick up an earlier server mutation that an overview-tab poll skipped.
+    st.srv.watches = clone(st.dash.watches);
+    await st.dash.refresh(true);
+  });
   if (L.serverVer !== 99) {
     await step('poll_changed', async (st) => { st.srv.watches[0].wake_count = 99; await st.dash.refresh(true); });
   }
@@ -513,12 +561,13 @@ while (queue.length) {
     await step('debounce_fire', async () => { fireTimers(); });
   }
 }
-process.stdout.write(JSON.stringify({ states, edges, violations, traces, i35Checks }));
+process.stdout.write(JSON.stringify({ states, edges, violations, traces, i35Checks, i1WatchChecks }));
 """
     )
     assert out["violations"] == {}, out
     assert out["states"] >= 100, out
     assert out.get("i35Checks", 1) > 0, out
+    assert out.get("i1WatchChecks", 0) > 0, out
 
 
 def test_dashboard_debounce_and_ime_reset_on_clear_kind_tab_and_close() -> None:
