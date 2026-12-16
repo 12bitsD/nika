@@ -110,6 +110,7 @@ from nika.storage.ledger_records import (
     TaskRecord,
     task_prompt_preview,
 )
+from nika.storage.ledger_records import ThreadRecord
 from nika.timing import observe, observe_ms
 from nika.tool_compact import normalize_disclosure_mode
 from nika.workspace.plan_mode import (
@@ -1189,6 +1190,15 @@ class NikaScheduler:
                 reply_target=envelope.reply_target,
             )
         )
+        if (
+            envelope.requested_workspace is not None
+            or envelope.requested_device is not None
+        ):
+            self._deps.runtime.stage_task_route(
+                followup.task_id,
+                workspace=envelope.requested_workspace,
+                device=envelope.requested_device,
+            )
         await self._emit_task_started(followup)
         if str(followup.specialist) != SpecialistId.MAIN.value:
             await self._emit_dispatch_boards_for_specialist(
@@ -1590,16 +1600,23 @@ class NikaScheduler:
             if thread is not None
             else task.thread_key.split(":", 1)[0]
         )
+        pinned = self._deps.runtime.task_route(task.task_id)
+        eff_ws = (
+            pinned[0]
+            if pinned is not None
+            else (thread.workspace if thread is not None else None)
+        )
+        eff_dev = (
+            pinned[1]
+            if pinned is not None
+            else (thread.device if thread is not None else None)
+        )
         header = format_soft_awareness(
             SoftAwareness(
                 specialist=str(task.specialist),
                 source=source,
-                workspace=(
-                    thread.workspace or "" if thread is not None else ""
-                ),
-                device=(
-                    thread.device or "local" if thread is not None else "local"
-                ),
+                workspace=eff_ws or "",
+                device=eff_dev or "local",
             )
         )
         return f"{header}\n{envelope}\n\n{body}"
@@ -1806,16 +1823,15 @@ class NikaScheduler:
             self._card_sessions.pop(thread_key, None)
 
     async def _with_task_memory(
-        self, task: TaskRecord, loop_cfg: LoopConfig
+        self, task: TaskRecord, loop_cfg: LoopConfig, thread: ThreadRecord
     ) -> LoopConfig:
         tm = self._task_memory
         if tm is None or task.kind == TaskKind.CONSULT:
             return loop_cfg
         from nika.memory.memory_ops import MEMORY_OPS_PROMPT
 
-        thread = await self._deps.ledger.get_thread(task.thread_key)
-        ws = (thread.workspace or "") if thread is not None else ""
-        title = (thread.custom_title or "") if thread is not None else ""
+        ws = thread.workspace or ""
+        title = thread.custom_title or ""
         watches = await self._deps.ledger.list_watches()
         own = [w for w in watches if w.owner_thread_key == task.thread_key]
         from nika.memory.memory_prefix import TaskContext
@@ -1836,17 +1852,25 @@ class NikaScheduler:
             sections.append(MEMORY_OPS_PROMPT)
         return replace(loop_cfg, system_prompt="\n\n".join(sections))
 
-    async def _bind_task_route_snapshot(self, task: TaskRecord) -> None:
-        """Pin (workspace, device) for this task run at execution start.
+    async def _bind_task_route_snapshot(self, task: TaskRecord) -> ThreadRecord:
+        """Pin (workspace, device) for this task run and return its thread view.
 
-        A queued message's requested route is applied to the thread only now,
-        so enqueuing or flipping selectors mid-turn cannot hijack the running
-        turn's relative file paths or default bash device.
+        Explicit user requests (staged at ingress) win; subtasks without an
+        explicit route inherit their parent's pinned snapshot; otherwise fall
+        back to the thread's current default route.
         """
-        if task.kind == TaskKind.CONSULT:
-            return
-        staged = self._deps.runtime.pop_staged_task_route(task.task_id)
-        req_ws, req_dev = staged if staged is not None else (None, None)
+        runtime = self._deps.runtime
+        staged = runtime.pop_staged_task_route(task.task_id)
+        inherited = (
+            runtime.task_route(task.parent_task_id)
+            if staged is None and task.parent_task_id
+            else None
+        )
+        req_ws, req_dev = (
+            staged
+            if staged is not None
+            else (inherited if inherited is not None else (None, None))
+        )
         thread = await self._deps.ledger.get_thread(task.thread_key)
         eff_ws = (
             req_ws
@@ -1858,25 +1882,43 @@ class NikaScheduler:
             if req_dev is not None
             else ((thread.device or "local") if thread is not None else "local")
         )
-        self._deps.runtime.bind_task_route(
+        runtime.bind_task_route(
             task.task_id, workspace=eff_ws, device=eff_dev
         )
         if staged is not None:
-            if req_ws is not None:
-                await self._deps.ledger.set_thread_workspace(
-                    task.thread_key, req_ws
-                )
-            if req_dev is not None:
-                await self._deps.ledger.set_thread_device(
-                    task.thread_key, req_dev
-                )
+            await self._deps.ledger.set_thread_route(
+                task.thread_key, workspace=req_ws, device=req_dev
+            )
+        if thread is None:
+            return ThreadRecord(
+                thread_key=task.thread_key,
+                source="web",
+                workspace=eff_ws,
+                active_task_id=task.task_id,
+                last_session_id=task.session_id,
+                last_specialist=str(task.specialist),
+                last_task_id=task.task_id,
+                archived_at=None,
+                dreamed_at=None,
+                exported_at=None,
+                purged_at=None,
+                last_output_seq=0,
+                updated_at="",
+                device=eff_dev,
+            )
+        return replace(thread, workspace=eff_ws, device=eff_dev)
 
     async def _runtime_for_task(
-        self, task: TaskRecord, pack: SpecialistPack
+        self,
+        task: TaskRecord,
+        pack: SpecialistPack,
+        *,
+        thread: ThreadRecord | None = None,
     ) -> tuple[ToolRuntime, LoopConfig]:
-        await self._bind_task_route_snapshot(task)
+        if thread is None:
+            thread = await self._bind_task_route_snapshot(task)
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
-        loop_cfg = await self._with_task_memory(task, loop_cfg)
+        loop_cfg = await self._with_task_memory(task, loop_cfg, thread)
         if task.kind == TaskKind.CONSULT or str(task.specialist) in (
             SpecialistId.MAIN.value,
             WISH_SPECIALIST,
@@ -2085,7 +2127,10 @@ class NikaScheduler:
                                 task.session_id, task.task_id
                             )
                     return
-            tools, loop_cfg = await self._runtime_for_task(task, pack)
+            thread = await self._bind_task_route_snapshot(task)
+            tools, loop_cfg = await self._runtime_for_task(
+                task, pack, thread=thread
+            )
             if isinstance(bridge, UnifiedPreviewBridge):
                 bridge.set_context_config(
                     context_window=loop_cfg.context_window,
@@ -2094,7 +2139,6 @@ class NikaScheduler:
                         loop_cfg, tools
                     ),
                 )
-            thread = await self._deps.ledger.get_thread(task.thread_key)
             skills_block = self._turn_skills_prefix(task, pack, thread)
             wt_header = ""
             wt_manager = getattr(self._deps, "worktrees", None)
