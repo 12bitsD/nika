@@ -104,13 +104,15 @@ try {
         </div>
         <div class="title-right">
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
-          <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
-          <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
-          <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
-          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span></button>
+          <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话" aria-label="分叉当前会话">分叉</button>
+          <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话" aria-label="归档当前会话">归档</button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览）" aria-label="打开工作区侧栏（输入、改动、文件、预览）" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
+          <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)" aria-label="打开命令面板"><span data-icon="command"></span><kbd>⌘K</kbd></button>
+          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板（盯盘 · 分身 · 记忆）" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span></button>
         </div>
       </header>
+      <div id="connBanner" class="conn-banner hidden" role="status" aria-live="polite">连接中断，正在重连…</div>
+      <div id="routeNotice" class="route-notice hidden" role="status">未找到指定会话，已回到最近会话</div>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
       <div id="findBar" class="find-bar hidden" role="search" aria-label="会话内搜索">

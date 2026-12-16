@@ -155,6 +155,7 @@ export function reduceNotifyEvent(state, ev) {
     if (!hadWaiting) {
       intents.push({
         seq, threadKey: tk, taskId: tid, kind: 'decision', specialist: spec,
+        tag: `nika-decision-${tk}`,
       });
     }
   } else if (kind === 'final') {
@@ -167,6 +168,7 @@ export function reduceNotifyEvent(state, ev) {
       if (!hadWaiting) {
         intents.push({
           seq, threadKey: tk, taskId: tid, kind: 'decision', specialist: spec,
+          tag: `nika-decision-${tk}`,
         });
       }
     } else if (reason === 'blocked') {
@@ -175,6 +177,10 @@ export function reduceNotifyEvent(state, ev) {
           card.waiting.delete(key);
         }
       }
+      intents.push({
+        seq, threadKey: tk, taskId: tid, kind: 'blocked', specialist: spec,
+        tag: `nika-blocked-${tk}-${tid || seq}`,
+      });
     } else {
       if (spec === 'main' || !spec) {
         card.running.clear();
@@ -187,6 +193,7 @@ export function reduceNotifyEvent(state, ev) {
       }
       intents.push({
         seq, threadKey: tk, taskId: tid, kind: 'done', specialist: spec,
+        tag: `nika-done-${tk}`,
       });
     }
   } else if (kind === 'error') {
@@ -339,16 +346,47 @@ function eventFromWire(wire) {
   };
 }
 
-export function buildNotificationCopy({ kind, specialist }) {
+export function buildNotificationCopy({
+  kind,
+  specialist,
+  customTitle = '',
+  aggregatedSpecs = [],
+} = {}) {
+  // Lock-screen privacy: only user-authored custom_title may appear here;
+  // auto-derived prompt titles (threadTitle) are intentionally ignored.
   const who = String(specialist || 'main').slice(0, 32);
-  const bodies = {
-    done: '后台任务已完成，点击查看',
-    decision: '任务待你拍板，点击查看',
-    error: '任务执行出错，点击查看',
-  };
+  const card = String(customTitle || '').trim().slice(0, 40);
+  const prefix = card ? `[${card}] ` : '';
+  if (kind === 'blocked') {
+    return {
+      title: `${prefix}${who} 受阻`,
+      body: `${who} 执行受阻，点击查看原因`,
+    };
+  }
+  if (kind === 'decision') {
+    return {
+      title: `${prefix}${who} 等待拍板`,
+      body: '任务待你拍板，点击查看',
+    };
+  }
+  if (kind === 'error') {
+    return {
+      title: `${prefix}${who} 报错`,
+      body: '任务执行出错，点击查看',
+    };
+  }
+  const specs = (aggregatedSpecs || [])
+    .map((s) => String(s || '').slice(0, 24))
+    .filter(Boolean);
+  if (specs.length > 1) {
+    return {
+      title: `${prefix}分身进展汇总`,
+      body: `${specs.join('、')} 已交付，点击查看`,
+    };
+  }
   return {
-    title: `[${who}] Nika 会话提醒`,
-    body: bodies[kind] || bodies.done,
+    title: card ? `${prefix}${who} 已完成` : `[${who}] Nika 会话提醒`,
+    body: '后台任务已完成，点击查看',
   };
 }
 
@@ -360,10 +398,13 @@ export class NotificationController {
     onOpenThread,
     onGlobalSnapshot = null,
     onGlobalEvent = null,
+    getThreadTitle = null,
   }) {
     this.doc = doc;
     this.win = win;
     this.getCurrentThread = getCurrentThread;
+    this.getThreadTitle = getThreadTitle;
+    this.doneAgg = new Map();
     this.onOpenThread = onOpenThread;
     this.onGlobalSnapshot = onGlobalSnapshot;
     this.onGlobalEvent = onGlobalEvent;
@@ -602,6 +643,7 @@ export class NotificationController {
 
   notifyThreadSeen(tk) {
     this.broadcastFocus();
+    this.doneAgg.delete(tk);
     this.state = clearCardSeen(this.state, tk);
     this.renderChrome();
   }
@@ -758,13 +800,32 @@ export class NotificationController {
     if (suppressed) {
       return;
     }
+    const tk = intent.threadKey;
+    let aggregatedSpecs = [];
+    if (intent.kind === 'done') {
+      const set = this.doneAgg.get(tk) || new Set();
+      set.add(intent.specialist || 'main');
+      if (this.doneAgg.size > 64 && !this.doneAgg.has(tk)) {
+        this.doneAgg.delete(this.doneAgg.keys().next().value);
+      }
+      this.doneAgg.set(tk, set);
+      aggregatedSpecs = [...set];
+    }
+    const customTitle = String(this.getThreadTitle?.(tk) || '').slice(0, 40);
     const copy = buildNotificationCopy({
       kind: intent.kind,
       specialist: intent.specialist,
+      customTitle,
+      aggregatedSpecs,
     });
+    const tag =
+      intent.tag ||
+      (intent.kind === 'blocked'
+        ? `nika-blocked-${tk}-${intent.taskId}`
+        : `nika-${intent.kind}-${tk}`);
     const notice = new this.win.Notification(copy.title, {
       body: copy.body,
-      tag: `nika-${intent.kind}-${intent.threadKey}`,
+      tag,
       icon: DEFAULT_FAVICON,
     });
     notice.onclick = () => {

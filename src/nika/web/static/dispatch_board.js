@@ -4,19 +4,42 @@ import {
   registerDispatchTicker,
   unregisterDispatchTicker,
 } from './dispatch_card.js';
+import {
+  boardVisibleForAgent,
+  summarizeBoardTasks,
+} from './orchestration_state.js';
 import { canStopTask } from './task_stop_state.js';
 
 const STATUS_ORDER = Object.freeze({
   running: 0,
   need_decision: 1,
   queued: 2,
+  blocked: 3,
+  done: 4,
+  stopped: 5,
+  failed: 6,
+  interrupted: 7,
+  handoff: 8,
 });
+
+const SETTLED_BOARD_STATUSES = new Set([
+  'done',
+  'stopped',
+  'failed',
+  'interrupted',
+  'handoff',
+]);
 
 const ROW_LABELS = Object.freeze({
   running: '执行中',
   queued: '排队中',
   need_decision: '待拍板',
   blocked: '受阻',
+  done: '已完成',
+  stopped: '已停止',
+  failed: '失败',
+  interrupted: '已中断',
+  handoff: '已转交',
 });
 
 function el(doc, tag, cls, text = '') {
@@ -96,6 +119,7 @@ export class DispatchBoard {
           busy_elsewhere: Boolean(s.busyElsewhere),
           running_preview: s.runningPreview || '',
           activity: s.activity || '',
+          summary: String(s.summary || '').slice(0, 160),
         });
       }
     }
@@ -105,11 +129,23 @@ export class DispatchBoard {
   applyTasks(tasks = []) {
     this.epoch += 1;
     const next = new Map();
+    for (const [id, prior] of this.items) {
+      if (SETTLED_BOARD_STATUSES.has(prior.status)) {
+        next.set(id, prior);
+      }
+    }
     for (const raw of tasks || []) {
       if (!raw?.task_id) continue;
       const key = normalizeDispatchStatus(raw.status, raw.report_status);
       if (!Object.hasOwn(STATUS_ORDER, key)) continue;
       const prior = this.items.get(raw.task_id);
+      if (
+        prior &&
+        SETTLED_BOARD_STATUSES.has(prior.status) &&
+        !SETTLED_BOARD_STATUSES.has(key)
+      ) {
+        continue;
+      }
       next.set(raw.task_id, {
         task_id: raw.task_id,
         specialist: raw.specialist || '',
@@ -127,6 +163,7 @@ export class DispatchBoard {
         busy_elsewhere: Boolean(raw.busy_elsewhere),
         running_preview: raw.running_preview || '',
         activity: prior?.activity || '',
+        summary: prior?.summary || '',
       });
     }
     this.items = next;
@@ -163,6 +200,7 @@ export class DispatchBoard {
       busy_elsewhere: Boolean(s.busyElsewhere),
       running_preview: s.runningPreview || prior?.runningPreview || '',
       activity: s.activity || prior?.activity || '',
+      summary: String(s.summary || prior?.summary || '').slice(0, 160),
     };
     if (prior && Object.keys(next).every((k) => prior[k] === next[k])) {
       return;
@@ -218,8 +256,7 @@ export class DispatchBoard {
   visibleItems() {
     const agent = this.activeAgent;
     const list = [...this.items.values()].filter((it) => {
-      if (!agent) return true;
-      return (it.sender_specialist || 'main') === agent;
+      return boardVisibleForAgent(it, agent);
     });
     return list.sort((a, b) => {
       const oa = STATUS_ORDER[a.status] ?? 9;
@@ -234,18 +271,12 @@ export class DispatchBoard {
     });
   }
 
-  renderHead() {
-    const counts = { running: 0, queued: 0, waiting: 0 };
-    for (const it of this.visibleItems()) {
-      if (it.status === 'running') counts.running += 1;
-      else if (it.status === 'queued') counts.queued += 1;
-      else if (it.status === 'need_decision') counts.waiting += 1;
+  renderHead(list = null) {
+    const visible = list || this.visibleItems();
+    const summary = summarizeBoardTasks(visible, 'main');
+    if (this.headStats.textContent !== summary.summaryText) {
+      this.headStats.textContent = summary.summaryText;
     }
-    const parts = [];
-    if (counts.running) parts.push(`${counts.running} 执行中`);
-    if (counts.queued) parts.push(`${counts.queued} 排队`);
-    if (counts.waiting) parts.push(`${counts.waiting} 待处理`);
-    this.headStats.textContent = parts.join(' · ');
     this.head.setAttribute('aria-expanded', String(!this.collapsed));
     this.root.classList.toggle('is-collapsed', this.collapsed);
     this.listEl.classList.toggle('hidden', this.collapsed);
@@ -302,9 +333,9 @@ export class DispatchBoard {
 
   renderTimers(now = Date.now()) {
     let hasRunning = false;
-    for (const item of this.visibleItems()) {
-      const row = this.rows.get(item.task_id);
-      if (!row) continue;
+    for (const [id, row] of this.rows) {
+      const item = this.items.get(id);
+      if (!item) continue;
       if (item.status === 'running') {
         hasRunning = true;
         const start = parseTime(item.started_at);
@@ -312,7 +343,7 @@ export class DispatchBoard {
         row.dur.textContent = start
           ? formatDispatchElapsed(Math.max(0, now - start - paused))
           : '…';
-      } else {
+      } else if (row.dur.textContent) {
         row.dur.textContent = '';
       }
     }
@@ -323,7 +354,7 @@ export class DispatchBoard {
   render() {
     const list = this.visibleItems();
     this.root.classList.toggle('hidden', list.length === 0);
-    this.renderHead();
+    this.renderHead(list);
     if (!list.length) {
       unregisterDispatchTicker(this._tick);
       for (const row of this.rows.values()) row.root.remove();
@@ -373,8 +404,13 @@ export class DispatchBoard {
         meta = '等待牢大拍板后继续';
       } else if (item.status === 'blocked') {
         meta = '执行受阻，等待处理';
+      } else if (SETTLED_BOARD_STATUSES.has(item.status)) {
+        const sum = String(item.summary || '').replace(/\s+/g, ' ').trim();
+        meta = sum.length > 80 ? sum.slice(0, 80) + '…' : sum;
       }
-      row.meta.textContent = meta;
+      if (row.meta.textContent !== meta) {
+        row.meta.textContent = meta;
+      }
 
       if (prev) {
         if (prev.root.nextSibling !== row.root) {
