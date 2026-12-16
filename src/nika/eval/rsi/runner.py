@@ -239,12 +239,13 @@ async def _run_one_trial(
     ref_reply: str | None,
     repo_root: Path | None = None,
     judge_provider: ModelProvider | None = None,
+    skills_dir: Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     agent_meter = _UsageTrackingProvider(provider)
     judge_meter = _UsageTrackingProvider(judge_provider or provider)
     artifacts, probe = await execute_rsi_case(
-        case, agent_meter, system_prompt, repo_root=repo_root
+        case, agent_meter, system_prompt, repo_root=repo_root, skills_dir=skills_dir
     )
     agent_seconds = round(time.perf_counter() - t0, 1)
     user_replies, agent_replies = _split_register_replies(artifacts)

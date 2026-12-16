@@ -141,9 +141,25 @@ Output strict JSON:
   ],
   "skill_proposals": [
     {"title": "...", "trigger": "...", "do_instead": "...", "evidence": "...",
-     "target": "AGENTS.md", "evidence_tier": "user_explicit"}
+     "route": "procedure|preference|knowledge|harness",
+     "skill_name": "<lowercase-slug or existing skill name>",
+     "role": "main|coder|eval|top_talent|doc_research",
+     "draft_skill_md": "---\\nname: ...\\ndescription: ...\\nrequires_tools: [read]\\n---\\n# ...",
+     "sources": ["<verbatim trace snippet or session id>"],
+     "target": "SKILL.md", "evidence_tier": "user_explicit|agent_verified"}
   ]
 }
+Skill proposal routing rules:
+- Route EVERY candidate into one of: "procedure" (reusable multi-step workflow),
+  "preference" (user preference), "knowledge" (domain/project knowledge),
+  "harness" (AGENTS.md / runtime framework rule).
+- ONLY "procedure" becomes a Skill create/improve draft ("draft_skill_md" with
+  valid frontmatter name/description/requires_tools and concrete steps). If an
+  existing skill covers this workflow, reuse its exact "skill_name" to improve it.
+- Non-procedure routes are advisory suggestions only (never auto-written).
+- Accept "user_explicit" when the owner explicitly asked for the workflow, OR
+  "agent_verified" ONLY when the trace shows at least TWO independent verifiable
+  successful runs of the same procedure (passing checks / confirmed outcomes).
 Valid domain keys: {domains}
 """
 
@@ -239,9 +255,14 @@ class SkillProposal:
     trigger: str
     do_instead: str
     evidence: str = ""
-    target: str = "AGENTS.md"
+    target: str = "SKILL.md"
     source: str = ""
     evidence_tier: str = "user_explicit"
+    route: str = "procedure"
+    skill_name: str = ""
+    role: str = "main"
+    draft_skill_md: str = ""
+    sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -536,6 +557,55 @@ def route_domain_for_text(text: str) -> str:
     return "user_profile"
 
 
+_SUCCESS_MARKER_RE = re.compile(
+    r"\b(?:PASS(?:ED)?|exit[_ ]?code\s*[=:]\s*0|0\s+failed)\b|"
+    r"✓|验证通过|测试通过|已成功|执行成功",
+    re.IGNORECASE,
+)
+_SKILL_KEYWORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9_+-]{2,}|[一-鿿]{2,4}")
+
+
+def _skill_rejection_reason(
+    skill: SkillProposal, *, can_claim_user: bool
+) -> str:
+    joined = f"{skill.title} {skill.trigger} {skill.do_instead}"
+    if not skill.title.strip() or is_injection_text(joined):
+        return f"skill_rejected:{skill.title[:40]}"
+    tier = skill.evidence_tier.strip()
+    if tier == "untrusted_tool":
+        return f"untrusted_tool:{skill.title[:40]}"
+    if tier == "user_explicit" and not can_claim_user:
+        return "skills_without_owner_source"
+    if tier not in ("user_explicit", "agent_verified"):
+        return f"skill_without_user:{skill.title[:40]}"
+    return ""
+
+
+def _corroborated_successes(
+    trace_bundle: str, skill: SkillProposal
+) -> list[str]:
+    raw_kw = f"{skill.trigger} {skill.title} {skill.do_instead}"
+    keywords = {
+        m.group(0).lower()
+        for m in _SKILL_KEYWORD_RE.finditer(raw_kw)
+        if m.group(0).lower() not in ("the", "and", "for", "with", "skill")
+    }
+    hits: list[str] = []
+    for line in trace_bundle.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("<untrusted_data"):
+            continue
+        if not _SUCCESS_MARKER_RE.search(stripped):
+            continue
+        low = stripped.lower()
+        if keywords and not any(k in low for k in keywords):
+            continue
+        hits.append(stripped[:200])
+        if len(hits) >= 6:
+            break
+    return hits
+
+
 def filter_extracted_proposal(
     proposal: DreamingProposal,
     trace_bundle: str,
@@ -587,17 +657,20 @@ def filter_extracted_proposal(
             )
         )
     kept_skills: list[SkillProposal] = []
-    if can_claim_user:
-        for skill in proposal.skill_proposals:
-            joined = f"{skill.title} {skill.trigger} {skill.do_instead}"
-            if skill.evidence_tier != "user_explicit":
-                rejected.append(f"skill_without_user:{skill.title[:40]}")
-                continue
-            if not skill.title.strip() or is_injection_text(joined):
-                rejected.append(f"skill_rejected:{skill.title[:40]}")
-                continue
-            kept_skills.append(skill)
-    elif proposal.skill_proposals:
+    for skill in proposal.skill_proposals:
+        reason = _skill_rejection_reason(skill, can_claim_user=can_claim_user)
+        if reason:
+            rejected.append(reason)
+            continue
+        hits = _corroborated_successes(trace_bundle, skill)
+        if skill.evidence_tier.strip() == "agent_verified" and len(hits) < 2:
+            rejected.append(f"skill_without_user:{skill.title[:40]}")
+            continue
+        sources = list(dict.fromkeys([*skill.sources, *hits]))
+        if skill.source and skill.source not in sources:
+            sources.append(skill.source)
+        kept_skills.append(replace(skill, sources=tuple(sources[:8])))
+    if kept_skills and not proposal.skill_proposals:
         rejected.append("skills_without_owner_source")
     filtered = DreamingProposal(
         facts=(
@@ -663,14 +736,25 @@ def _parse_proposal(data: Mapping[str, object]) -> DreamingProposal:
             if not isinstance(item, Mapping):
                 continue
             tier = str(item.get("evidence_tier", "agent_verified")).strip()
+            raw_sources = item.get("sources")
+            sources = (
+                tuple(str(s).strip() for s in raw_sources if str(s).strip())
+                if isinstance(raw_sources, list)
+                else ()
+            )
             skills.append(
                 SkillProposal(
                     title=str(item.get("title", "")).strip(),
                     trigger=str(item.get("trigger", "")).strip(),
                     do_instead=str(item.get("do_instead", "")).strip(),
                     evidence=str(item.get("evidence", "")).strip(),
-                    target=str(item.get("target", "AGENTS.md") or "AGENTS.md"),
+                    target=str(item.get("target") or "SKILL.md"),
                     evidence_tier=tier,
+                    route=str(item.get("route") or "procedure").strip(),
+                    skill_name=str(item.get("skill_name") or "").strip(),
+                    role=str(item.get("role") or "main").strip(),
+                    draft_skill_md=str(item.get("draft_skill_md") or ""),
+                    sources=sources,
                 )
             )
     return DreamingProposal(
@@ -1042,46 +1126,24 @@ async def run_conflict_lint(
 
 
 def write_skill_proposals(
-    memory_dir: Path, proposals: Sequence[SkillProposal]
+    memory_dir: Path,
+    proposals: Sequence[SkillProposal],
+    *,
+    repo_root: Path | None = None,
+    home_dir: Path | None = None,
 ) -> Path | None:
-    """Persist deduplicated skill proposals (never edits AGENTS)."""
-    if not proposals:
-        return None
-    path = Path(memory_dir) / "proposals" / "skills.json"
-    existing: list[dict[str, Any]] = []
-    if path.is_file() and not path.is_symlink():
-        try:
-            loaded = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(loaded, list):
-                existing = [x for x in loaded if isinstance(x, dict)]
-        except ValueError:
-            existing = []
-    seen = {
-        (str(x.get("title", "")), str(x.get("trigger", ""))) for x in existing
-    }
-    changed = False
-    for prop in proposals:
-        key = (prop.title.strip(), prop.trigger.strip())
-        if not key[0] or key in seen:
-            continue
-        seen.add(key)
-        existing.append(
-            {
-                "title": prop.title,
-                "trigger": prop.trigger,
-                "do_instead": prop.do_instead,
-                "evidence": prop.evidence,
-                "target": prop.target or "AGENTS.md",
-                "source": prop.source,
-            }
-        )
-        changed = True
-    if not changed:
-        return path if path.is_file() else None
-    atomic_write_text(
-        path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n"
+    """Persist deduplicated, skill-compared proposals (never edits AGENTS)."""
+    from .skill_proposals import merge_skill_proposals
+
+    builtin_root = Path(__file__).resolve().parents[2]
+    resolved_repo = (
+        repo_root
+        if repo_root is not None
+        else (builtin_root if (builtin_root / "skills").is_dir() else None)
     )
-    return path
+    return merge_skill_proposals(
+        memory_dir, proposals, repo_root=resolved_repo, home_dir=home_dir
+    )
 
 
 def _git_commit_memory_sync(
@@ -1622,10 +1684,13 @@ def enforce_authenticated_preferences(
             rejected.append(reason)
         else:
             kept.append(atom)
-    skills = proposal.skill_proposals
-    if skills and not provenance.owner_turns:
+    skills = tuple(
+        s
+        for s in proposal.skill_proposals
+        if s.evidence_tier != "user_explicit" or provenance.owner_turns
+    )
+    if len(skills) < len(proposal.skill_proposals):
         rejected.append("skills_unverified_source")
-        skills = ()
     gated = DreamingProposal(
         facts=proposal.facts,
         topic_updates=proposal.topic_updates,
