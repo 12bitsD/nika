@@ -9,22 +9,22 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from support import (
+
+from nika.contracts import TaskStatus
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION
+from nika.watch.schedules import ScheduleRunner, register_schedule_tools
+from nika.watch.watches import WatchRunner
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import (
     AckModelProvider,
     build_ledger_store,
     make_scheduler_deps,
 )
-
-from nika.auth import SingleUserAuth
-from nika.contracts import TaskStatus
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION
-from nika.scheduler import NikaScheduler
-from nika.schedules import ScheduleRunner, register_schedule_tools
-from nika.tools import NikaToolRuntime
-from nika.watches import WatchRunner
 
 
 def _seed_v10_db(path: Path) -> None:
@@ -60,7 +60,7 @@ def _seed_v10_db(path: Path) -> None:
 async def test_v10_to_v11_migrates_legacy_schedules_into_watches(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
     db_path = tmp_path / "v10.db"
     await asyncio.to_thread(_seed_v10_db, db_path)
     storage = build_ledger_store(db_path)
@@ -70,7 +70,7 @@ async def test_v10_to_v11_migrates_legacy_schedules_into_watches(
     runner = WatchRunner(storage.ledger, sched)
     try:
         ver = storage.ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == SCHEMA_VERSION == 17
+        assert ver == SCHEMA_VERSION == 18
         enabled = await storage.ledger.list_schedules()
         assert {s.schedule_id for s in enabled} == {"sch_cron1", "sch_once1"}
         all_scheds = await storage.ledger.list_schedules(include_disabled=True)
@@ -339,7 +339,7 @@ async def test_once_schedule_fires_once_and_appears_in_watches_api(
 
 
 def test_watch_fsm_bfs_covers_once_and_cron_schedules() -> None:
-    from nika.watch_fsm import WatchSnapshot, step_watch
+    from nika.storage.watch_fsm import WatchSnapshot, step_watch
 
     for kind in ("once", "cron"):
         start = WatchSnapshot(state="sleeping", schedule_kind=kind)

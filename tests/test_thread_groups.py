@@ -7,13 +7,13 @@ from pathlib import Path
 
 import httpx
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION, ThreadRecord
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, ThreadRecord
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 class _NoopScheduler:
@@ -53,7 +53,7 @@ async def _seed_thread(
 async def test_schema_v11_migrates_from_v6_preserving_threads(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 17
+    assert SCHEMA_VERSION == 18
     db_path = tmp_path / "v6.db"
     ledger = NikaLedger(db_path)
     await _seed_thread(ledger, "web:keep", "keep me")

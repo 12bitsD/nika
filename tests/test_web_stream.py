@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_stream_smooths_partial_fence_and_unconfirmed_table() -> None:
