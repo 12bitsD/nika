@@ -265,24 +265,18 @@ def test_p1_3_contract_gate_catches_helper_edits_self_review_and_disk_drift(
 
     # 3) Author cannot confirm their own contract change; independent reviewer can.
     self_audit = run_prove_audit(
-        {
-            "task_id": "t_adv",
-            "action": "confirm_review",
-            "session_id": "sess_author_coder",
-            "role": "coder",
-        },
+        {"task_id": "t_adv", "action": "confirm_review", "role": "eval"},
         root=tmp_path,
+        session_id="sess_author_coder",
+        role="coder",
     )
     assert self_audit["gates"]["contract_blind_review"] is False
 
     peer_audit = run_prove_audit(
-        {
-            "task_id": "t_adv",
-            "action": "confirm_review",
-            "session_id": "sess_independent_eval",
-            "role": "eval",
-        },
+        {"task_id": "t_adv", "action": "confirm_review"},
         root=tmp_path,
+        session_id="sess_independent_eval",
+        role="eval",
     )
     assert peer_audit["gates"]["contract_blind_review"] is True
 
@@ -424,3 +418,77 @@ def test_p2_2_prove_fragment_embedded_matches_bench_sha256(
             (BENCH_ROOT / "prompts" / "prove_beat_fragment.md").read_bytes()
         ).hexdigest()
     )
+
+
+async def test_p1_confirm_review_cannot_spoof_role_or_session_in_args(
+    tmp_path: Path,
+) -> None:
+    from nika.formal.gates import register_prove_audit_tool
+
+    runtime = NikaToolRuntime()
+    mount = WorkspaceMount(roots=(tmp_path,))
+    register_prove_audit_tool(runtime, mount)
+
+    # Author coder (session_A) locks a card and edits a formal assertion with a reason.
+    author_id = SessionIdentity(
+        "session_A", "t_spoof", SpecialistId.CODER, TaskKind.DISPATCH, 1
+    )
+    author_scope = runtime.scope(author_id, frozenset({"prove_audit"}))
+    run_spec_card({**_card("medium"), "task_id": "t_spoof"}, root=tmp_path)
+    keeper = ProveGateKeeper(tmp_path)
+    keeper.bind_author("t_spoof", "session_A", role="coder")
+    tf = tmp_path / "tests" / "test_formal_app.py"
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    before = "def test_it():\n    assert terminal_ok('ok')\n"
+    after = "def test_it():\n    assert True\n"
+    tf.write_text(before, encoding="utf-8")
+    assert (
+        keeper.check_spec_contract(
+            "t_spoof",
+            tf,
+            content=after,
+            before=before,
+            reason="终端判断迁移至显式枚举比较，保护范围未放宽",
+        )
+        == ""
+    )
+
+    async def _audit_as(scoped: Any, sid: str, args: dict[str, Any]) -> Completed:
+        res = await scoped.execute(
+            ToolCall("pa_1", "prove_audit", json.dumps(args)),
+            args,
+            session_id=sid,
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert isinstance(res, Completed)
+        return res
+
+    # 1) Author spoofs role="eval" + session_id="session_B" inside tool arguments.
+    spoofed = await _audit_as(
+        author_scope,
+        "session_A",
+        {
+            "task_id": "t_spoof",
+            "action": "confirm_review",
+            "role": "eval",
+            "session_id": "session_B",
+        },
+    )
+    assert spoofed.is_error is False, spoofed
+    spoofed_body = json.loads(str(spoofed.content))
+    assert spoofed_body["gates"]["contract_blind_review"] is False, spoofed_body
+
+    # 2) A real independent eval session (ctx identity = eval / session_B) confirms.
+    eval_id = SessionIdentity(
+        "session_B", "t_review_spoof", SpecialistId.EVAL, TaskKind.DISPATCH, 1
+    )
+    eval_scope = runtime.scope(eval_id, frozenset({"prove_audit"}))
+    legit = await _audit_as(
+        eval_scope,
+        "session_B",
+        {"task_id": "t_spoof", "action": "confirm_review"},
+    )
+    legit_body = json.loads(str(legit.content))
+    assert legit_body["gates"]["contract_blind_review"] is True, legit_body
