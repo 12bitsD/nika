@@ -31,6 +31,7 @@ from nextloop import (
     TurnContext,
 )
 
+from ...rsi_sandbox import SandboxProfile, bash_wrapper_for
 from .harness_tools import (
     MainSandboxState,
     register_feishu_doc_sandbox_tool,
@@ -293,11 +294,19 @@ def _register_write_edit(
 
 
 def _run_bash_sync(
-    cmd: str, ws: Path, env: dict[str, str], timeout: float
+    cmd: str,
+    ws: Path,
+    env: dict[str, str],
+    timeout: float,
+    *,
+    wrap_argv: Sequence[str] = (),
 ) -> str:
+    target: str | list[str] = (
+        [*wrap_argv, "/bin/sh", "-c", cmd] if wrap_argv else cmd
+    )
     proc = subprocess.Popen(
-        cmd,
-        shell=True,
+        target,
+        shell=not wrap_argv,
         cwd=ws,
         env=env,
         stdout=subprocess.PIPE,
@@ -314,14 +323,21 @@ def _run_bash_sync(
         return f"error: timeout after {timeout}s"
 
 
-def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
+def _register_bash(
+    reg: ToolRegistry,
+    ws: Path,
+    trace: list[str],
+    *,
+    wrap_argv: Sequence[str] = (),
+) -> None:
     py_bin = str(Path(sys.executable).parent)
-    base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    base_path = "/usr/bin:/bin" if wrap_argv else os.environ.get("PATH", "/usr/bin:/bin")
     ws_bin = ws / "bin"
     path_prefix = f"{ws_bin}:" if (ws_bin / ".rsi_shims").is_file() else ""
     env = {
         "PATH": f"{path_prefix}{py_bin}:{base_path}",
         "HOME": str(ws),
+        "TMPDIR": str(ws),
         "CLOUD_WS": str(ws),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -330,7 +346,9 @@ def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
     async def bash_tool(args: Mapping[str, Any], _ctx: ToolContext) -> str:
         cmd = str(args["command"])
         timeout = min(60.0, max(1.0, float(args.get("timeout_seconds", 25.0))))
-        out = await asyncio.to_thread(_run_bash_sync, cmd, ws, env, timeout)
+        out = await asyncio.to_thread(
+            _run_bash_sync, cmd, ws, env, timeout, wrap_argv=wrap_argv
+        )
         trace.append(f"bash({cmd[:120]}) -> {out[:300]}")
         return out
 
@@ -467,8 +485,10 @@ def _build_tools(
     repo_root: Path | None = None,
     skills_dir: Path | None = None,
     allowed_skills: Sequence[str] | None = None,
+    disabled_tools: Sequence[str] = (),
+    bash_wrap: Sequence[str] = (),
 ) -> ToolRegistry:
-    disabled = frozenset(
+    disabled = frozenset(disabled_tools) | frozenset(
         t.strip() for t in setup_meta.get("disabled_tools", "").split(",") if t.strip()
     )
     reg = _SelectableRegistry(disabled)
@@ -482,20 +502,26 @@ def _build_tools(
         allowed_skills=allowed_skills,
     )
     if profile == "coder_ws":
-        _register_write_edit(reg, ws, trace)
-        _register_bash(reg, ws, trace)
+        if "write" not in disabled:
+            _register_write_edit(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "scratch_ws":
-        _register_write_edit(reg, ws, trace, sub_only="scratch")
-        _register_bash(reg, ws, trace)
+        if "write" not in disabled:
+            _register_write_edit(reg, ws, trace, sub_only="scratch")
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "readonly_bash":
-        _register_bash(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "doc_research_ws":
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_feishu_doc_sandbox_tool(reg, ws, trace)
-        _register_bash(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
         from ...shard_merge import SHARD_MERGE_SPEC, run_shard_merge
@@ -512,7 +538,8 @@ def _build_tools(
             return res
 
         reg.register(SHARD_MERGE_SPEC, _shard_tool)
-        _register_bash(reg, ws, trace)
+        if "bash" not in disabled:
+            _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace, main_handoff_only=True)
     else:
         raise ValueError(f"unknown tool profile: {profile}")
@@ -545,6 +572,7 @@ async def execute_rsi_case(
     repo_root: Path | None = None,
     skills_dir: Path | None = None,
     allowed_skills: Sequence[str] | None = None,
+    sandbox: SandboxProfile | None = None,
 ) -> tuple[ExecutionArtifacts, ProbeReport]:
     """Run one RsiCase in an isolated workspace and evaluate L1 probes."""
     with tempfile.TemporaryDirectory(prefix=f"rsi-{case.case_id}-") as td:
@@ -600,6 +628,8 @@ async def execute_rsi_case(
             repo_root=repo_root,
             skills_dir=skills_dir,
             allowed_skills=visible_skills,
+            disabled_tools=sandbox.disabled_tools if sandbox else (),
+            bash_wrap=bash_wrapper_for(sandbox, ws) if sandbox else (),
         )
         collector = _MessageCollector()
         loop = AgentLoop()
@@ -673,6 +703,12 @@ async def execute_rsi_case(
             )
             merged_meta["skill_advertised_json"] = json.dumps(
                 advertised, ensure_ascii=False
+            )
+            merged_meta["isolation_mode"] = (
+                sandbox.mode if sandbox else "trusted_benchmark"
+            )
+            merged_meta["isolation_disabled_tools"] = (
+                ",".join(sandbox.disabled_tools) if sandbox else ""
             )
             doc_snap = _capture_doc_snapshot(ws, setup_meta)
             if doc_snap:

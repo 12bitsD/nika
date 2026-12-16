@@ -300,6 +300,9 @@ def _attach_existing_comparison(
         return
     name = item["skill_name"]
     hit = existing.get(name)
+    if "base_skill_sha256" not in item:
+        item["base_skill_sha256"] = hit["sha256"] if hit is not None else ""
+        item["base_skill_origin"] = hit["origin"] if hit is not None else ""
     if hit is not None:
         item["proposal_action"] = "improve"
         item["existing_skill"] = {k: v for k, v in hit.items() if k != "body"}
@@ -428,22 +431,41 @@ def _user_skill_file(admin: Any, skill_name: str) -> Path | None:
     return Path(root) / skill_name / "SKILL.md"
 
 
-def _check_no_silent_overwrite(
-    rec: Mapping[str, Any], user_md: Path | None
-) -> str:
-    if user_md is None or user_md.is_symlink() or not user_md.is_file():
+def _current_user_skill_sha(user_md: Path | None) -> str:
+    if user_md is None or not (user_md.exists() or user_md.is_symlink()):
         return ""
-    current_sha = sha256_text(user_md.read_text(encoding="utf-8"))
-    prior = _as_dict(rec.get("installed"))
-    if prior.get("enabled_sha256") == current_sha:
-        return current_sha
-    baseline = _as_dict(rec.get("existing_skill"))
+    if user_md.is_symlink() or not user_md.is_file():
+        raise ValueError("目标技能路径为符号链接或非普通文件，拒绝操作")
+    return sha256_text(user_md.read_text(encoding="utf-8"))
+
+
+def _check_no_silent_overwrite(rec: Mapping[str, Any], admin: Any) -> str:
+    skill_name = str(rec["skill_name"])
+    repo_root = getattr(admin, "_repo_root", None)
     if (
-        rec.get("proposal_action") == "improve"
-        and baseline.get("sha256") == current_sha
+        repo_root is not None
+        and (Path(repo_root) / "skills" / skill_name / "SKILL.md").is_file()
+    ):
+        raise ValueError(
+            f"技能 '{skill_name}' 与内置技能同名冲突，"
+            "安装用户副本会遮蔽内置技能，已拒绝覆盖；请改稿重命名后再评测启用"
+        )
+    user_md = _user_skill_file(admin, skill_name)
+    current_sha = _current_user_skill_sha(user_md)
+    base_sha = str(rec.get("base_skill_sha256") or "")
+    if current_sha == base_sha:
+        return current_sha
+    prior = _as_dict(rec.get("installed"))
+    if (
+        rec.get("status") == "enabled"
+        and current_sha
+        and prior.get("enabled_sha256") == current_sha
     ):
         return current_sha
-    raise ValueError("目标用户技能已存在且与提案基线不一致，拒绝静默覆盖")
+    raise ValueError(
+        f"技能 '{skill_name}' 当前磁盘内容与提案固定的 base_skill_sha256 不一致"
+        "（存在外部新增或手工修改冲突），已拒绝覆盖"
+    )
 
 
 def enable_proposal(
@@ -456,19 +478,14 @@ def enable_proposal(
 ) -> dict[str, Any]:
     if not confirm:
         raise ValueError("需要用户本人逐条明确确认（confirm=true）后才能启用")
-    existing = scan_existing_skills(
-        getattr(admin, "_repo_root", None), getattr(admin, "_home_dir", None)
-    )
-    items, idx = _mutate_raw(memory_dir, proposal_id, existing)
-    rec = normalize_record(items[idx], existing)
+    items, idx = _mutate_raw(memory_dir, proposal_id)
+    rec = normalize_record(items[idx])
     ok, reason = evaluate_eligibility(rec)
     if not ok:
         raise ValueError(reason)
     skill_name = rec["skill_name"]
     draft = rec["draft_skill_md"]
-    prior_sha = _check_no_silent_overwrite(
-        rec, _user_skill_file(admin, skill_name)
-    )
+    prior_sha = _check_no_silent_overwrite(rec, admin)
     prior_md = ""
     user_md = _user_skill_file(admin, skill_name)
     if prior_sha and user_md is not None:
@@ -500,7 +517,53 @@ def enable_proposal(
         "confirmed_at": utc_now_iso(),
     }
     _write_raw_items(memory_dir, items)
-    return normalize_record(items[idx], existing)
+    return normalize_record(items[idx])
+
+
+def _preserve_modified_skill(
+    memory_dir: Path, proposal_id: str, skill_name: str, content: str
+) -> Path:
+    backup = (
+        Path(memory_dir)
+        / "proposals"
+        / "backups"
+        / f"{proposal_id}_{skill_name}.md"
+    )
+    atomic_write_text(backup, content)
+    return backup
+
+
+def _apply_revoke_disk(
+    memory_dir: Path,
+    proposal_id: str,
+    rec: dict[str, Any],
+    admin: Any,
+    installed: Mapping[str, Any],
+) -> None:
+    skill_name = str(installed.get("name") or rec["skill_name"])
+    user_md = _user_skill_file(admin, skill_name)
+    current_sha = _current_user_skill_sha(user_md)
+    if current_sha and current_sha != installed.get("enabled_sha256"):
+        assert user_md is not None
+        backup = _preserve_modified_skill(
+            memory_dir,
+            proposal_id,
+            skill_name,
+            user_md.read_text(encoding="utf-8"),
+        )
+        rec["revoke_conflict"] = (
+            f"技能 '{skill_name}' 启用后存在手工修改（SHA 与启用版本不一致），"
+            "已保留磁盘原文件并备份至 proposals/backups/，仅更新提案撤回状态"
+        )
+        rec["revoke_backup_path"] = str(backup)
+    elif str(installed.get("prior_user_sha256") or ""):
+        if user_md is not None and user_md.is_file():
+            atomic_write_text(
+                user_md, str(installed.get("prior_skill_md") or "")
+            )
+            admin.refresh()
+    elif current_sha:
+        admin.remove(name=skill_name)
 
 
 def revoke_proposal(
@@ -511,22 +574,9 @@ def revoke_proposal(
     if rec["status"] != "enabled":
         raise ValueError("仅已启用的提案可以撤回")
     installed = _as_dict(rec.get("installed"))
-    skill_name = str(installed.get("name") or rec["skill_name"])
-    prior_sha = str(installed.get("prior_user_sha256") or "")
-    if prior_sha:
-        user_md = _user_skill_file(admin, skill_name)
-        if user_md is not None and user_md.is_file():
-            current_sha = sha256_text(user_md.read_text(encoding="utf-8"))
-            if current_sha != installed.get("enabled_sha256"):
-                raise ValueError("技能在启用后被手动修改，拒绝静默覆盖撤回")
-            atomic_write_text(
-                user_md, str(installed.get("prior_skill_md") or "")
-            )
-            admin.refresh()
-    else:
-        admin.remove(name=skill_name)
     rec["status"] = "revoked"
     rec["revoked_at"] = utc_now_iso()
+    _apply_revoke_disk(memory_dir, proposal_id, rec, admin, installed)
     _write_raw_items(memory_dir, items)
     return normalize_record(rec)
 
