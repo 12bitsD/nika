@@ -24,7 +24,7 @@ import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
 import { bindWorkspacePathLinks } from './path_links.js';
-import { PromptNavigator } from './prompt_nav.js';
+import { PromptNavigator, shouldStepPromptNav } from './prompt_nav.js';
 import { QueueBar } from './queue_bar.js';
 import {
   buildModelPaletteItems,
@@ -146,6 +146,12 @@ class NikaApp {
       {
         onToggle: () => this.wsDrawer?.toggle('prompts'),
         onCloseOverlay: () => this.wsDrawer?.closeOverlay(),
+        isWide: () => this.wsDrawer?.isWide?.(),
+        isOverlayOpen: () =>
+          Boolean(
+            this.wsDrawer?.isOverlayOpen?.() &&
+              !this.wsDrawer?.isSplitOpen?.(),
+          ),
       },
     );
     this.feed.hooks.onPromptIndex = () => this.promptNav.sync(this.feed);
@@ -623,11 +629,21 @@ class NikaApp {
   }
 
   openSettingsTab(tab) {
+    const overlay = this.modelSettings.els.overlay;
+    const wasHidden = overlay.classList.contains('hidden');
     if (tab === 'skills') {
       switchSettingsTab(this.doc, 'skills');
-      this.modelSettings.els.overlay.classList.remove('hidden');
+      overlay.classList.remove('hidden');
       this.syncInert();
+      if (wasHidden) {
+        this.doc.getElementById('settingsTabSkills')?.focus?.();
+      }
       void this.skillSettings.load();
+      return;
+    }
+    if (!wasHidden) {
+      switchSettingsTab(this.doc, 'model');
+      this.doc.getElementById('settingsTabModel')?.focus?.();
       return;
     }
     void this.modelSettings.open('model');
@@ -823,21 +839,23 @@ class NikaApp {
         this.dashboard.close(true);
       });
     this.doc.addEventListener('keydown', (ev) => {
+      const cfgOverlay = byId(this.doc, 'modelCfgOverlay');
       if (
-        !ev.altKey ||
-        ev.metaKey ||
-        ev.ctrlKey ||
-        this.palette.isOpen() ||
-        this.dashboard.isOpen() ||
-        this.wsDrawer?.isRollbackOpen() ||
-        ev.target?.closest?.('#wsDrawer, #dashboardSheet, #wsRollbackOverlay, input, textarea, select')
+        !shouldStepPromptNav(ev, {
+          paletteOpen: this.palette.isOpen(),
+          dashboardOpen: this.dashboard.isOpen(),
+          rollbackOpen: Boolean(this.wsDrawer?.isRollbackOpen()),
+          modalOpen: Boolean(
+            this.groupMenu?.isOpen?.() ||
+              this.modelSettings?.isOpen?.() ||
+              (cfgOverlay && !cfgOverlay.classList.contains('hidden')),
+          ),
+        })
       ) {
         return;
       }
-      if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        this.promptNav.step(ev.key === 'ArrowUp' ? -1 : 1);
-      }
+      ev.preventDefault();
+      this.promptNav.step(ev.key === 'ArrowUp' ? -1 : 1);
     });
     let wasMobile = this.isMobile();
     this.win.addEventListener('resize', () => {
@@ -1011,12 +1029,19 @@ class NikaApp {
   async openGlobalSearchHit(hit, query) {
     this.palette.close();
     this.syncInert();
-    if (hit.thread_key && hit.thread_key !== this.nav.curThread) {
-      await this.nav.open(hit.thread_key);
+    const targetTk = hit.thread_key || this.nav.curThread;
+    if (targetTk && targetTk !== this.nav.curThread) {
+      await this.nav.open(targetTk);
+      if (this.nav.curThread !== targetTk) {
+        return;
+      }
     }
     const spec = hit.specialist || 'main';
     if (this.agentBar.focus && this.agentBar.focus !== spec) {
       await this.agentBar.switchTo(spec);
+    }
+    if (targetTk && this.nav.curThread !== targetTk) {
+      return;
     }
     await this.findBar.reveal(hit, query);
   }

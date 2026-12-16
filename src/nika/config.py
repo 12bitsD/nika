@@ -196,6 +196,14 @@ class WikiRepoConfig:
 
 
 @dataclass(frozen=True)
+class SkillsConfig:
+    """Full-catalog system-prompt rendering (all visible names kept)."""
+
+    catalog_budget_chars: int = 16000
+    catalog_entry_chars: int = 160
+
+
+@dataclass(frozen=True)
 class SkillRoutingConfig:
     """Opt-in scene/workspace Skill routing and lightweight recommendations."""
 
@@ -248,6 +256,7 @@ class NikaConfig:
     asr: AsrConfig = field(default_factory=AsrConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     dreaming: DreamingConfig = field(default_factory=DreamingConfig)
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
     skill_routing: SkillRoutingConfig = field(
         default_factory=SkillRoutingConfig
     )
@@ -589,6 +598,18 @@ def _parse_feishu(raw: Mapping[str, Any]) -> FeishuConfig:
     )
 
 
+def _parse_skills(raw: Mapping[str, Any]) -> SkillsConfig:
+    d = SkillsConfig()
+    return SkillsConfig(
+        catalog_budget_chars=int(
+            raw.get("catalog_budget_chars", d.catalog_budget_chars)
+        ),
+        catalog_entry_chars=max(
+            8, int(raw.get("catalog_entry_chars", d.catalog_entry_chars))
+        ),
+    )
+
+
 def _parse_skill_routing(raw: Mapping[str, Any]) -> SkillRoutingConfig:
     d = SkillRoutingConfig()
     return SkillRoutingConfig(
@@ -688,6 +709,7 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
             )
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
+        skills=_parse_skills(_section(raw, "skills")),
         skill_routing=_parse_skill_routing(_section(raw, "skill_routing")),
         wikis=_parse_wikis(_section(raw, "wiki")),
         workspace=_parse_workspace(

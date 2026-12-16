@@ -27,6 +27,75 @@ function nodeContains(root, target) {
   return false;
 }
 
+export const USER_INPUT_SOURCE = Object.freeze({
+  kind: 'ingress',
+  sender: 'user',
+  role: 'user',
+  senderSpecialist: '',
+});
+
+const MACHINE_EVENT_PREFIXES = [
+  'cron:',
+  'watch:',
+  'watch_notify:',
+  'github:',
+  'internal:',
+];
+const MACHINE_STEER_SOURCES = new Set(['cron', 'github', 'internal', 'watch']);
+
+function hasMachineEventId(meta = {}) {
+  const id = String(meta.origin_event_id || meta.origin_call_id || '')
+    .trim()
+    .toLowerCase();
+  return MACHINE_EVENT_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
+
+/**
+ * Classify a turn from the backend's `sender` field plus machine ingress
+ * prefixes (cron/watch/github wakes are stored as `sender: 'user'`).
+ * Boundary: wire turn payloads do not expose speaker.is_owner, so non-owner
+ * messages inside a Feishu group thread cannot be told apart from the owner's.
+ */
+export function resolveTurnSource(meta = {}) {
+  const kind = String(meta.kind || '').trim();
+  const rawSender = String(meta.sender || '').trim();
+  const senderSpecialist = String(meta.sender_specialist || '').trim();
+  const machine = hasMachineEventId(meta);
+  if (machine) {
+    return {
+      kind,
+      sender: rawSender || 'watch',
+      role: 'peer',
+      senderSpecialist,
+    };
+  }
+  if (rawSender) {
+    return {
+      kind,
+      sender: rawSender,
+      role: rawSender === 'user' ? 'user' : 'peer',
+      senderSpecialist,
+    };
+  }
+  if (kind && kind !== 'ingress') {
+    return { kind, sender: kind, role: 'peer', senderSpecialist };
+  }
+  return { kind, sender: rawSender, role: 'user', senderSpecialist };
+}
+
+export function resolveSteerSource(meta = {}) {
+  const channel = String(meta.source || '').trim().toLowerCase();
+  if (!MACHINE_STEER_SOURCES.has(channel) && !hasMachineEventId(meta)) {
+    return USER_INPUT_SOURCE;
+  }
+  return {
+    kind: 'steer',
+    sender: channel || 'watch',
+    role: 'peer',
+    senderSpecialist: String(meta.sender_specialist || '').trim(),
+  };
+}
+
 export class TurnView {
   constructor(doc, taskId, specialist) {
     this.doc = doc;
@@ -40,6 +109,8 @@ export class TurnView {
     this.createdAt = '';
     this.steerBalance = new Map();
     this.userInputs = [];
+    this.source = resolveTurnSource();
+    this.promptText = '';
     this.longExpanded = false;
     this.body = null;
     this.longToggle = null;
@@ -172,6 +243,28 @@ export class TurnView {
       this.onPreserveAnchor(mount);
     } else {
       mount();
+    }
+  }
+
+  setSourceMeta(meta = {}) {
+    if (!meta) {
+      return;
+    }
+    const next = resolveTurnSource(meta);
+    if (next.kind || next.sender) {
+      this.source = {
+        kind: next.kind || this.source.kind,
+        sender: next.sender || this.source.sender,
+        role: next.role,
+        senderSpecialist: next.senderSpecialist || this.source.senderSpecialist,
+      };
+    } else if (next.senderSpecialist && !this.source.senderSpecialist) {
+      this.source = { ...this.source, senderSpecialist: next.senderSpecialist };
+    }
+    for (const input of this.userInputs) {
+      if (!input.explicitSource && !input.source.kind && !input.source.sender) {
+        input.source = { ...this.source };
+      }
     }
   }
 
@@ -800,7 +893,14 @@ export class TurnView {
     content.className = 'user-line-text';
     content.textContent = text;
     el.append(sign, content);
-    const entry = { el, text: String(text || ''), isSteer, copyBtn: null };
+    const entry = {
+      el,
+      text: String(text || ''),
+      isSteer,
+      copyBtn: null,
+      source: opts.source ? { ...opts.source } : { ...this.source },
+      explicitSource: Boolean(opts.source),
+    };
     if (!isSteer && this.isTopLevel) {
       const copyBtn = this.doc.createElement('button');
       copyBtn.type = 'button';
