@@ -574,7 +574,6 @@ async def test_backend_wal_snapshot_pins_watermark_before_business_reads(
             def _spy_open(conn: sqlite3.Connection) -> Any:
                 if not wrote["done"]:
                     wrote["done"] = True
-                    asyncio.get_running_loop()
                     # Run raw writer synchronously on a separate connection;
                     # WAL allows one writer alongside an open read snapshot.
                     _concurrent_write()

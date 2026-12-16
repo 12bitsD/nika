@@ -15,6 +15,7 @@ import asyncio
 import json
 import threading
 import time
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -56,14 +57,21 @@ async def test_read_fast_and_locked_reads_run_off_event_loop(
     ledger = NikaLedger(tmp_path / "offloop.db")
     try:
         assert ledger._read_conn is not None
-        for runner in (
+        runners: list[
+            Callable[[Callable[[Any], int]], Coroutine[Any, Any, int]]
+        ] = [
             lambda fn: ledger._read_fast(fn),
             lambda fn: ledger._locked(lambda: fn(ledger._conn)),
-        ):
+        ]
+        for runner in runners:
             entered = threading.Event()
             release = threading.Event()
 
-            def _slow_read(conn: Any) -> int:
+            def _slow_read(
+                conn: Any,
+                entered: threading.Event = entered,
+                release: threading.Event = release,
+            ) -> int:
                 entered.set()
                 release.wait(0.4)
                 return int(conn.execute("SELECT 1").fetchone()[0])

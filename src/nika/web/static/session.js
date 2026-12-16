@@ -147,6 +147,7 @@ export class ThreadSession {
       timedOut = true;
       reqAbort.abort();
     }, HISTORY_TIMEOUT_MS);
+    timeoutId?.unref?.();
     try {
       const resp = await this.fetchImpl(
         threadApiUrl(ctx.threadKey, '/history'),
@@ -203,6 +204,7 @@ export class ThreadSession {
       ctx.handlers.onConnState('retry…');
       this.scheduleReconnect(ctx);
     }, SSE_CONNECT_TIMEOUT_MS);
+    this.connectTimer?.unref?.();
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
         this._clearConnectTimer();
