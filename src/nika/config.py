@@ -721,20 +721,15 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     from nika.im_settings import ImSettingsStore
     from nika.model_catalog import ModelCatalogStore
 
-<<<<<<< HEAD
-    catalog_store = ModelCatalogStore(target.parent / "model_catalog.toml")
+    base_models = dict(_section(raw, "models"))
+    catalog_path = target.parent / "model_catalog.toml"
+    catalog_pricing = _read_catalog_pricing_overrides(catalog_path)
+    catalog_store = ModelCatalogStore(catalog_path)
     catalog = catalog_store.load()
     catalog_store.apply_to_raw(raw, base_default=DEFAULT_MODEL_ALIAS)
     merged_models = _section(raw, "models")
     catalog_default = (
         catalog.default if catalog.default in merged_models else ""
-=======
-    base_models = dict(_section(raw, "models"))
-    catalog_path = target.parent / "model_catalog.toml"
-    catalog_pricing = _read_catalog_pricing_overrides(catalog_path)
-    ModelCatalogStore(catalog_path).apply_to_raw(
-        raw, base_default=DEFAULT_MODEL_ALIAS
->>>>>>> review/pr129-loop
     )
     _restore_unspecified_pricing(raw, base_models, catalog_pricing)
 

@@ -1200,28 +1200,13 @@ class RoutingModelProvider:
             )
         alias = configured_model_alias(config, specialist)
         main_alias = configured_model_alias(config, "main")
-<<<<<<< HEAD
-        default_alias = _default_graph_alias(config, catalog_store)
         roles = {*config.specialists, "main", "dreaming"}
-        graph = _GraphState(
-            models=dict(config.models),
-            backends=backends,
-            providers=dict(config.providers),
-            env=env,
-            factory=factory,
-            catalog_store=catalog_store,
-            remote_fetcher=remote_fetcher,
-            default_alias=default_alias,
-            base_default=main_alias,
-            configured_aliases={
-                role: _explicit_role_alias(config, role) for role in roles
-            },
-        )
-=======
         graph.backends = backends
-        graph.default_alias = main_alias
+        graph.default_alias = _default_graph_alias(config, catalog_store)
         graph.base_default = main_alias
->>>>>>> review/pr129-loop
+        graph.configured_aliases = {
+            role: _explicit_role_alias(config, role) for role in roles
+        }
         return cls(
             models=config.models,
             backends=backends,
@@ -1406,12 +1391,9 @@ class RoutingModelProvider:
                 else DEFAULT_CONTEXT_WINDOW
             ),
             "override": overridden,
-<<<<<<< HEAD
             "configured_alias": self._configured_binding() or "default",
             "default_alias": self._graph.default_alias,
-=======
             **_pricing_fields(entry),
->>>>>>> review/pr129-loop
             "available": [
                 {
                     "alias": alias,
@@ -1419,11 +1401,8 @@ class RoutingModelProvider:
                     "vision": m.vision,
                     "fallback": m.fallback,
                     "context_window": m.context_window,
-<<<<<<< HEAD
                     "max_output_tokens": m.max_output_tokens,
-=======
                     **_pricing_fields(m),
->>>>>>> review/pr129-loop
                 }
                 for alias, m in self._models.items()
                 if alias in self._backends
@@ -1496,7 +1475,6 @@ class RoutingModelProvider:
             ],
         }
 
-<<<<<<< HEAD
     def _resolve_output_cap(
         self, alias: str, max_output_tokens: int | None
     ) -> int | None:
@@ -1505,7 +1483,7 @@ class RoutingModelProvider:
             existing = self._models.get(alias)
             return existing.max_output_tokens if existing is not None else None
         return max_output_tokens if max_output_tokens > 0 else None
-=======
+
     @staticmethod
     def _resolve_rate(
         incoming: float | None,
@@ -1519,6 +1497,7 @@ class RoutingModelProvider:
                 raise ValueError("invalid cost_per_1m")
             return max(0.0, float(incoming))
         return prior if prior is not None else default
+
     def _overlay_provider_names(self) -> set[str]:
         if self._graph.catalog_store is None:
             return set()
@@ -1754,7 +1733,6 @@ class RoutingModelProvider:
             timeout_seconds=120.0,
             parameters={"store": False},
         )
->>>>>>> review/pr129-loop
 
     async def upsert_model(
         self,
@@ -1770,10 +1748,9 @@ class RoutingModelProvider:
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
-<<<<<<< HEAD
         """Add or update a model alias live across all specialists."""
         cap = self._resolve_output_cap(alias.strip(), max_output_tokens)
-=======
+
         """Add or update a model alias live, preserving omitted pricing."""
         prior = self._models.get(alias.strip())
         prior_in = prior.input_cost_per_1m if prior is not None else None
@@ -1791,7 +1768,6 @@ class RoutingModelProvider:
             cached_input_cost_per_1m, prior_cached, None
         )
         assert resolved_in is not None and resolved_out is not None
->>>>>>> review/pr129-loop
         clean = validate_catalog_entry(
             CatalogEntry(
                 alias=alias,
@@ -1815,11 +1791,9 @@ class RoutingModelProvider:
             input_cost_per_1m=clean.input_cost_per_1m,
             output_cost_per_1m=clean.output_cost_per_1m,
             context_window=clean.context_window,
-<<<<<<< HEAD
             max_output_tokens=clean.max_output_tokens,
-=======
+
             cached_input_cost_per_1m=resolved_cached,
->>>>>>> review/pr129-loop
         )
         backend = _build_backend(
             p_entry,
