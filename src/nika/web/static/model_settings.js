@@ -63,22 +63,52 @@ export function suggestAlias(modelId, existing = []) {
   return base + '-' + String(Date.now() % 1000);
 }
 
+const SETTINGS_TABS = [
+  { key: 'model', tabId: 'settingsTabModel', panelId: 'modelCfgBody' },
+  { key: 'skills', tabId: 'settingsTabSkills', panelId: 'skillsCfgPanel' },
+];
+
 export function switchSettingsTab(doc, tab) {
-  const panels = {
-    model: 'modelCfgBody',
-    skills: 'skillsCfgPanel',
-  };
-  const tabs = {
-    model: 'settingsTabModel',
-    skills: 'settingsTabSkills',
-  };
-  const active = panels[tab] ? tab : 'model';
-  for (const [key, panelId] of Object.entries(panels)) {
-    doc.getElementById(panelId)?.classList.toggle('hidden', key !== active);
-    const btn = doc.getElementById(tabs[key]);
-    btn?.classList.toggle('active', key === active);
-    btn?.setAttribute('aria-selected', key === active ? 'true' : 'false');
+  const active = SETTINGS_TABS.some((t) => t.key === tab) ? tab : 'model';
+  for (const { key, tabId, panelId } of SETTINGS_TABS) {
+    const selected = key === active;
+    doc.getElementById(panelId)?.classList.toggle('hidden', !selected);
+    const btn = doc.getElementById(tabId);
+    btn?.classList.toggle('active', selected);
+    btn?.setAttribute('aria-selected', selected ? 'true' : 'false');
+    btn?.setAttribute('tabindex', selected ? '0' : '-1');
+    if (btn) {
+      btn.tabIndex = selected ? 0 : -1;
+    }
   }
+}
+
+export function bindSettingsTabs(doc, openTab) {
+  SETTINGS_TABS.forEach(({ key, tabId }, idx) => {
+    const btn = doc.getElementById(tabId);
+    if (!btn) {
+      return;
+    }
+    btn.onclick = () => openTab(key);
+    btn.addEventListener?.('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
+        return;
+      }
+      e.preventDefault?.();
+      let next = idx;
+      if (e.key === 'Home') {
+        next = 0;
+      } else if (e.key === 'End') {
+        next = SETTINGS_TABS.length - 1;
+      } else {
+        const step = e.key === 'ArrowRight' ? 1 : -1;
+        next = (idx + step + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+      }
+      const target = SETTINGS_TABS[next];
+      openTab(target.key);
+      doc.getElementById(target.tabId)?.focus?.();
+    });
+  });
 }
 
 export class ModelSettingsController {
