@@ -221,9 +221,9 @@ async def test_watch_pause_vs_settle_bfs_invariants(
             },
             sort_keys=True,
         )
-        if key in seen:
-            continue
-        seen.add(key)
+        already_seen = key in seen
+        if not already_seen:
+            seen.add(key)
 
         if not state["suspended"]:
             user_acts = [
@@ -233,7 +233,13 @@ async def test_watch_pause_vs_settle_bfs_invariants(
             ]
             last_user = user_acts[-1] if user_acts else ""
             if last_user.startswith(("user_pause", "pause_during_settle")):
-                if state["state"] != "paused" or state["next_check_set"]:
+                # Pause leaves active/sleeping watches paused (and is a no-op
+                # on an already-terminal done/failed watch); it must never
+                # resurrect into an active or scheduled state.
+                if (
+                    state["state"] not in ("paused", "done", "failed")
+                    or state["next_check_set"]
+                ):
                     violations.setdefault(
                         "W1_PAUSED_WATCH_RESURRECTED",
                         f"{' -> '.join(trace)} => state={state['state']}",
@@ -249,8 +255,8 @@ async def test_watch_pause_vs_settle_bfs_invariants(
             # settle reading a pre-await receipt snapshot.
             joined = " -> ".join(trace)
             if (
-                "resume_during_settle" in trace
-                and "user_run_now" in trace
+                any("resume_during_settle" in s for s in trace)
+                and ("user_run_now" in trace or trace[0] == "seed_paused_manual_done")
             ):
                 resume_during_manual_settle += 1
             if last_user.startswith(("user_resume", "resume_during_settle")) and (
@@ -275,7 +281,7 @@ async def test_watch_pause_vs_settle_bfs_invariants(
                         "W3_RUN_NOW_SILENTLY_UNPAUSES",
                         f"{joined} => state={state['state']}",
                     )
-        if len(trace) - 1 >= max_depth:
+        if already_seen or len(trace) - 1 >= max_depth:
             continue
 
         gate.suspended = False

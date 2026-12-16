@@ -2,6 +2,7 @@ import { byId, setRunningUi } from './controls.js';
 import { setIconText } from './icons.js';
 import { syncSourceTabs } from './sidebar.js';
 import { viewScrollKey } from './scroll_state.js';
+import { DEFAULT_FOCUS, isSameOpenSession } from './session_state.js';
 import {
   IDS,
   STORAGE_KEYS,
@@ -242,8 +243,7 @@ export class ThreadNavigator {
         (agentBar.lifecycleSeq || 0) === stamp &&
         Array.isArray(d?.agents)
       ) {
-        const focus = agentBar.focus;
-        agentBar.load({ ...d, focus_specialist: d.focus_specialist || focus });
+        agentBar.refreshAgents(d.agents, Number(d?.activity_seq) || 0);
       }
     } catch {
       // Keep last known agent presence on transient errors.
@@ -355,7 +355,7 @@ export class ThreadNavigator {
     }
   }
 
-  syncRunningUi(running, label) {
+  syncRunningUi(running, label, ctx = {}) {
     const { doc, model, feed } = this.deps;
     const row = model.byKey.get(this.curThread);
     const activeId = row?.active_task_id || '';
@@ -365,16 +365,38 @@ export class ThreadNavigator {
     const state = row?.activity_state || '';
     const cardRunning = state === 'running';
     const cardQueued = state === 'queued' && act.queued > 0;
+    const runningTasks =
+      ctx.runningTasks ||
+      (act.running > 0 || act.queued > 0
+        ? [
+            ...Array.from({ length: act.running }, (_, i) => ({
+              taskId: `__card_r_${i}`,
+              specialist: act.specs[i] || act.specs[0] || 'main',
+              parentTaskId: '',
+              status: 'running',
+            })),
+            ...Array.from({ length: act.queued }, (_, i) => ({
+              taskId: `__card_q_${i}`,
+              specialist: act.specs[act.running + i] || act.specs[0] || 'main',
+              parentTaskId: '',
+              status: 'queued',
+            })),
+          ]
+        : null);
+    const uiCtx = {
+      ...(runningTasks ? { ...ctx, runningTasks } : ctx),
+      runningSuffix: this.deps.runningSuffix?.() || '',
+    };
     if (running || pending || cardRunning) {
       const specs = act.specs.filter(Boolean);
       const fallback = specs.length
         ? specs.join(',') + ' · running'
         : (row?.last_specialist || 'main') + ' · active';
-      setRunningUi(doc, true, label || fallback);
+      setRunningUi(doc, true, label || fallback, uiCtx);
     } else if (cardQueued && !feed.approvalId) {
-      setRunningUi(doc, true, `排队 ${act.queued} · queued`);
+      setRunningUi(doc, true, `排队 ${act.queued} · queued`, uiCtx);
     } else {
-      setRunningUi(doc, false, '');
+      setRunningUi(doc, false, '', uiCtx);
     }
   }
 
@@ -1109,9 +1131,12 @@ export class ThreadNavigator {
           // backfill older turns without wiping optimistic/live state.
           if (agentBar) {
             if (agentBar.threadKey !== tk) {
-              agentBar.load(data);
+              if (agentBar.threadKey) {
+                agentBar.reset(tk);
+              }
+              agentBar.load(data, tk);
             } else if (Array.isArray(data.agents)) {
-              agentBar.applyAgentsSnapshot(data.agents, histSeq);
+              agentBar.refreshAgents(data.agents, histSeq);
             }
             void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
           }
@@ -1131,7 +1156,10 @@ export class ThreadNavigator {
         }
         feed.reset();
         if (agentBar) {
-          agentBar.load(data);
+          if (agentBar.threadKey && agentBar.threadKey !== tk) {
+            agentBar.reset(tk);
+          }
+          agentBar.load(data, tk);
           void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
         }
         feed.applyHistory(data.turns, data.events, {
@@ -1196,13 +1224,18 @@ export class ThreadNavigator {
           }
           this.scheduleActivityRefreshSoon();
         }
-        byId(doc, IDS.connState).textContent = text;
-        const mobile = byId(doc, 'mConnState');
-        if (mobile) {
-          mobile.textContent = text;
+        if (this.deps.onConnState) {
+          this.deps.onConnState(text);
+        } else {
+          byId(doc, IDS.connState).textContent = text;
+          const mobile = byId(doc, 'mConnState');
+          if (mobile) {
+            mobile.textContent = text;
+          }
         }
       },
       onError: (msg) => feed.setConnectionNotice?.(msg),
+      onLoadingChange: (active) => feed.setHistoryLoading?.(active),
     };
   }
 
@@ -1238,13 +1271,17 @@ export class ThreadNavigator {
     const { feed, session, composer, model, agentBar } = this.deps;
     const prevTk = this.curThread;
     if (
-      tk === prevTk &&
-      this._openedTk === tk &&
-      session?.threadKey === tk
+      isSameOpenSession({
+        targetKey: tk,
+        currentKey: prevTk,
+        openedKey: this._openedTk || '',
+        sessionKey: session?.threadKey || '',
+        agentBarKey: agentBar ? agentBar.threadKey : tk,
+      })
     ) {
       return Promise.resolve();
     }
-    feed.setViewKey?.(viewScrollKey(tk, agentBar?.focus || 'main'));
+    feed.setViewKey?.(viewScrollKey(tk, DEFAULT_FOCUS));
     this._openedTk = tk;
     this.curThread = tk;
     this.deps.onThreadChanged?.(tk);

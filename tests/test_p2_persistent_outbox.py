@@ -2751,7 +2751,7 @@ async def test_async_reply_claim_serializes_steer_vs_wake(
             return False
 
         try:
-            sched._loop.steer = _fake_steer  # type: ignore[method-assign, method-assign, assignment]
+            sched._loop.steer = _fake_steer  # type: ignore[method-assign, assignment]
             orig_claim = ledger.claim_async_reply_delivery
 
             async def _concurrent_wake_wins(task_id: str) -> bool:
@@ -2894,7 +2894,7 @@ async def test_async_reply_claim_survives_kill_and_cancel(
             raise asyncio.CancelledError()
 
         try:
-            sched2._loop.steer = _cancel_steer  # type: ignore[method-assign, method-assign, assignment]
+            sched2._loop.steer = _cancel_steer  # type: ignore[method-assign, assignment]
             with pytest.raises(asyncio.CancelledError):
                 await sched2._deliver_async_reply(parent2, child2, "body")
             fresh = await ledger2.get_task(child2.task_id)
@@ -2905,7 +2905,7 @@ async def test_async_reply_claim_survives_kill_and_cancel(
             ) -> bool:
                 return False
 
-            sched2._loop.steer = _closed_steer  # type: ignore[method-assign, method-assign, assignment]
+            sched2._loop.steer = _closed_steer  # type: ignore[method-assign, assignment]
             await sched2._deliver_async_reply(parent2, child2, "body")
             wake2 = await ledger2.get_child_by_call_id(
                 child2.task_id, f"peer_reply_{child2.task_id}"
@@ -3121,7 +3121,7 @@ async def test_async_reply_steer_committed_before_kill_does_not_wake_again(
             raise RuntimeError("simulated crash after steer commit")
 
         try:
-            sched._loop.steer = _commit_then_kill  # type: ignore[method-assign, method-assign, assignment]
+            sched._loop.steer = _commit_then_kill  # type: ignore[method-assign, assignment]
             with pytest.raises(RuntimeError, match="simulated crash"):
                 await sched._deliver_async_reply(parent, child, "reply")
             # Main turn finishes after consuming the steered input.
@@ -3186,7 +3186,7 @@ async def test_async_reply_stale_claim_expires_and_post_steer_error_cleans_up(
             return True
 
         try:
-            sched._loop.steer = _closed_steer  # type: ignore[method-assign, method-assign, assignment]
+            sched._loop.steer = _closed_steer  # type: ignore[method-assign, assignment]
             # Pre-existing stale claim from a prior DB failure must not wedge.
             stale_ts = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
             ledger._conn.execute(
@@ -3203,7 +3203,7 @@ async def test_async_reply_stale_claim_expires_and_post_steer_error_cleans_up(
             # If mark_async_reply_delivered raises after steer succeeded,
             # claim must still be released so no permanent lock remains.
             _, child2 = await _make_async_pair(storage, "st2")
-            sched._loop.steer = _accepted_steer  # type: ignore[method-assign, method-assign, assignment]
+            sched._loop.steer = _accepted_steer  # type: ignore[method-assign, assignment]
 
             async def _fail_mark(task_id: str) -> bool:
                 raise sqlite3.OperationalError("db busy")

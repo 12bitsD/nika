@@ -1416,6 +1416,7 @@ class ClientThreadApi:
                 {
                     "epoch": epoch,
                     "activity_seq": activity_seq,
+                    "thread_exists": thread is not None or bool(snap["card_agents"]),
                     "agents": agents,
                     "focus_specialist": focus,
                 },
@@ -1463,6 +1464,7 @@ class ClientThreadApi:
             {
                 "epoch": epoch,
                 "activity_seq": activity_seq,
+                "thread_exists": snap_thread is not None or bool(snap["card_agents"]),
                 "thread": snap.get("thread_wire"),
                 "events": evs,
                 "turns": turns,
@@ -2330,6 +2332,13 @@ class ClientThreadApi:
             kind = ControlActionKind(_str_field(payload, "action").lower())
         except ValueError:
             return JSONResponse({"error": "invalid_action"}, status_code=400)
+        target = _str_field(payload, "target")
+        if kind == ControlActionKind.STOP_TASK:
+            target = target or _str_field(payload, "task_id")
+            if not target:
+                return JSONResponse(
+                    {"ok": False, "error": "missing_task_id"}, status_code=400
+                )
         res = await deps.scheduler.apply_control(
             ControlAction(
                 action=kind,
@@ -2344,10 +2353,12 @@ class ClientThreadApi:
                 text=_str_field(payload, "text"),
                 approval_id=_str_field(payload, "approval_id"),
                 decision=_str_field(payload, "decision"),
-                target=_str_field(payload, "target"),
+                target=target,
                 specialist=_str_field(payload, "specialist"),
             )
         )
+        if kind == ControlActionKind.STOP_TASK and res.get("error") == "task_not_found":
+            return JSONResponse(res, status_code=404)
         return JSONResponse(res)
 
     async def get_thread_queue(self, request: Request) -> Response:

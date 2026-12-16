@@ -490,7 +490,7 @@ class WatchRunner:
         ref = now or datetime.now(UTC)
         watches = await self._ledger.list_leased_watches()
         for watch in watches:
-            if watch.state in TERMINAL_WATCH_STATES and watch.state != "done":
+            if watch.state in TERMINAL_WATCH_STATES:
                 continue
             task = (
                 await self._ledger.get_task(watch.lease_task_id)

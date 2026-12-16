@@ -124,16 +124,18 @@ def test_dispatch_card_duration_states_and_empty_sections() -> None:
         "updatedAt: '2026-12-11T00:00:25Z', summary: '修好了' });\n"
         "const doneDur = card.durationEl.textContent;\n"
         "const collapsedFootHidden = card.foot.classList.contains('hidden');\n"
-        "const collapsedPreview = card.previewEl.textContent;\n"
+        "const doneGoalHidden = card.body.classList.contains('hidden');\n"
+        "const doneSummary = card._mdSource.summary;\n"
         "card.headToggle.onclick();\n"
         "const footHidden = card.foot.classList.contains('hidden');\n"
+        "const collapsedPreview = card.previewEl.textContent;\n"
         "// Late queued sync must not clobber terminal done.\n"
         "card.update({ status: 'queued' });\n"
         "const finalStatus = card.state.status;\n"
         "process.stdout.write(JSON.stringify({\n"
         "  queuedDur, emptyBodyHidden, emptyFootHidden, queuedSub,\n"
         "  runningDur, runningSub, doneDur, collapsedFootHidden,\n"
-        "  collapsedPreview, footHidden, finalStatus,\n"
+        "  doneGoalHidden, doneSummary, collapsedPreview, footHidden, finalStatus,\n"
         "}));"
     )
     assert out["queuedDur"] == "—"
@@ -143,9 +145,11 @@ def test_dispatch_card_duration_states_and_empty_sections() -> None:
     assert out["runningDur"] == "12.0s"
     assert "Step 1" in out["runningSub"]
     assert out["doneDur"] == "15.0s"
-    assert out["collapsedFootHidden"] is True
+    assert out["collapsedFootHidden"] is False
+    assert out["doneGoalHidden"] is True
+    assert out["doneSummary"] == "修好了"
+    assert out["footHidden"] is True
     assert out["collapsedPreview"] == "修好了"
-    assert out["footHidden"] is False
     assert out["finalStatus"] == "done"
 
 
@@ -608,8 +612,8 @@ def test_inflight_http_snapshot_cannot_revive_done_and_syncs_queue() -> None:
         "feed.board.dispose();\n"
         "process.stdout.write(JSON.stringify({ afterDone, afterStaleHttp, qState }));"
     )
-    assert out["afterDone"] is False
-    assert out["afterStaleHttp"] is False
+    assert out["afterDone"] is True
+    assert out["afterStaleHttp"] is True
     assert out["qState"] == {"pos": 3, "ahead": 2, "busy": True}
 
 
@@ -721,8 +725,8 @@ async def test_legacy_started_at_fallback_and_blocked_not_waiting(
         "board.dispose();\n"
         "process.stdout.write(JSON.stringify({ stats, size }));"
     )
-    assert out["stats"] == "1 待处理"
-    assert out["size"] == 1
+    assert out["stats"] == "? 1 待拍板 · ■ 1 受阻"
+    assert out["size"] == 2
 
 
 async def test_sse_board_push_skips_started_at_sql_and_caches_queues(

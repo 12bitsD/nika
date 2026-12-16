@@ -245,6 +245,7 @@ class ControlActionKind(StrEnum):
     SEND = "send"
     STEER = "steer"
     STOP = "stop"
+    STOP_TASK = "stop_task"
     DECIDE = "decide"
     ARCHIVE = "archive"
     UNARCHIVE = "unarchive"
