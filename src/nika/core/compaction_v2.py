@@ -103,7 +103,7 @@ _ASYNC_TASK_OPEN_RES = (
 )
 _ASYNC_TASK_CLOSE_RES = (
     re.compile(r"\[cancelled task_id=([A-Za-z0-9_-]+)"),
-    re.compile(r"peer_reply_([A-Za-z0-9_-]+)"),
+    re.compile(r"\[异步回包\s*\|\s*peer_reply_([A-Za-z0-9_-]+)[\]\s|]"),
     re.compile(
         r"task_id=([A-Za-z0-9_-]+)\s*(?:已完成|已回包|异常中断|已取消|completed)"
     ),
@@ -448,10 +448,27 @@ class _HandleScanner:
 
 _HANDLE_CARRY_TASK_RE = re.compile(r"\btask_[A-Za-z0-9_-]{8,}\b")
 _HANDLE_CARRY_JOB_RE = re.compile(r"\bjob_[A-Za-z0-9_-]{4,}\b")
-_HANDLE_CLOSED_NEAR_RE = re.compile(
-    r"^(?:[^\n]{0,24}?)(?:已完成|已回包|已取消|已结束|completed|exited|killed|cancelled)",
+_HANDLE_CLOSED_WORD_RE = re.compile(
+    r"已完成|已回包|已验收|已取消|已结束|已退出|已终止|已关闭|已合入|失败"
+    r"|completed|closed|exited|killed|cancelled|failed",
     re.I,
 )
+_HANDLE_OPEN_LINE_RE = re.compile(r"在途|等待|运行中|未闭合|queued|running", re.I)
+
+
+def _open_handles_section(summary: str) -> str:
+    lines = summary.splitlines()
+    sec_start: int | None = None
+    sec_end = len(lines)
+    for i, ln in enumerate(lines):
+        if re.match(r"^\s*(?:[-*]\s*)?3[.、)]\s*\S", ln) and sec_start is None:
+            sec_start = i
+        elif sec_start is not None and re.match(r"^\s*(?:[-*]\s*)?4[.、)]\s*\S", ln):
+            sec_end = i
+            break
+    if sec_start is not None:
+        return "\n".join(lines[sec_start:sec_end])
+    return "\n".join(ln for ln in lines if _HANDLE_OPEN_LINE_RE.search(ln))
 
 
 def _seed_handles_from_compaction(
@@ -474,13 +491,23 @@ def _seed_handles_from_compaction(
                 if isinstance(jid, str) and jid:
                     scanner.open_jobs.setdefault(jid, seq)
     if not seeded and summary:
+        section = _open_handles_section(summary)
+        line_starts = [0]
+        for idx, ch in enumerate(section):
+            if ch == "\n":
+                line_starts.append(idx + 1)
         for regex, target in (
             (_HANDLE_CARRY_TASK_RE, scanner.open_tasks),
             (_HANDLE_CARRY_JOB_RE, scanner.open_jobs),
         ):
-            for m in regex.finditer(summary):
-                if not _HANDLE_CLOSED_NEAR_RE.match(summary[m.end() :]):
+            for m in regex.finditer(section):
+                lo = max(pos for pos in line_starts if pos <= m.start())
+                nl = section.find("\n", m.end())
+                hi = len(section) if nl < 0 else nl
+                window = section[max(lo, m.start() - 32) : min(hi, m.end() + 32)]
+                if not _HANDLE_CLOSED_WORD_RE.search(window):
                     target.setdefault(m.group(0), seq)
+
 
 def extract_active_handles(events: Sequence[Event]) -> ActiveHandles:
     """Scan events for still-open peer `task_id`s, detached `job_id`s, and coords."""

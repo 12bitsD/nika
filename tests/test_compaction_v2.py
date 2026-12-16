@@ -1533,3 +1533,41 @@ def test_open_handles_carry_forward_across_compaction_epochs() -> None:
     after = extract_active_handles([epoch, reply])
     assert "task_0123456789abcdef0123456789abcdef" not in after.task_ids
     assert "job_abc12345" in after.job_ids
+
+
+
+def test_async_fallback_receipt_keeps_task_open_and_summary_seed_skips_completed() -> None:
+    from nika.core.compaction_v2 import (
+        extract_handles_from_messages,
+    )
+
+    receipt = (
+        "[execution_receipt: task_id=task_0123456789abcdef0123456789abcdef | "
+        "specialist=coder | status=running_async | queue_position=0 | "
+        "async_wait=true | async_fallback=true]\n"
+        "等待超时，已转为异步执行；完成后会通过 "
+        "peer_reply_task_0123456789abcdef0123456789abcdef 自动唤醒你（同 wait=False）。"
+    )
+    handles = extract_handles_from_messages(
+        [Message(role="tool", content=receipt, tool_call_id="c1", name="message_peer")]
+    )
+    assert "task_0123456789abcdef0123456789abcdef" in handles.task_ids
+
+    summary = (
+        "1. 当前目标：继续推进。\n"
+        "2. 已验证进展与关键坐标：\n"
+        "- 已完成任务 task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 的评审并合入。\n"
+        "- coder 分身 task_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 的修改已合入 PR #42。\n"
+        "- job_done12345 已退出（exit 0）。\n"
+        "3. 活跃外部句柄与待决事项：\n"
+        "- task_cccccccccccccccccccccccccccccccc 正在跑回归，等待回包\n"
+        "- job_live98765 运行中\n"
+        "4. 下一步动作：收割回包。"
+    )
+    env = Message(
+        role="user",
+        content="[Constraint ledger]\n- (none)\n\n[Task summary]\n" + summary,
+    )
+    carried = extract_handles_from_messages([env])
+    assert carried.task_ids == ("task_cccccccccccccccccccccccccccccccc",)
+    assert carried.job_ids == ("job_live98765",)
