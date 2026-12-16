@@ -6,9 +6,18 @@ import asyncio
 import re
 from dataclasses import dataclass
 
+import httpx
+
 MAX_OUTBOX_ATTEMPTS = 5
 
-_PERMANENT_HTTP_RE = re.compile(r"\b(400|401|403|404|410|413|414|422)\b")
+_HTTP_STATUS_PREFIX = (
+    r"(?:https?(?:/\d(?:\.\d)?)?[\s:]+|status(?:[\s_]*code)?[\s:=]+)"
+)
+_PERMANENT_HTTP_RE = re.compile(
+    rf"\b{_HTTP_STATUS_PREFIX}(400|401|403|404|410|413|414|422)\b",
+    re.IGNORECASE,
+)
+_RETRYABLE_429_RE = re.compile(rf"\b{_HTTP_STATUS_PREFIX}429\b", re.IGNORECASE)
 _PERMANENT_FEISHU_CODES = frozenset(
     {
         "230001",  # invalid parameter
@@ -77,14 +86,24 @@ def classify_outbox_error(exc: BaseException) -> str:
     """Classify a transport exception: permanent | ambiguous | retryable."""
     raw = str(exc)
     low = raw.lower()
-    by_meta = _status_category(
-        getattr(exc, "status_code", None), getattr(exc, "code", None)
-    )
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    by_meta = _status_category(status, getattr(exc, "code", None))
     if by_meta:
         return by_meta
     if _is_lost_confirmation(exc, low):
         return "ambiguous"
-    if "429" in raw or "too many requests" in low or "rate limit" in low:
+    if isinstance(exc, httpx.TransportError):
+        # Transport failures (disconnects, partial reads, DNS/connect errors)
+        # are never permanent even when the message mentions byte counts like
+        # "404 bytes" that look like HTTP status codes.
+        return "retryable"
+    if (
+        _RETRYABLE_429_RE.search(raw)
+        or "too many requests" in low
+        or "rate limit" in low
+    ):
         return "retryable"
     if _is_permanent_text(raw, low):
         return "permanent"

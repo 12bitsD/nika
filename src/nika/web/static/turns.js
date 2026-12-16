@@ -377,6 +377,9 @@ export class FeedView {
     this.setHistoryLoading(false);
     this.historyMeta = {};
     this.nextBeforeTurn = '';
+    this.hasMoreTurns = false;
+    this._atHistoryStart = false;
+    this._paginationReady = false;
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -814,6 +817,37 @@ export class FeedView {
     }
   }
 
+  _resolvePagination(meta) {
+    const incomingHasMore = Boolean(meta.hasMoreTurns);
+    const incomingCursor =
+      typeof meta.nextBeforeTurn === 'string'
+        ? meta.nextBeforeTurn
+        : this.nextBeforeTurn;
+    if (!meta.backfillOpen || !this._paginationReady) {
+      // Full open, cache apply, or an explicit 'load earlier' page.
+      this._paginationReady = true;
+      this._atHistoryStart = !incomingHasMore;
+      return { hasMore: incomingHasMore, cursor: incomingCursor };
+    }
+    // Incremental latest-window backfill onto an already-paged view: never
+    // move the upward cursor forward or resurrect 'load earlier' at the top.
+    if (this._atHistoryStart) {
+      return { hasMore: false, cursor: this.nextBeforeTurn };
+    }
+    if (!incomingHasMore) {
+      this._atHistoryStart = true;
+      return { hasMore: false, cursor: incomingCursor };
+    }
+    const curTurn = this.nextBeforeTurn
+      ? this.turns.get(this.nextBeforeTurn)
+      : null;
+    const incTurn = incomingCursor ? this.turns.get(incomingCursor) : null;
+    if (curTurn && (!incTurn || incTurn.firstSeq > curTurn.firstSeq)) {
+      return { hasMore: this.hasMoreTurns, cursor: this.nextBeforeTurn };
+    }
+    return { hasMore: incomingHasMore, cursor: incomingCursor };
+  }
+
   oldestTurnId() {
     if (this.nextBeforeTurn) {
       return this.nextBeforeTurn;
@@ -906,8 +940,10 @@ export class FeedView {
       this.historicalOnly = prevHistorical;
       this.backfillOpen = prevBackfillOpen;
       this._preHistoryKeys = prevPreKeys;
-      this._updatePaginationCursor(meta);
-      this.syncLoadMore(meta.hasMoreTurns, meta.onLoadEarlier);
+      const page = this._resolvePagination(meta);
+      this._updatePaginationCursor({ nextBeforeTurn: page.cursor });
+      this.hasMoreTurns = page.hasMore;
+      this.syncLoadMore(page.hasMore, meta.onLoadEarlier);
       this.finishHistory(
         meta.preserveScroll, meta.dispatchTasks, historicalOnly,
       );
