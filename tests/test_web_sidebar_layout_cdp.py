@@ -90,7 +90,12 @@ def test_sidebar_row_tooltip_and_aria_keep_full_metadata() -> None:
         "});\n"
         "const row = box.querySelector('.thread-item');\n"
         "const meta = row.querySelector('.th-meta');\n"
-        "const before = { metaLeft: meta.children[0].textContent, rowTitle: row.title, rowAria: row.getAttribute('aria-label') };\n"
+        "const before = {\n"
+        "  metaSrc: meta.querySelector('.th-meta-src').textContent,\n"
+        "  metaAct: meta.querySelector('.th-meta-act').textContent,\n"
+        "  rowTitle: row.title,\n"
+        "  rowAria: row.getAttribute('aria-label'),\n"
+        "};\n"
         "// Fast-path title update (SSE title_updated) must refresh tooltip & aria-label too.\n"
         "model.byKey.get('web:meta').custom_title = '改名后的会话';\n"
         "view.updateThreadTitle('web:meta');\n"
@@ -105,8 +110,8 @@ def test_sidebar_row_tooltip_and_aria_keep_full_metadata() -> None:
         "process.stdout.write(JSON.stringify({ before, afterFast, afterInline, timeText: formatTime('2026-12-17T04:56:00Z') }));"
     )
     before = out["before"]
-    assert "coder +2 运行中" in before["metaLeft"]
-    assert "top_talent" not in before["metaLeft"]
+    assert "top_talent" not in before["metaSrc"]
+    assert before["metaAct"] == "coder +2 运行中"
     for text in (before["rowTitle"], before["rowAria"]):
         assert "耗时优化" in text
         assert "已归档" in text
@@ -276,6 +281,7 @@ _MEASURE_SIDEBAR_JS = r"""
       padL: parseFloat(cs.paddingLeft) || 0, padR: parseFloat(cs.paddingRight) || 0,
       clientW: el.clientWidth, scrollW: el.scrollWidth,
       clientH: el.clientHeight, scrollH: el.scrollHeight,
+      display: cs.display,
       whiteSpace: cs.whiteSpace, textOverflow: cs.textOverflow,
       overflowX: cs.overflowX, flexShrink: cs.flexShrink,
       fontVariantNumeric: cs.fontVariantNumeric, lineHeight: parseFloat(cs.lineHeight) || 16,
@@ -327,20 +333,23 @@ _MEASURE_SIDEBAR_JS = r"""
   });
   const rows = [...document.querySelectorAll('#threadList .thread-item')].map((item) => {
     const title = box(item.querySelector('.th-title'));
-    const meta = box(item.querySelector('.th-meta'));
-    const spans = [...item.querySelector('.th-meta').children];
-    const left = box(spans[0]);
-    const right = box(spans[1]);
-    const rightText = textBounds(spans[1]);
+    const metaEl = item.querySelector('.th-meta');
+    const meta = box(metaEl);
+    const left = box(metaEl.querySelector('.th-meta-src'));
+    const act = box(metaEl.querySelector('.th-meta-act'));
+    const rightEl = metaEl.querySelector('.th-meta-time');
+    const right = box(rightEl);
+    const rightText = textBounds(rightEl);
     const fork = box(item.querySelector('.th-fork-btn'));
     return {
       key: item.dataset.threadKey,
       h: box(item).h,
       right: box(item).right,
-      title, meta, left, right, rightText, fork,
+      title, meta, left, act, right, rightText, fork,
       metaLines: Math.round(meta.h / meta.lineHeight),
       leftLines: Math.round(left.h / left.lineHeight),
       timeClipped: right.scrollW > right.clientW + 1 || (rightText && rightText.right > meta.right + 0.5),
+      actClipped: act.display !== 'none' && act.scrollW > act.clientW + 1,
       rowTitle: item.title,
       rowAria: item.getAttribute('aria-label'),
     };
@@ -384,16 +393,19 @@ _MEASURE_MOBILE_JS = r"""
     };
   });
   const rows = [...document.querySelectorAll('#mThreadList .thread-item')].map((item) => {
-    const meta = box(item.querySelector('.th-meta'));
-    const spans = [...item.querySelector('.th-meta').children];
-    const left = box(spans[0]);
-    const right = box(spans[1]);
+    const metaEl = item.querySelector('.th-meta');
+    const meta = box(metaEl);
+    const left = box(metaEl.querySelector('.th-meta-src'));
+    const act = box(metaEl.querySelector('.th-meta-act'));
+    const right = box(metaEl.querySelector('.th-meta-time'));
     const menu = box(item.querySelector('.th-menu-btn'));
     const menuHitsTime = Boolean(menu && right.left < menu.right && right.right > menu.left && right.top < menu.bottom && right.bottom > menu.top);
+    const menuHitsAct = Boolean(menu && act.display !== 'none' && act.w > 0 && act.left < menu.right && act.right > menu.left && act.top < menu.bottom && act.bottom > menu.top);
     return {
-      key: item.dataset.threadKey, meta, left, right, menu, menuHitsTime,
+      key: item.dataset.threadKey, meta, left, act, right, menu, menuHitsTime, menuHitsAct,
       metaLines: Math.round(meta.h / meta.lineHeight),
       timeClipped: right.scrollW > right.clientW + 1 || right.right > meta.right + 0.5,
+      actClipped: act.display !== 'none' && act.scrollW > act.clientW + 1,
     };
   });
   return {
@@ -444,16 +456,26 @@ async def _collect(base: str, browser_ws: str, chrome: subprocess.Popen[str]) ->
         )
         out: dict[str, Any] = {"desktop": {}, "mobile": {}}
 
+        desktop_media = [
+            {"name": "hover", "value": "hover"},
+            {"name": "pointer", "value": "fine"},
+            {"name": "any-hover", "value": "hover"},
+            {"name": "any-pointer", "value": "fine"},
+        ]
+        mobile_media = [
+            {"name": "hover", "value": "none"},
+            {"name": "pointer", "value": "coarse"},
+            {"name": "any-hover", "value": "none"},
+            {"name": "any-pointer", "value": "coarse"},
+        ]
+
         for vw, vh in ((1440, 900), (1024, 768), (800, 800), (768, 800), (1920, 1080)):
-            await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": False})
-            await cdp.call(
-                "Emulation.setEmulatedMedia",
-                {"features": [{"name": "hover", "value": "hover"}, {"name": "pointer", "value": "fine"}]},
-            )
             await cdp.call(
                 "Emulation.setDeviceMetricsOverride",
                 {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
             )
+            await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": False})
+            await cdp.call("Emulation.setEmulatedMedia", {"features": desktop_media})
             if vw == 1440:
                 await cdp.call("Page.navigate", {"url": f"{base}#{urllib.parse.quote(T_MULTI)}"})
                 await _wait_expr(cdp, "document.readyState === 'complete'")
@@ -463,19 +485,18 @@ async def _collect(base: str, browser_ws: str, chrome: subprocess.Popen[str]) ->
                 await cdp.eval(f"document.querySelector('#threadList [data-thread-key=\"{T_MULTI}\"]')?.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true }})); true")
             else:
                 await _wait_expr(cdp, f"window.innerWidth === {vw}")
+            # Linux headless has no native pointer; verify hover media emulation took effect.
+            await _wait_expr(cdp, "matchMedia('(hover: hover) and (pointer: fine)').matches")
             await _settle_frames(cdp)
             out["desktop"][str(vw)] = await cdp.eval(_MEASURE_SIDEBAR_JS)
 
-        for vw, vh in ((390, 844), (360, 740)):
+        for vw, vh in ((390, 844), (360, 740), (320, 640)):
             await cdp.call(
                 "Emulation.setDeviceMetricsOverride",
                 {"width": vw, "height": vh, "deviceScaleFactor": 2, "mobile": True},
             )
             await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True})
-            await cdp.call(
-                "Emulation.setEmulatedMedia",
-                {"features": [{"name": "hover", "value": "none"}, {"name": "pointer", "value": "coarse"}]},
-            )
+            await cdp.call("Emulation.setEmulatedMedia", {"features": mobile_media})
             if vw == 390:
                 await cdp.call("Page.navigate", {"url": f"{base}#{urllib.parse.quote(T_MULTI)}"})
                 await _wait_expr(cdp, "document.readyState === 'complete'")
@@ -565,25 +586,28 @@ def _assert_desktop(vw: int, d: dict[str, Any]) -> None:
         assert row["metaLines"] == 1, (ctx, row["key"], row["meta"]["h"], row["left"]["text"])
         assert row["leftLines"] == 1, (ctx, row["key"], row["left"]["h"])
         assert row["timeClipped"] is False, (ctx, row["key"], row["right"], row["meta"])
+        assert row["actClipped"] is False, (ctx, row["key"], "activity status truncated", row["act"])
         assert row["left"]["whiteSpace"] == "nowrap", (ctx, row["key"])
         assert row["left"]["textOverflow"] == "ellipsis", (ctx, row["key"])
         assert row["right"]["flexShrink"] == "0", (ctx, row["key"])
         assert row["right"]["whiteSpace"] == "nowrap", (ctx, row["key"])
         assert "tabular-nums" in row["right"]["fontVariantNumeric"], (ctx, row["key"])
-        assert row["right"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "meta gap collapsed")
+        assert row["act"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "src/act gap collapsed")
+        assert row["right"]["left"] - row["act"]["right"] >= 7.5, (ctx, row["key"], "act/time gap collapsed")
         assert row["h"] <= 60, (ctx, row["key"], row["h"], row["title"], row["meta"])
-        if row["fork"]:
-            title_text_right = row["title"]["right"] - row["title"]["padR"]
-            assert title_text_right <= row["fork"]["left"] + 0.5, (ctx, row["key"], "title overlaps hover actions")
+        assert row["fork"] and row["fork"]["display"] != "none" and row["fork"]["w"] > 0, (ctx, row["key"], "desktop hover actions hidden", row["fork"])
+        title_text_right = row["title"]["right"] - row["title"]["padR"]
+        assert title_text_right <= row["fork"]["left"] + 0.5, (ctx, row["key"], "title overlaps hover actions")
 
     by_key = {r["key"]: r for r in d["rows"]}
     multi = by_key[T_MULTI]
-    assert multi["left"]["scrollW"] > multi["left"]["clientW"] or "+2" in multi["left"]["text"], (ctx, multi["left"])
+    assert multi["act"]["text"] == "coder +2 运行中", (ctx, multi["act"])
     assert "top_talent" not in multi["left"]["text"], (ctx, multi["left"]["text"])
     assert "coder,eval,top_talent" in multi["rowTitle"], (ctx, multi["rowTitle"])
     assert "coder,eval,top_talent" in multi["rowAria"], (ctx, multi["rowAria"])
     long_row = by_key[T_LONG]
     assert long_row["left"]["scrollW"] > long_row["left"]["clientW"], (ctx, "long workspace not ellipsized", long_row["left"])
+    assert long_row["act"]["text"] == "doc_research 运行中", (ctx, long_row["act"])
 
 
 def _assert_mobile(vw: int, m: dict[str, Any]) -> None:
@@ -597,5 +621,8 @@ def _assert_mobile(vw: int, m: dict[str, Any]) -> None:
     for row in m["rows"]:
         assert row["metaLines"] == 1, (ctx, row["key"], row["meta"])
         assert row["timeClipped"] is False, (ctx, row["key"], row["right"])
-        assert row["right"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "meta gap collapsed")
+        assert row["actClipped"] is False, (ctx, row["key"], "activity status truncated", row["act"])
+        assert row["act"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "src/act gap collapsed")
+        assert row["right"]["left"] - row["act"]["right"] >= 7.5, (ctx, row["key"], "act/time gap collapsed")
         assert row["menuHitsTime"] is False, (ctx, row["key"], "⋯ hit target overlaps timestamp", row["menu"], row["right"])
+        assert row["menuHitsAct"] is False, (ctx, row["key"], "⋯ hit target overlaps activity", row["menu"], row["act"])
