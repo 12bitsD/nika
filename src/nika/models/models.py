@@ -1970,13 +1970,15 @@ class RoutingModelProvider:
             cap = min(request_cap, ceiling)
         est_in = _estimate_input_tokens(request)
         raw_remaining = model.context_window - est_in - 512
-        if request_cap is not None and (
-            is_compaction_request() or raw_remaining < _MIN_OUTPUT_CAP
-        ):
-            return {key: cap}
         bucketed = (raw_remaining // _REMAINING_TOKEN_BUCKET) * (
             _REMAINING_TOKEN_BUCKET
         )
+        if is_compaction_request():
+            if raw_remaining >= 4096:
+                return {key: min(cap, bucketed)}
+            return {key: min(cap, max(_MIN_OUTPUT_CAP, raw_remaining))}
+        if request_cap is not None and raw_remaining < _MIN_OUTPUT_CAP:
+            return {key: cap}
         remaining = max(_MIN_OUTPUT_CAP, bucketed)
         return {key: min(cap, remaining)}
 
@@ -2140,6 +2142,30 @@ class RoutingModelProvider:
         _sync_injected_client(backend)
         protocol = self._backend_protocol(backend)
         budget = self._output_budget_params(model, backend, request)
+        if is_compaction_request():
+            # request.parameters overrides backend defaults on the wire; clamp
+            # explicit per-request token budgets to the safe window headroom.
+            wire_key = (
+                "max_output_tokens"
+                if protocol == "openai-responses"
+                else "max_tokens"
+            )
+            safe_cap = budget.get(wire_key)
+            if isinstance(safe_cap, int) and any(
+                k in request.parameters for k in _TOKEN_PARAM_KEYS
+            ):
+                request = replace(
+                    request,
+                    parameters={
+                        **request.parameters,
+                        "max_tokens": safe_cap,
+                        **(
+                            {"max_output_tokens": safe_cap}
+                            if "max_output_tokens" in request.parameters
+                            else {}
+                        ),
+                    },
+                )
         drop = _output_drop_keys(
             protocol,
             self._extra_parameters,
@@ -2211,6 +2237,22 @@ class RoutingModelProvider:
                 sources.append(inner_defaults)
         return any(k in source for source in sources for k in keys)
 
+    def _has_thinking_param(
+        self, backend: ModelProvider, request: CandidateRequest
+    ) -> bool:
+        sources: list[Mapping[str, Any]] = [
+            request.parameters,
+            self._extra_parameters,
+        ]
+        raw_defaults = getattr(backend, "default_parameters", None)
+        if isinstance(raw_defaults, Mapping):
+            sources.append(raw_defaults)
+        if isinstance(backend, VisionModelProvider):
+            inner_defaults = getattr(backend._inner, "default_parameters", None)
+            if isinstance(inner_defaults, Mapping):
+                sources.append(inner_defaults)
+        return any(_THINKING_PARAM_KEY in source for source in sources)
+
     async def _retry_without_reasoning(
         self,
         backend: ModelProvider,
@@ -2222,35 +2264,42 @@ class RoutingModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
-        # Stage 1: strip only `thinking` so endpoints that accept
-        # reasoning_effort="low" keep it. Stage 2 strips the rest if needed.
-        first_target = self._target_with_params(
-            backend, budget, drop=(*drop, _THINKING_PARAM_KEY)
+        # Two-stage peel is only for compaction requests that actually send
+        # `thinking` alongside `reasoning_effort`: keep reasoning_effort="low"
+        # if the endpoint only rejects `thinking`. All other requests strip
+        # all reasoning params in one retry (no redundant 400 round-trip).
+        staged = (
+            (is_compaction_request() or _THINKING_PARAM_KEY in request.parameters)
+            and self._has_thinking_param(backend, request)
+            and self._has_non_thinking_reasoning(backend, request)
         )
-        first_request = replace(
-            request,
-            parameters={
-                k: v
-                for k, v in request.parameters.items()
-                if k != _THINKING_PARAM_KEY
-            },
-        )
-        try:
-            return await self._call_target(
-                first_target,
-                first_request,
-                attempt=attempt,
-                cancel=cancel,
-                emit=emit,
+        if staged:
+            first_target = self._target_with_params(
+                backend, budget, drop=(*drop, _THINKING_PARAM_KEY)
             )
-        except ProviderError as exc:
-            if (
-                exc.partial_output
-                or cancel.is_set()
-                or not _is_reasoning_param_400(exc)
-                or not self._has_non_thinking_reasoning(backend, request)
-            ):
-                raise
+            first_request = replace(
+                request,
+                parameters={
+                    k: v
+                    for k, v in request.parameters.items()
+                    if k != _THINKING_PARAM_KEY
+                },
+            )
+            try:
+                return await self._call_target(
+                    first_target,
+                    first_request,
+                    attempt=attempt,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            except ProviderError as exc:
+                if (
+                    exc.partial_output
+                    or cancel.is_set()
+                    or not _is_reasoning_param_400(exc)
+                ):
+                    raise
         stripped = {
             k: v
             for k, v in request.parameters.items()
