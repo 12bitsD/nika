@@ -1082,3 +1082,70 @@ async def test_archive_preserves_cli_exports_rejects_bad_seq_and_guards_index(
             assert before_bytes != b""
     finally:
         await ledger.close()
+
+
+
+async def test_multi_range_source_seqs_fallback_and_corrupt_index_no_partial_write(
+    tmp_path: Path,
+) -> None:
+    import nika.web.http_compaction as hc
+
+    db_path = tmp_path / "ranges.db"
+    cases_dir = tmp_path / "cases"
+    seeded = await _seed_compaction_db(db_path)
+    sid1 = seeded["sids"]["v1"]
+    seq1 = seeded["seqs"]["v1"]
+    sid2 = seeded["sids"]["v2"]
+    seq2 = seeded["seqs"]["v2"]
+
+    # Simulate a legacy compaction with no attempt usage and multi-range source_seqs.
+    raw = sqlite3.connect(db_path)
+    raw.execute(
+        "DELETE FROM session_events WHERE session_id = ? AND event_type = 'assistant/attempt'",
+        (sid1,),
+    )
+    row = raw.execute(
+        "SELECT payload_json FROM session_events WHERE session_id = ? AND seq = ?",
+        (sid1, seq1),
+    ).fetchone()
+    pl = json.loads(row[0])
+    pl["source_seqs"] = [[2, 2], [4, 40]]
+    pl.pop("pre_tokens", None)
+    pl.pop("post_tokens", None)
+    raw.execute(
+        "UPDATE session_events SET payload_json = ? WHERE session_id = ? AND seq = ?",
+        (json.dumps(pl), sid1, seq1),
+    )
+    raw.commit()
+    raw.close()
+
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            r = await client.get("/api/dashboard/compactions?days=30")
+            assert r.status_code == 200, r.text
+            det = await client.get(
+                f"/api/dashboard/compactions/detail?session_id={sid1}&seq={seq1}"
+            )
+            assert det.status_code == 200, det.text
+
+            # Corrupt index must not create/overwrite the case JSON file either.
+            cases_dir.mkdir(parents=True, exist_ok=True)
+            (cases_dir / "index.json").write_text("{bad", encoding="utf-8")
+            r_bad = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid2, "seq": seq2},
+            )
+            assert r_bad.status_code == 400
+            assert not (cases_dir / f"{sid2}_{seq2}.json").exists()
+    finally:
+        await ledger.close()
+
+    assert hc._estimate_source_tokens([[2, 2], [4, 40]]) == 39 * 256
+    assert hc._estimate_source_tokens([[2, 50]]) == 49 * 256
+    assert hc._estimate_source_tokens([10, 20]) == 11 * 256
+    assert hc._estimate_source_tokens([[True, 5]]) == 0

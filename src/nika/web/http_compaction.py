@@ -117,6 +117,31 @@ def _parse_ascii_int(value: Any) -> int | None:
     return None
 
 
+def _estimate_source_tokens(src: Any) -> int:
+    if not isinstance(src, list) or not src:
+        return 0
+    first, last = src[0], src[-1]
+    if isinstance(first, list) and isinstance(last, list):
+        if len(first) < 2 or len(last) < 2:
+            return 0
+        first, last = first[0], last[1]
+    elif len(src) == 2:
+        first, last = src[0], src[1]
+    else:
+        return 0
+    if (
+        isinstance(first, bool)
+        or isinstance(last, bool)
+        or not isinstance(first, int)
+        or not isinstance(last, int)
+        or last < first
+    ):
+        return 0
+    start: int = first
+    end: int = last
+    return max(1, end - start + 1) * 256
+
+
 def _safe_int(value: Any, default: int = 0) -> int:
     if isinstance(value, float) and not isinstance(value, bool):
         return int(value)
@@ -159,6 +184,67 @@ def _validate_target(
     if seq_num < 1 or seq_num > 2**62:
         return None
     return sid, seq_num
+
+
+def _iter_standalone_exports(
+    cases_dir: Path, indexed_ids: set[str]
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        root = cases_dir.resolve()
+        extra_files = sorted(cases_dir.glob("*.json"))[:200]
+    except OSError:
+        return out
+    for fpath in extra_files:
+        cid = fpath.stem
+        if (
+            fpath.name == "index.json"
+            or cid in indexed_ids
+            or not _CASE_ID_RE.fullmatch(cid)
+        ):
+            continue
+        try:
+            resolved = fpath.resolve()
+            if resolved.parent != root or not resolved.is_file():
+                continue
+            if resolved.stat().st_size > _DOWNLOAD_CAP_BYTES:
+                continue
+            obj = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(obj, dict) and "pre_surface" in obj:
+            out[cid] = obj
+    return out
+
+
+def _standalone_export_entries(
+    cases_dir: Path, indexed_ids: set[str]
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for cid, obj in _iter_standalone_exports(cases_dir, indexed_ids).items():
+        fpath = cases_dir / f"{cid}.json"
+        try:
+            size = fpath.stat().st_size
+        except OSError:
+            continue
+        items.append(
+            {
+                "case_id": redact_secrets(cid),
+                "session_id": str(obj.get("session_id") or ""),
+                "seq": _safe_int(obj.get("seq")),
+                "archived_at": "",
+                "updated_at": "",
+                "notes": redact_secrets(str(obj.get("notes") or "")),
+                "tags": [],
+                "summary_preview": redact_secrets(
+                    str(obj.get("scenario") or obj.get("summary_preview") or "")
+                )[:200],
+                "file_path": str(fpath.resolve()),
+                "size_bytes": size,
+                "source": "export",
+            }
+        )
+    return items
 
 
 class CompactionDashboardApi:
@@ -287,12 +373,7 @@ class CompactionDashboardApi:
             # Reject stale bugged payloads where post_tokens >= pre_tokens.
             pre_tokens = input_tokens or pre_val or 0
             if pre_tokens <= 0:
-                src = payload.get("source_seqs")
-                pre_tokens = (
-                    max(1, int(src[-1]) - int(src[0]) + 1) * 256
-                    if isinstance(src, list) and len(src) == 2
-                    else 0
-                )
+                pre_tokens = _estimate_source_tokens(payload.get("source_seqs"))
             retained_from = payload.get("retained_from_seq")
             tail_bytes = 0
             if isinstance(retained_from, int) and not isinstance(retained_from, bool):
@@ -498,6 +579,7 @@ class CompactionDashboardApi:
         file_name = f"{case_id}.json"
         target = cases_dir / file_name
         with self._archive_lock:
+            index = self._read_archive_index(strict=True)
             export_compaction_case(
                 db_path,
                 sid,
@@ -508,7 +590,6 @@ class CompactionDashboardApi:
                 focus=notes,
             )
             size_bytes = target.stat().st_size
-            index = self._read_archive_index(strict=True)
             now_iso = datetime.now(UTC).isoformat()
             existing = index.get(case_id)
             entry: dict[str, Any] = {
@@ -550,6 +631,8 @@ class CompactionDashboardApi:
                 cid = str(obj.get("case_id") or "") if isinstance(obj, dict) else ""
                 if cid and cid not in index:
                     bundle[cid] = obj
+            for cid, obj in _iter_standalone_exports(cases_dir, set(index)).items():
+                bundle.setdefault(cid, obj)
             for item in ordered:
                 fname = str(item.get("file_name") or "")
                 resolved = (cases_dir / fname).resolve()
@@ -758,45 +841,10 @@ class CompactionDashboardApi:
                 }
             )
         indexed_ids = {str(e.get("case_id") or "") for e in index.values()}
-        try:
-            extra_files = sorted(cases_dir.glob("*.json"))[:200]
-        except OSError:
-            extra_files = []
-        for fpath in extra_files:
-            cid = fpath.stem
-            if (
-                fpath.name == "index.json"
-                or cid in indexed_ids
-                or not _CASE_ID_RE.fullmatch(cid)
-                or not fpath.is_file()
-            ):
-                continue
-            try:
-                size = fpath.stat().st_size
-                if size > _DOWNLOAD_CAP_BYTES:
-                    continue
-                obj = json.loads(fpath.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(obj, dict) or "pre_surface" not in obj:
-                continue
-            items.append(
-                {
-                    "case_id": redact_secrets(str(obj.get("case_id") or cid)),
-                    "session_id": str(obj.get("session_id") or ""),
-                    "seq": _safe_int(obj.get("seq")),
-                    "archived_at": "",
-                    "updated_at": "",
-                    "notes": redact_secrets(str(obj.get("notes") or "")),
-                    "tags": [],
-                    "summary_preview": redact_secrets(
-                        str(obj.get("scenario") or obj.get("summary_preview") or "")
-                    )[:200],
-                    "file_path": str(fpath.resolve()),
-                    "size_bytes": size,
-                    "source": "export",
-                }
-            )
+        standalone = await asyncio.to_thread(
+            _standalone_export_entries, cases_dir, indexed_ids
+        )
+        items.extend(standalone)
         items.sort(key=lambda x: x["archived_at"], reverse=True)
         jsonl_path = cases_dir / "cases.jsonl"
         report_out = cases_dir / "eval_report"
