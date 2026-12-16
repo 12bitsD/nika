@@ -175,8 +175,7 @@ export class FeedView {
     );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
     bindInternalAnchors(feedEl, doc, () => {
-      this.scroller.cancelAnchorSettle();
-      this.scroller.pinned = false;
+      this.scroller.unpin?.();
     });
     this.handlers = {
       task_started: (ev) => this.onTaskStarted(ev),
@@ -279,14 +278,16 @@ export class FeedView {
     ) {
       return;
     } else {
-      this.scroller.scrollToBottom(false, { settle: true });
+      this.scroller.scrollToBottom({ settle: true });
     }
   }
 
   setHistoryLoading(active) {
     const token = ++this._loadToken;
+    const win = this.doc.defaultView || globalThis;
+    const clearTimer = win.clearTimeout || globalThis.clearTimeout;
     if (this._loadTimer !== null) {
-      clearTimeout(this._loadTimer);
+      clearTimer(this._loadTimer);
       this._loadTimer = null;
     }
     const clearIndicator = () => {
@@ -304,7 +305,6 @@ export class FeedView {
     if (this.turns.size > 0 || this.loadingEl) {
       return;
     }
-    const win = this.doc.defaultView || globalThis;
     const setTimer = win.setTimeout || globalThis.setTimeout;
     this._loadTimer = setTimer(() => {
       this._loadTimer = null;
@@ -314,13 +314,12 @@ export class FeedView {
       clearIndicator();
       this.feedEl.classList?.add('is-history-loading');
       this.feedEl.setAttribute?.('aria-busy', 'true');
+      announceStatus(this.doc, '正在加载会话…');
       const el = this.doc.createElement('div');
       el.className = 'feed-loading';
-      el.setAttribute?.('role', 'status');
-      el.setAttribute?.('aria-live', 'polite');
+      el.setAttribute?.('aria-hidden', 'true');
       const dots = this.doc.createElement('span');
       dots.className = 'feed-loading-dots';
-      dots.setAttribute?.('aria-hidden', 'true');
       for (let i = 0; i < 3; i += 1) {
         dots.appendChild(this.doc.createElement('i'));
       }
@@ -451,8 +450,7 @@ export class FeedView {
   locateTurn(taskId) {
     const view = this.turns.get(taskId);
     if (!view?.dispatchCard) return;
-    this.scroller.cancelAnchorSettle();
-    this.scroller.pinned = false;
+    this.scroller.unpin?.();
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
     void view.dispatchCard.root.offsetWidth;
