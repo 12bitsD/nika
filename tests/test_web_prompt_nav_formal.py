@@ -660,12 +660,12 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
         "        }\n"
         "        if (hasNewerLive) {",
     )
-    # Mutant H: prompt hydration ignores userInputs and trusts promptRendered.
+    # Mutant H: prompt hydration ignores rendered inputs and trusts promptRendered.
     mut_h = _copy_static(tmp_path / "mut_h")
     _replace_once(
         mut_h / "turns.js",
-        "      if (!hasPrompt || (meta.task_id && meta.task_id !== view.key)) {",
-        "      if (true) {",
+        "        !this.hasHydratedPrompt(view)\n",
+        "        true\n",
     )
     # Mutant I: applyEvent drops need_decision on pre-existing provisional shells.
     mut_i = _copy_static(tmp_path / "mut_i")

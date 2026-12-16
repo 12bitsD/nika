@@ -355,7 +355,7 @@ export class ThreadNavigator {
     }
   }
 
-  syncRunningUi(running, label) {
+  syncRunningUi(running, label, ctx = {}) {
     const { doc, model, feed } = this.deps;
     const row = model.byKey.get(this.curThread);
     const activeId = row?.active_task_id || '';
@@ -365,16 +365,38 @@ export class ThreadNavigator {
     const state = row?.activity_state || '';
     const cardRunning = state === 'running';
     const cardQueued = state === 'queued' && act.queued > 0;
+    const runningTasks =
+      ctx.runningTasks ||
+      (act.running > 0 || act.queued > 0
+        ? [
+            ...Array.from({ length: act.running }, (_, i) => ({
+              taskId: `__card_r_${i}`,
+              specialist: act.specs[i] || act.specs[0] || 'main',
+              parentTaskId: '',
+              status: 'running',
+            })),
+            ...Array.from({ length: act.queued }, (_, i) => ({
+              taskId: `__card_q_${i}`,
+              specialist: act.specs[act.running + i] || act.specs[0] || 'main',
+              parentTaskId: '',
+              status: 'queued',
+            })),
+          ]
+        : null);
+    const uiCtx = {
+      ...(runningTasks ? { ...ctx, runningTasks } : ctx),
+      runningSuffix: this.deps.runningSuffix?.() || '',
+    };
     if (running || pending || cardRunning) {
       const specs = act.specs.filter(Boolean);
       const fallback = specs.length
         ? specs.join(',') + ' · running'
         : (row?.last_specialist || 'main') + ' · active';
-      setRunningUi(doc, true, label || fallback);
+      setRunningUi(doc, true, label || fallback, uiCtx);
     } else if (cardQueued && !feed.approvalId) {
-      setRunningUi(doc, true, `排队 ${act.queued} · queued`);
+      setRunningUi(doc, true, `排队 ${act.queued} · queued`, uiCtx);
     } else {
-      setRunningUi(doc, false, '');
+      setRunningUi(doc, false, '', uiCtx);
     }
   }
 
@@ -1212,10 +1234,14 @@ export class ThreadNavigator {
           }
           this.scheduleActivityRefreshSoon();
         }
-        byId(doc, IDS.connState).textContent = text;
-        const mobile = byId(doc, 'mConnState');
-        if (mobile) {
-          mobile.textContent = text;
+        if (this.deps.onConnState) {
+          this.deps.onConnState(text);
+        } else {
+          byId(doc, IDS.connState).textContent = text;
+          const mobile = byId(doc, 'mConnState');
+          if (mobile) {
+            mobile.textContent = text;
+          }
         }
       },
       onError: (msg) => feed.setConnectionNotice?.(msg),

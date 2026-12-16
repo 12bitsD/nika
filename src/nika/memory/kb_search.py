@@ -16,6 +16,7 @@ import base64
 import fnmatch
 import hashlib
 import importlib
+import io
 import json
 import logging
 import math
@@ -24,20 +25,26 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections import deque
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 from nika.core.markdown_sections import find_h2_indices
+from nika.workspace.workspace import (
+    _MAX_GREP_FILE_BYTES,
+    _PRUNED_WALK_DIRS,
+    _iter_safe_files,
+)
 
 logger = logging.getLogger(__name__)
 
 EMBED_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 DEFAULT_MAX_OUTPUT_BYTES = 40_000
-SKIP_DIRS = frozenset(
-    {".git", ".hg", ".svn", "__pycache__", ".venv", "venv", "node_modules"}
-)
+MAX_LITERAL_FILE_BYTES = _MAX_GREP_FILE_BYTES
+_EXTRA_SKIP_DIRS = frozenset({".hg", ".svn"})
+SKIP_DIRS = _PRUNED_WALK_DIRS | _EXTRA_SKIP_DIRS
 _CJK_RE = re.compile(r"[一-鿿]+")
 _ASCII_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_+#.-]*")
 _SCOPE_ATOM_RE = re.compile(
@@ -124,7 +131,7 @@ class LiteralOptions:
     regex: bool = False
     ignore_case: bool = False
     context: int = 2
-    glob: str = "*.md"
+    glob: str = ""
 
 
 @dataclass
@@ -364,6 +371,8 @@ def _rg_argv(
         "--no-messages",
         "--no-ignore",
         "--hidden",
+        "--max-filesize",
+        str(MAX_LITERAL_FILE_BYTES),
     ]
     if not opts.regex:
         cmd.append("--fixed-strings")
@@ -374,7 +383,7 @@ def _rg_argv(
     for g in (opts.glob or "").split(","):
         if g.strip():
             cmd.extend(["--glob", g.strip()])
-    for skip in SKIP_DIRS:
+    for skip in (*sorted(SKIP_DIRS), "*.egg-info"):
         cmd.extend(
             [
                 "--glob",
@@ -451,24 +460,6 @@ def _build_matcher(query: str, opts: LiteralOptions) -> Callable[[str], bool]:
     return _fixed_match
 
 
-def _py_context(
-    src: SearchSource,
-    fp: Path,
-    lines: Sequence[str],
-    idx: int,
-    context: int,
-) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
-    before: list[tuple[int, str]] = []
-    after: list[tuple[int, str]] = []
-    for j in range(max(0, idx - context), idx):
-        if src.line_allowed is None or src.line_allowed(fp, j + 1, lines[j]):
-            before.append((j + 1, lines[j]))
-    for j in range(idx + 1, min(len(lines), idx + 1 + context)):
-        if src.line_allowed is None or src.line_allowed(fp, j + 1, lines[j]):
-            after.append((j + 1, lines[j]))
-    return before, after
-
-
 def _split_lf_lines(text: str) -> list[str]:
     """Split strictly on LF (matching rg line numbers), stripping trailing CR."""
     lines = text.split("\n")
@@ -490,33 +481,93 @@ def _scan_python_file(
     ):
         return []
     try:
-        lines = _split_lf_lines(
-            fp.read_text(encoding="utf-8", errors="replace")
-        )
-    except OSError as exc:
-        logger.debug("Skipping unreadable file %s: %s", fp, exc)
+        if fp.stat().st_size > MAX_LITERAL_FILE_BYTES:
+            return []
+        with fp.open("rb") as fh:
+            return _stream_scan_lines(src, fp, rel, fh, matcher, context)
+    except (_BinaryFileDetected, OSError) as exc:
+        logger.debug("Skipping unreadable/binary file %s: %s", fp, exc)
         return []
+
+
+class _BinaryFileDetected(Exception):
+    """Raised when a NUL byte appears anywhere in a scanned file."""
+
+
+def _decoded_lines(fh: Any) -> Iterator[tuple[int, str]]:
+    """Yield 1-based LF-delimited lines, matching rg auto-encoding & binary rules."""
+    bom = fh.read(2)
+    fh.seek(0)
+    if bom in (b"\xff\xfe", b"\xfe\xff"):
+        wrapper = io.TextIOWrapper(
+            fh, encoding="utf-16", errors="replace", newline="\n"
+        )
+        for lno, line in enumerate(wrapper, start=1):
+            if "\x00" in line:
+                raise _BinaryFileDetected
+            yield lno, line.rstrip("\r\n")
+        wrapper.detach()
+        return
+    if b"\x00" in fh.read(8192):
+        raise _BinaryFileDetected
+    fh.seek(0)
+    for lno, raw_line in enumerate(fh, start=1):
+        if b"\x00" in raw_line:
+            raise _BinaryFileDetected
+        yield lno, raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+
+
+def _stream_scan_lines(
+    src: SearchSource,
+    fp: Path,
+    rel: str,
+    fh: Any,
+    matcher: Callable[[str], bool],
+    context: int,
+) -> list[LiteralHit]:
     out: list[LiteralHit] = []
-    for idx, text in enumerate(lines):
-        lno = idx + 1
-        if not matcher(text):
+    before: deque[tuple[int, str]] = deque(maxlen=max(1, context))
+    pending: deque[tuple[LiteralHit, int]] = deque()
+    for lno, text in _decoded_lines(fh):
+        allowed = src.line_allowed is None or src.line_allowed(fp, lno, text)
+        if not allowed:
             continue
-        if src.line_allowed is not None and not src.line_allowed(fp, lno, text):
-            continue
-        before, after = _py_context(src, fp, lines, idx, context)
-        out.append(
-            LiteralHit(
+        is_match = matcher(text)
+        if is_match:
+            ctx_before = (
+                [(n, t) for n, t in before if n >= lno - context]
+                if context > 0
+                else []
+            )
+            hit = LiteralHit(
                 label=src.label,
                 scope=src.scope,
                 relpath=rel,
                 path=str(fp),
                 line_number=lno,
                 line_text=text,
-                context_before=before,
-                context_after=after,
+                context_before=ctx_before,
             )
-        )
+            out.append(hit)
+            if context > 0:
+                pending.append((hit, lno))
+        elif context > 0:
+            _feed_context_line(before, pending, lno, text, context)
     return out
+
+
+def _feed_context_line(
+    before: deque[tuple[int, str]],
+    pending: deque[tuple[LiteralHit, int]],
+    lno: int,
+    text: str,
+    context: int,
+) -> None:
+    while pending and lno - pending[0][1] > context:
+        pending.popleft()
+    for hit, _hlno in pending:
+        hit.context_after.append((lno, text))
+    before.append((lno, text))
 
 
 def _run_python(
@@ -527,7 +578,9 @@ def _run_python(
     hits: list[LiteralHit] = []
     for src in sources:
         files = (
-            src.files if src.files is not None else tuple(_walk_md(src.root))
+            src.files
+            if src.files is not None
+            else tuple(_walk_text_files(src.root))
         )
         for fp in files:
             hits.extend(
@@ -559,12 +612,20 @@ def literal_search(
     return _run_python(query, sources, opts), "python"
 
 
-def _walk_md(root: Path) -> list[Path]:
-    from nika.workspace.workspace import walk_safe_files
-
+def _walk_text_files(root: Path) -> list[Path]:
     if not root.is_dir():
         return []
-    return list(walk_safe_files(root, suffix=".md"))
+    return list(_iter_safe_files(root.resolve(), extra_prune=_EXTRA_SKIP_DIRS))
+
+
+def _walk_md(root: Path) -> list[Path]:
+    if not root.is_dir():
+        return []
+    return list(
+        _iter_safe_files(
+            root.resolve(), suffix=".md", extra_prune=_EXTRA_SKIP_DIRS
+        )
+    )
 
 
 def _parse_frontmatter(lines: Sequence[str]) -> tuple[dict[str, str], int]:

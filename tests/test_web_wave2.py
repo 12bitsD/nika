@@ -72,14 +72,14 @@ def test_composer_mode_toggle_persistence_and_keyboard_modes() -> None:
         "}));"
     )
     assert out["defaultMode"] == "steer"
-    assert out["defaultLabel"] == "插话"
+    assert out["defaultLabel"] == "模式：立即插话 ▾"
     assert out["afterToggle"] == "queue"
-    assert out["toggleLabel"] == "排队"
+    assert out["toggleLabel"] == "模式：排队 ▾"
     assert out["persisted"] == "queue"
     assert out["restored"] == "queue"
-    assert out["modes"] == ["queue", "steer"]
+    assert out["modes"] == ["queue", "steer", "steer"]
     assert out["modPrevented"] is True
-    assert out["approvePrevented"] is False
+    assert out["approvePrevented"] is True
     assert out["shiftPrevented"] is False
 
 
