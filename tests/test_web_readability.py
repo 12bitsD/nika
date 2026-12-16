@@ -320,7 +320,9 @@ def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
 
 
 def test_prompt_nav_review_fixes_anchor_sources_split_and_empty_state() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
+        encoding="utf-8"
+    )
     peer_rule = css.split(".prompt-nav-peer {", 1)[1].split("}", 1)[0]
     list_rule = css.split(".prompt-nav-list {", 1)[1].split("}", 1)[0]
     assert "max-height:" in peer_rule
