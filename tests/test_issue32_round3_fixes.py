@@ -30,8 +30,8 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.core.tools import NikaToolRuntime
-from nika.runtime.scheduler import NikaScheduler
 from nika.proc import BoundedProcessResult
+from nika.runtime.scheduler import NikaScheduler
 from nika.skills.packs import SpecialistPack
 from nika.workspace.device_link import DeviceLinkRunner
 from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
@@ -171,9 +171,9 @@ def _setup_stack(
     return storage, runtime, sched, dl, roots
 
 
-async def _wait_until(pred: Any, *, timeout: float = 3.0) -> None:
+async def _wait_until(pred: Any, *, max_seconds: float = 3.0) -> None:
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    deadline = loop.time() + max_seconds
     while not pred():
         if loop.time() > deadline:
             raise AssertionError("timed out waiting for condition")
@@ -439,7 +439,11 @@ async def test_children_and_turn_prompt_share_pinned_parent_route(
         consult_tasks = [t for t in children if t.kind.value == "consult"]
         assert consult_tasks
         for ct in consult_tasks:
-            assert runtime.task_route(ct.task_id) == ("alpha", "node1")
+            route = runtime.task_route(ct.task_id) or runtime.recent_task_route(
+                ct.task_id
+            )
+            assert route == ("alpha", "node1")
+            assert ct.task_id not in runtime._task_routes
     finally:
         release_t1.set()
         await sched.close()
@@ -549,7 +553,7 @@ async def test_approval_resume_inherits_waiting_task_route(
         )
         assert decided.get("ok") is True, decided
         resume_id = str(decided["task_id"])
-        await _wait_until(lambda: release_probe.is_set(), timeout=5)
+        await _wait_until(lambda: release_probe.is_set(), max_seconds=5)
         await asyncio.wait_for(sched.drain(), timeout=5)
         for _ in range(300):
             rt = await storage.ledger.get_task(resume_id)

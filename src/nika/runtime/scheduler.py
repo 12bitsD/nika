@@ -108,9 +108,9 @@ from nika.storage.ledger_records import (
     OutboxRecord,
     SettlePolicy,
     TaskRecord,
+    ThreadRecord,
     task_prompt_preview,
 )
-from nika.storage.ledger_records import ThreadRecord
 from nika.timing import observe, observe_ms
 from nika.tool_compact import normalize_disclosure_mode
 from nika.workspace.plan_mode import (
@@ -1862,7 +1862,10 @@ class NikaScheduler:
         runtime = self._deps.runtime
         staged = runtime.pop_staged_task_route(task.task_id)
         inherited = (
-            runtime.task_route(task.parent_task_id)
+            (
+                runtime.task_route(task.parent_task_id)
+                or runtime.recent_task_route(task.parent_task_id)
+            )
             if staged is None and task.parent_task_id
             else None
         )
@@ -2331,6 +2334,7 @@ class NikaScheduler:
             TaskStatus.DONE,
             TaskStatus.FAILED,
             TaskStatus.INTERRUPTED,
+            TaskStatus.BLOCKED,
         ):
             self._deps.runtime.clear_task_route(task_id)
         if latest is not None and latest.status in (
@@ -3445,6 +3449,15 @@ class NikaScheduler:
                 exc_info=True,
             )
 
+    def _inherit_task_route(self, src_task_id: str, dst_task_id: str) -> None:
+        """Carry a waiting task's pinned route to its approved/revised resume task."""
+        route = self._deps.runtime.task_route(src_task_id)
+        if route is not None:
+            self._deps.runtime.stage_task_route(
+                dst_task_id, workspace=route[0], device=route[1]
+            )
+        self._deps.runtime.clear_task_route(src_task_id)
+
     async def _reject_decision(self, ctx: DecisionContext) -> dict[str, Any]:
         result, _, duplicate = await self._deps.ledger.decide_approval_task(
             thread_key=ctx.action.thread_key,
@@ -3458,6 +3471,7 @@ class NikaScheduler:
         if not result.get("ok"):
             return result
         if not duplicate:
+            self._deps.runtime.drop_task_route(ctx.task.task_id)
             await self._close_rejected_native_approval(ctx.task)
             self._runs.notify_settled(ctx.task.task_id)
             self._runs.wake_all()
@@ -3509,6 +3523,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
+        self._inherit_task_route(task.task_id, created.task_id)
         if scope:
             self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
             self._deps.runtime.bind_task_grant(created.session_id, scope)
@@ -3643,6 +3658,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
+        self._inherit_task_route(ctx.task.task_id, created.task_id)
         self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
         self._deps.runtime.bind_task_grant(created.session_id, scope)
         invalidate_plan_cache()
@@ -3693,6 +3709,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
+        self._inherit_task_route(ctx.task.task_id, created.task_id)
         if self.watch_runner is not None:
             await self.watch_runner.notify_human_decision(
                 ctx.action.thread_key, created.task_id
@@ -3986,6 +4003,7 @@ class NikaScheduler:
                 "action": "queue_delete",
                 "error": "already_started",
             }
+        self._deps.runtime.drop_task_route(retired.task_id)
         if retired.granted_approval_scope:
             self._deps.runtime.revoke_task_grant(
                 retired.session_id, retired.granted_approval_scope
@@ -4066,6 +4084,11 @@ class NikaScheduler:
             granted_approval_scope=claimed.granted_approval_scope,
         )
         if restored is not None:
+            staged = self._deps.runtime.pop_staged_task_route(claimed.task_id)
+            if staged is not None:
+                self._deps.runtime.stage_task_route(
+                    restored.task_id, workspace=staged[0], device=staged[1]
+                )
             await self._emit_queue_updated(
                 action,
                 str(claimed.specialist),
@@ -4142,6 +4165,7 @@ class NikaScheduler:
                 "action": "queue_steer",
                 "error": "turn_busy",
             }
+        self._deps.runtime.drop_task_route(claimed.task_id)
         if claimed.granted_approval_scope:
             self._deps.runtime.revoke_task_grant(
                 claimed.session_id, claimed.granted_approval_scope
@@ -4251,6 +4275,7 @@ class NikaScheduler:
         if not cancelled:
             return cancelled_compact
         for task in cancelled:
+            self._deps.runtime.drop_task_route(task.task_id)
             if task.granted_approval_scope:
                 self._deps.runtime.revoke_task_grant(
                     task.session_id, task.granted_approval_scope

@@ -309,10 +309,13 @@ class NikaToolRuntime:
         route = self._task_routes.get(task_id)
         if route is not None:
             return route
-        route = self._recent_task_routes.get(task_id)
-        if route is not None:
-            return route
         return self._staged_task_routes.get(task_id)
+
+    def recent_task_route(
+        self, task_id: str
+    ) -> tuple[str | None, str | None] | None:
+        """Last pinned route of a recently settled task (for child inheritance)."""
+        return self._recent_task_routes.get(task_id) if task_id else None
 
     def pop_staged_task_route(
         self, task_id: str
