@@ -1,12 +1,11 @@
 import { postControl } from './controls.js';
+import { HIDDEN_AGENTS, transitionAgentFocus } from './session_state.js';
 import {
   TERMINAL_RUN_STATUSES,
   isResumePayload,
   terminalEventStatus,
   threadStore,
 } from './thread_store.js';
-
-const HIDDEN_AGENTS = new Set(['wish']);
 
 const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived', 'blocked']);
 const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
@@ -56,6 +55,7 @@ export class AgentBar {
     this.focus = 'main';
     this.threadKey = '';
     this.switchSeq = 0;
+    this.resetEpoch = 0;
     this.eventSeq = 0;
     this.lifecycleSeq = 0;
     this.agentsReqSeq = 0;
@@ -64,27 +64,36 @@ export class AgentBar {
   }
 
   reset(threadKey) {
-    this.threadKey = threadKey;
+    const next = transitionAgentFocus(this, { type: 'enter', threadKey });
+    this.threadKey = next.threadKey;
+    this.focus = next.focus;
     this.agents = new Map();
     this.sessions = new Map();
     this.consultSessions = new Set();
     this.presence = new Map();
     this.settledTaskBySpec = new Map();
-    this.focus = 'main';
     this.switchSeq = 0;
+    this.resetEpoch += 1;
     this.lifecycleSeq = 0;
     this.agentsReqSeq += 1;
     this.buttons.clear();
     this.render();
+    this.hooks.onFocus(this.focus);
   }
 
   activeSessionId() {
     return this.sessions.get(this.focus) || '';
   }
 
-  load(data) {
-    const rawFocus = data.focus_specialist || 'main';
-    this.focus = HIDDEN_AGENTS.has(rawFocus) ? 'main' : rawFocus;
+  load(data, threadKey = this.threadKey) {
+    const prevKey = this.threadKey;
+    const prevFocus = this.focus;
+    const next = transitionAgentFocus(this, { type: 'sync', threadKey });
+    if (next.threadKey !== (threadKey || '')) {
+      return;
+    }
+    this.threadKey = next.threadKey;
+    this.focus = next.focus;
     this.agents = new Map();
     this.sessions = new Map();
     this.consultSessions = new Set();
@@ -113,7 +122,11 @@ export class AgentBar {
     }
     this.agents.set(this.focus, this.agents.get(this.focus) || 'idle');
     this.render();
-    this.hooks.onFocus(this.focus);
+    if (!prevKey || next.focus !== prevFocus || next.threadKey !== prevKey) {
+      this.hooks.onFocus(this.focus);
+    } else {
+      this.hooks.onSession?.();
+    }
   }
 
   trackSession(ev) {
@@ -292,7 +305,10 @@ export class AgentBar {
     if (this.focus === payload.specialist) {
       return;
     }
-    this.focus = payload.specialist;
+    this.focus = transitionAgentFocus(this, {
+      type: 'switch',
+      specialist: payload.specialist,
+    }).focus;
     this.hooks.onFocus(this.focus);
   }
 
@@ -421,6 +437,29 @@ export class AgentBar {
     }
   }
 
+  refreshAgents(list, seq = 0) {
+    const items = Array.isArray(list) ? list : [];
+    const snapshotSpecs = new Set([this.focus]);
+    for (const a of items) {
+      const spec = String(a?.specialist || '');
+      if (spec && !HIDDEN_AGENTS.has(spec)) {
+        snapshotSpecs.add(spec);
+      }
+    }
+    for (const spec of this.agents.keys()) {
+      if (!snapshotSpecs.has(spec)) {
+        this.agents.delete(spec);
+        this.sessions.delete(spec);
+        this.presence.delete(spec);
+      }
+    }
+    this.applyAgentsSnapshot(items, seq);
+    if (!this.agents.has(this.focus)) {
+      this.agents.set(this.focus, 'idle');
+    }
+    this.render();
+  }
+
   applySync(payload, ev = {}) {
     this.applySwitchSync(payload);
     if (payload.op === 'dispatch_board') {
@@ -489,15 +528,22 @@ export class AgentBar {
     if (!this.threadKey || (target === this.focus && this.agents.has(target))) {
       return;
     }
+    const epoch = this.resetEpoch;
+    const tk = this.threadKey;
     this.switchSeq += 1;
-    this.focus = target;
+    this.focus = transitionAgentFocus(this, {
+      type: 'switch',
+      specialist: target,
+    }).focus;
     this.agents.set(target, this.agents.get(target) || 'idle');
     this.render();
     this.hooks.onFocus(this.focus);
     try {
-      await postControl(this.threadKey, { action: 'switch', target });
+      await postControl(tk, { action: 'switch', target });
     } finally {
-      this.switchSeq = Math.max(0, this.switchSeq - 1);
+      if (this.resetEpoch === epoch) {
+        this.switchSeq = Math.max(0, this.switchSeq - 1);
+      }
     }
   }
 
