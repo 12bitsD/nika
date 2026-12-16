@@ -123,6 +123,9 @@ export class FeedView {
     this.scrollCache = new Map();
     this.viewKey = '';
     this.domReady = false;
+    this._loadToken = 0;
+    this._loadTimer = null;
+    this.loadingEl = null;
     this.scroller = new SmartScrollController(doc, feedEl);
     feedEl.addEventListener?.(
       'load',
@@ -171,7 +174,9 @@ export class FeedView {
       },
     );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
-    bindInternalAnchors(feedEl, doc);
+    bindInternalAnchors(feedEl, doc, () => {
+      this.scroller.unpin?.();
+    });
     this.handlers = {
       task_started: (ev) => this.onTaskStarted(ev),
       step: (ev) => this.onStep(ev),
@@ -273,8 +278,58 @@ export class FeedView {
     ) {
       return;
     } else {
-      this.scroller.scrollToBottom();
+      this.scroller.scrollToBottom({ settle: true });
     }
+  }
+
+  setHistoryLoading(active) {
+    const token = ++this._loadToken;
+    const win = this.doc.defaultView || globalThis;
+    const clearTimer = win.clearTimeout || globalThis.clearTimeout;
+    if (this._loadTimer !== null) {
+      clearTimer(this._loadTimer);
+      this._loadTimer = null;
+    }
+    const clearIndicator = () => {
+      this.loadingEl?.remove();
+      this.loadingEl = null;
+      this.feedEl.classList?.remove('is-history-loading');
+      this.feedEl.removeAttribute?.('aria-busy');
+    };
+    if (!active) {
+      clearIndicator();
+      return;
+    }
+    // Background reloads with turns on screen or an already-active initial
+    // load (e.g. retry backoff) keep their current state without re-flashing.
+    if (this.turns.size > 0 || this.loadingEl) {
+      return;
+    }
+    const setTimer = win.setTimeout || globalThis.setTimeout;
+    this._loadTimer = setTimer(() => {
+      this._loadTimer = null;
+      if (token !== this._loadToken || this.turns.size > 0 || !this.inner) {
+        return;
+      }
+      clearIndicator();
+      this.feedEl.classList?.add('is-history-loading');
+      this.feedEl.setAttribute?.('aria-busy', 'true');
+      announceStatus(this.doc, '正在加载会话…');
+      const el = this.doc.createElement('div');
+      el.className = 'feed-loading';
+      el.setAttribute?.('aria-hidden', 'true');
+      const dots = this.doc.createElement('span');
+      dots.className = 'feed-loading-dots';
+      for (let i = 0; i < 3; i += 1) {
+        dots.appendChild(this.doc.createElement('i'));
+      }
+      const label = this.doc.createElement('span');
+      label.textContent = '正在加载会话…';
+      el.append(dots, label);
+      this.inner.appendChild(el);
+      this.loadingEl = el;
+    }, 180);
+    this._loadTimer?.unref?.();
   }
 
   handleImageLoad(img, prevH = 0) {
@@ -314,6 +369,7 @@ export class FeedView {
 
   reset() {
     this.domReady = false;
+    this.setHistoryLoading(false);
     this.historyMeta = {};
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
@@ -356,6 +412,7 @@ export class FeedView {
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
+    this.scroller.observeContent?.();
   }
 
   consumeResumeLatch(view) {
@@ -393,6 +450,7 @@ export class FeedView {
   locateTurn(taskId) {
     const view = this.turns.get(taskId);
     if (!view?.dispatchCard) return;
+    this.scroller.unpin?.();
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
     void view.dispatchCard.root.offsetWidth;
