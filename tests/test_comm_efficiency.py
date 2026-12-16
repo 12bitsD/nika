@@ -16,14 +16,6 @@ from nextloop import (
     ModelResponse,
     ToolCall,
 )
-from support import (
-    LocalPocketContractServer,
-    build_ledger_store,
-    load_integration_packs,
-    pocket_http_client,
-    register_integration_tools,
-    wait_for_condition,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -35,13 +27,21 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.feishu import RecordedFeishuTransport
-from nika.ledger_records import ChildTaskSpec, TaskRecord
-from nika.run_queue import RunQueue
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.run_queue import RunQueue
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec, TaskRecord
+from tests.support import (
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+    wait_for_condition,
+)
 
 
 def _child_spec(
@@ -69,19 +69,19 @@ async def test_human_ingress_jumps_ahead_of_queued_background_dispatches(
         )
         bg1 = await ledger.create_card_agent_task(
             _child_spec(
-                "web:b", "b1", TaskKind.DISPATCH, "coder", "bg queued 1"
+                "web:a", "b1", TaskKind.DISPATCH, "coder", "bg queued 1"
             )
         )
         bg2 = await ledger.create_card_agent_task(
             _child_spec(
-                "web:c", "c1", TaskKind.DISPATCH, "coder", "bg queued 2"
+                "web:a", "c1", TaskKind.DISPATCH, "coder", "bg queued 2"
             )
         )
         human = await ledger.create_card_agent_task(
-            _child_spec("web:d", "u1", TaskKind.INGRESS, "coder", "boss urgent")
+            _child_spec("web:a", "u1", TaskKind.INGRESS, "coder", "boss urgent")
         )
         await ledger.mark_task_running(running.task_id)
-        queue = await ledger.list_specialist_queue("coder")
+        queue = await ledger.list_session_queue(running.session_id)
         assert [t.task_id for t in queue] == [
             running.task_id,
             human.task_id,
@@ -89,7 +89,7 @@ async def test_human_ingress_jumps_ahead_of_queued_background_dispatches(
             bg2.task_id,
         ]
         await ledger.settle_delivered(running.task_id, "fm_a", "ok")
-        nxt = await ledger.get_next_queued_specialist_task("coder")
+        nxt = await ledger.get_next_queued_session_task(running.session_id)
         assert nxt is not None and nxt.task_id == human.task_id
     finally:
         await ledger.close()
@@ -192,6 +192,8 @@ class _ScriptedMainCoderProvider:
         }
         if self.async_mode:
             payload["wait"] = False
+        else:
+            payload["wait"] = True
         return ModelResponse(
             tool_calls=(
                 ToolCall("mp_1", "message_peer", json.dumps(payload)),
@@ -372,7 +374,7 @@ async def test_cancel_running_child_task_stops_execution(
 
 
 def test_relative_read_falls_back_to_workspace_root(tmp_path: Path) -> None:
-    from nika.wiki import WikiMount, _read_target_path
+    from nika.memory.wiki import WikiMount, _read_target_path
 
     ws = tmp_path / "ws"
     wiki_work = ws / "wiki_work"
@@ -390,7 +392,7 @@ def test_relative_read_falls_back_to_workspace_root(tmp_path: Path) -> None:
 def test_user_intervention_extracted_from_live_surface_user_message() -> None:
     from nextloop import EventType, NewEvent
 
-    from nika.team_ops import _extract_user_interventions
+    from nika.runtime.team_ops import _extract_user_interventions
 
     ev = NewEvent(
         event_type=EventType.USER_MESSAGE,
@@ -541,6 +543,7 @@ class _RollbackProvider:
                 "specialist": "coder",
                 "message": "new task",
                 "cancel_task_id": self.old_task_id,
+                "wait": True,
             }
             return ModelResponse(
                 tool_calls=(
@@ -693,7 +696,7 @@ async def test_superseded_running_task_restores_files_before_next_task(
 def test_file_write_journal_skips_external_edits_and_noop(
     tmp_path: Path,
 ) -> None:
-    from nika.write_journal import FileWriteJournal
+    from nika.core.write_journal import FileWriteJournal
 
     journal = FileWriteJournal()
     target = tmp_path / "a.py"
@@ -718,7 +721,7 @@ def test_file_write_journal_skips_external_edits_and_noop(
 async def test_ledger_hot_paths_use_composite_indexes_and_returning(
     tmp_path: Path,
 ) -> None:
-    from nika.db import _LATEST_CARD_AGENT_SQL
+    from nika.storage.db import _LATEST_CARD_AGENT_SQL
 
     ledger = build_ledger_store(tmp_path / "idx.db").ledger
     try:
@@ -879,11 +882,11 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
 ) -> None:
     from collections.abc import Callable
 
-    from nika.message_context import (
+    from nika.runtime.message_context import (
         describe_sender,
-        load_specialist_queue,
+        load_session_queue,
     )
-    from nika.team_ops import _handle_queue
+    from nika.runtime.team_ops import _handle_queue
 
     ledger = NikaLedger(tmp_path / "snap.db")
     try:
@@ -941,7 +944,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
         thread = await ledger.get_thread("web:card_x")
 
         parent = await ledger.get_task(active.parent_task_id or "")
-        q_tasks = await ledger.list_specialist_queue("coder", limit=5)
+        q_tasks = await ledger.list_session_queue(active.session_id, limit=5)
         parents = await ledger.get_tasks_by_ids(
             [t.parent_task_id or "" for t in q_tasks]
         )
@@ -969,7 +972,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
             return await orig_fast(fn)
 
         monkeypatch.setattr(ledger, "_read_fast", _counting_fast)
-        from nika.message_context import build_turn_envelope
+        from nika.runtime.message_context import build_turn_envelope
 
         env = await build_turn_envelope(ledger, active, thread)
         env_reads = len(reads)
@@ -984,7 +987,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
             assert line in env
         assert "发版热修" in env and "x" * 200 not in env
         assert "发版热修" in team_out.content
-        queue_view = await load_specialist_queue(ledger, "coder", limit=5)
+        queue_view = await load_session_queue(ledger, active.session_id, limit=5)
         assert queue_view[0].task.task_id == running.task_id
     finally:
         await ledger.close()
@@ -993,9 +996,9 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
 async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
     tmp_path: Path,
 ) -> None:
-    from nika.ledger_records import task_prompt_preview
-    from nika.message_context import load_specialist_queue
-    from nika.team_ops import _TEAM_SPECIALISTS, _handle_queue
+    from nika.runtime.message_context import load_session_queue
+    from nika.runtime.team_ops import _TEAM_SPECIALISTS, _handle_queue
+    from nika.storage.ledger_records import task_prompt_preview
 
     ledger = NikaLedger(tmp_path / "topn.db")
     try:
@@ -1021,7 +1024,7 @@ async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
         resident = await ledger.get_latest_card_agent("web:topn", "coder")
         assert resident is not None
         expected = task_prompt_preview(resident, limit=42)
-        view = await load_specialist_queue(ledger, "coder", limit=6)
+        view = await load_session_queue(ledger, resident.session_id, limit=6)
         assert expected and view[0].preview == expected
 
         t0 = time.perf_counter()
@@ -1095,10 +1098,10 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
 
             async def _spy_sleep(
                 delay: float = 0, *args: object, **kwargs: object
-            ) -> object:
+            ) -> None:
                 if tracking_sleep and delay >= 0.05:
                     long_sleeps.append(delay)
-                return await real_sleep(  # type: ignore[arg-type]
+                await real_sleep(
                     delay, *args, **kwargs
                 )
 
@@ -1291,7 +1294,7 @@ def test_workspace_grep_prunes_heavy_dirs_and_stops_at_60_hits(
 ) -> None:
     import re
 
-    from nika import workspace as w
+    from nika.workspace import workspace as w
 
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
@@ -1345,7 +1348,7 @@ def test_workspace_grep_skips_unreadable_dirs_and_matches_crlf_anchors(
 ) -> None:
     import os
 
-    from nika import workspace as w
+    from nika.workspace import workspace as w
 
     root = tmp_path / "crlf"
     (root / "build").mkdir(parents=True)
@@ -1554,8 +1557,8 @@ def _long_turn_drafts(t: int, steer: str) -> list[Any]:
 async def test_long_session_telemetry_projects_only_target_turn_slice(
     tmp_path: Path,
 ) -> None:
-    from nika.message_context import USER_STEER_PREFIX
-    from nika.team_ops import (
+    from nika.runtime.message_context import USER_STEER_PREFIX
+    from nika.runtime.team_ops import (
         _extract_user_interventions,
         _group_turns_with_tools,
         extract_turn_telemetry,
@@ -1649,7 +1652,7 @@ async def test_recovery_resumes_detached_async_child_and_wakes_main(
             )
             blocker = await storage.ledger.create_card_agent_task(
                 _child_spec(
-                    "web:blocker", "blk1", TaskKind.INGRESS, "coder", "hold"
+                    "web:crash_async", "blk1", TaskKind.INGRESS, "coder", "hold"
                 )
             )
             await storage.ledger.mark_task_running(blocker.task_id)
@@ -2017,7 +2020,7 @@ async def test_preview_bridge_preserves_delta_events_and_slices_latest_turn(
         SurfaceOp,
     )
 
-    from nika.events import OutputEventBus, UnifiedPreviewBridge
+    from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
 
     storage = build_ledger_store(tmp_path / "bridge_coalesce.db")
     store = storage.store
@@ -2120,7 +2123,7 @@ async def test_preview_bridge_flush_waits_for_inflight_tool_projection(
         SurfaceOp,
     )
 
-    from nika.events import OutputEventBus, UnifiedPreviewBridge
+    from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
 
     storage = build_ledger_store(tmp_path / "bridge_flush_race.db")
     store = storage.store

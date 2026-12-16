@@ -7,18 +7,18 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import STATIC_URI as _STATIC
-from support import build_ledger_store
-from support import run_web_module as _run_node
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.sessions import register_session_tools
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.runtime.sessions import register_session_tools
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import build_ledger_store
+from tests.support import run_web_module as _run_node
 
 
 class _NoopScheduler:
@@ -324,7 +324,7 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
     tmp_path: Path,
 ) -> None:
     from nika.contracts import TaskStatus
-    from nika.history_view import HISTORY_CACHE
+    from nika.runtime.history_view import HISTORY_CACHE
 
     HISTORY_CACHE.clear()
     ledger = NikaLedger(tmp_path / "cache_perf.db")
@@ -343,13 +343,22 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
             assert first["events"] == second["events"]
             assert HISTORY_CACHE.hits > hits_before
 
-            tasks = await ledger.list_tasks_for_thread("web:perf")
-            tid = tasks[0].task_id
-            await ledger.set_task_status(tid, TaskStatus.RUNNING)
+            fresh = await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id="ev_cache_update",
+                    source="web",
+                    thread_key="web:perf",
+                    prompt="cache update",
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert fresh.task is not None
+            tid = fresh.task.task_id
+            assert await ledger.mark_task_running(tid)
             await bus.emit(
                 thread_key="web:perf",
                 task_id=tid,
-                session_id=tasks[0].session_id,
+                session_id=fresh.task.session_id,
                 specialist="main",
                 kind="step",
                 payload={"step": 99, "status": "running"},

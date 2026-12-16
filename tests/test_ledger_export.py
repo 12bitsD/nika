@@ -18,14 +18,6 @@ from nextloop import (
     NewEvent,
     SQLiteEventStore,
 )
-from support import (
-    REPO_ROOT,
-    IntegrationStack,
-    chat_message_payload,
-    integration_stack,
-    record_session_turn,
-    write_minimal_config,
-)
 
 from nika import cli as nika_cli
 from nika.cli import main as cli_main
@@ -41,10 +33,18 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger
-from nika.export import _redact_secrets, _write_grouped_jsonl
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.daemon.export import _redact_secrets, _write_grouped_jsonl
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
+from tests.support import (
+    REPO_ROOT,
+    IntegrationStack,
+    chat_message_payload,
+    integration_stack,
+    record_session_turn,
+    write_minimal_config,
+)
 
 _stage4_Stage4Stack = IntegrationStack
 _stage4_stack = integration_stack
@@ -457,7 +457,15 @@ async def _stage4_verify_offline_recover_and_cli_guards(
         q_after = await check_ledger.get_task(ids[1])
         p_after = await check_ledger.get_task(ids[0])
         assert q_after is not None and q_after.status == TaskStatus.QUEUED
-        assert p_after is not None and p_after.status == TaskStatus.BLOCKED
+        assert p_after is not None and p_after.status == TaskStatus.DONE
+        assert p_after.final_message_id == "fm_crash_1"
+        pending = await check_ledger.list_pending_outbox()
+        assert any(r.text == "RECOVERED_FINAL_OK" for r in pending)
+        unknown = check_ledger._conn.execute(
+            "SELECT 1 FROM session_events "
+            "WHERE event_type = 'delivery/unknown' LIMIT 1"
+        ).fetchone()
+        assert unknown is None
     finally:
         await check_ledger.close()
     sym_out = tmp_path / "sym_bak.db"

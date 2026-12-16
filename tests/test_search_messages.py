@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from nextloop import (
     CandidateRequest,
     EventType,
@@ -20,16 +21,7 @@ from nextloop import (
     SQLiteEventStore,
     SurfaceOp,
 )
-from support import (
-    STATIC_URI,
-    chat_message_payload,
-    make_minimal_packs,
-    record_session_turn,
-    run_web_module,
-)
 
-from nika.attachments import AttachmentStore
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -39,15 +31,24 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.fork_ops import fork_thread
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION, ChildTaskSpec
+from nika.core.attachments import AttachmentStore
+from nika.core.tools import NikaToolRuntime
 from nika.redaction import redact_secrets
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.trace_tools import purge_eligible_threads, register_trace_tools
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.fork_ops import fork_thread
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.trace_tools import purge_eligible_threads, register_trace_tools
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import (
+    STATIC_URI,
+    chat_message_payload,
+    make_minimal_packs,
+    record_session_turn,
+    run_web_module,
+)
 
 
 def _tool_call_payload(name: str, arguments: str, call_id: str) -> dict[str, Any]:
@@ -224,7 +225,7 @@ async def test_fts_query_fuzz_never_raises_500(tmp_path: Path) -> None:
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     auth = SingleUserAuth.from_plaintext("search-pass-1")
-    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))
+    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))  # type: ignore[arg-type]
     login = await auth.login_async("127.0.0.1", "search-pass-1")
     cookies = {"nika_session": login.token}
     try:
@@ -290,7 +291,7 @@ async def test_fts_index_and_api_never_persist_plaintext_secrets(
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     auth = SingleUserAuth.from_plaintext("search-pass-1")
-    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))
+    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))  # type: ignore[arg-type]
     login = await auth.login_async("127.0.0.1", "search-pass-1")
     cookies = {"nika_session": login.token}
     rsa_body = "MIIEowIBAAKCAQEA7f8s9dSecretKeyMaterial1234567890abcdef"
@@ -587,7 +588,7 @@ async def test_fts_failed_cancelled_and_retried_turns_remain_searchable(
             provider=provider,
             runtime=NikaToolRuntime(),
             packs=make_minimal_packs(),
-            feishu_transport=None,
+            feishu_transport=None,  # type: ignore[arg-type]
         )
     )
     try:
@@ -782,9 +783,9 @@ async def test_fts_search_api_auth_filters_and_bounds(tmp_path: Path) -> None:
     db_path = tmp_path / "api.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
-    unauth_app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger))
+    unauth_app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger))  # type: ignore[arg-type]
     auth = SingleUserAuth.from_plaintext("search-pass-1")
-    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))
+    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))  # type: ignore[arg-type]
     login = await auth.login_async("127.0.0.1", "search-pass-1")
     cookies = {"nika_session": login.token}
     try:
@@ -948,7 +949,7 @@ async def test_schema_v12_migration_drops_legacy_fts_without_sync_backfill(
     try:
         assert migrate_ms < 200
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert int(ver) == SCHEMA_VERSION == 14
+        assert int(ver) == SCHEMA_VERSION == 20
         old = ledger._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='trace_search_fts'"
         ).fetchone()
@@ -1149,33 +1150,35 @@ def test_redaction_truncated_pem_preserves_following_logs() -> None:
 async def test_index_tx_budget_starts_after_write_lock_acquired(
     tmp_path: Path,
 ) -> None:
-    from collections.abc import Iterator
-    from contextlib import contextmanager
-
-    from nika.search_index import index_search_backlog_locked_conn
+    from nika.storage.search_index import index_search_backlog
 
     db_path = tmp_path / "txbudget.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
+    other = sqlite3.connect(str(db_path))
     try:
         await _seed_thread_turn(
-            ledger, store, event_id="web:tx1", thread_key="web:tx", prompt="tx_budget_probe_needle"
+            ledger,
+            store,
+            event_id="web:tx1",
+            thread_key="web:tx",
+            prompt="tx_budget_probe_needle",
         )
-
-        @contextmanager
-        def _slow_lock_tx() -> Iterator[sqlite3.Connection]:
-            with ledger._write_tx() as conn:
-                time.sleep(0.14)
-                yield conn
+        other.execute("BEGIN IMMEDIATE")
+        idx_task = asyncio.create_task(
+            index_search_backlog(ledger, tx_budget_ms=60.0)
+        )
+        # Hold the DB write lock for 140ms (>60ms tx budget) after snapshot.
+        await asyncio.sleep(0.14)
+        other.execute("ROLLBACK")
 
         # 140ms lock wait > 60ms tx budget: must still commit once lock is held.
-        indexed = index_search_backlog_locked_conn(
-            ledger._conn, _slow_lock_tx, tx_budget_ms=60.0
-        )
+        indexed = await idx_task
         assert indexed > 0
         hits, _ = await ledger.search_messages("tx_budget_probe_needle")
         assert len(hits) == 1
     finally:
+        other.close()
         store.close()
         await ledger.close()
 
@@ -1446,3 +1449,89 @@ async def test_case_sensitive_search_uses_fts_prefilter_and_exposes_timeout_reas
     finally:
         store.close()
         await ledger.close()
+
+
+async def test_index_budget_interruption_never_reports_empty_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #90 R1 P1: budget rollback must shrink/retry, never return 0 early."""
+    from nika.storage.search_index import index_search_backlog
+
+    for rnd in range(10):
+        db_path = tmp_path / f"budget_{rnd}.db"
+        ledger = NikaLedger(db_path)
+        store = SQLiteEventStore(str(db_path))
+        try:
+            _tid, sid = await _seed_thread_turn(
+                ledger,
+                store,
+                event_id=f"web:b{rnd}",
+                thread_key=f"web:budget{rnd}",
+                prompt="seed",
+            )
+            epoch, seq, _ = await store.attach_writer(sid, force=True)
+            events = [
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    1,
+                    payload=_tool_result_payload(
+                        f"c{i}",
+                        "bash",
+                        f"row {i} OperationalError database timeout "
+                        f"payload roundneedle{rnd}_{i} 数据库加密方案 {i % 17}",
+                    ),
+                )
+                for i in range(3000)
+            ]
+            await store.append(sid, epoch, seq + 1, events)
+            calls = 0
+            while True:
+                n = await index_search_backlog(
+                    ledger,
+                    max_rows=500,
+                    max_bytes=750_000,
+                    tx_budget_ms=25.0,
+                )
+                if n == 0:
+                    break
+                calls += 1
+                assert calls < 3000, "index loop failed to make progress"
+            assert await ledger.search_backlog_size() == 0, (
+                f"round {rnd} left residual backlog after {calls} batches"
+            )
+            hits, partial = await ledger.search_messages(
+                f"roundneedle{rnd}_2999",
+            )
+            assert not partial
+            assert len(hits) == 1, f"round {rnd} left unindexed tail"
+
+            # Persistent budget abort even at 1 row must raise, never 0.
+            epoch2, seq2, _ = await store.attach_writer(sid, force=True)
+            await store.append(
+                sid,
+                epoch2,
+                seq2 + 1,
+                [
+                    NewEvent(
+                        EventType.TOOL_RESULT,
+                        2,
+                        1,
+                        payload=_tool_result_payload(
+                            "cx", "bash", "impossible budget needle"
+                        ),
+                    )
+                ],
+            )
+            import nika.storage.search_index as si
+
+            def _always_abort(*_a: Any, **_kw: Any) -> bool:
+                raise si._SearchTxBudgetExceeded("interrupted")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(si, "_commit_search_batch", _always_abort)
+                with pytest.raises(sqlite3.OperationalError):
+                    await index_search_backlog(ledger, max_rows=50)
+        finally:
+            store.close()
+            await ledger.close()

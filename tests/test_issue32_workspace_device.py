@@ -15,7 +15,7 @@ import pytest
 from support import STATIC_URI as _STATIC
 from support import build_ledger_store, init_git_repo, run_web_module
 
-from nika.auth import SingleUserAuth
+from nika.web.auth import SingleUserAuth
 from nika.config import DeviceLinkConfig
 from nika.contracts import (
     IngressEnvelope,
@@ -24,16 +24,16 @@ from nika.contracts import (
     SessionIdentity,
     TaskKind,
 )
-from nika.db import NikaLedger
-from nika.device_link import DeviceLinkRunner
-from nika.fork_ops import fork_thread
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION
-from nika.memory_prefix import SoftAwareness, format_soft_awareness
-from nika.plan_mode import register_plan_tools
+from nika.storage.db import NikaLedger
+from nika.workspace.device_link import DeviceLinkRunner
+from nika.runtime.fork_ops import fork_thread
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.storage.ledger_records import SCHEMA_VERSION
+from nika.memory.memory_prefix import SoftAwareness, format_soft_awareness
+from nika.workspace.plan_mode import register_plan_tools
 from nika.proc import BoundedProcessResult
-from nika.tools import NikaToolRuntime
-from nika.workspace import BASH_SPEC, WorkspaceMount, register_workspace_tools
+from nika.core.tools import NikaToolRuntime
+from nika.workspace.workspace import BASH_SPEC, WorkspaceMount, register_workspace_tools
 
 
 @dataclass
@@ -366,9 +366,9 @@ async def test_t32_6_switch_preserves_order_etag_and_coalesces_device(
 ) -> None:
     from support import AckModelProvider, make_scheduler_deps
 
-    from nika.scheduler import NikaScheduler
+    from nika.runtime.scheduler import NikaScheduler
 
-    assert SCHEMA_VERSION == 14
+    assert SCHEMA_VERSION == 20
     ws_a = tmp_path / "repo-a"
     ws_a.mkdir()
     storage = build_ledger_store(tmp_path / "ord32.db")
@@ -465,7 +465,7 @@ def test_t32_6b_migrates_v13_threads_with_default_local(tmp_path: Path) -> None:
         }
         assert "device" in cols
         ver = migrated._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 14
+        assert ver == 20
         row = migrated._conn.execute(
             "SELECT device, updated_at FROM threads WHERE thread_key='web:old'"
         ).fetchone()
@@ -494,7 +494,7 @@ async def test_t32_7_workspaces_bounded_timeout_and_symlink_safety(
     ledger = NikaLedger(tmp_path / "wslist32.db")
     await ledger.set_thread_workspace("web:slow", str(roots / "repo-9"))
     app, auth = _make_app(tmp_path, ledger, roots=(roots,))
-    from nika.workspace_browser import WorkspaceGitReader
+    from nika.workspace.workspace_browser import WorkspaceGitReader
 
     orig_status = WorkspaceGitReader.status
 
@@ -650,8 +650,9 @@ async def test_t32_10_put_workspace_and_device_contracts(
                 "/api/threads/web:draft-new/workspace",
                 json={"workspace": str(ws)},
             )
-            assert r_new_ws.status_code == 404
-            assert await ledger.get_thread("web:draft-new") is None
+            assert r_new_ws.status_code == 200
+            draft_row = await ledger.get_thread("web:draft-new")
+            assert draft_row is not None and draft_row.workspace == "repo-ok" 
 
             await _seed_task(ledger, "web:exist")
             before = await ledger.get_thread("web:exist")
@@ -712,7 +713,7 @@ async def test_t32_10_put_workspace_and_device_contracts(
             )
             assert r_ws.status_code == 200
             cur = await ledger.get_thread("web:exist")
-            assert cur is not None and cur.workspace == str(ws)
+            assert cur is not None and cur.workspace == "repo-ok"
             r_clr = await client.put(
                 "/api/threads/web:exist/workspace", json={"workspace": ""}
             )
@@ -821,8 +822,7 @@ def test_t32_9_frontend_thread_switch_race_and_unified_setters() -> None:
     assert not any(p["url"].endswith("/web%3Aa/workspace") for p in out["puts"])
 
     race_out = run_web_module(
-        "import { ComposerController } from "
-        "'file:///root/.cache/nika-wave16/src/nika/static/composer.js';\n"
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
         "let cur = 'web:a';\n"
         "const rows = new Map([\n"
         "  ['web:a', { thread_key: 'web:a', workspace: 'ws-a', device: "
@@ -910,7 +910,7 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
 
     from support import AckModelProvider, make_scheduler_deps
 
-    from nika.scheduler import NikaScheduler
+    from nika.runtime.scheduler import NikaScheduler
 
     storage = build_ledger_store(tmp_path / "home" / "e2e.db")
     ledger = storage.ledger
@@ -1255,7 +1255,7 @@ async def test_t32_5b_production_assembly_routes_default_remote_device(
 
     from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
     from nika.daemon.assembly import _assemble_serve_tool_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
 
     ws = tmp_path / "project"
     ws.mkdir()

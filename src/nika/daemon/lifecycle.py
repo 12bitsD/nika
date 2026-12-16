@@ -18,38 +18,41 @@ from typing import Any
 import httpx
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..attachments import AttachmentStore
-from ..auth import SingleUserAuth
-from ..config import (
+from nika.config import (
     NikaConfig,
     ensure_nika_home,
     home_layout,
     load_nika_config,
     load_secrets_env,
 )
-from ..db import NikaLedger
-from ..delivery import SchedulerDeps
-from ..eval.runner import (
-    build_http_client,
-    build_openai_provider,
-    load_provider_settings,
-)
-from ..events import OutputEventBus
-from ..extensions import FilesystemExtensionEngine
-from ..feishu import FeishuTransport
-from ..feishu_live import (
+from nika.core.attachments import AttachmentStore
+from nika.core.wish_mode import WISH_SPECIALIST
+from nika.im.feishu import FeishuTransport
+from nika.im.feishu_live import (
     FeishuCliEventBridge,
     FeishuStateSyncListener,
     FeishuWsBridge,
 )
-from ..http_app import HttpDaemonDeps, NikaHttpServer
-from ..im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
-from ..models import RoutingModelProvider
-from ..pocket import PocketAdapter
-from ..scheduler import NikaScheduler
-from ..schedules import ScheduleRunner
-from ..wiki_registry import WikiRegistry
-from ..wish_mode import WISH_SPECIALIST
+from nika.im.pocket import PocketAdapter
+from nika.memory.memory_ops import register_memory_ops_tool
+from nika.memory.memory_prefix import TaskMemorySnapshotter
+from nika.memory.wiki_registry import WikiRegistry
+from nika.models.models import (
+    RoutingModelProvider,
+    build_http_client,
+    build_openai_provider,
+    load_provider_settings,
+)
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.watch.schedules import ScheduleRunner
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.local_jobs import LocalJobManager
+
 from .assembly import (
     ConfiguredServeRuntime,
     _apply_boot_grants,
@@ -62,6 +65,7 @@ from .assembly import (
     _select_feishu_transport,
     build_configured_serve_runtime,
 )
+from .im_runtime import FeishuBridgeSupervisor, stop_bridge_safely
 from .maintenance import _build_dreaming_engine, _ServeMaintenance
 
 logger = logging.getLogger(__name__)
@@ -146,7 +150,9 @@ class _ServeResources:
     listener: FeishuStateSyncListener | None = None
     ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
     extension_engine: FilesystemExtensionEngine | None = None
+    local_jobs: LocalJobManager | None = None
     poll_task: asyncio.Task[None] | None = None
+    maintenance_task: asyncio.Task[None] | None = None
     search_index_task: asyncio.Task[None] | None = None
     watch_settle_task: asyncio.Task[None] | None = None
     hup_registered: bool = False
@@ -172,6 +178,54 @@ def _load_serve_assets(
     wiki_reg = WikiRegistry(cfg.wikis) if cfg.wikis else None
     home.pid_path.write_text(str(os.getpid()), encoding="utf-8")
     return auth, mem_dir, wiki_reg
+
+
+def _expose_wiki_registry_tools(
+    cfg: NikaConfig,
+    packs: Mapping[str, Any],
+    specialist_tools: dict[str, frozenset[str]],
+    wiki_registry: WikiRegistry | None,
+    explicit_roles: frozenset[str] = frozenset(),
+) -> None:
+    """Expose opt-in Wiki backflow without widening explicit admin overrides."""
+    if not cfg.dreaming.runtime_ops or wiki_registry is None:
+        return
+    for role, pack in packs.items():
+        if pack.hidden or role in explicit_roles:
+            continue
+        base = specialist_tools.get(role, pack.tools)
+        extra = {"wiki_locate", "wiki_read"}
+        if "wiki" in pack.tools:
+            extra.add("wiki_propose_or_write")
+        specialist_tools[role] = base | extra
+
+
+def _wire_runtime_memory_ops(
+    runtime: Any,
+    ledger: NikaLedger,
+    cfg: NikaConfig,
+    packs: Mapping[str, Any],
+    specialist_tools: dict[str, frozenset[str]],
+    existing: TaskMemorySnapshotter | None = None,
+    *,
+    explicit_roles: frozenset[str] = frozenset(),
+) -> TaskMemorySnapshotter | None:
+    if not cfg.dreaming.runtime_ops:
+        return None
+    tm = existing or TaskMemorySnapshotter(cfg.runtime.memory_dir)
+
+    def _on_update(tid: str, op: Any, res: Any) -> None:
+        if res.get("ok"):
+            tm.record_update(tid, f"[{op.scope}] {op.op}: {op.text or op.topic}")
+
+    register_memory_ops_tool(
+        runtime, ledger, cfg.runtime.memory_dir, on_update=_on_update
+    )
+    main_pack = packs.get("main")
+    if main_pack is not None and "main" not in explicit_roles:
+        base = specialist_tools.get("main", main_pack.tools)
+        specialist_tools["main"] = base | {"memory_ctl"}
+    return tm
 
 
 async def _close_model_provider(provider: ModelProvider) -> None:
@@ -238,6 +292,7 @@ async def _stop_serve_background(
         loop.remove_signal_handler(sighup)
     bg_all = (
         resources.poll_task,
+        resources.maintenance_task,
         resources.watch_settle_task,
         resources.search_index_task,
     )
@@ -255,6 +310,8 @@ async def _stop_serve_background(
         await stop_bridge_safely(resources.ws_bridge)
     if resources.listener is not None:
         await resources.listener.stop()
+    if resources.local_jobs is not None:
+        await resources.local_jobs.close()
     for task in tuple(resources.config_reload_tasks):
         task.cancel()
     if resources.config_reload_tasks:
@@ -414,7 +471,9 @@ async def serve_async(
         ws_bridge: FeishuCliEventBridge | FeishuWsBridge | None = None
         extension_engine: FilesystemExtensionEngine | None = None
         poll_task: asyncio.Task[None] | None = None
+        maintenance_task: asyncio.Task[None] | None = None
         search_index_task: asyncio.Task[None] | None = None
+        watch_settle_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
             store = SQLiteEventStore(str(spec.db_path))
@@ -431,8 +490,12 @@ async def serve_async(
                 bus=bus, transport=tx, ledger=ledger
             )
             extension_engine = FilesystemExtensionEngine(
-                spec.extensions_dir
+                spec.extensions_dir, env=merged_env
             )
+            local_jobs = LocalJobManager(
+                spec.home_dir, ledger, base_env=merged_env
+            )
+            await local_jobs.reconcile()
             status_state: dict[str, Any] = {
                 "latest_dreamed_at": None,
                 "memory_head": "",
@@ -448,14 +511,27 @@ async def serve_async(
                 env=merged_env,
                 callback_http=cb_http,
                 lark_cli_available=runtime_hooks.lark_cli_available(),
+                local_jobs=local_jobs,
             )
             wiki_reg = configured.wiki_registry
             runtime = configured.runtime
             packs = configured.packs
+            explicit_roles = frozenset(configured.specialist_tools)
+            specialist_tools = dict(configured.specialist_tools)
+            _expose_wiki_registry_tools(
+                cfg, packs, specialist_tools, wiki_reg, explicit_roles
+            )
+            task_memory = _wire_runtime_memory_ops(
+                runtime,
+                ledger,
+                cfg,
+                packs,
+                specialist_tools,
+                explicit_roles=explicit_roles,
+            )
             listener._hidden_roles = frozenset(
                 str(k) for k, p in packs.items() if p.hidden
             ) | {WISH_SPECIALIST}
-            specialist_tools = configured.specialist_tools
             specialist_mcp_configs = configured.specialist_mcp_configs
             await extension_engine.run_lifecycle_hook(
                 "daemon_up", {"port": spec.port}
@@ -518,9 +594,13 @@ async def serve_async(
                     workspace_roots=tuple(
                         r.expanduser() for r in cfg.workspace.roots
                     ),
+                    worktrees=getattr(runtime, "worktree_manager", None),
+                    task_memory=task_memory,
+                    skill_routing=cfg.skill_routing,
+                    skills_config=cfg.skills,
                 )
             )
-            from ..watches import WatchRunner
+            from nika.watch.watches import WatchRunner
 
             watch_runner = WatchRunner(
                 ledger,
@@ -610,6 +690,8 @@ async def serve_async(
                 return status
 
             async def _poll_schedules() -> None:
+                interval = 30.0
+                next_tick = loop.time()
                 while True:
                     try:
                         await watch_runner.poll_due()
@@ -619,13 +701,33 @@ async def serve_async(
                             ledger,
                             memory_head=runtime_hooks.memory_head,
                         )
-                        async with reload_lock:
-                            await maintenance.poll()
                     except asyncio.CancelledError:
                         raise
                     except Exception:
                         logger.exception("Schedule polling failed")
-                    await asyncio.sleep(30.0)
+                    next_tick += interval
+                    delay = next_tick - loop.time()
+                    if delay <= 0:
+                        next_tick = loop.time()
+                        delay = interval
+                    await asyncio.sleep(delay)
+
+            async def _maintenance_loop() -> None:
+                interval = 30.0
+                next_tick = loop.time()
+                while True:
+                    try:
+                        await maintenance.poll()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("Maintenance polling failed")
+                    next_tick += interval
+                    delay = next_tick - loop.time()
+                    if delay <= 0:
+                        next_tick = loop.time()
+                        delay = interval
+                    await asyncio.sleep(delay)
 
             def _status_provider() -> dict[str, Any]:
                 return {
@@ -666,6 +768,7 @@ async def serve_async(
                                 runtime_hooks.lark_cli_available()
                             ),
                             skill_admin=configured.skill_admin,
+                            local_jobs=local_jobs,
                         )
                         next_resolver: Callable[[str], ModelProvider] | None = (
                             None
@@ -716,11 +819,32 @@ async def serve_async(
                     next_configured.runtime.handoff_sessions_from(deps.runtime)
                     deps.runtime = next_configured.runtime
                     deps.packs = next_configured.packs
-                    deps.specialist_tools = next_configured.specialist_tools
+                    next_explicit = frozenset(next_configured.specialist_tools)
+                    deps.specialist_tools = dict(next_configured.specialist_tools)
                     deps.specialist_mcp_configs = (
                         next_configured.specialist_mcp_configs
                     )
                     sched._register_orchestration_tools()
+                    _expose_wiki_registry_tools(
+                        next_cfg,
+                        deps.packs,
+                        deps.specialist_tools,
+                        next_configured.wiki_registry,
+                        next_explicit,
+                    )
+                    next_tm = _wire_runtime_memory_ops(
+                        deps.runtime,
+                        ledger,
+                        next_cfg,
+                        deps.packs,
+                        deps.specialist_tools,
+                        deps.task_memory,
+                        explicit_roles=next_explicit,
+                    )
+                    deps.task_memory = next_tm
+                    sched._task_memory = next_tm
+                    deps.skill_routing = next_cfg.skill_routing
+                    deps.skills_config = next_cfg.skills
                     _apply_boot_grants(deps.runtime, next_cfg)
                     deps.skill_roots = (
                         spec.repo / "skills",
@@ -751,6 +875,16 @@ async def serve_async(
                             server._deps,
                             "workspace_roots",
                             tuple(next_cfg.workspace.roots),
+                        )
+                        object.__setattr__(
+                            server._deps,
+                            "worktree_root",
+                            next_cfg.runtime.home_dir / "worktrees",
+                        )
+                        object.__setattr__(
+                            server._deps,
+                            "scratch_root",
+                            next_cfg.workspace.scratch_root,
                         )
                     resources.active_provider = next_provider
                     resources.provider_http = next_http
@@ -802,6 +936,8 @@ async def serve_async(
                 im_credential_probe=im_supervisor.credential_probe,
                 skill_admin=configured.skill_admin,
                 workspace_roots=cfg.workspace.roots,
+                worktree_root=cfg.runtime.home_dir / "worktrees",
+                scratch_root=cfg.workspace.scratch_root,
             )
             listener.start()
             if hasattr(signal, "SIGHUP"):
@@ -815,10 +951,15 @@ async def serve_async(
             bound = await server.start(spec.host, spec.port)
             if ws_bridge is not None:
                 ws_bridge.start(loop)
-            watch_settle_task = asyncio.create_task(
-                watch_runner.run_fast_settle()
+            watch_settle_task = resources.watch_settle_task = (
+                asyncio.create_task(watch_runner.run_fast_settle())
             )
-            poll_task = asyncio.create_task(_poll_schedules())
+            poll_task = resources.poll_task = asyncio.create_task(
+                _poll_schedules()
+            )
+            maintenance_task = resources.maintenance_task = (
+                asyncio.create_task(_maintenance_loop())
+            )
 
             async def _index_search_loop() -> None:
                 while True:
@@ -836,7 +977,9 @@ async def serve_async(
                         n = 0
                     await asyncio.sleep(0.05 if n >= 150 else 2.0)
 
-            search_index_task = asyncio.create_task(_index_search_loop())
+            search_index_task = resources.search_index_task = (
+                asyncio.create_task(_index_search_loop())
+            )
             print(json.dumps({"status": "serving", "port": bound}), flush=True)
             await runtime_hooks.wait_stop()
         finally:
@@ -847,7 +990,9 @@ async def serve_async(
             resources.listener = listener
             resources.ws_bridge = ws_bridge
             resources.extension_engine = extension_engine
+            resources.local_jobs = local_jobs
             resources.poll_task = poll_task
+            resources.maintenance_task = maintenance_task
             resources.search_index_task = search_index_task
             resources.watch_settle_task = watch_settle_task
             resources.hup_registered = hup_registered

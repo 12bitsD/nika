@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RegisterMode
-from ..suites.collab_plan import CheckCall, CollabCaseSpec, make_collab_cases
+from ..suites.collab_plan import (
+    CheckCall,
+    CollabCaseSpec,
+    make_collab_cases,
+)
 
 MAIN_REPORT_P3_CASES = make_collab_cases(
     (

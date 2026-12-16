@@ -6,8 +6,8 @@ with a deterministic fake clock, checking INV-1..INV-8 on every transition.
 
 from __future__ import annotations
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_formal_bfs_mention_composer_invariants() -> None:
