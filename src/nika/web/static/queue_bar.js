@@ -153,15 +153,25 @@ export class QueueBar {
     this.render();
   }
 
+  queueStatusLabel(item) {
+    const spec = this.scope().spec || 'main';
+    return `${spec} · 排队 #${item.position} · ${this.hintText()}`;
+  }
+
   syncRowActions(row, item) {
     if (!row._previewBtn) {
       return;
     }
     const prompt = String(item.prompt || '');
     const isOpen = this.expanded.has(item.task_id);
+    const queueLabel = this.queueStatusLabel(item);
     row._previewBtn.textContent = `#${item.position} ${previewOf(prompt)}`;
     row._previewBtn.title = prompt;
     row._previewBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    row._previewBtn.setAttribute('aria-label', `${queueLabel}：${previewOf(prompt)}`);
+    if (row._statusEl) {
+      row._statusEl.textContent = queueLabel;
+    }
     if (row._steerBtn) {
       row._steerBtn.disabled = !this.runningTaskId;
     }
@@ -183,8 +193,10 @@ export class QueueBar {
       'queue-preview-btn',
       `#${item.position} ${previewOf(prompt)}`,
     );
+    const queueLabel = this.queueStatusLabel(item);
     expandBtn.type = 'button';
     expandBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+    expandBtn.setAttribute('aria-label', `${queueLabel}：${previewOf(prompt)}`);
     expandBtn.title = prompt;
     expandBtn.onclick = () => {
       if (this.expanded.has(id)) {
@@ -262,6 +274,9 @@ export class QueueBar {
     } else if (isOpen) {
       row.appendChild(makeEl(doc, 'div', 'queue-full-text', prompt));
     }
+    const statusEl = makeEl(doc, 'div', 'queue-item-status muted', queueLabel);
+    row._statusEl = statusEl;
+    row.appendChild(statusEl);
     return row;
   }
 

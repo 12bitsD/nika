@@ -1,5 +1,12 @@
 import { postControl } from './controls.js';
+import {
+  createTouchPickerState,
+  describeAgentTab,
+  pickAgentTabStatus,
+  stepTouchPicker,
+} from './orchestration_state.js';
 import { HIDDEN_AGENTS, transitionAgentFocus } from './session_state.js';
+import { AGENTS } from './store.js';
 import {
   TERMINAL_RUN_STATUSES,
   isResumePayload,
@@ -12,13 +19,6 @@ const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
 const LIFECYCLE_KINDS = new Set([
   'task_started', 'final', 'error', 'agent_report', 'need_decision', 'state_sync',
 ]);
-
-const STATUS_MARKS = Object.freeze({
-  running: ' ●',
-  waiting: ' !',
-  busy: ' ◐',
-  queued: ' ◌',
-});
 
 function presenceOf(agent) {
   return {
@@ -61,6 +61,36 @@ export class AgentBar {
     this.agentsReqSeq = 0;
     this.renderedSig = null;
     this.buttons = new Map();
+    this.moreBtn = null;
+    this.pickerSheet = null;
+    this.pickerState = createTouchPickerState();
+    this.waitingTasks = new Map();
+  }
+
+  noteWaiting(spec, tid) {
+    if (!spec || !tid) return;
+    let set = this.waitingTasks.get(spec);
+    if (!set) {
+      set = new Set();
+      this.waitingTasks.set(spec, set);
+    }
+    set.add(tid);
+  }
+
+  clearWaiting(spec, tid = '') {
+    if (!spec) return;
+    if (!tid) {
+      this.waitingTasks.delete(spec);
+      return;
+    }
+    const set = this.waitingTasks.get(spec);
+    if (!set) return;
+    set.delete(tid);
+    if (!set.size) this.waitingTasks.delete(spec);
+  }
+
+  hasWaiting(spec) {
+    return Boolean(this.waitingTasks.get(spec)?.size);
   }
 
   reset(threadKey) {
@@ -77,8 +107,72 @@ export class AgentBar {
     this.lifecycleSeq = 0;
     this.agentsReqSeq += 1;
     this.buttons.clear();
+    this.waitingTasks.clear();
+    this.closePicker();
     this.render();
     this.hooks.onFocus(this.focus);
+  }
+
+  dispose() {
+    this.closePicker();
+    this.buttons.clear();
+  }
+
+  closePicker() {
+    if (this.pickerSheet) {
+      this.pickerSheet.remove();
+      this.pickerSheet = null;
+    }
+    this.pickerState = stepTouchPicker(this.pickerState, { type: 'close_sheet' });
+    this.moreBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  togglePicker() {
+    if (this.pickerSheet) {
+      this.closePicker();
+      return;
+    }
+    this.pickerState = stepTouchPicker(this.pickerState, { type: 'tap_more_agents' });
+    const doc = this.doc;
+    const sheet = doc.createElement('div');
+    sheet.className = 'agent-picker-sheet';
+    sheet.setAttribute('role', 'menu');
+    sheet.setAttribute('aria-label', '选择分身');
+    const catalog = (this.hooks.availableAgents?.() || AGENTS).filter(
+      (a) => !HIDDEN_AGENTS.has(a),
+    );
+    for (const spec of catalog) {
+      const item = doc.createElement('button');
+      item.type = 'button';
+      item.className = 'agent-picker-item' + (this.agents.has(spec) ? ' is-bound' : '');
+      item.setAttribute('role', 'menuitem');
+      const d = describeAgentTab({
+        specialist: spec,
+        status: visualStatus(this.agents.get(spec) || 'idle', this.presence.get(spec)),
+        localQueuedCount: this.presence.get(spec)?.localQueuedCount || 0,
+      });
+      item.textContent = d.shortLabel + (spec === this.focus ? ' · 当前' : '');
+      item.setAttribute('aria-label', d.fullLabel);
+      item.onclick = () => {
+        this.pickerState = stepTouchPicker(this.pickerState, {
+          type: 'pick_agent',
+          specialist: spec,
+        });
+        this.closePicker();
+        void this.switchTo(spec);
+      };
+      sheet.appendChild(item);
+    }
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'agent-picker-close';
+    closeBtn.textContent = '关闭';
+    closeBtn.onclick = () => this.closePicker();
+    sheet.appendChild(closeBtn);
+    const host = this.el.parentNode || doc.body;
+    host?.appendChild(sheet);
+    this.pickerSheet = sheet;
+    this.moreBtn?.setAttribute('aria-expanded', 'true');
   }
 
   activeSessionId() {
@@ -103,9 +197,19 @@ export class AgentBar {
       }
     }
     this.settledTaskBySpec = new Map();
+    this.waitingTasks.clear();
+    const statusBySpec = new Map();
     for (const a of data.agents || []) {
       if (HIDDEN_AGENTS.has(a.specialist)) {
         continue;
+      }
+      const st = a.status || 'idle';
+      statusBySpec.set(
+        a.specialist,
+        pickAgentTabStatus(statusBySpec.get(a.specialist) || 'idle', st),
+      );
+      if ((st === 'need_decision' || st === 'waiting') && a.task_id) {
+        this.noteWaiting(a.specialist, a.task_id);
       }
       if (a.task_id && TERMINAL_RUN_STATUSES.has(a.status)) {
         this.settledTaskBySpec.set(a.specialist, a.task_id);
@@ -114,11 +218,13 @@ export class AgentBar {
           specialist: a.specialist,
         });
       }
-      this.agents.set(a.specialist, a.status || 'idle');
       this.presence.set(a.specialist, presenceOf(a));
       if (a.session_id) {
         this.sessions.set(a.specialist, a.session_id);
       }
+    }
+    for (const [spec, st] of statusBySpec) {
+      this.agents.set(spec, st);
     }
     this.agents.set(this.focus, this.agents.get(this.focus) || 'idle');
     this.render();
@@ -267,7 +373,23 @@ export class AgentBar {
       this.applySync(ev.payload || {}, ev);
     } else if (ev.specialist) {
       const known = this.agents.has(ev.specialist);
-      const status = this.statusForEvent(ev);
+      let status = this.statusForEvent(ev);
+      const tid = ev.task_id || ev.payload?.task_id || '';
+      if (ev.kind === 'need_decision') {
+        this.noteWaiting(ev.specialist, tid);
+      } else if (SETTLED_KINDS.has(ev.kind)) {
+        this.clearWaiting(ev.specialist, tid);
+      }
+      if (status === 'done' && this.hasWaiting(ev.specialist)) {
+        status = 'waiting';
+      }
+      if (
+        (status === 'queued' || status === 'running') &&
+        this.agents.get(ev.specialist) === 'waiting' &&
+        this.hasWaiting(ev.specialist)
+      ) {
+        status = 'waiting';
+      }
       const keepWaiting = this.agents.get(ev.specialist) === 'waiting'
         && (ev.kind === 'step' || ev.kind === 'text_delta');
       if (
@@ -318,7 +440,10 @@ export class AgentBar {
     }
     for (const t of tasks) {
       const spec = String(t?.specialist || '');
-      if (t?.task_id && TERMINAL_RUN_STATUSES.has(t.status)) {
+      if (t?.task_id && (t.status === 'need_decision' || t.report_status === 'need_decision')) {
+        this.noteWaiting(spec, t.task_id);
+      } else if (t?.task_id && TERMINAL_RUN_STATUSES.has(t.status)) {
+        this.clearWaiting(spec, t.task_id);
         this.settledTaskBySpec?.set(spec, t.task_id);
         threadStore.latchRun(this.threadKey, t.task_id, {
           status: t.status,
@@ -389,6 +514,11 @@ export class AgentBar {
     for (const [spec, presence] of bySpec) {
       this.presence.set(spec, presence);
     }
+    for (const spec of this.waitingTasks.keys()) {
+      if (this.hasWaiting(spec) && this.agents.has(spec)) {
+        this.agents.set(spec, 'waiting');
+      }
+    }
     for (const [spec, status] of this.agents) {
       if (spec === 'main' || bySpec.has(spec)) {
         continue;
@@ -400,12 +530,17 @@ export class AgentBar {
   }
 
   applyAgentsSnapshot(list, seq = 0) {
+    const statusBySpec = new Map();
     for (const a of list) {
       const spec = String(a?.specialist || '');
       if (!spec || HIDDEN_AGENTS.has(spec)) {
         continue;
       }
+      if (a.task_id && (a.status === 'need_decision' || a.status === 'waiting')) {
+        this.noteWaiting(spec, a.task_id);
+      }
       if (a.task_id && TERMINAL_RUN_STATUSES.has(a.status)) {
+        this.clearWaiting(spec, a.task_id);
         this.settledTaskBySpec?.set(spec, a.task_id);
         threadStore.latchRun(this.threadKey, a.task_id, {
           status: a.status,
@@ -429,10 +564,18 @@ export class AgentBar {
       ) {
         status = this.agents.get(spec) || 'done';
       }
-      this.agents.set(spec, status);
+      statusBySpec.set(spec, pickAgentTabStatus(statusBySpec.get(spec) || 'idle', status));
       this.presence.set(spec, presenceOf(a));
       if (a.session_id) {
         this.sessions.set(spec, a.session_id);
+      }
+    }
+    for (const [spec, st] of statusBySpec) {
+      this.agents.set(spec, st);
+    }
+    for (const spec of this.waitingTasks.keys()) {
+      if (this.hasWaiting(spec) && this.agents.has(spec)) {
+        this.agents.set(spec, 'waiting');
       }
     }
   }
@@ -472,13 +615,19 @@ export class AgentBar {
       return;
     }
     const spec = ev.specialist || payload.specialist || '';
+    const syncTid = ev.task_id || payload.task_id || '';
     if (spec && !HIDDEN_AGENTS.has(spec)) {
       if (payload.state === 'running' || isResumePayload(payload)) {
+        this.clearWaiting(spec, syncTid || payload.approval_id || '');
         if (this.allowsLiveStatus(spec, ev)) {
-          this.agents.set(spec, 'running');
+          if (!(this.agents.get(spec) === 'waiting' && this.hasWaiting(spec))) {
+            this.agents.set(spec, 'running');
+          }
           const prev = this.presence.get(spec) || {};
           this.presence.set(spec, { ...prev, busyElsewhere: false });
         }
+      } else if (payload.state === 'decided') {
+        this.clearWaiting(spec, syncTid || payload.approval_id || '');
       } else if (
         payload.state === 'queued' &&
         this.agents.get(spec) !== 'running' &&
@@ -495,7 +644,15 @@ export class AgentBar {
           ? 'interrupted'
           : 'done';
       const settle = (k) => {
+        if (payload.state === 'stopped') {
+          this.clearWaiting(k);
+        } else if (syncTid) {
+          this.clearWaiting(k, syncTid);
+        }
         const cur = this.agents.get(k);
+        if (cur === 'waiting' && this.hasWaiting(k)) {
+          return;
+        }
         if (cur === 'running' || cur === 'queued' || cur === 'waiting') {
           this.agents.set(k, closedStatus);
         }
@@ -555,7 +712,7 @@ export class AgentBar {
         const raw = this.agents.get(k);
         const p = this.presence.get(k);
         const pv = p
-          ? `${p.busyElsewhere ? 1 : 0}:${p.queuePosition}:${p.aheadCount}:${p.localQueuedCount}`
+          ? `${p.busyElsewhere ? 1 : 0}:${p.queuePosition}:${p.aheadCount}:${p.localQueuedCount}:${String(p.runningPreview || '').slice(0, 24)}`
           : '';
         return `${k}:${raw}:${visualStatus(raw, p)}:${pv}`;
       })
@@ -568,6 +725,8 @@ export class AgentBar {
     this.el.classList.toggle('hidden', !show);
     if (!show) {
       this.buttons.clear();
+      this.moreBtn = null;
+      this.closePicker();
       this.el.replaceChildren();
       return;
     }
@@ -600,12 +759,20 @@ export class AgentBar {
         };
         this.buttons.set(spec, btn);
       }
+      const desc = describeAgentTab({
+        specialist: spec,
+        status,
+        localQueuedCount: presence?.localQueuedCount || 0,
+        queuePosition: presence?.queuePosition || 0,
+        aheadCount: presence?.aheadCount || 0,
+        runningPreview: presence?.runningPreview || '',
+      });
       const cls = 'agent-tab' + (active ? ' active' : '');
       if (btn.className !== cls) {
         btn.className = cls;
       }
-      if (btn.dataset.status !== status) {
-        btn.dataset.status = status;
+      if (btn.dataset.status !== desc.cls) {
+        btn.dataset.status = desc.cls;
       }
       const sel = active ? 'true' : 'false';
       if (btn.getAttribute('aria-selected') !== sel) {
@@ -615,35 +782,14 @@ export class AgentBar {
       if (btn.tabIndex !== tabIdx) {
         btn.tabIndex = tabIdx;
       }
-      let mark = STATUS_MARKS[status] || '';
-      const hints = [];
-      if (status === 'running') {
-        hints.push('正在本卡执行');
-      } else if (status === 'waiting') {
-        hints.push('等待拍板');
-      } else if (status === 'busy') {
-        hints.push('本卡可并行 · 其他卡执行中');
-        if (presence?.runningPreview) {
-          hints.push(presence.runningPreview);
-        }
+      if (btn.title !== desc.fullLabel) {
+        btn.title = desc.fullLabel;
       }
-      if ((presence?.localQueuedCount || 0) > 0 || rawStatus === 'queued') {
-        const pos = presence?.queuePosition || 1;
-        const ahead = presence?.aheadCount || 0;
-        mark += ` #${pos}`;
-        hints.push(
-          ahead > 0
-            ? `本卡排队 #${pos}（前面还有 ${ahead} 单）`
-            : '本卡排队下一单执行',
-        );
+      if (btn.getAttribute('aria-label') !== desc.fullLabel) {
+        btn.setAttribute('aria-label', desc.fullLabel);
       }
-      const title = hints.length ? spec + '：' + hints.join(' · ') : '';
-      if (btn.title !== title) {
-        btn.title = title;
-      }
-      const label = spec + mark;
-      if (btn.textContent !== label) {
-        btn.textContent = label;
+      if (btn.textContent !== desc.shortLabel) {
+        btn.textContent = desc.shortLabel;
       }
       desired.push(btn);
       if (this.el.children[idx] !== btn) {
@@ -657,6 +803,21 @@ export class AgentBar {
           this.el.removeChild(btn);
         }
       }
+    }
+    if (!this.moreBtn) {
+      const more = this.doc.createElement('button');
+      more.type = 'button';
+      more.className = 'agent-bar-more';
+      more.textContent = '＋';
+      more.title = '选择或切换到其他分身';
+      more.setAttribute('aria-label', '全部分身');
+      more.setAttribute('aria-haspopup', 'menu');
+      more.setAttribute('aria-expanded', 'false');
+      more.onclick = () => this.togglePicker();
+      this.moreBtn = more;
+    }
+    if (this.el.children[specs.length] !== this.moreBtn) {
+      this.el.appendChild(this.moreBtn);
     }
   }
 }

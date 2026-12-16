@@ -99,17 +99,20 @@ try {
           <button id="threadTitleBtn" class="thread-crumb crumb" title="切换会话 (Cmd/Ctrl+K)">新会话</button>
           <button id="forkOrigin" class="fork-origin hidden" type="button" title=""></button>
           <span id="runState" class="run-state" role="status"></span>
+          <span id="sendStatusHint" class="send-status-hint hidden"></span>
           <button type="button" id="mCtxHudBtn" class="status-chip ctx-hud mobile-only" data-level="normal" title="上下文用量 (/compact)" aria-label="上下文用量"><span id="mCtxHudLabel">0%</span></button>
         </div>
         <div class="title-right">
           <button id="mobileNewBtn" class="icon-btn mobile-only" data-icon="plus" title="新对话" aria-label="新对话"></button>
-          <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话">分叉</button>
-          <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话">归档</button>
-          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览，⌘P 搜索文件）" aria-label="工作区侧栏" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
-          <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)"><span data-icon="command"></span><kbd>⌘K</kbd></button>
-          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板 (盯盘 · 分身 · 记忆)" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span></button>
+          <button id="forkBtn" class="btn subtle sm" data-icon="fork" title="分叉当前会话" aria-label="分叉当前会话">分叉</button>
+          <button id="archBtn" class="btn subtle sm" data-icon="archive" title="归档当前会话" aria-label="归档当前会话">归档</button>
+          <button id="promptNavBtn" class="icon-btn" data-icon="outline" title="工作区侧栏（输入 · 改动 · 文件 · 预览）" aria-label="打开工作区侧栏（输入、改动、文件、预览）" aria-controls="wsDrawer" aria-expanded="false"><span id="wsToggleDot" class="ws-live-dot hidden" aria-hidden="true"></span></button>
+          <button id="paletteBtn" class="btn subtle sm desktop-only" title="命令面板 (Cmd/Ctrl+K)" aria-label="打开命令面板"><span data-icon="command"></span><kbd>⌘K</kbd></button>
+          <button id="dashboardBtn" class="health-badge desktop-only" type="button" title="看板（盯盘 · 分身 · 记忆）" aria-label="打开看板"><span data-icon="dashboard"></span><span class="dash-live-dot dot-ok" aria-hidden="true">●</span><span id="healthDot">就绪</span></button>
         </div>
       </header>
+      <div id="connBanner" class="conn-banner hidden" role="status" aria-live="polite">连接中断，正在重连…</div>
+      <div id="routeNotice" class="route-notice hidden" role="status">未找到指定会话，已回到最近会话</div>
       <div id="agentBar" class="agent-bar hidden" role="tablist" aria-label="任务分身"></div>
 
       <div id="findBar" class="find-bar hidden" role="search" aria-label="会话内搜索">
@@ -154,10 +157,26 @@ try {
       </div>
 
       <div class="studio-bottom tty-bottom">
+        <div id="stopConfirmBar" class="stop-confirm-bar hidden" role="alertdialog" aria-label="确认停止全部任务">
+          <span id="stopConfirmText" class="stop-confirm-text"></span>
+          <div class="stop-confirm-actions">
+            <button id="stopConfirmCancel" class="btn subtle sm" type="button">取消</button>
+            <button id="stopConfirmOk" class="btn danger sm" type="button">确认停止全部</button>
+          </div>
+        </div>
+
         <div id="decisionBar" class="decision-card decision-box hidden" role="region" aria-label="需要人工拍板">
           <div class="decision-icon" data-icon="shield"></div>
           <div class="decision-body">
-            <div class="decision-title">需要你的拍板</div>
+            <div class="decision-title">
+              <span id="decisionPos" class="decision-pos hidden">待拍板 1/1</span>
+              <span id="decisionAgent" class="decision-agent"></span>
+              <span>需要你的拍板</span>
+              <span class="decision-cycle">
+                <button id="decisionPrevBtn" class="btn subtle sm hidden" type="button" aria-label="上一个待拍板">‹</button>
+                <button id="decisionNextBtn" class="btn subtle sm hidden" type="button" aria-label="下一个待拍板">›</button>
+              </span>
+            </div>
             <div id="decisionPrompt" class="decision-text"></div>
             <div id="decisionBrief" class="decision-brief hidden"></div>
             <input id="decisionNote" class="decision-note" type="text" placeholder="可选：补充要求或拒绝原因" autocomplete="off" />
@@ -203,8 +222,8 @@ try {
               <textarea id="msgInput" rows="1" placeholder="向 Nika 发送消息… 输入 / 查看命令" aria-label="消息输入" aria-autocomplete="list" aria-controls="slashMenu" aria-expanded="false"></textarea>
             </div>
             <input id="fileInput" type="file" multiple class="hidden" />
-            <button type="button" id="sendModeToggle" class="send-mode-toggle" aria-pressed="false" title="发送模式">插话</button>
-            <button type="button" id="stopBtn" class="icon-btn danger hidden" data-icon="stop" title="停止运行" aria-label="停止运行"></button>
+            <button type="button" id="sendModeToggle" class="send-mode-toggle" aria-pressed="false" title="发送模式">模式：立即插话 ▾</button>
+            <button type="button" id="stopBtn" class="icon-btn danger stop-btn hidden" data-icon="stop" title="停止运行" aria-label="停止运行"><span id="stopBtnLabel" class="stop-btn-label hidden"></span></button>
             <button type="submit" id="sendBtn" class="icon-btn primary send-btn" data-icon="send" title="发送 (Enter)" aria-label="发送消息"></button>
           </div>
           <div class="studio-statusbar tty-statusbar desktop-only">
@@ -360,6 +379,7 @@ try {
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
       <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true" aria-controls="modelCfgBody" tabindex="0">模型配置</button>
       <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false" aria-controls="skillsCfgPanel" tabindex="-1">技能</button>
+      <button type="button" id="settingsTabPlugins" class="settings-tab" role="tab" aria-selected="false" aria-controls="pluginsCfgPanel" tabindex="-1">插件市场</button>
     </div>
     <div id="modelCfgBody" class="model-cfg-body" role="tabpanel" aria-labelledby="settingsTabModel">
       <div id="modelCfgStatus" class="muted model-cfg-status" role="status"></div>
@@ -528,6 +548,20 @@ try {
         </div>
         <div id="skillsCfgStatus" class="muted model-cfg-status" role="status"></div>
         <div id="skillsCfgList" class="skill-cfg-list" role="region" aria-label="技能列表"></div>
+      </div>
+    </div>
+    <div id="pluginsCfgPanel" class="model-cfg-body hidden" role="tabpanel" aria-labelledby="settingsTabPlugins">
+      <div class="model-cfg-form">
+        <div class="model-cfg-row-head">
+          <span class="field-label">DSH format-1 插件市场</span>
+          <select id="pluginsSourceList" class="text-input" aria-label="已保存的市场来源"></select>
+        </div>
+        <div class="model-cfg-row-head">
+          <input id="pluginsSource" class="text-input" placeholder="https://…/index.json 或本地绝对路径" autocomplete="off" />
+          <button type="button" id="pluginsAddBtn" class="btn primary sm">添加并加载</button>
+        </div>
+        <div id="pluginsStatus" class="muted model-cfg-status" role="status"></div>
+        <div id="pluginsList" class="im-checks" aria-label="插件列表"></div>
       </div>
     </div>
   </div>
