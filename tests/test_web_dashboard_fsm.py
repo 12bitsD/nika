@@ -20,6 +20,11 @@ import {{ DashboardController }} from '{STATIC_URI}dashboard.js';
 let timers = [];
 let nextTimerId = 1;
 let activeDash = null;
+const syncDebounceMarker = () => {{
+  if (activeDash && !timers.some((t) => t.ms === 200)) {{
+    activeDash._lastSearchDebounce = null;
+  }}
+}};
 globalThis.setTimeout = (fn, ms) => {{
   const id = nextTimerId++;
   if (activeDash && ms === 200) {{
@@ -27,10 +32,14 @@ globalThis.setTimeout = (fn, ms) => {{
     const val = s ? s.value : null;
     activeDash._lastSearchDebounce = {{ value: val, connected: s ? s.isConnected : false }};
   }}
-  timers.push({{ id, fn, ms }});
+  const wrapped = ms === 200 ? (...args) => {{ try {{ fn(...args); }} finally {{ syncDebounceMarker(); }} }} : fn;
+  timers.push({{ id, fn: wrapped, ms }});
   return id;
 }};
-globalThis.clearTimeout = (id) => {{ timers = timers.filter((t) => t.id !== id); }};
+globalThis.clearTimeout = (id) => {{
+  timers = timers.filter((t) => t.id !== id);
+  syncDebounceMarker();
+}};
 const fireTimers = () => {{
   const pending = [...timers];
   timers = [];
@@ -269,6 +278,7 @@ def test_dashboard_polling_fsm_bfs_invariants() -> None:
         _DOM_FIDELITY
         + """
 function restore(L) {
+  if (activeDash) activeDash._lastSearchDebounce = null;
   timers = [];
   const srv = baseServer(L.serverVer);
   const dash = makeDash(srv);
@@ -344,8 +354,8 @@ function extract(st) {
     detailsOpen: Boolean(body.querySelectorAll('details')[0]?.open),
     scrollTop: body.scrollTop,
     searchDomValue: search ? search.value : '',
-    pendingDebounceValue: dash._lastSearchDebounce?.value ?? null,
-    pendingDebounceConnected: dash._lastSearchDebounce?.connected ?? null,
+    pendingDebounceValue: dash.filterSearchTimer != null ? (dash._lastSearchDebounce?.value ?? null) : null,
+    pendingDebounceConnected: dash.filterSearchTimer != null ? (dash._lastSearchDebounce?.connected ?? null) : null,
     composing: Boolean(dash.filterComposing),
     focusKey,
     clearHidden: dash.clearFiltersBtn ? dash.clearFiltersBtn.classList.contains('hidden') : null,
@@ -363,6 +373,7 @@ function keyOf(L) {
 
 const violations = {};
 const traces = {};
+let i35Checks = 0;
 function record(id, trace, detail) {
   if (!(id in violations)) {
     violations[id] = detail;
@@ -393,6 +404,7 @@ function check(prev, next, action, searchSurvived, trace) {
     if (prev.focusKey !== next.focusKey) record('I2_CHANGED_LOST_FOCUS', trace, 'focus lost');
   }
   if (next.tab === 'watches' && (next.pendingDebounceValue === null || !next.pendingDebounceConnected) && !next.composing) {
+    i35Checks++;
     if (next.searchDomValue !== next.filters.q) {
       record('I3_SEARCH_DIVERGES_FROM_FILTER', trace, `input=${JSON.stringify(next.searchDomValue)} vs q=${JSON.stringify(next.filters.q)}`);
     }
@@ -501,11 +513,12 @@ while (queue.length) {
     await step('debounce_fire', async () => { fireTimers(); });
   }
 }
-process.stdout.write(JSON.stringify({ states, edges, violations, traces }));
+process.stdout.write(JSON.stringify({ states, edges, violations, traces, i35Checks }));
 """
     )
     assert out["violations"] == {}, out
     assert out["states"] >= 100, out
+    assert out.get("i35Checks", 1) > 0, out
 
 
 def test_dashboard_debounce_and_ime_reset_on_clear_kind_tab_and_close() -> None:

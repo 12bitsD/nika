@@ -337,6 +337,9 @@ export class DashboardController {
       return;
     }
     if (ev.key === 'Escape') {
+      if (ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       this.close();
@@ -349,9 +352,9 @@ export class DashboardController {
     if (!sheet) {
       return;
     }
-    const focusables = sheet
-      .querySelectorAll('button, [href], input, select, [tabindex]')
-      .filter((n) => !n.disabled && n.tabIndex !== -1);
+    const focusables = Array.from(
+      sheet.querySelectorAll('button, [href], input, select, [tabindex]'),
+    ).filter((n) => !n.disabled && n.tabIndex !== -1);
     if (!focusables.length) {
       return;
     }
@@ -652,7 +655,6 @@ export class DashboardController {
     const prevScrollTop = sameView ? body.scrollTop : 0;
     const detailsState = sameView ? this.snapshotDetails(body) : null;
     const bodyFocusKey =
-      sameView &&
       focused &&
       isWithin(focused, body) &&
       !(this.notifyCardEl && isWithin(focused, this.notifyCardEl))
@@ -701,9 +703,11 @@ export class DashboardController {
     if (sameView) {
       this.restoreDetails(body, detailsState);
       body.scrollTop = prevScrollTop;
-      if (bodyFocusKey) {
-        this.restoreBodyFocus(body, bodyFocusKey);
-      }
+    }
+    if (bodyFocusKey) {
+      // Preserve focus across user-initiated view switches (segmented filter
+      // buttons, Memory sidebar items) as well as same-view quiet polls.
+      this.restoreBodyFocus(body, bodyFocusKey);
     }
     this.lastRenderedView = this.viewKey();
     if (this.tab === 'memory' && !this.data?.memory) {
@@ -2124,6 +2128,7 @@ export class DashboardController {
       );
       const sBtn = nav.lastChild;
       sBtn.type = 'button';
+      sBtn.dataset.focusKey = 'mem:skills:skills';
       sBtn.onclick = () => {
         this.memorySel = { kind: 'skills', key: 'skills' };
         this.renderBody();
