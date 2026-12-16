@@ -41,11 +41,7 @@ from nika.core.context_meter import CONTEXT_METERS, DEFAULT_OVERHEAD_BYTES
 from nika.skills.packs import is_hidden_specialist
 from nika.workspace.plan_mode import invalidate_plan_cache
 
-from .compact_ops import (
-    _COMPACT_CANCELS,
-    maintenance_lock_for,
-    surface_message_bytes,
-)
+from .compact_ops import maintenance_lock_for, surface_message_bytes
 
 if TYPE_CHECKING:
     from .scheduler import NikaScheduler
@@ -58,8 +54,7 @@ CLEAR_ERROR_TEXT: dict[str, str] = {
     "unknown_specialist": "未知分身，无法清空上下文",
     "empty_session": "当前分身还没有可清空的上下文",
     "session_busy": "该分身正在运行或有排队任务，请先停止/取消旧任务或等完成后再清空",
-    "clear_in_progress": "正在清空上下文，请稍候",
-    "compact_in_progress": "正在整理上下文，请稍候",
+    "maintenance_in_progress": "正在整理或清空上下文，请稍候",
     "approval_pending": "该分身有待拍板的审批或决策，请先处理或停止后再清空",
     "pending_inputs": "有尚未处理的消息，请等本轮开始后再清空",
     "interrupted_turn": "上次执行意外中断且未能自动闭合，请先续跑恢复后再清空",
@@ -331,8 +326,7 @@ async def clear_resident_session(
     sid = agent_task.session_id
     lock = maintenance_lock_for(sid)
     if lock.locked():
-        code = "compact_in_progress" if sid in _COMPACT_CANCELS else "clear_in_progress"
-        yield _fail(code, specialist=role)
+        yield _fail("maintenance_in_progress", specialist=role)
         return
     await lock.acquire()
     try:

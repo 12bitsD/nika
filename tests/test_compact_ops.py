@@ -667,7 +667,7 @@ async def test_compact_unlocked_control_and_concurrent_mutex(
         assert sw["ok"] is True and switch_ms < 200
 
         dup = await sched.apply_control(_compact_action("web:lock"))
-        assert dup["ok"] is False and dup["code"] == "compact_in_progress"
+        assert dup["ok"] is False and dup["code"] == "maintenance_in_progress"
 
         provider.release.set()
         res = await first
