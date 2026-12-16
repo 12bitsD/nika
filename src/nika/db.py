@@ -2708,7 +2708,13 @@ class NikaLedger:
                     (thread_key,),
                 ).fetchone()
                 return _row_to_task(inflight) if inflight is not None else None
-            event_id = f"resume:{row['task_id']}"
+            origin_call_id = str(row["origin_call_id"] or "")
+            parent_task_id = str(row["parent_task_id"] or "")
+            is_wake = origin_call_id.startswith("peer_reply_") and bool(
+                parent_task_id
+            )
+            attempt_suffix = f":{int(row['wake_retries'] or 0)}" if is_wake else ""
+            event_id = f"resume:{row['task_id']}{attempt_suffix}"
             seen = conn.execute(
                 "SELECT task_id FROM ingress_events WHERE event_id = ?",
                 (event_id,),
@@ -2716,16 +2722,14 @@ class NikaLedger:
             if seen is not None and str(seen["task_id"]):
                 return self._get_task_locked(str(seen["task_id"]))
             now = utc_now()
+            src = normalize_source(source)
+            if is_wake:
+                return self._resume_wake_locked(
+                    conn, row, event_id, src, now
+                )
             prompt = f"[从中断任务 {row['task_id']} 续跑] {row['prompt']}"
             if note.strip():
                 prompt += f"\n[续跑补充] {note.strip()}"
-            src = normalize_source(source)
-            origin_call_id = str(row["origin_call_id"] or "")
-            parent_task_id = str(row["parent_task_id"] or "")
-            if origin_call_id.startswith("peer_reply_") and parent_task_id:
-                return self._resume_wake_locked(
-                    conn, row, event_id, prompt, src, now
-                )
             conn.execute(
                 "UPDATE tasks SET status = 'failed', "
                 "waiting_approval_json = '', updated_at = ? "
@@ -2759,16 +2763,18 @@ class NikaLedger:
         conn: sqlite3.Connection,
         row: sqlite3.Row,
         event_id: str,
-        prompt: str,
         src: str,
         now: str,
     ) -> TaskRecord | None:
         """Resume an interrupted peer_reply_ wake without double-counting or
         bypassing its persistent retry budget (set_task_status already
-        charged wake_retries when the wake became INTERRUPTED)."""
+        charged wake_retries when the wake became INTERRUPTED). The original
+        prompt is kept verbatim because RunQueue reuses origin_call_id as
+        nextloop input_id, which forbids changing accepted input content."""
         task_id = str(row["task_id"])
         thread_key = str(row["thread_key"])
         specialist = str(row["specialist"])
+        prompt = str(row["prompt"])
         retries = int(row["wake_retries"] or 0)
         if retries > MAX_ASYNC_WAKE_RETRIES:
             conn.execute(
@@ -2790,10 +2796,10 @@ class NikaLedger:
             )
             return None
         conn.execute(
-            "UPDATE tasks SET status = 'queued', prompt = ?, "
+            "UPDATE tasks SET status = 'queued', "
             "waiting_approval_json = '', updated_at = ? "
             "WHERE task_id = ? AND status = 'interrupted'",
-            (prompt, now, task_id),
+            (now, task_id),
         )
         conn.execute(
             "UPDATE tasks SET reply_delivered_at = "
@@ -4327,6 +4333,32 @@ class NikaLedger:
         )
         return child.task_id
 
+    async def mark_wake_turn_failed(self, task_id: str) -> TaskRecord | None:
+        """Account for a peer_reply_ wake whose turn failed even if delivery
+        already settled a final message, sharing the persistent wake budget."""
+
+        def _mark(conn: sqlite3.Connection) -> TaskRecord | None:
+            task = self._get_task_locked(task_id)
+            if (
+                task is None
+                or task.stop_reason
+                or not str(task.origin_call_id or "").startswith("peer_reply_")
+                or task.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+            ):
+                return task
+            now = utc_now()
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', updated_at = ? "
+                "WHERE task_id = ?",
+                (now, task_id),
+            )
+            _record_wake_failure_locked(
+                conn, task, TaskStatus.FAILED, "", now
+            )
+            return self._require_task_locked(task_id)
+
+        return await self._run_write(_mark)
+
     def _settle_delivered_sync(
         self,
         task_id: str,
@@ -4375,6 +4407,13 @@ class NikaLedger:
                     task_id,
                 ),
             ).fetchone()
+            if next_status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+                _record_wake_failure_locked(
+                    conn, task, next_status, task.stop_reason, now
+                )
+                updated = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
             if (
                 policy.promote_handoff
                 and next_status == TaskStatus.DONE

@@ -609,3 +609,147 @@ async def test_resume_interrupted_wake_no_double_count_or_budget_bypass(
         assert await ledger.list_unwoken_detached_children() == ()
     finally:
         await ledger.close()
+
+
+async def test_wake_final_then_turn_failure_accounts_budget_and_retries(
+    tmp_path: Path,
+) -> None:
+    """A wake turn that delivers a final message and then fails must still
+    charge wake_retries, clear reply_delivered_at, and be retried live."""
+    from nextloop import FinalMessage, TurnOutcome, TurnStatus
+
+    db_path = tmp_path / "wake_final_fail.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    provider = _ScriptedProvider(["ok", "ok"])
+    sched = _make_scheduler(store, ledger, provider)
+    sched._wake_retry_initial_delay = 0.01
+    orig_run = sched._loop.run
+    state = {"failed_once": False}
+
+    async def _deliver_then_fail(ctx: Any) -> TurnOutcome:
+        if "peer_reply_" in str(ctx.input_id) and not state["failed_once"]:
+            state["failed_once"] = True
+            await ctx.delivery.deliver(
+                FinalMessage(
+                    session_id=ctx.session_id,
+                    turn=1,
+                    step=1,
+                    content="partial",
+                    final_message_id="fm_wf_1",
+                )
+            )
+            return TurnOutcome(
+                status=TurnStatus.FAILED,
+                session_id=ctx.session_id,
+                turn=1,
+                step=1,
+                error="post-delivery failure",
+            )
+        return await orig_run(ctx)
+
+    from typing import cast
+
+    cast(Any, sched._loop).run = _deliver_then_fail
+    try:
+        tk = "web:wake_final_fail"
+        _parent, _child = await _seed_settled_async_child(ledger, tk)
+        await sched.recover()
+        for _ in range(60):
+            await asyncio.wait_for(sched.drain(), timeout=2.0)
+            wake = await _wake_row(ledger, tk)
+            if state["failed_once"] and wake.status == TaskStatus.DONE and wake.wake_retries >= 1:
+                break
+            await asyncio.sleep(0.02)
+        wake = await _wake_row(ledger, tk)
+        assert wake.wake_retries >= 1, (
+            "settled/delivered wake failure bypassed _record_wake_failure_locked!",
+            wake.status,
+            wake.wake_retries,
+        )
+        assert wake.status == TaskStatus.DONE, wake.status
+    finally:
+        await sched.close()
+        await ledger.close()
+
+
+async def test_recover_then_manual_resume_wake_keeps_prompt_and_repeats(
+    tmp_path: Path,
+) -> None:
+    """After a real interrupted wake has persisted input/accepted, manual
+    resume must keep the original prompt (same input_id content) so the real
+    Loop completes, and a second interruption + resume must requeue again."""
+    from typing import cast
+
+    db_path = tmp_path / "wake_resume_e2e.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    sched = _make_scheduler(store, ledger, _ScriptedProvider(["ok", "ok", "ok"]))
+    orig_run = sched._loop.run
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_wake_run(ctx: Any) -> Any:
+        if "peer_reply_" in str(ctx.input_id):
+            entered.set()
+            await release.wait()
+        return await orig_run(ctx)
+
+    cast(Any, sched._loop).run = _gated_wake_run
+    try:
+        tk = "web:wake_resume_e2e"
+        _parent, child = await _seed_settled_async_child(ledger, tk)
+        await sched.recover()
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        wake = await _wake_row(ledger, tk)
+        original_prompt = wake.prompt
+        assert await ledger.set_task_status(wake.task_id, TaskStatus.INTERRUPTED)
+        release.set()
+    finally:
+        await sched.close()
+        await ledger._run_write(
+            lambda c: c.execute(
+                "UPDATE tasks SET status = 'interrupted', wake_retries = 1 "
+                "WHERE task_id = ?",
+                (wake.task_id,),
+            )
+        )
+
+    store2 = SQLiteEventStore(str(db_path))
+    ledger2 = NikaLedger(db_path)
+    sched2 = _make_scheduler(store2, ledger2, _ScriptedProvider(["ok", "ok"]))
+    try:
+        await sched2.recover_offline()
+        tid1 = await sched2.resume_interrupted(tk, note="please continue")
+        assert tid1 is not None
+        w1 = await ledger2.get_task(tid1)
+        assert w1 is not None
+        assert w1.prompt == original_prompt, (
+            "manual wake resume rewrote prompt -> nextloop input_id mismatch!"
+        )
+        await asyncio.wait_for(sched2.drain(), timeout=3.0)
+        after1 = await ledger2.get_task(tid1)
+        assert after1 is not None and after1.status == TaskStatus.DONE, (
+            "resumed wake turn failed in real loop",
+            after1.status if after1 else None,
+        )
+
+        # Second interruption (while genuinely running) + manual resume must
+        # requeue again instead of returning a stale resume latch.
+        await ledger2._run_write(
+            lambda c: c.execute(
+                "UPDATE tasks SET status = 'running', wake_retries = 2 "
+                "WHERE task_id = ?",
+                (tid1,),
+            )
+        )
+        assert await ledger2.set_task_status(tid1, TaskStatus.INTERRUPTED)
+        resumed2 = await ledger2.resume_interrupted_task(tk)
+        assert resumed2 is not None
+        assert resumed2.status == TaskStatus.QUEUED, (
+            "second manual resume returned stale interrupted record!",
+            resumed2.status,
+        )
+    finally:
+        await sched2.close()
+        await ledger2.close()
