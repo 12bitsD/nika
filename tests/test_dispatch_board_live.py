@@ -6,14 +6,13 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
-
 from nika.contracts import ReportStatus, SpecialistId, TaskKind, TaskStatus
-from nika.db import NikaLedger
-from nika.dispatch_view import build_dispatch_board
-from nika.ledger_records import ChildTaskSpec
+from nika.runtime.dispatch_view import build_dispatch_board
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 async def _mk_dispatch(
@@ -35,7 +34,7 @@ async def _mk_dispatch(
             depth=1,
             prompt=(
                 "修掉派单卡一直卡在排队中的问题\n\n"
-                "[Files]\n- src/nika/static/dispatch_card.js\n\n"
+                "[Files]\n- src/nika/web/static/dispatch_card.js\n\n"
                 "[Constraints]\n单 PR 范围\n\n"
                 "[Acceptance]\npytest 全绿"
             ),
@@ -73,7 +72,7 @@ async def test_dispatch_board_computes_global_queue_ahead_and_busy_elsewhere(
         assert q1["ahead_count"] == 0
         assert q1["busy_elsewhere"] is False
         assert q1["running_preview"] == ""
-        assert q1["files"] == ["src/nika/static/dispatch_card.js"]
+        assert q1["files"] == ["src/nika/web/static/dispatch_card.js"]
 
         q2 = by_id[t_q2.task_id]
         assert q2["queue_position"] == 2
@@ -124,13 +123,17 @@ def test_dispatch_card_duration_states_and_empty_sections() -> None:
         "card.update({ status: 'done', reportStatus: 'done', "
         "updatedAt: '2026-12-11T00:00:25Z', summary: '修好了' });\n"
         "const doneDur = card.durationEl.textContent;\n"
+        "const collapsedFootHidden = card.foot.classList.contains('hidden');\n"
+        "const collapsedPreview = card.previewEl.textContent;\n"
+        "card.headToggle.onclick();\n"
         "const footHidden = card.foot.classList.contains('hidden');\n"
         "// Late queued sync must not clobber terminal done.\n"
         "card.update({ status: 'queued' });\n"
         "const finalStatus = card.state.status;\n"
         "process.stdout.write(JSON.stringify({\n"
         "  queuedDur, emptyBodyHidden, emptyFootHidden, queuedSub,\n"
-        "  runningDur, runningSub, doneDur, footHidden, finalStatus,\n"
+        "  runningDur, runningSub, doneDur, collapsedFootHidden,\n"
+        "  collapsedPreview, footHidden, finalStatus,\n"
         "}));"
     )
     assert out["queuedDur"] == "—"
@@ -140,6 +143,8 @@ def test_dispatch_card_duration_states_and_empty_sections() -> None:
     assert out["runningDur"] == "12.0s"
     assert "Step 1" in out["runningSub"]
     assert out["doneDur"] == "15.0s"
+    assert out["collapsedFootHidden"] is True
+    assert out["collapsedPreview"] == "修好了"
     assert out["footHidden"] is False
     assert out["finalStatus"] == "done"
 
@@ -260,28 +265,28 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
     tmp_path: Path,
 ) -> None:
     import httpx
-    from support import build_ledger_store, load_integration_packs
 
-    from nika.auth import SingleUserAuth
     from nika.contracts import (
         PeerMessageRequest,
         ReplyKind,
         ReplyTarget,
     )
-    from nika.events import OutputEventBus
-    from nika.feishu import FeishuAdapter
-    from nika.http_app import HttpDaemonDeps, create_http_app
-    from nika.orchestration import register_specialist_orchestration
-    from nika.scheduler import NikaScheduler, SchedulerDeps
-    from nika.tools import NikaToolRuntime
+    from nika.core.tools import NikaToolRuntime
+    from nika.im.feishu import FeishuAdapter
+    from nika.runtime.events import OutputEventBus
+    from nika.runtime.orchestration import register_specialist_orchestration
+    from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.support import build_ledger_store, load_integration_packs
 
     storage = build_ledger_store(tmp_path / "e2e.db")
     ledger = storage.ledger
     runtime = NikaToolRuntime()
     packs = load_integration_packs(runtime)
-    register_specialist_orchestration(runtime, ledger, packs, lambda _t: None)
+    register_specialist_orchestration(runtime, ledger, packs, lambda _t: None)  # type: ignore[arg-type, return-value]
     provider = _BlockingWorkerProvider()
-    feishu = FeishuAdapter(scheduler=None, allowlist=frozenset())
+    feishu = FeishuAdapter(scheduler=None, allowlist=frozenset())  # type: ignore[arg-type]
     bus = OutputEventBus(ledger)
     sched = NikaScheduler(
         SchedulerDeps(
@@ -290,11 +295,11 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
             provider=provider,
             runtime=runtime,
             packs=packs,
-            feishu_transport=None,
+            feishu_transport=None,  # type: ignore[arg-type]
             event_bus=bus,
         )
     )
-    feishu.scheduler = sched
+    feishu._scheduler = sched
     tk = "web:board_e2e"
     try:
         parent = await ledger.create_card_agent_task(
@@ -397,7 +402,7 @@ async def test_scheduler_emits_running_and_dispatch_board_sse_and_http(
 
 def test_stylesheet_css_braces_are_balanced() -> None:
     """An unclosed rule block silently swallows all subsequent card styles."""
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     depth = 0
     in_comment = False
     i = 0
@@ -464,7 +469,7 @@ def test_late_running_cannot_clobber_done_or_need_decision_and_epoch_guard() -> 
 async def test_board_redacts_running_preview_and_uses_exact_started_at(
     tmp_path: Path,
 ) -> None:
-    from nika.events import OutputEventBus
+    from nika.runtime.events import OutputEventBus
 
     ledger = NikaLedger(tmp_path / "redact.db")
     try:
@@ -723,11 +728,10 @@ async def test_legacy_started_at_fallback_and_blocked_not_waiting(
 async def test_sse_board_push_skips_started_at_sql_and_caches_queues(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store, make_scheduler_deps
-
-    from nika.events import OutputEventBus
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.events import OutputEventBus
+    from nika.runtime.scheduler import NikaScheduler
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "sse_sql.db")
     ledger = storage.ledger

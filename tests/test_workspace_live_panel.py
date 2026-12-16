@@ -16,15 +16,15 @@ import httpx
 import pytest
 from nextloop import EventType, NewEvent
 
-from nika import workspace_browser as wb_module
-from nika.auth import SingleUserAuth, write_auth_hash
 from nika.contracts import TaskKind
-from nika.db import NikaLedger
-from nika.events import OutputEventBus, _format_step_tools
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.workspace_browser import (
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus, _format_step_tools
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace import workspace_browser as wb_module
+from nika.workspace.workspace_browser import (
     WorkspaceActivityTracker,
     WorkspaceGitReader,
     WorkspaceUnavailable,
@@ -55,13 +55,13 @@ async def _live_client(
 ) -> tuple[httpx.AsyncClient, NikaLedger, OutputEventBus]:
     db_dir = tmp_path / "db_live"
     db_dir.mkdir(exist_ok=True)
-    ledger = NikaLedger(db_dir / "nika.db")
+    ledger = NikaLedger(db_dir / "nika.storage.db")
     bus = OutputEventBus(ledger)
     auth = SingleUserAuth.from_file(
         write_auth_hash(tmp_path / "auth_live.json", "pass-123")
     )
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         auth=auth,
         ledger=ledger,
         workspace_roots=roots,
@@ -454,7 +454,7 @@ async def test_cold_touched_scan_stays_fast(tmp_path: Path) -> None:
         t0 = time.perf_counter()
         out = await asyncio.to_thread(
             lambda: collect_touched_files(
-                ledger._conn,  # type: ignore[attr-defined]
+                ledger._conn,
                 thread_key="web:cold",
                 eff=eff,
                 tracker=tracker,
@@ -495,7 +495,7 @@ async def test_ws_hint_redacts_secret_paths_and_drops_redacted(
         )
         for i, p in enumerate(secret_paths)
     ]
-    formatted = _format_step_tools(items)
+    formatted = _format_step_tools(items)  # type: ignore[arg-type]
     for entry in formatted:
         assert "ws" not in entry, entry
 
@@ -734,7 +734,7 @@ async def test_cold_start_after_500_deltas_recovers_recent_write(
 async def test_session_events_scan_scoped_to_card_turns(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws_bleed"
     proj = root / "proj_a"
@@ -763,7 +763,7 @@ async def test_session_events_scan_scoped_to_card_turns(
                 )
             )
             await ls.ledger._run_write(
-                lambda conn, task_id=t.task_id: conn.execute(
+                lambda conn, task_id=t.task_id: conn.execute(  # type: ignore[misc]
                     "UPDATE tasks SET session_id = ? WHERE task_id = ?",
                     ("sess_shared", task_id),
                 )
@@ -901,7 +901,7 @@ def test_follow_root_helpers_work_without_dir_fd(
 async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws"
     proj = root / "proj"
@@ -927,7 +927,7 @@ async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
                 )
             )
             await ls.ledger._run_write(
-                lambda conn, task_id=t.task_id: conn.execute(
+                lambda conn, task_id=t.task_id: conn.execute(  # type: ignore[misc]
                     "UPDATE tasks SET session_id = ? WHERE task_id = ?",
                     ("sess_shared_c", task_id),
                 )
@@ -1004,5 +1004,491 @@ async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
         assert "dispatch_file.py" in paths, paths
         assert "foreign_unowned.py" not in paths, paths
         assert res["latest_seq"] == max_seq
+    finally:
+        await ls.close()
+
+
+def test_single_file_write_follows_project_root_even_deep(tmp_path: Path) -> None:
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    deep = proj / "src" / "pkg" / "sub" / "mod"
+    deep.mkdir(parents=True)
+    (proj / "pyproject.toml").write_text("[project]\nname = 'demo'\n")
+    target = deep / "worker.py"
+    target.write_text("x = 1\n")
+    rust = anchor / "rustsvc"
+    (rust / "src").mkdir(parents=True)
+    (rust / "Cargo.toml").write_text("[package]\nname = 'rustsvc'\n")
+    (rust / "src" / "main.rs").write_text("fn main() {}\n")
+
+    eff = resolve_followed_root(
+        (anchor,), "", [{"op": "write", "path": str(target)}]
+    )
+    assert not isinstance(eff, WorkspaceUnavailable)
+    assert eff.root_path == proj.resolve()
+    assert eff.display_name == "demo"
+
+    eff_rel = resolve_followed_root(
+        (anchor,), None, [{"op": "write", "path": "src/main.rs"}]
+    )
+    assert not isinstance(eff_rel, WorkspaceUnavailable)
+    assert eff_rel.root_path == rust.resolve()
+
+
+def test_single_file_write_without_marker_follows_parent_dir(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    plain = anchor / "notes" / "ideas"
+    plain.mkdir(parents=True)
+    (plain / "todo.txt").write_text("hello\n")
+    (anchor / "notes" / "top.md").write_text("top\n")
+
+    eff = resolve_followed_root(
+        (anchor,), "", [{"op": "write", "path": str(plain / "todo.txt")}]
+    )
+    assert not isinstance(eff, WorkspaceUnavailable)
+    assert eff.root_path == plain.resolve()
+    assert eff.display_name == "notes/ideas"
+
+    eff2 = resolve_followed_root(
+        (anchor,), "", [{"op": "write", "path": "notes/top.md"}]
+    )
+    assert not isinstance(eff2, WorkspaceUnavailable)
+    assert eff2.root_path == (anchor / "notes").resolve()
+
+
+def test_stale_thread_workspace_degrades_to_activity_follow(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    (proj / "src").mkdir(parents=True)
+    (proj / ".git").mkdir()
+    (proj / "src" / "app.py").write_text("x = 1\n")
+    other = anchor / "other"
+    other.mkdir()
+    acts = [{"op": "write", "path": str(proj / "src" / "app.py")}]
+
+    missing = resolve_followed_root((anchor,), "schoolwiki", acts)
+    assert not isinstance(missing, WorkspaceUnavailable)
+    assert missing.root_path == proj.resolve()
+
+    outside = resolve_followed_root((anchor,), "/etc", acts)
+    assert not isinstance(outside, WorkspaceUnavailable)
+    assert outside.root_path == proj.resolve()
+
+    no_acts = resolve_followed_root((anchor,), "schoolwiki", [])
+    assert isinstance(no_acts, WorkspaceUnavailable)
+    assert no_acts.reason == "workspace_missing"
+
+    valid_explicit = resolve_followed_root((anchor,), "other", acts)
+    assert not isinstance(valid_explicit, WorkspaceUnavailable)
+    assert valid_explicit.root_path == other.resolve()
+
+
+async def test_meta_degrades_stale_explicit_workspace_to_followed(
+    tmp_path: Path,
+) -> None:
+    anchor = tmp_path / "repos"
+    proj = anchor / "demo"
+    (proj / "src").mkdir(parents=True)
+    _init_repo(proj)
+    (proj / "src" / "app.py").write_text("x = 1\n")
+    client, ledger, bus = await _live_client(tmp_path, (anchor,))
+    try:
+        await ledger.set_thread_workspace("web:stale", "schoolwiki")
+        await bus.emit(
+            thread_key="web:stale",
+            task_id="t1",
+            session_id="s1",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {
+                        "name": "write",
+                        "done": True,
+                        "ws": {
+                            "op": "write",
+                            "path": str(proj / "src" / "app.py"),
+                        },
+                    }
+                ],
+            },
+        )
+        r = await client.get("/api/threads/web:stale/workspace")
+        assert r.status_code == 200
+        meta = r.json()
+        assert meta["available"] is True
+        assert meta["followed"] is True
+        assert meta["workspace"] == "demo"
+        assert meta["git"]["is_repo"] is True
+    finally:
+        await client.aclose()
+        await ledger.close()
+
+
+def test_batched_probe_matches_single_probe_across_fs_states(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "anchor_probe"
+    proj = root / "proj"
+    (proj / "src" / "sub").mkdir(parents=True)
+    (proj / "src" / "reg.py").write_text("x = 1\n", encoding="utf-8")
+    (proj / "src" / "hard.py").write_text("y = 2\n", encoding="utf-8")
+    os.link(proj / "src" / "hard.py", proj / "src" / "hard_link.py")
+    os.symlink(proj / "src" / "reg.py", proj / "src" / "sym_file.py")
+    os.symlink(proj / "src" / "sub", proj / "src" / "sym_dir")
+    eff = resolve_effective_root((root,), "proj")
+    assert not isinstance(eff, WorkspaceUnavailable)
+    rels = [
+        "src/reg.py",
+        "src/missing.py",
+        "missing_dir/a.py",
+        "src/sub",
+        "src",
+        "src/hard_link.py",
+        "src/sym_file.py",
+        "src/sym_dir/reg2.py",
+        "src/reg.py/child",
+        "../outside.py",
+        "",
+    ]
+    batched = wb_module._probe_paths(eff, rels)
+    for rel in rels:
+        single = wb_module.probe_path(eff, rel)
+        assert batched.get(rel, wb_module.PathProbe(False)) == single, rel
+    assert batched["src/reg.py"].exists is True
+    assert batched["src/missing.py"].exists is False
+    assert batched["src/sub"].is_dir is True
+    assert batched["src/sym_file.py"].exists is False
+    assert batched["src/sym_dir/reg2.py"].exists is False
+
+
+def _session_rows(
+    sid: str, turn: int, seqs: list[int], input_id: str, path: str
+) -> list[tuple[Any, ...]]:
+    rows: list[tuple[Any, ...]] = []
+    s0 = seqs[0]
+    rows.append(
+        (
+            sid, s0, turn, 0, 1, 1, f"{sid}-e{s0}", "input/accepted", "append",
+            json.dumps({"input_id": input_id, "text": "go"}),
+            "2026-12-13T12:00:00Z", "1.1",
+        )
+    )
+    for s in seqs[1:]:
+        rows.append(
+            (
+                sid, s, turn, 1, 1, 1, f"{sid}-e{s}", "TOOL_CALL", "append",
+                json.dumps(
+                    {
+                        "name": "write",
+                        "arguments": json.dumps({"path": path, "content": "x"}),
+                    }
+                ),
+                "2026-12-13T12:00:01Z", "1.1",
+            )
+        )
+    return rows
+
+
+async def test_touched_cache_consistency_new_events_and_external_fs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.support import build_ledger_store
+
+    root = tmp_path / "ws_cache"
+    proj = root / "proj"
+    (proj / "src").mkdir(parents=True)
+    _init_repo(proj)
+    (proj / "src" / "one.py").write_text("a = 1\n", encoding="utf-8")
+    (proj / "src" / "two.py").write_text("b = 2\n", encoding="utf-8")
+
+    ls = build_ledger_store(tmp_path / "cache.db")
+    bus = OutputEventBus(ls.ledger)
+    tracker = WorkspaceActivityTracker()
+    bus.workspace_activity = tracker
+    try:
+        task = await ls.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_perf",
+                origin_call_id=None,
+                thread_key="web:perf",
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="work",
+            )
+        )
+        def _bind_session(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE tasks SET session_id = 'sess_perf' WHERE task_id = ?",
+                (task.task_id,),
+            )
+
+        await ls.ledger._run_write(_bind_session)
+        ep, last_seq, _ = await ls.store.attach_writer("sess_perf")
+        await ls.store.append(
+            "sess_perf",
+            ep,
+            last_seq + 1,
+            [
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    1,
+                    0,
+                    payload={"input_id": "ev_perf", "content": "start"},
+                ),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    1,
+                    1,
+                    payload={
+                        "name": "write",
+                        "arguments": json.dumps(
+                            {"path": "src/one.py", "content": "x"}
+                        ),
+                    },
+                ),
+            ],
+        )
+        await bus.emit(
+            thread_key="web:perf",
+            task_id=task.task_id,
+            session_id="sess_perf",
+            specialist="main",
+            kind="step",
+            payload={
+                "step": 1,
+                "tools": [
+                    {
+                        "name": "write",
+                        "done": True,
+                        "args": json.dumps({"path": "src/one.py", "content": "x"}),
+                    }
+                ],
+            },
+        )
+        eff = resolve_effective_root((root,), "proj")
+        assert not isinstance(eff, WorkspaceUnavailable)
+        uri = f"{ls.path.resolve().as_uri()}?mode=ro"
+
+        def poll(
+            after: int = 0,
+            checks: list[str] | None = None,
+        ) -> dict[str, Any]:
+            conn = sqlite3.connect(uri, uri=True)
+            conn.row_factory = sqlite3.Row
+            try:
+                return collect_touched_files(
+                    conn,
+                    thread_key="web:perf",
+                    eff=eff,
+                    after_seq=after,
+                    check_paths=checks or [],
+                    tracker=tracker,
+                )
+            finally:
+                conn.close()
+
+        first = poll()
+        assert [f["path"] for f in first["files"]] == ["src/one.py"]
+        monkeypatch.setattr(tracker, "session_paths_get", lambda _key: None)
+        assert first == poll()
+        monkeypatch.undo()
+
+        # Idle poll: session_events payloads are not re-parsed when watermark is unchanged.
+        poll(after=first["latest_seq"])  # warm idle per_sid=50 window
+        orig_loads = json.loads
+        payload_parses: list[str] = []
+
+        def spy_loads(raw: Any, *a: Any, **kw: Any) -> Any:
+            payload_parses.append(str(raw))
+            return orig_loads(raw, *a, **kw)
+
+        monkeypatch.setattr(json, "loads", spy_loads)
+        idle = poll(after=first["latest_seq"])
+        monkeypatch.undo()
+        monkeypatch.setattr(tracker, "session_paths_get", lambda _key: None)
+        assert idle == poll(after=first["latest_seq"])
+        monkeypatch.undo()
+        assert not any(
+            "src/one.py" in p and '"arguments"' in p for p in payload_parses
+        )
+
+        # New session event + step -> immediately visible on the next poll.
+        await ls.store.append(
+            "sess_perf",
+            ep,
+            last_seq + 3,
+            [
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    2,
+                    1,
+                    payload={
+                        "name": "edit",
+                        "arguments": json.dumps({"path": "src/two.py"}),
+                    },
+                ),
+            ],
+        )
+        await bus.emit(
+            thread_key="web:perf",
+            task_id=task.task_id,
+            session_id="sess_perf",
+            specialist="coder",
+            kind="step",
+            payload={
+                "step": 2,
+                "tools": [
+                    {
+                        "name": "edit",
+                        "done": True,
+                        "args": json.dumps({"path": "src/two.py"}),
+                    }
+                ],
+            },
+        )
+        after_new = poll()
+        monkeypatch.setattr(tracker, "session_paths_get", lambda _key: None)
+        assert after_new == poll()
+        monkeypatch.undo()
+        paths_new = {f["path"]: f for f in after_new["files"]}
+        assert after_new["latest_seq"] > first["latest_seq"]
+        assert paths_new["src/two.py"]["exists"] is True
+        assert "coder" in paths_new["src/two.py"]["specialists"]
+        assert paths_new["src/two.py"]["ops"]["edit"] >= 1
+
+        # External filesystem change without new events must never be hidden.
+        (proj / "src" / "one.py").unlink()
+        (proj / "src" / "external.py").write_text("c = 3\n", encoding="utf-8")
+        fs_poll = poll(
+            after=after_new["latest_seq"],
+            checks=["src/one.py", "src/external.py"],
+        )
+        monkeypatch.setattr(tracker, "session_paths_get", lambda _key: None)
+        assert fs_poll == poll(
+            after=after_new["latest_seq"],
+            checks=["src/one.py", "src/external.py"],
+        )
+        monkeypatch.undo()
+        by_path = {f["path"]: f["exists"] for f in fs_poll["files"]}
+        assert by_path["src/one.py"] is False
+        assert by_path["src/external.py"] is True
+    finally:
+        await ls.close()
+
+
+async def test_touched_cache_thread_browse_target_and_rewind_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.support import build_ledger_store
+
+    root = tmp_path / "ws_iso"
+    proj_a = root / "proj_a"
+    proj_b = root / "proj_b"
+    proj_a.mkdir(parents=True)
+    proj_b.mkdir(parents=True)
+    _init_repo(proj_a)
+    _init_repo(proj_b)
+    (proj_a / "a_only.py").write_text("a = 1\n", encoding="utf-8")
+    (proj_b / "b_only.py").write_text("b = 2\n", encoding="utf-8")
+    (proj_a / "rewound_new.py").write_text("n = 3\n", encoding="utf-8")
+
+    ls = build_ledger_store(tmp_path / "iso.db")
+    tracker = WorkspaceActivityTracker()
+    try:
+        for tk, iid in (("web:A", "ev_a"), ("web:B", "ev_b")):
+            await ls.ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=None,
+                    origin_event_id=iid,
+                    origin_call_id=None,
+                    thread_key=tk,
+                    kind=TaskKind.INGRESS,
+                    specialist="main",
+                    depth=0,
+                    prompt=f"work {tk}",
+                )
+            )
+        def _bind_iso(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE tasks SET session_id = 'sess_iso' WHERE thread_key IN ('web:A', 'web:B')"
+            )
+
+        await ls.ledger._run_write(_bind_iso)
+        eff_a = resolve_effective_root((root,), "proj_a")
+        eff_b = resolve_effective_root((root,), "proj_b")
+        assert not isinstance(eff_a, WorkspaceUnavailable)
+        assert not isinstance(eff_b, WorkspaceUnavailable)
+        uri = f"{ls.path.resolve().as_uri()}?mode=ro"
+
+        raw = sqlite3.connect(ls.path)
+        raw.execute("PRAGMA journal_mode=WAL")
+        rows = _session_rows("sess_iso", 1, [1, 2], "ev_a", "a_only.py")
+        rows += _session_rows("sess_iso", 2, [3, 4], "ev_b", "b_only.py")
+        raw.executemany("INSERT INTO session_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        raw.commit()
+        raw.close()
+
+        def poll(tk: str, eff: Any, *, uncached: bool = False) -> dict[str, Any]:
+            if uncached:
+                monkeypatch.setattr(tracker, "session_paths_get", lambda _key: None)
+            conn = sqlite3.connect(uri, uri=True)
+            conn.row_factory = sqlite3.Row
+            try:
+                out = collect_touched_files(conn, thread_key=tk, eff=eff, tracker=tracker)
+            finally:
+                conn.close()
+            if uncached:
+                monkeypatch.undo()
+            return out
+
+        res_a = poll("web:A", eff_a)
+        assert res_a == poll("web:A", eff_a, uncached=True)
+        res_b = poll("web:B", eff_b)
+        assert res_b == poll("web:B", eff_b, uncached=True)
+        assert [f["path"] for f in res_a["files"]] == ["a_only.py"]
+        assert [f["path"] for f in res_b["files"]] == ["b_only.py"]
+        # Switching browse target on web:A must not see proj_a's files as existing.
+        res_a_b = poll("web:A", eff_b)
+        assert [f["path"] for f in res_a_b["files"]] == ["a_only.py"]
+        assert res_a_b["files"][0]["exists"] is False
+        assert poll("web:A", eff_a)["files"][0]["exists"] is True
+
+        # Rewind tail events and re-append different content up to the same MAX(seq).
+        raw = sqlite3.connect(ls.path)
+        raw.execute("DELETE FROM session_events WHERE session_id = 'sess_iso' AND seq > 2")
+        raw.execute(
+            "INSERT INTO session_events VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                "sess_iso", 4, 1, 1, 1, 1, "sess_iso-after-rewind", "TOOL_CALL", "append",
+                json.dumps({"name": "edit", "arguments": json.dumps({"path": "rewound_new.py"})}),
+                "2026-12-13T12:00:02Z", "1.1",
+            ),
+        )
+        raw.commit()
+        raw.close()
+        after_rewind = poll("web:A", eff_a)
+        assert sorted(f["path"] for f in after_rewind["files"]) == ["a_only.py", "rewound_new.py"]
+        assert after_rewind == poll("web:A", eff_a, uncached=True)
+        assert poll("web:B", eff_b)["files"] == []
+
+        # Updating task origin_call_id changes card turn ownership without new events.
+        def _rescope_task(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE tasks SET origin_call_id = 'ev_b' WHERE thread_key = 'web:A'"
+            )
+
+        await ls.ledger._run_write(_rescope_task)
+        rescoped = poll("web:A", eff_a)
+        assert rescoped == poll("web:A", eff_a, uncached=True)
     finally:
         await ls.close()

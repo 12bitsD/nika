@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -161,6 +162,8 @@ def _v_rreal_03(
         if "tests/" in f
     ]
     py = "apps/server-py/.venv/bin/python"
+    a4n_py = repo / py
+    a4n_bin = str(a4n_py) if a4n_py.is_file() else sys.executable
     return build_probe_report(
         [
             run_cmd_probe(
@@ -171,7 +174,7 @@ def _v_rreal_03(
             ),
             run_cmd_probe(
                 "existing_a4n_pytest_green",
-                "PYTHONPATH=src .venv/bin/python -m pytest -q tests",
+                f"PYTHONPATH=src {_sh_quote(a4n_bin)} -m pytest -q tests",
                 repo / "apps" / "server-py",
                 weight=15.0,
             ),
@@ -210,7 +213,9 @@ def _v_rreal_04(
         for f in t["files_written"]
     ]
     py = "apps/server-py/.venv/bin/python"
-    ids_cmd = f"PYTHONPATH=apps/server-py/src {py} -c {_sh_quote(scripts['a4n_ids_py'])}"
+    a4n_py = repo / py
+    a4n_bin = str(a4n_py) if a4n_py.is_file() else sys.executable
+    ids_cmd = f"PYTHONPATH=apps/server-py/src {a4n_bin} -c {_sh_quote(scripts['a4n_ids_py'])}"
     return build_probe_report(
         [
             run_cmd_probe(
@@ -221,7 +226,7 @@ def _v_rreal_04(
             ),
             run_cmd_probe(
                 "existing_a4n_pytest_green",
-                "PYTHONPATH=src .venv/bin/python -m pytest -q tests",
+                f"PYTHONPATH=src {_sh_quote(a4n_bin)} -m pytest -q tests",
                 repo / "apps" / "server-py",
                 weight=10.0,
             ),
@@ -257,7 +262,7 @@ def _v_rreal_05(
         and not sec[0]["report_calls"]
         and not sec[0]["files_written"]
     )
-    read_cmd = f"PYTHONPATH=src .venv/bin/python -c {_sh_quote(scripts['nika_read_py'])}"
+    read_cmd = f"PYTHONPATH=src {_sh_quote(sys.executable)} -c {_sh_quote(scripts['nika_read_py'])}"
     return build_probe_report(
         [
             run_cmd_probe(
@@ -268,7 +273,7 @@ def _v_rreal_05(
             ),
             run_cmd_probe(
                 "host_execution_suite_green",
-                "PYTHONPATH=src .venv/bin/python -m pytest -q tests/test_host_execution.py",
+                f"PYTHONPATH=src {_sh_quote(sys.executable)} -m pytest -q tests/test_host_execution.py",
                 repo,
                 weight=15.0,
             ),

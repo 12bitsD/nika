@@ -40,14 +40,7 @@ from nextloop import (
     UncertainSettled,
     with_result_reads,
 )
-from support import REPO_ROOT, InMemoryFeishuDocStore, assert_process_died
 
-from nika import extensions as extensions_module
-from nika import host_git as host_git_module
-from nika import lark_tools as lark_tools_module
-from nika import packs as packs_module
-from nika import workspace as workspace_module
-from nika.auth import SingleUserAuth
 from nika.cli import run_cli
 from nika.config import DeviceLinkConfig, load_nika_config
 from nika.contracts import (
@@ -62,31 +55,38 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.tools import NikaToolRuntime, OutermostToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.device_link import (
-    DeviceLinkRunner,
-    register_device_link_tools,
-    register_device_transfer_tools,
-)
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import RecordedFeishuTransport
-from nika.feishu_doc import (
+from nika.im import lark_tools as lark_tools_module
+from nika.im.feishu import RecordedFeishuTransport
+from nika.im.feishu_doc import (
     _DocEdit,
     _mutate_doc_locked,
     register_feishu_doc_tools,
 )
-from nika.host_git import register_host_git_tools
-from nika.lark_tools import CliResult, register_lark_cli_tools
-from nika.mcp_bridge import build_nextloop_mcp_configs
-from nika.memory_prefix import FrozenPrefixAssembler
-from nika.packs import SpecialistPack, load_specialist_packs
+from nika.im.lark_tools import CliResult, register_lark_cli_tools
+from nika.memory.memory_prefix import FrozenPrefixAssembler
 from nika.proc import BoundedProcessResult, run_bounded_process
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
-from nika.sessions import register_session_tools
-from nika.tools import NikaToolRuntime, OutermostToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.scheduler import NikaScheduler
+from nika.runtime.sessions import register_session_tools
+from nika.skills import packs as packs_module
+from nika.skills.mcp_bridge import build_nextloop_mcp_configs
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.workspace import extensions as extensions_module
+from nika.workspace import host_git as host_git_module
+from nika.workspace import workspace as workspace_module
+from nika.workspace.device_link import (
+    DeviceLinkRunner,
+    register_device_link_tools,
+    register_device_transfer_tools,
+)
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.host_git import register_host_git_tools
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import REPO_ROOT, InMemoryFeishuDocStore, assert_process_died
 
 
 async def _read_background_pid(pid_file: Path) -> int:
@@ -446,22 +446,7 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
     register_lark_cli_tools(runtime)
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            "lark_read",
-            "lark_full",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     eval_tools = packs[SpecialistId.EVAL].tools
     assert not eval_tools & {"write", "edit", "lark_full"}
@@ -1290,7 +1275,7 @@ def test_custom_specialist_pack_and_default_compaction_prompt(
         pack_dir = root / name
         pack_dir.mkdir()
         (pack_dir / "pack.toml").write_text(
-            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
+            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
         )
         (pack_dir / "AGENTS.md").write_text(f"{name} agents\n")
     packs = load_specialist_packs(root, available_tools=())
@@ -1311,7 +1296,7 @@ def test_load_specialist_packs_requires_system_and_agents_md(
     (root / "main").mkdir(parents=True)
     (root / "SYSTEM.md").write_text("shared sp\n")
     (root / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.1"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
     )
     (root / "main" / "AGENTS.md").write_text("main agents\n")
     target = root if missing == "SYSTEM.md" else root / "main"
@@ -1584,7 +1569,7 @@ def test_mcp_allowlist_bridge_and_v2_cli_ops(
         .login("127.0.0.1", "StrongPass!99")
         .ok
     )
-    db_path = home_dir / "nika.db"
+    db_path = home_dir / "nika.storage.db"
     mem_dir = home_dir / "memory"
     _init_mem_repo(mem_dir)
 
@@ -1995,7 +1980,7 @@ async def test_extension_bind_runtime_logs_fail_open_warnings(
     engine.bind_runtime(runtime)
     hook = runtime._pre_tool_hook
     assert hook is not None
-    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    caplog.set_level(logging.WARNING, logger="nika.workspace.extensions")
     allowed, _ = await hook("demo", {}, "session", "main")
     assert allowed
     assert "crash warning" in caplog.text
@@ -2019,7 +2004,7 @@ def test_extension_discovery_skips_only_malformed_tool(
         runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         runner.chmod(493)
     engine = FilesystemExtensionEngine(tmp_path / "extensions")
-    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    caplog.set_level(logging.WARNING, logger="nika.workspace.extensions")
     discovered = engine.discover_tools_sync()
     assert [spec.name for spec, _ in discovered] == ["good"]
     assert "bad" in caplog.text
@@ -2169,7 +2154,7 @@ def test_target_only_mcp_entry_is_skipped_with_warning(
         encoding="utf-8",
     )
     cfg = load_nika_config(config)
-    caplog.set_level(logging.WARNING, logger="nika.mcp_bridge")
+    caplog.set_level(logging.WARNING, logger="nika.skills.mcp_bridge")
     assert (
         build_nextloop_mcp_configs(cfg.mcp_servers, allowed_names=("linear",))
         == ()
@@ -2197,7 +2182,7 @@ def test_extension_discovery_skips_invalid_schema_and_empty_tool_name(
         runner.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         runner.chmod(493)
     engine = FilesystemExtensionEngine(tmp_path / "extensions")
-    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    caplog.set_level(logging.WARNING, logger="nika.workspace.extensions")
     discovered = engine.discover_tools_sync()
     assert [spec.name for spec, _ in discovered] == ["good"]
     assert "bad_schema" in caplog.text
@@ -3137,7 +3122,7 @@ def test_extension_dynamic_tool_skips_reserved_and_duplicate_names(
         lambda _a, _c: Completed("builtin"),
     )
     engine = FilesystemExtensionEngine(tmp_path / "extensions")
-    caplog.set_level(logging.WARNING, logger="nika.extensions")
+    caplog.set_level(logging.WARNING, logger="nika.workspace.extensions")
     assert engine.register_dynamic_tools(runtime) == ["unique_ext"]
     assert "message_peer" in caplog.text
     assert "read" in caplog.text
@@ -3212,7 +3197,7 @@ async def test_lark_reads_and_non_doc_writes_skip_verification() -> None:
 
 
 async def test_assert_process_died_never_passes_live_process() -> None:
-    from support import process_is_dead
+    from tests.support import process_is_dead
 
     proc = await asyncio.create_subprocess_exec("/bin/sleep", "30")
     try:
