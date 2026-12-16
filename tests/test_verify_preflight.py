@@ -686,3 +686,45 @@ def test_bits_gate_fails_closed_when_zero_files_scanned(tmp_path: Path) -> None:
     proc = _run_bits_gate(str(stub))
     assert proc.returncode != 0, (proc.stdout, proc.stderr)
     assert "files_scanned" in (proc.stdout + proc.stderr)
+
+
+def test_mypy_gate_fails_closed_when_killed_by_signal_after_summary(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    entries = json.loads(
+        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(encoding="utf-8")
+    )["entries"]
+    first = entries[0]
+    known = (
+        f"{REPO_ROOT}/{first['file']}:12: error: "
+        f"{first['message']}  [{first['code']}]"
+    )
+    stub = tmp_path / "mypy_sigkill"
+    _write_executable(
+        stub,
+        "cat <<'EOF'\n"
+        f"{known}\n"
+        "Found 1 error in 1 file\n"
+        "EOF\n"
+        "kill -9 $$\n",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "check_mypy_baseline.py"),
+            "--root",
+            str(REPO_ROOT),
+            "--mypy-bin",
+            str(stub),
+            "--baseline",
+            str(REPO_ROOT / "scripts" / "mypy-baseline.json"),
+            "--",
+            "src",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0, (proc.stdout, proc.stderr)
