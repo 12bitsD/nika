@@ -1317,7 +1317,7 @@ def test_workspace_grep_prunes_heavy_dirs_and_stops_at_60_hits(
         max_hits: int = 60,
         *,
         context: int = 0,
-    ) -> list[str]:
+    ) -> list[Any]:
         opened.append(file_path.name)
         return orig_single(file_path, rx, max_hits, context=context)
 

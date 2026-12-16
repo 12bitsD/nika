@@ -47,6 +47,7 @@ from nika.core.tools import NikaToolRuntime
 from nika.proc import (
     BoundedProcessResult,
     bash_spill_dir_path,
+    is_registered_spill_file,
     run_bounded_process,
 )
 
@@ -242,11 +243,10 @@ HAS_NOFOLLOW_DIR_FD = (
 
 
 def _is_bash_spill_file(resolved: Path) -> bool:
-    spill_root = bash_spill_dir_path()
     return (
-        spill_root.is_dir()
-        and resolved.parent == spill_root
+        resolved.parent == bash_spill_dir_path()
         and resolved.is_file()
+        and is_registered_spill_file(resolved)
     )
 
 
@@ -498,21 +498,27 @@ _MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
 
 _GREP_LINE_MAX_CHARS = 4000
 _GREP_SAFE_OUTPUT_BYTES = 40_000
-_GREP_HIT_RE = re.compile(r":L\d+: ")
 
 
-def _format_grep_line(
-    file_path: Path, idx: int, line: str, *, sep: str = ": "
-) -> str:
-    text = line.strip()
-    if len(text) > _GREP_LINE_MAX_CHARS:
-        total = len(text)
-        text = (
-            f"{text[:_GREP_LINE_MAX_CHARS]}"
-            f" … [line truncated at {_GREP_LINE_MAX_CHARS}/{total} chars;"
-            f" use read(path={file_path}, start_line={idx}, end_line={idx})]"
-        )
-    return f"{file_path}:L{idx}{sep}{text}"
+@dataclass(frozen=True)
+class _GrepEntry:
+    file_path: Path
+    line_no: int
+    text: str
+    is_match: bool
+
+    def format(self) -> str:
+        sep = ": " if self.is_match else "- "
+        text = self.text.strip()
+        if len(text) > _GREP_LINE_MAX_CHARS:
+            total = len(text)
+            text = (
+                f"{text[:_GREP_LINE_MAX_CHARS]}"
+                f" … [line truncated at {_GREP_LINE_MAX_CHARS}/{total} chars;"
+                f" use read(path={self.file_path},"
+                f" start_line={self.line_no}, end_line={self.line_no})]"
+            )
+        return f"{self.file_path}:L{self.line_no}{sep}{text}"
 
 
 def _open_text_lines(file_path: Path) -> Iterator[tuple[int, str]]:
@@ -530,11 +536,11 @@ def _open_text_lines(file_path: Path) -> Iterator[tuple[int, str]]:
 
 def _grep_file_plain(
     file_path: Path, rx: re.Pattern[str], max_hits: int
-) -> list[str]:
-    hits: list[str] = []
+) -> list[_GrepEntry]:
+    hits: list[_GrepEntry] = []
     for idx, line in _open_text_lines(file_path):
         if rx.search(line):
-            hits.append(_format_grep_line(file_path, idx, line))
+            hits.append(_GrepEntry(file_path, idx, line, True))
             if len(hits) >= max_hits:
                 break
     return hits
@@ -543,38 +549,35 @@ def _grep_file_plain(
 @dataclass
 class _GrepContextBuffer:
     context: int
-    hits: list[str]
-    before: deque[tuple[int, str]]
+    hits: list[_GrepEntry]
+    before: deque[_GrepEntry]
     matched: int = 0
     after: int = 0
     last_emitted: int = -1
 
     def emit_hit(self, file_path: Path, idx: int, line: str) -> None:
-        if self.matched > 0 and idx - 1 > self.last_emitted:
-            self.hits.append("---")
-        for c_idx, c_line in self.before:
-            if c_idx > self.last_emitted:
-                self.hits.append(
-                    _format_grep_line(file_path, c_idx, c_line, sep="- ")
-                )
-                self.last_emitted = c_idx
-        self.hits.append(_format_grep_line(file_path, idx, line))
+        for entry in self.before:
+            if entry.line_no > self.last_emitted:
+                self.hits.append(entry)
+                self.last_emitted = entry.line_no
+        self.hits.append(_GrepEntry(file_path, idx, line, True))
         self.last_emitted = idx
         self.matched += 1
         self.after = self.context
 
     def emit_non_hit(self, file_path: Path, idx: int, line: str) -> None:
+        entry = _GrepEntry(file_path, idx, line, False)
         if self.after > 0:
-            self.hits.append(_format_grep_line(file_path, idx, line, sep="- "))
+            self.hits.append(entry)
             self.last_emitted = idx
             self.after -= 1
         else:
-            self.before.append((idx, line))
+            self.before.append(entry)
 
 
 def _grep_file_with_context(
     file_path: Path, rx: re.Pattern[str], max_hits: int, context: int
-) -> list[str]:
+) -> list[_GrepEntry]:
     buf = _GrepContextBuffer(context, [], deque(maxlen=context))
     for idx, line in _open_text_lines(file_path):
         if rx.search(line):
@@ -592,7 +595,7 @@ def _grep_single_file(
     max_hits: int = 60,
     *,
     context: int = 0,
-) -> list[str]:
+) -> list[_GrepEntry]:
     if max_hits <= 0:
         return []
     if context > 0:
@@ -660,7 +663,7 @@ def _skipped_large_suffix(skipped: Sequence[str]) -> str:
 
 @dataclass
 class _GrepScanResult:
-    entries: list[str]
+    entries: list[_GrepEntry]
     match_count: int
     skipped_large: list[str]
     stopped_early: bool = False
@@ -701,9 +704,7 @@ def _scan_grep(
         except OSError:
             continue
         scan.entries.extend(chunk)
-        scan.match_count += sum(
-            1 for item in chunk if _GREP_HIT_RE.search(item)
-        )
+        scan.match_count += sum(1 for entry in chunk if entry.is_match)
         if scan.match_count >= scan_cap:
             scan.stopped_early = True
             break
@@ -719,21 +720,23 @@ class _GrepPageBuffer:
     taken: int = 0
     used_bytes: int = 0
     started: bool = False
-    pending: list[str] = field(default_factory=list)
+    pending: list[_GrepEntry] = field(default_factory=list)
+    last_entry: _GrepEntry | None = None
 
-    def offer(self, item: str) -> bool:
-        """Consume one formatted line; return False once the page is full."""
-        if _GREP_HIT_RE.search(item):
-            return self._offer_hit(item)
+    def offer(self, entry: _GrepEntry) -> bool:
+        """Consume one entry; return False once the page is full."""
+        if entry.is_match:
+            return self._offer_hit(entry)
         if not self.started:
-            if item != "---":
-                self.pending.append(item)
+            if self.pending and entry.line_no != self.pending[-1].line_no + 1:
+                self.pending.clear()
+            self.pending.append(entry)
             return True
-        if item == "---" and self.taken >= self.page_limit:
+        if self.taken >= self.page_limit and self._needs_separator(entry):
             return False
-        return self._append_if_fits(item)
+        return self._append_entry(entry)
 
-    def _offer_hit(self, item: str) -> bool:
+    def _offer_hit(self, entry: _GrepEntry) -> bool:
         if not self.started:
             if self.seen < self.offset:
                 self.seen += 1
@@ -741,31 +744,45 @@ class _GrepPageBuffer:
                 return True
             self.started = True
             for ctx in self.pending:
-                self._append_if_fits(ctx)
+                self._append_entry(ctx)
             self.pending.clear()
         elif self.taken >= self.page_limit:
             return False
-        if not self._append_if_fits(item):
+        if not self._append_entry(entry):
             return False
         self.seen += 1
         self.taken += 1
         return True
 
-    def _append_if_fits(self, item: str) -> bool:
-        line_bytes = len(item.encode("utf-8")) + 1
-        if self.page and self.used_bytes + line_bytes > _GREP_SAFE_OUTPUT_BYTES:
+    def _needs_separator(self, entry: _GrepEntry) -> bool:
+        prev = self.last_entry
+        if prev is None:
             return False
-        self.page.append(item)
-        self.used_bytes += line_bytes
+        return (
+            prev.file_path != entry.file_path
+            or prev.line_no + 1 != entry.line_no
+        )
+
+    def _append_entry(self, entry: _GrepEntry) -> bool:
+        text = entry.format()
+        needs_sep = bool(self.page) and self._needs_separator(entry)
+        cost = len(text.encode("utf-8")) + 1 + (4 if needs_sep else 0)
+        if self.page and self.used_bytes + cost > _GREP_SAFE_OUTPUT_BYTES:
+            return False
+        if needs_sep:
+            self.page.append("---")
+        self.page.append(text)
+        self.used_bytes += cost
+        self.last_entry = entry
         return True
 
 
 def _slice_grep_page(
-    entries: Sequence[str], *, offset: int, page_limit: int
+    entries: Sequence[_GrepEntry], *, offset: int, page_limit: int
 ) -> tuple[list[str], int, int]:
     buf = _GrepPageBuffer([], offset, page_limit)
-    for item in entries:
-        if not buf.offer(item):
+    for entry in entries:
+        if not buf.offer(entry):
             break
     return buf.page, buf.seen, buf.taken
 
@@ -789,12 +806,13 @@ def _run_grep_sync(
         target, rx, scan_cap=offset + page_limit + 1, context=context, glob=glob
     )
     skipped_note = _skipped_large_suffix(scan.skipped_large)
-    if scan.match_count == 0:
+    if scan.match_count == 0 and offset == 0:
         return Completed(f"No matches for pattern: {pattern}{skipped_note}")
     if offset >= scan.match_count:
         return Completed(
             f"Offset {offset} out of range (total matches: {scan.match_count})"
-            f"{skipped_note}"
+            f"{skipped_note}",
+            is_error=True,
         )
     page_lines, seen, taken = _slice_grep_page(
         scan.entries, offset=offset, page_limit=page_limit
