@@ -20,7 +20,7 @@ from typing import Any, Literal
 
 from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 
-EXPECTED_NEXTLOOP_API = "1.3.1"
+EXPECTED_NEXTLOOP_API = "1.3.2"
 EXPECTED_EVENT_SCHEMA = "1.1"
 
 DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
@@ -59,6 +59,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
         "write",
         "edit",
         "bash",
+        "job_ctl",
         "git_host_push",
         "device_link",
         "device_transfer",
@@ -144,6 +145,7 @@ class ApprovalScope(StrEnum):
     GIT_HOST_PUSH = "git_host_push"
     LARK_HIGH_RISK = "lark_high_risk"
     WIKI_CURATE = "wiki_curate"
+    DANGEROUS_BASH = "dangerous_bash"
 
 
 class StateSyncState(StrEnum):
@@ -186,13 +188,14 @@ class SpecialistId(StrEnum):
 class PeerMessageRequest:
     """Validated message_peer request queued for one specialist."""
 
-    specialist: SpecialistId
+    specialist: SpecialistId | str
     message: str = ""
     files: tuple[str, ...] = ()
     constraints: str = ""
     acceptance: str = ""
-    wait: bool = True
+    wait: bool = False
     cancel_task_id: str = ""
+    scene_skills: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         message = self.message.strip()
@@ -231,6 +234,28 @@ class TaskStatus(StrEnum):
     INTERRUPTED = "interrupted"
     DONE = "done"
     FAILED = "failed"
+
+
+TASK_EXECUTABLE_STATUSES: frozenset[TaskStatus] = frozenset(
+    {TaskStatus.QUEUED, TaskStatus.RUNNING}
+)
+TASK_WAITING_APPROVAL_STATUSES: frozenset[TaskStatus] = frozenset(
+    {TaskStatus.NEED_DECISION}
+)
+TASK_OPEN_STATUSES: frozenset[TaskStatus] = (
+    TASK_EXECUTABLE_STATUSES | TASK_WAITING_APPROVAL_STATUSES
+)
+TASK_TERMINAL_STATUSES: frozenset[TaskStatus] = frozenset(
+    {
+        TaskStatus.DONE,
+        TaskStatus.FAILED,
+        TaskStatus.INTERRUPTED,
+        TaskStatus.BLOCKED,
+    }
+)
+
+assert TASK_OPEN_STATUSES.isdisjoint(TASK_TERMINAL_STATUSES)
+assert frozenset(TaskStatus) == TASK_OPEN_STATUSES | TASK_TERMINAL_STATUSES
 
 
 class ReportStatus(StrEnum):
@@ -440,6 +465,8 @@ class ControlAction:
     decision: str = ""
     target: str = ""
     specialist: str = ""
+    event_id: str = ""
+    idempotency_key: str = ""
 
     def __post_init__(self) -> None:
         _normalize_required(self, "thread_key")
@@ -450,6 +477,8 @@ class ControlAction:
         _normalize_optional(self, "decision")
         _normalize_optional(self, "target")
         _normalize_optional(self, "specialist")
+        _normalize_optional(self, "event_id")
+        _normalize_optional(self, "idempotency_key")
 
 
 @dataclass(frozen=True)
@@ -487,3 +516,100 @@ class SessionIdentity:
         )
         if self.depth not in (0, 1):
             raise ValueError(f"depth must be 0 or 1, got {self.depth}")
+
+
+RESERVED_SLASH_NAMES = frozenset({
+    "new",
+    "stop",
+    "wish",
+    "btw",
+    "agent",
+    "model",
+    "ws",
+    "rename",
+    "set-home",
+    "plan",
+    "rewind",
+    "files",
+    "search",
+    "archive",
+    "help",
+    "theme",
+    "sessions",
+    "dashboard",
+})
+
+_BTW_SESSIONS: set[str] = set()
+
+
+def is_btw_session(session_id: str) -> bool:
+    return session_id in _BTW_SESSIONS or session_id.startswith("btw_")
+
+
+@dataclass(frozen=True)
+class UsageEvent:
+    """Recorded token usage and estimated USD cost for one model completion."""
+
+    specialist: str
+    provider_name: str
+    model_id: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    est_cost_usd: float
+    thread_key: str = ""
+    task_id: str = ""
+    watch_id: str = ""
+
+
+BTW_USAGE_TEXT = "用法: /btw <问题>（只读旁路快问，不打断当前主任务）"
+
+_BTW_RE = re.compile(r"^\s*/btw(?:\s+([\s\S]*))?$", re.IGNORECASE)
+
+
+def is_btw_prompt(raw: str) -> bool:
+    return bool(_BTW_RE.match(raw))
+
+
+def extract_btw_body(raw: str) -> str:
+    match = _BTW_RE.match(raw)
+    return (match.group(1) or "").strip() if match else raw.strip()
+
+
+class BtwBusyError(RuntimeError):
+    """Per-thread or global `/btw` concurrency limit reached (HTTP 429)."""
+
+
+class BtwClosedError(RuntimeError):
+    """Scheduler is shutting down."""
+
+
+ALL_DECLARED_TOOLS: tuple[str, ...] = (
+    "wiki",
+    "wiki_locate",
+    "wiki_read",
+    "wiki_propose_or_write",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "bash",
+    "git_host_push",
+    "feishu_doc",
+    "lark_read",
+    "lark_full",
+    "pocket",
+    "session_ctl",
+    "shard_merge",
+    "search_trace",
+    "schedule_ctl",
+    "watch_ctl",
+    *ORCHESTRATION_TOOLS,
+    "tool_manage",
+    "skill_manage",
+    "device_link",
+    "device_transfer",
+    "worktree_ctl",
+    "job_ctl",
+    "memory_ctl",
+)

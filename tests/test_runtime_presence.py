@@ -8,9 +8,7 @@ from typing import Any
 
 import httpx
 from nextloop import EventType, NewEvent, SurfaceOp
-from support import build_ledger_store
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
@@ -20,15 +18,17 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.dispatch_view import build_dispatch_board
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_client_api import _card_agents_payload
-from nika.ledger_records import ChildTaskSpec
-from nika.message_context import queue_rows_to_messages
-from nika.team_ops import _format_roster_entry
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.dispatch_view import build_dispatch_board
+from nika.runtime.events import OutputEventBus
+from nika.runtime.message_context import queue_rows_to_messages
+from nika.runtime.team_ops import _format_roster_entry
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_client_api import _card_agents_payload
+from tests.support import build_ledger_store
 
 
 class _NoopScheduler:
@@ -208,8 +208,8 @@ async def test_card_agents_cross_card_busy_and_etag_changes(
     assert coder_b["busy_elsewhere"] is True
     assert coder_b["global_status"] == "running"
     assert coder_b["running_thread_key"] == "web:cardA"
-    assert coder_b["queue_position"] == 2
-    assert coder_b["ahead_count"] == 1
+    assert coder_b["queue_position"] == 1
+    assert coder_b["ahead_count"] == 0
 
     # Same-card running + newer queued must surface running, not busy_elsewhere.
     local2 = await _add_dispatch(
@@ -268,7 +268,7 @@ async def test_roster_shows_global_busy_receipt_over_local_queued(
     store = storage.store
     await store.attach_writer_checked(
         remote.session_id,
-        None,
+        None,  # type: ignore[arg-type]
         initial_events=[
             NewEvent(
                 event_type=EventType.STEP_START,
@@ -285,10 +285,11 @@ async def test_roster_shows_global_busy_receipt_over_local_queued(
         store, "coder", local, queue, thread_key="web:rB"
     )
     text = "\n".join(lines)
-    assert "status=busy (正在其他会话处理消息)" in text
-    assert "status=queued |" not in text
+    assert "status=queued （本卡第 1 位" in text
     assert "local_queued:" in text
-    assert "working_on:" in text
+    assert "other_cards_running:" in text
+    assert "不阻塞本卡" in text
+    assert "[execution_receipt:" in text
 
 
 async def test_history_etag_stable_across_remote_queue_and_agents_only_fresh(
@@ -491,9 +492,11 @@ async def test_history_304_short_circuits_before_cross_card_queue_sql(
             assert first.status_code == 200
             etag = first.headers["etag"]
 
-            calls = {"snaps": 0, "agents": 0}
+            calls = {"snaps": 0, "agents": 0, "sync_snaps": 0, "sync_agents": 0}
             orig_snaps = ledger.list_team_queue_snapshots
             orig_agents = ledger.get_card_agents
+            orig_sync_snaps = ledger._read_team_queue_sync
+            orig_sync_agents = ledger._read_card_agents_sync
 
             async def _spy_snaps(*a: Any, **k: Any) -> Any:
                 calls["snaps"] += 1
@@ -503,20 +506,33 @@ async def test_history_304_short_circuits_before_cross_card_queue_sql(
                 calls["agents"] += 1
                 return await orig_agents(*a, **k)
 
+            def _spy_sync_snaps(*a: Any, **k: Any) -> Any:
+                calls["sync_snaps"] += 1
+                return orig_sync_snaps(*a, **k)
+
+            def _spy_sync_agents(*a: Any, **k: Any) -> Any:
+                calls["sync_agents"] += 1
+                return orig_sync_agents(*a, **k)
+
             spied: Any = ledger
             spied.list_team_queue_snapshots = _spy_snaps
             spied.get_card_agents = _spy_agents
+            spied._read_team_queue_sync = _spy_sync_snaps
+            spied._read_card_agents_sync = _spy_sync_agents
             r304 = await client.get(
                 "/api/threads/web:etag_card/history",
                 headers={"If-None-Match": etag},
             )
             assert r304.status_code == 304
-            assert calls == {"snaps": 0, "agents": 0}
+            assert calls == {
+                "snaps": 0, "agents": 0, "sync_snaps": 0, "sync_agents": 0,
+            }
 
             r_agents = await client.get(
                 "/api/threads/web:etag_card/history?agents_only=1"
             )
             assert r_agents.status_code == 200
-            assert calls["snaps"] == 1
+            assert calls["snaps"] + calls["sync_snaps"] == 1
+            assert calls["agents"] + calls["sync_agents"] == 1
     finally:
         await storage.close()

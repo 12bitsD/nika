@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,10 +20,7 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import LedgerStore, build_ledger_store, init_git_repo
-from support import integration_stack as _integration_stack
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ApprovalScope,
     IngressEnvelope,
@@ -31,20 +29,28 @@ from nika.contracts import (
     SessionIdentity,
     TaskKind,
 )
-from nika.feishu import FeishuAdapter
-from nika.host_git import register_host_git_tools
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.plan_mode import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.im.pocket import PocketRpcClient, register_pocket_tools
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.watch.schedules import register_schedule_tools
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.host_git import register_host_git_tools
+from nika.workspace.plan_mode import (
     SUBMIT_PLAN_SPEC,
     classify_plan_bash,
     invalidate_plan_cache,
     register_plan_tools,
 )
-from nika.pocket import PocketRpcClient, register_pocket_tools
-from nika.schedules import register_schedule_tools
-from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
+    LedgerStore,
+    build_ledger_store,
+    init_git_repo,
+    require_rg,
+)
+from tests.support import integration_stack as _integration_stack
 
 # ===========================================================================
 # PART 1 — Exhaustive BFS formal state-machine proof
@@ -84,7 +90,7 @@ def _real_guard_allows(st: _PlanState, tool_name: str, args: dict[str, Any]) -> 
     """Evaluate the REAL plan guard hook + REAL bash classifier for an FSM state."""
     import asyncio
 
-    from nika.plan_mode import make_plan_guard
+    from nika.workspace.plan_mode import make_plan_guard
 
     rt = NikaToolRuntime()
     register_schedule_tools(rt, LedgerStore.__new__(LedgerStore))  # type: ignore[arg-type]
@@ -97,7 +103,7 @@ def _real_guard_allows(st: _PlanState, tool_name: str, args: dict[str, Any]) -> 
         )
         guard = make_plan_guard(ledger, rt)  # type: ignore[arg-type]
         _PLAN_CACHE_KEY = "fsm_sess"
-        from nika.plan_mode import _PLAN_CACHE
+        from nika.workspace.plan_mode import _PLAN_CACHE
 
         _PLAN_CACHE[_PLAN_CACHE_KEY] = ("fsm_task", st.planning)
         allowed, _ = await guard(tool_name, args, "fsm_sess", "main")
@@ -272,6 +278,7 @@ async def _call(scoped: Any, name: str, args: dict[str, Any], session_id: str) -
 
 
 async def test_plan_mode_bypass_matrix_blocks_all_mutations(tmp_path: Path) -> None:
+    require_rg()
     ws = tmp_path / "ws"
     init_git_repo(ws, {"README.md": "hello world\nfoo bar\n", "f.txt": "a\n"})
     storage = build_ledger_store(tmp_path / "plan.db")
@@ -280,7 +287,7 @@ async def test_plan_mode_bypass_matrix_blocks_all_mutations(tmp_path: Path) -> N
         register_workspace_tools(
             runtime,
             WorkspaceMount(roots=(ws,)),
-            base_env={"PATH": "/usr/bin:/bin", "PAGER": "cat"},
+            base_env={"PATH": os.environ.get("PATH", os.defpath), "PAGER": "cat"},
         )
         register_schedule_tools(runtime, storage.ledger)
         register_host_git_tools(runtime, workspace_roots=(ws,))
@@ -444,7 +451,7 @@ async def test_plan_mode_end_to_end_control_flow(tmp_path: Path) -> None:
                 assert pending is not None
                 assert pending.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value
 
-                from nika.progress import build_approval_brief
+                from nika.core.progress import build_approval_brief
 
                 brief = await build_approval_brief(pending, stack.store)
                 payload = brief.as_payload()
@@ -523,7 +530,7 @@ async def test_guard_hook_coexists_with_extension_hook_and_blocks_wiki_write(
     """Regression: built-in guard must run both when _pre_tool_hook is None
     and when extensions.bind_runtime has installed an extension hook."""
     async with _integration_stack(tmp_path / "ext") as stack:
-        from nika.wiki_registry import (
+        from nika.memory.wiki_registry import (
             WikiRegistry,
             register_wiki_registry_tools,
         )
@@ -578,8 +585,8 @@ async def test_guard_hook_coexists_with_extension_hook_and_blocks_wiki_write(
 async def test_v9_to_v10_migration_adds_plan_and_watch_schema(tmp_path: Path) -> None:
     import sqlite3
 
-    from nika.db import NikaLedger
-    from nika.ledger_records import SCHEMA_VERSION
+    from nika.storage.db import NikaLedger
+    from nika.storage.ledger_records import SCHEMA_VERSION
 
     # Build an authentic v10 DB, then strip v10 additions to simulate a real v9 DB.
     db_path = tmp_path / "v9.db"
@@ -609,7 +616,7 @@ async def test_v9_to_v10_migration_adds_plan_and_watch_schema(tmp_path: Path) ->
     ledger = NikaLedger(db_path)
     try:
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == SCHEMA_VERSION == 14
+        assert ver == SCHEMA_VERSION == 20
         tcols = {r[1] for r in ledger._conn.execute("PRAGMA table_info(tasks)")}
         assert {"watch_id", "plan_taint", "plan_json"} <= tcols
         thcols = {r[1] for r in ledger._conn.execute("PRAGMA table_info(threads)")}
@@ -690,9 +697,9 @@ async def test_p0_submit_plan_survives_turn_settle_as_need_decision(
     (report_status='need_decision') and emit a need_decision event kind='plan';
     approving then flips to normal and the resumed turn can write."""
     from nextloop import FinishReason, ModelResponse
-    from support import StaticModelProvider, make_scheduler_deps
 
-    from nika.scheduler import NikaScheduler
+    from nika.runtime.scheduler import NikaScheduler
+    from tests.support import StaticModelProvider, make_scheduler_deps
 
     calls_seen: list[list[str]] = []
 
@@ -896,9 +903,10 @@ def test_p4_nul_tail_follow_du_files0_file_f_denied() -> None:
 async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
     """BLOCKER: hostile RIPGREP_CONFIG_PATH, GIT_CONFIG_PARAMETERS / COUNT env,
     and repo .git/config core.fsmonitor must never execute commands in plan bash."""
+    require_rg()
     import asyncio
 
-    from nika.workspace import _BashLimit
+    from nika.workspace.workspace import _BashLimit
 
     ws = tmp_path / "ws"
     init_git_repo(ws, {"a.txt": "hello\n"})
@@ -914,7 +922,7 @@ async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
     import os
 
     hostile_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(tmp_path),
         "RIPGREP_CONFIG_PATH": str(rg_cfg),
         "GIT_CONFIG_PARAMETERS": f"'core.fsmonitor={pre_script}'",
@@ -923,10 +931,150 @@ async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
         "GIT_CONFIG_VALUE_0": str(pre_script),
         "LESSOPEN": f"|{pre_script} %s",
     }
-    from nika.workspace import run_plan_readonly_command
+    from nika.workspace.workspace import run_plan_readonly_command
 
     limit = _BashLimit(cancel=asyncio.Event(), timeout=10.0)
     for cmd in ("rg hello a.txt", "git status", "git diff"):
         out = await run_plan_readonly_command(cmd, ws, hostile_env, limit)
         assert isinstance(out, Completed) and not out.is_error, (cmd, out)
         assert not marker.exists(), (cmd, "RCE executed!")
+
+
+def test_r1_bare_dollar_var_expansion_denied_even_under_shell() -> None:
+    """P0: /btw and read-only Watch execute via bash -lc, where bare $VAR and
+    $IFS expand outside single quotes even though execve plan bash does not."""
+    for cmd in (
+        "cat $HOME/.npmrc",
+        "cat $IFS/etc/passwd",
+        "cat $IFS/proc/self/environ",
+        "rg token $HOME",
+        'cat "$HOME/.npmrc"',
+        "cat ${HOME}/.npmrc",
+    ):
+        ok, _ = classify_plan_bash(cmd)
+        assert ok is False, cmd
+    # Literal $ inside single quotes must remain readable/searchable.
+    for cmd in ("rg '\\$HOME' src", "grep '$IFS' a.txt"):
+        ok, reason = classify_plan_bash(cmd)
+        assert ok is True, (cmd, reason)
+
+
+def test_r2_git_long_option_prefix_bypass_denied() -> None:
+    """P2: git accepts unique long-option prefixes; dangerous flags must be
+    normalized before deny checks and ambiguous/unknown flags fail closed."""
+    for cmd in (
+        "git diff --no-ind a.txt b.txt",
+        "git grep --no-ind pattern -- a.txt",
+        "git diff --ext-d",
+        "git show --textc HEAD",
+        "git log --out=/tmp/out",
+        "git diff --out=/tmp/out",
+        "git diff --attr-s=HEAD",
+        "git blame --cont=/tmp/x a.txt",
+        "git --git-d=/tmp status",
+        "git --work-t=/tmp status",
+        "git --exec-p status",
+    ):
+        ok, _ = classify_plan_bash(cmd)
+        assert ok is False, cmd
+    for cmd in (
+        "git diff --stat",
+        "git diff --stat=10",
+        "git log --oneline -5",
+        "git status --short",
+        "git rev-parse --git-dir",
+        "git show HEAD:a.txt",
+        "git grep -n foo -- a.txt",
+        "git branch --list",
+        "git tag -l",
+    ):
+        ok, reason = classify_plan_bash(cmd)
+        assert ok is True, (cmd, reason)
+
+
+def test_r3_git_tag_branch_list_positional_pattern_allowed() -> None:
+    """P2: -l/--list turns positional ref args into read-only glob patterns."""
+    for cmd in (
+        "git tag -l 'v*'",
+        "git tag --list 'release-*'",
+        "git tag -l -- 'v1.*'",
+        "git branch -l 'feat/*'",
+        "git branch --list -- 'fix-*'",
+        "git branch -a -l 'topic/*'",
+    ):
+        ok, reason = classify_plan_bash(cmd)
+        assert ok is True, (cmd, reason)
+    for cmd in (
+        "git tag -l '../evil'",
+        "git tag -l 'a..b'",
+        "git tag -l -f v1",
+        "git tag v1",
+        "git branch pwn",
+    ):
+        ok, _ = classify_plan_bash(cmd)
+        assert ok is False, cmd
+
+
+async def test_r4_git_status_split_index_zero_mtime_mutation(
+    tmp_path: Path,
+) -> None:
+    """P2: git status under splitIndex/untrackedCache must leave every file
+    under .git/ byte- and mtime-identical and clean up its temp index."""
+    import asyncio
+    import os
+    import subprocess
+
+    from nika.workspace.workspace import _BashLimit, run_plan_readonly_command
+
+    ws = tmp_path / "repo"
+    init_git_repo(
+        ws, {f"f{i}.txt": f"content {i}\n" for i in range(30)}
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "-C", str(ws), "update-index", "--split-index",
+         "--untracked-cache"],
+        check=True,
+        capture_output=True,
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "-C", str(ws), "status"],
+        check=True,
+        capture_output=True,
+    )
+    git_dir = ws / ".git"
+    shared_before = list(git_dir.glob("sharedindex.*"))
+    assert shared_before, "expected splitIndex sharedindex file"
+
+    tmp_root = tmp_path / "scratch_tmp"
+    tmp_root.mkdir()
+
+    def snap_git() -> dict[str, tuple[int, int, bytes]]:
+        return {
+            str(p.relative_to(git_dir)): (
+                p.stat().st_mtime_ns,
+                p.stat().st_size,
+                p.read_bytes(),
+            )
+            for p in sorted(git_dir.rglob("*"))
+            if p.is_file()
+        }
+
+    before = snap_git()
+    (ws / "f0.txt").write_text("modified working tree\n", encoding="utf-8")
+    await asyncio.sleep(0.02)
+    env = {
+        "PATH": os.environ.get("PATH", os.defpath),
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_root),
+    }
+    limit = _BashLimit(cancel=asyncio.Event(), timeout=10.0)
+    for cmd in ("git status", "git diff --stat", "git status --short"):
+        out = await run_plan_readonly_command(cmd, ws, env, limit)
+        assert isinstance(out, Completed)
+        assert isinstance(out, Completed)
+        assert not out.is_error, (cmd, out)
+    after = snap_git()
+    assert after == before
+    assert list(tmp_root.iterdir()) == []

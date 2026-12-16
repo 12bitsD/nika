@@ -25,16 +25,9 @@ from nextloop import (
     ModelResponse,
     SQLiteEventStore,
 )
-from support import (
-    REPO_ROOT,
-    IntegrationStack,
-    integration_stack,
-)
 
-import nika.auth as auth_module
-import nika.http_app as http_module
-from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
-from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
+import nika.web.auth as auth_module
+import nika.web.http_app as http_module
 from nika.config import (
     AuthConfig,
     FeishuConfig,
@@ -54,16 +47,16 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.attachments import AttachmentStore, OpenAiWhisperTranscriber
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
     _build_feishu_ws_bridge,
     _feishu_allowlist,
     _select_feishu_transport,
 )
 from nika.daemon.lifecycle import _feishu_ws_connected
-from nika.db import NikaLedger
-from nika.delivery import TaskDeliveryOwner
-from nika.events import OutputEventBus
-from nika.feishu import (
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     GroupContextMessage,
@@ -74,7 +67,7 @@ from nika.feishu import (
     derive_feishu_thread_key,
     format_feishu_prompt,
 )
-from nika.feishu_live import (
+from nika.im.feishu_live import (
     FeishuAppCredentials,
     FeishuStateSyncListener,
     FeishuWsBridge,
@@ -83,15 +76,23 @@ from nika.feishu_live import (
     parse_feishu_multimodal_message,
     parse_lark_card_action,
 )
-from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.packs import load_specialist_packs
-from nika.pocket import (
+from nika.im.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from nika.tools import NikaToolRuntime
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth, verify_password_hash, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
+from tests.support import (
+    REPO_ROOT,
+    IntegrationStack,
+    integration_stack,
+)
 
 
 class _m1_SlowOrEchoProvider:
@@ -131,20 +132,7 @@ async def _m1_wait_for_condition(predicate: Callable[[], bool]) -> None:
 def _m1_all_packs() -> dict[SpecialistId, Any]:
     return load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
 
 
@@ -171,6 +159,10 @@ class _m1_RecordingHttpScheduler:
     async def ingest(self, envelope: IngressEnvelope) -> str:
         self.envelopes.append(envelope)
         return "task-recorded"
+
+    async def run_btw_once(self, *, thread_key: str, question: str) -> str:
+        del thread_key, question
+        return ""
 
     async def ingest_with_outcome(
         self, envelope: IngressEnvelope
@@ -731,9 +723,9 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
 async def test_http_proxy_stream_limits_safe_digits_and_uploads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("nika.http_auth.MAX_LOGIN_BYTES", 64)
-    monkeypatch.setattr("nika.http_webhooks.MAX_WEBHOOK_BYTES", 64)
-    monkeypatch.setattr("nika.http_attachments.MAX_ATTACHMENT_BYTES", 64)
+    monkeypatch.setattr("nika.web.http_auth.MAX_LOGIN_BYTES", 64)
+    monkeypatch.setattr("nika.web.http_webhooks.MAX_WEBHOOK_BYTES", 64)
+    monkeypatch.setattr("nika.web.http_attachments.MAX_ATTACHMENT_BYTES", 64)
     untrusted_auth = SingleUserAuth(
         password_hash=_m1_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
@@ -829,7 +821,7 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 )
                 assert oversized.status_code == 413
                 monkeypatch.setattr(
-                    "nika.http_attachments.MULTIPART_OVERHEAD_BYTES", 1
+                    "nika.web.http_attachments.MULTIPART_OVERHEAD_BYTES", 1
                 )
                 early = await client.post(
                     "/api/attachments",
@@ -1259,16 +1251,19 @@ async def test_sse_replay_paginates_beyond_two_hundred_events(
             )
         ]
         events = [chunk for chunk in chunks if chunk.startswith(b"id: ")]
-        assert len(events) == 250
-        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == list(
-            range(1, 251)
-        )
-        assert [
+        assert [int(chunk.split(b"\n", 1)[0][4:]) for chunk in events] == [
+            64,
+            128,
+            192,
+            250,
+        ]
+        joined = "".join(
             json.loads(chunk.split(b"data: ", 1)[1].split(b"\n", 1)[0])[
                 "payload"
             ]["delta"]
             for chunk in events
-        ] == [str(idx) for idx in range(250)]
+        )
+        assert joined == "".join(str(idx) for idx in range(250))
     finally:
         await ledger.close()
 
@@ -1374,7 +1369,7 @@ async def test_ws_bridge_logs_callback_failure_and_stops_cleanly(
         on_message=_failing_message,
         on_card_action=_noop,
     )
-    caplog.set_level(logging.ERROR, logger="nika.feishu_live")
+    caplog.set_level(logging.ERROR, logger="nika.im.feishu_live")
     try:
         bridge.start(asyncio.get_running_loop())
         await _m1_wait_for_condition(
@@ -1717,7 +1712,7 @@ async def test_thread_list_filters_by_server_query_escaped_like(
 
 
 def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
-    static_dir = REPO_ROOT / "src/nika/static"
+    static_dir = REPO_ROOT / "src/nika/web/static"
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     css = (static_dir / "styles.css").read_text(encoding="utf-8")
     assert '<script type="module" src="/static/app.js"></script>' in html
@@ -1727,7 +1722,7 @@ def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
         assert f'data-theme="{removed}"' not in css
     for landmark in (
         'id="sidebar"',
-        'id="mStarterList"',
+        'id="mSpecSel"',
         'id="sourceTabs"',
         'id="themeDots"',
         'id="mobileSessions"',
@@ -1892,8 +1887,19 @@ def test_card_actions_require_thread_and_follow_session_state() -> None:
     running = build_cardkit2_payload(
         "working", thread_key="feishu:dm:oc_1", state="running"
     )
-    stop = running["body"]["elements"][-1]["actions"][0]
-    assert stop["value"] == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
+    stop_row = running["body"]["elements"][-1]
+    assert stop_row["tag"] == "column_set"
+    stop = stop_row["columns"][0]["elements"][0]
+    stop_val = dict(stop["behaviors"][0]["value"])
+    first_nonce = str(stop_val.pop("action_id", ""))
+    assert stop_val == {"action": "stop", "thread_key": "feishu:dm:oc_1"}
+    assert first_nonce
+    again = build_cardkit2_payload(
+        "working", thread_key="feishu:dm:oc_1", state="running"
+    )
+    assert again["body"]["elements"][-1]["columns"][0]["elements"][0][
+        "behaviors"
+    ][0]["value"]["action_id"] != first_nonce
     decision = build_cardkit2_payload(
         "approve",
         thread_key="feishu:dm:oc_1",
@@ -2068,7 +2074,7 @@ async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
 def _round10c_runtime_paths(home: Path) -> RuntimePathsConfig:
     return RuntimePathsConfig(
         home_dir=home,
-        db_path=home / "nika.db",
+        db_path=home / "nika.storage.db",
         memory_dir=home / "memory",
         extensions_dir=home / "extensions",
         attachments_dir=home / "attachments",
@@ -2141,22 +2147,29 @@ async def test_cardkit2_agent_switch_buttons_and_callback() -> None:
         state="running",
         agents=[("main", "running", False), ("coder", "running", True)],
     )
-    action_rows = [
-        el for el in card["body"]["elements"] if el["tag"] == "action"
+    button_rows = [
+        el for el in card["body"]["elements"] if el["tag"] == "column_set"
     ]
-    switch_row = next(
-        r
-        for r in action_rows
-        if any(a["value"].get("action") == "switch" for a in r["actions"])
+    row_buttons = [
+        [col["elements"][0] for col in r["columns"]] for r in button_rows
+    ]
+    buttons = next(
+        btns
+        for btns in row_buttons
+        if any(
+            b["behaviors"][0]["value"].get("action") == "switch" for b in btns
+        )
     )
-    main_btn, coder_btn = switch_row["actions"]
-    assert main_btn["value"] == {
+    main_btn, coder_btn = buttons
+    main_val = dict(main_btn["behaviors"][0]["value"])
+    assert main_val.pop("action_id", "")
+    assert main_val == {
         "action": "switch",
         "thread_key": "feishu:thread:omt_sw",
         "target": "main",
     }
     assert main_btn["type"] == "default"
-    assert coder_btn["value"]["target"] == "coder"
+    assert coder_btn["behaviors"][0]["value"]["target"] == "coder"
     assert coder_btn["type"] == "primary"
     ctl = parse_lark_card_action(
         {

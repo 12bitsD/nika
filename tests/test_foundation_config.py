@@ -34,14 +34,7 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import (
-    REPO_ROOT,
-    chat_message_payload,
-    record_session_turn,
-    seed_dreamed_db,
-)
 
-from nika.auth import SingleUserAuth
 from nika.cli import run_cli
 from nika.config import (
     ModelEntry,
@@ -69,10 +62,12 @@ from nika.contracts import (
     TaskStatus,
     verify_nextloop_version,
 )
-from nika.daemon.assembly import _build_routing_provider_graph
+from nika.core.tools import NikaToolRuntime
+from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
+    _build_routing_provider_graph,
+)
 from nika.daemon.lifecycle import _remove_owned_pid
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
 from nika.eval.runner import (
     EvalOutcomeKind,
     LiveProviderSettings,
@@ -81,14 +76,22 @@ from nika.eval.runner import (
     load_provider_settings,
     parse_judge_verdict,
 )
-from nika.events import OutputEventBus, UnifiedPreviewBridge
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.http_app import HttpDaemonDeps, NikaHttpServer
-from nika.ledger_records import SCHEMA_VERSION, IngressAction
-from nika.models import RoutingModelProvider, UsageEvent
-from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.models.models import RoutingModelProvider, UsageEvent
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, IngressAction
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
+from tests.support import (
+    REPO_ROOT,
+    chat_message_payload,
+    record_session_turn,
+    seed_dreamed_db,
+)
 
 
 class _FailingProvider:
@@ -227,7 +230,9 @@ async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
         ("feishu:om_old", "feishu:dm:oc_old", "task_old"),
     )
     conn.execute(
-        "INSERT INTO threads VALUES (?, NULL, 'sess_old', NULL, 'task_old', '2026-11-24T00:01:00Z')",
+        "INSERT INTO threads (thread_key, active_task_id, last_session_id, "
+            "last_specialist, last_task_id, updated_at) "
+            "VALUES (?, NULL, 'sess_old', NULL, 'task_old', '2026-11-24T00:01:00Z')",
         ("feishu:dm:oc_old",),
     )
     for thread_key in (
@@ -237,7 +242,9 @@ async def test_legacy_stage4_db_migration_preserves_rows_and_lifts_checks(
         "feishu:other:old",
     ):
         conn.execute(
-            "INSERT INTO threads VALUES (?, NULL, NULL, NULL, NULL, '2026-11-24T00:01:00Z')",
+            "INSERT INTO threads (thread_key, active_task_id, last_session_id, "
+                "last_specialist, last_task_id, updated_at) "
+                "VALUES (?, NULL, NULL, NULL, NULL, '2026-11-24T00:01:00Z')",
             (thread_key,),
         )
     conn.commit()
@@ -364,20 +371,7 @@ async def test_routing_provider_fallback_streaming_usage_and_budget_alert(
     runtime = NikaToolRuntime()
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     sched = NikaScheduler(
         SchedulerDeps(
@@ -447,20 +441,7 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
     runtime = NikaToolRuntime()
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     sched = NikaScheduler(
         SchedulerDeps(
@@ -642,20 +623,7 @@ async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
     coder_router = main_router.for_specialist("coder", "reasoning")
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     sched = NikaScheduler(
         SchedulerDeps(
@@ -957,7 +925,7 @@ def test_output_event_bus_logs_when_full_queue_drops_event(
         )
 
     queue: asyncio.Queue[OutputEvent] = asyncio.Queue(maxsize=1)
-    with caplog.at_level(logging.WARNING, logger="nika.events"):
+    with caplog.at_level(logging.WARNING, logger="nika.runtime.events"):
         OutputEventBus._offer(queue, _event(1))
         OutputEventBus._offer(queue, _event(2))
     assert queue.get_nowait().seq == 2
@@ -1054,8 +1022,8 @@ def test_check_config_allows_workspace_paths_outside_home(
 ) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
-        '[runtime]\nattachments_dir = "/var/folders/nika-outside-att"\n'
-        '[workspace]\nscratch_root = "/var/folders/nika-outside-scratch"\n'
+        f'[runtime]\nattachments_dir = "{tmp_path / "outside-att"}"\n'
+        f'[workspace]\nscratch_root = "{tmp_path / "outside-scratch"}"\n'
         '[providers.primary]\nprotocol = "openai"\n'
         'base_url = "http://127.0.0.1:9/v1"\napi_key_env = "CHECK_CFG_KEY"\n'
         '[models.default]\nprovider = "primary"\nmodel_id = "m-default"\n'

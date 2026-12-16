@@ -15,8 +15,11 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from .model_catalog import DEFAULT_CONTEXT_WINDOW, normalize_max_output_tokens
-from .tool_compact import normalize_disclosure_mode
+from nika.model_catalog import (
+    DEFAULT_CONTEXT_WINDOW,
+    normalize_max_output_tokens,
+)
+from nika.tool_compact import normalize_disclosure_mode
 
 
 @dataclass(frozen=True)
@@ -168,9 +171,11 @@ class BudgetConfig:
 
 @dataclass(frozen=True)
 class DreamingConfig:
-    idle_trigger_seconds: int = 300
+    idle_trigger_seconds: int = 1800
     nightly_time: str = "03:00"
     catchup_max_age_hours: int = DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS
+    session_pipeline: bool = False
+    runtime_ops: bool = False
 
 
 @dataclass(frozen=True)
@@ -184,6 +189,24 @@ class WikiRepoConfig:
     default_state: str = "draft"
     validate_cmd: tuple[str, ...] = ()
     post_write_cmd: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class SkillsConfig:
+    """Full-catalog system-prompt rendering (all visible names kept)."""
+
+    catalog_budget_chars: int = 16000
+    catalog_entry_chars: int = 160
+
+
+@dataclass(frozen=True)
+class SkillRoutingConfig:
+    """Opt-in scene/workspace Skill routing and lightweight recommendations."""
+
+    enabled: bool = False
+    max_stable_skills: int = 10
+    max_recommendations: int = 3
+    inherit_on_dispatch: bool = True
 
 
 @dataclass(frozen=True)
@@ -213,6 +236,8 @@ class DeviceLinkConfig:
 class McpServerConfig:
     name: str
     command: tuple[str, ...] = ()
+    url: str | None = None
+    headers_env: str | None = None
     target: str | None = None
     timeout_seconds: float = 30.0
 
@@ -227,6 +252,10 @@ class NikaConfig:
     asr: AsrConfig = field(default_factory=AsrConfig)
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     dreaming: DreamingConfig = field(default_factory=DreamingConfig)
+    skills: SkillsConfig = field(default_factory=SkillsConfig)
+    skill_routing: SkillRoutingConfig = field(
+        default_factory=SkillRoutingConfig
+    )
     wikis: Mapping[str, WikiRepoConfig] = field(default_factory=dict)
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     specialists: Mapping[str, SpecialistRouteConfig] = field(
@@ -306,7 +335,7 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
     home = _expand(raw.get("home_dir", "~/.nika"))
     d = RuntimePathsConfig(
         home_dir=home,
-        db_path=home / "nika.db",
+        db_path=home / "nika.storage.db",
         memory_dir=home / "memory",
         extensions_dir=home / "extensions",
         attachments_dir=home / "attachments",
@@ -456,6 +485,8 @@ def _parse_mcp_servers(
         str(name): McpServerConfig(
             name=str(name),
             command=_str_tuple(cfg.get("command", list(d.command))),
+            url=_s(cfg, "url") or None,
+            headers_env=_s(cfg, "headers_env") or None,
             target=_s(cfg, "target") if cfg.get("target", d.target) else None,
             timeout_seconds=float(
                 cfg.get("timeout_seconds", d.timeout_seconds)
@@ -516,6 +547,34 @@ def _parse_feishu(raw: Mapping[str, Any]) -> FeishuConfig:
     )
 
 
+def _parse_skills(raw: Mapping[str, Any]) -> SkillsConfig:
+    d = SkillsConfig()
+    return SkillsConfig(
+        catalog_budget_chars=int(
+            raw.get("catalog_budget_chars", d.catalog_budget_chars)
+        ),
+        catalog_entry_chars=max(
+            8, int(raw.get("catalog_entry_chars", d.catalog_entry_chars))
+        ),
+    )
+
+
+def _parse_skill_routing(raw: Mapping[str, Any]) -> SkillRoutingConfig:
+    d = SkillRoutingConfig()
+    return SkillRoutingConfig(
+        enabled=bool(raw.get("enabled", d.enabled)),
+        max_stable_skills=max(
+            1, int(raw.get("max_stable_skills", d.max_stable_skills))
+        ),
+        max_recommendations=max(
+            0, int(raw.get("max_recommendations", d.max_recommendations))
+        ),
+        inherit_on_dispatch=bool(
+            raw.get("inherit_on_dispatch", d.inherit_on_dispatch)
+        ),
+    )
+
+
 def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
     d = DreamingConfig()
     return DreamingConfig(
@@ -526,6 +585,10 @@ def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
         catchup_max_age_hours=int(
             raw.get("catchup_max_age_hours", d.catchup_max_age_hours)
         ),
+        session_pipeline=bool(
+            raw.get("session_pipeline", d.session_pipeline)
+        ),
+        runtime_ops=bool(raw.get("runtime_ops", d.runtime_ops)),
     )
 
 
@@ -557,12 +620,12 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
-    from .model_catalog import ModelCatalogStore
+    from nika.model_catalog import ModelCatalogStore
 
     ModelCatalogStore(target.parent / "model_catalog.toml").apply_to_raw(
         raw, base_default=DEFAULT_MODEL_ALIAS
     )
-    from .im_settings import ImSettingsStore
+    from nika.im_settings import ImSettingsStore
 
     ImSettingsStore(target.parent / "im_settings.toml").apply_to_raw(raw)
     _reject_removed_sandbox_config(raw)
@@ -595,13 +658,59 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
             )
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
+        skills=_parse_skills(_section(raw, "skills")),
+        skill_routing=_parse_skill_routing(_section(raw, "skill_routing")),
         wikis=_parse_wikis(_section(raw, "wiki")),
         workspace=_parse_workspace(
             _section(raw, "workspace"), runtime.home_dir
         ),
         specialists=_parse_specialists(_section(raw, "specialists")),
-        mcp_servers=_parse_mcp_servers(_section(raw, "mcp")),
+        mcp_servers=_parse_mcp_servers(
+            _section(raw, "mcp") or _section(raw, "mcp_servers")
+        ),
         device_link=_parse_device_link(
             _section(raw, "device_link") if "device_link" in raw else None
         ),
     )
+
+
+@dataclass(frozen=True)
+class _CliEnv:
+    values: Mapping[str, str]
+
+    @property
+    def home(self) -> HomeLayout:
+        raw = self.values.get("NIKA_HOME", "~/.nika").strip() or "~/.nika"
+        return home_layout(raw)
+
+    @property
+    def db_path(self) -> str:
+        return self.values.get("NIKA_DB_PATH", "").strip()
+
+    @property
+    def provider_config(self) -> str:
+        return self.values.get("NIKA_PROVIDER_CONFIG", "").strip()
+
+    @property
+    def auth_password(self) -> str:
+        return self.values.get("NIKA_AUTH_PASSWORD", "").strip()
+
+
+def _resolve_db_path(
+    raw_db: str,
+    home_dir: Path,
+    env: Mapping[str, str] | None = None,
+    *,
+    config_path: Path | None = None,
+) -> Path:
+    if raw_db.strip():
+        return Path(raw_db).expanduser().resolve()
+    env_db = _CliEnv(env or {}).db_path
+    if env_db:
+        return Path(env_db).expanduser().resolve()
+    home = home_layout(home_dir)
+    cfg = load_nika_config(config_path or home.config_path)
+    return cfg.runtime.db_path.expanduser().resolve()
+
+DEFAULT_EVAL_MODEL = "kimi-k3.1-pro"
+DEFAULT_EVAL_TIMEOUT = 90.0

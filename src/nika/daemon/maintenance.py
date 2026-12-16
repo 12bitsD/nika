@@ -9,17 +9,20 @@ from pathlib import Path
 
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..attachments import AttachmentStore
-from ..config import NikaConfig
-from ..db import NikaLedger
-from ..dreaming import (
+from nika.config import NikaConfig
+from nika.core.attachments import AttachmentStore
+from nika.memory.wiki_registry import WikiRegistry
+from nika.models.models import RoutingModelProvider, configured_model_alias
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import NikaLedger
+
+from .dreaming import (
     DreamingEngine,
     DreamingProposal,
+    SessionDreamingEngine,
     make_model_analyzer,
+    make_session_analyzer,
 )
-from ..models import RoutingModelProvider, configured_model_alias
-from ..trace_tools import purge_eligible_threads
-from ..wiki_registry import WikiRegistry
 
 
 def _build_dreaming_engine(
@@ -31,10 +34,13 @@ def _build_dreaming_engine(
     wiki_registry: WikiRegistry | None,
     main_routing: RoutingModelProvider | None,
     fallback_provider: ModelProvider,
-    engine_factory: Callable[..., DreamingEngine] = DreamingEngine,
-    analyzer_factory: Callable[
-        [ModelProvider], Callable[[str], Awaitable[DreamingProposal]]
-    ] = make_model_analyzer,
+    engine_factory: Callable[..., DreamingEngine] | None = None,
+    analyzer_factory: (
+        Callable[
+            [ModelProvider], Callable[[str], Awaitable[DreamingProposal]]
+        ]
+        | None
+    ) = None,
 ) -> DreamingEngine | None:
     if memory_dir is None:
         return None
@@ -49,11 +55,18 @@ def _build_dreaming_engine(
         candidate = main_routing.for_specialist("dreaming", alias)
         if candidate.has_usable_backend():
             provider = candidate
-    return engine_factory(
+    use_session = bool(cfg.dreaming.session_pipeline)
+    resolved_engine = engine_factory or (
+        SessionDreamingEngine if use_session else DreamingEngine
+    )
+    resolved_analyzer = analyzer_factory or (
+        make_session_analyzer if use_session else make_model_analyzer
+    )
+    return resolved_engine(
         ledger=ledger,
         store=store,
         memory_dir=memory_dir,
-        analyzer=analyzer_factory(provider),
+        analyzer=resolved_analyzer(provider),
         wiki_registry=wiki_registry,
     )
 
@@ -76,6 +89,7 @@ class _ServeMaintenance:
         self._store = store
         self._attachments = attachments
         self._dreaming = dreaming
+        self._run_lock = asyncio.Lock()
         self._purge_threads = purge_threads
         self._last_housekeeping_at: datetime | None = None
         self._last_poll_at: datetime | None = None
@@ -88,19 +102,24 @@ class _ServeMaintenance:
         self._dreaming = dreaming
 
     async def poll(self, *, now: datetime | None = None) -> None:
-        current = now or datetime.now(UTC)
-        if self._housekeeping_due(current):
-            await asyncio.to_thread(self._attachments.prune_expired)
-            await self._purge_threads(
-                self._ledger,
-                self._store,
-                self._attachments,
-                retention_days=self._cfg.runtime.archive_purge_retention_days,
-            )
-            self._last_housekeeping_at = current
-        if self._dreaming is not None:
-            await self._poll_dreaming(current)
-        self._last_poll_at = current
+        if self._run_lock.locked():
+            return
+        async with self._run_lock:
+            current = now or datetime.now(UTC)
+            cfg = self._cfg
+            if self._housekeeping_due(current):
+                await asyncio.to_thread(self._attachments.prune_expired)
+                await self._purge_threads(
+                    self._ledger,
+                    self._store,
+                    self._attachments,
+                    retention_days=cfg.runtime.archive_purge_retention_days,
+                )
+                await self._ledger.cleanup_outbox_history()
+                self._last_housekeeping_at = current
+            if self._dreaming is not None:
+                await self._poll_dreaming(current)
+            self._last_poll_at = current
 
     def _housekeeping_due(self, now: datetime) -> bool:
         return (
@@ -109,10 +128,13 @@ class _ServeMaintenance:
         )
 
     async def _poll_dreaming(self, now: datetime) -> None:
-        assert self._dreaming is not None
-        catchup = await self._dreaming.run_if_catchup_due(
+        dreaming = self._dreaming
+        if dreaming is None:
+            return
+        cfg = self._cfg
+        catchup = await dreaming.run_if_catchup_due(
             now=now,
-            max_age_hours=self._cfg.dreaming.catchup_max_age_hours,
+            max_age_hours=cfg.dreaming.catchup_max_age_hours,
         )
         if catchup is not None:
             return
@@ -131,14 +153,16 @@ class _ServeMaintenance:
             activities.append(activity)
         idle_for = now - max(activities)
         if idle_for >= timedelta(
-            seconds=self._cfg.dreaming.idle_trigger_seconds
+            seconds=cfg.dreaming.idle_trigger_seconds
         ):
-            await self._dreaming.run_once(now_iso=now.isoformat())
+            await dreaming.run_once(now_iso=now.isoformat())
 
     async def _run_nightly_if_due(
         self, now: datetime, pending_threads: int
     ) -> bool:
-        assert self._dreaming is not None
+        dreaming = self._dreaming
+        if dreaming is None:
+            return False
         day = now.date().isoformat()
         if self._last_nightly_day == day:
             return False
@@ -152,6 +176,6 @@ class _ServeMaintenance:
         if now < target or (previous is not None and previous >= target):
             return False
         if pending_threads:
-            await self._dreaming.run_once(now_iso=now.isoformat())
+            await dreaming.run_once(now_iso=now.isoformat())
         self._last_nightly_day = day
         return True
