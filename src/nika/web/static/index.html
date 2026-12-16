@@ -358,10 +358,10 @@ try {
       <button type="button" id="modelCfgCloseBtn" class="icon-btn" aria-label="关闭设置">✕</button>
     </div>
     <div class="settings-tabs" role="tablist" aria-label="设置分类">
-      <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true">模型配置</button>
-      <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false">技能</button>
+      <button type="button" id="settingsTabModel" class="settings-tab active" role="tab" aria-selected="true" aria-controls="modelCfgBody" tabindex="0">模型配置</button>
+      <button type="button" id="settingsTabSkills" class="settings-tab" role="tab" aria-selected="false" aria-controls="skillsCfgPanel" tabindex="-1">技能</button>
     </div>
-    <div id="modelCfgBody" class="model-cfg-body">
+    <div id="modelCfgBody" class="model-cfg-body" role="tabpanel" aria-labelledby="settingsTabModel">
     <div class="model-cfg-form" id="dreamingModelCard">
       <div class="model-cfg-row-head">
         <span class="field-label">记忆整理模型 (Memory / Dreaming)</span>
@@ -414,7 +414,7 @@ try {
       <div id="modelCfgList" class="model-cfg-list"></div>
     </div>
     </div>
-    <div id="skillsCfgPanel" class="model-cfg-body hidden">
+    <div id="skillsCfgPanel" class="model-cfg-body hidden" role="tabpanel" aria-labelledby="settingsTabSkills">
       <div class="model-cfg-form">
         <div class="model-cfg-row-head">
           <span class="field-label">技能与角色启用</span>

@@ -624,9 +624,14 @@ class NikaApp {
 
   openSettingsTab(tab) {
     if (tab === 'skills') {
+      const overlay = this.modelSettings.els.overlay;
+      const wasHidden = overlay.classList.contains('hidden');
       switchSettingsTab(this.doc, 'skills');
-      this.modelSettings.els.overlay.classList.remove('hidden');
+      overlay.classList.remove('hidden');
       this.syncInert();
+      if (wasHidden) {
+        this.doc.getElementById('settingsTabSkills')?.focus?.();
+      }
       void this.skillSettings.load();
       return;
     }

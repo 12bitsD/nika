@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -67,6 +68,7 @@ from nika.storage.db import NikaLedger
 from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import REPO_ROOT, STATIC_URI, run_web_module
+from tests.support.browser import chromium_bin, spawn_chromium
 
 _ALL_TEST_TOOLS = (
     "wiki",
@@ -2976,7 +2978,7 @@ def test_validate_git_url_sync_dns_is_bounded(
 
 
 def test_web_skill_settings_uses_dedicated_layout_classes() -> None:
-    from nika.web_ui import load_web_asset
+    from nika.web.web_ui import load_web_asset
 
     html = load_web_asset("index.html")
     assert 'id="skillsCfgList" class="skill-cfg-list"' in html
@@ -3018,6 +3020,19 @@ _SKILLS_LAYOUT_AUDIT_JS = """(() => {
   const cards = [...document.querySelectorAll('#skillsCfgList > *')];
   const spills = [];
   let longSkillWrapped = false;
+  let longRoleWrapped = false;
+  const longRoleId = 'role_' + 'r'.repeat(59);
+  for (const el of document.querySelectorAll(
+    '#skillsCfgPanel .model-cfg-status, #skillsCfgRefreshBtn'
+  )) {
+    const rb = el.getBoundingClientRect();
+    if (rb.width === 0 && rb.height === 0) continue;
+    if (el.scrollWidth > el.clientWidth + 1 ||
+        rb.right > mb.right - 12 || rb.left < mb.left + 8) {
+      spills.push({kind: el.id || 'status', right: Math.round(rb.right),
+        modalRight: Math.round(mb.right)});
+    }
+  }
   for (const card of cards) {
     const cb = card.getBoundingClientRect();
     if (card.scrollWidth > card.clientWidth + 1) {
@@ -3050,29 +3065,34 @@ _SKILLS_LAYOUT_AUDIT_JS = """(() => {
           rb.height > 24 && rb.width <= card.clientWidth - 20) {
         longSkillWrapped = true;
       }
+      if (el.textContent.trim().endsWith(longRoleId) &&
+          rb.height > 28 && rb.width <= card.clientWidth - 20) {
+        longRoleWrapped = true;
+      }
     }
   }
   return {
     modalOverflowX: modal.scrollWidth > modal.clientWidth + 1,
+    pageOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
     cardCount: cards.length,
     roleCount: cards[0]
       ? cards[0].querySelectorAll('input[data-role][type="checkbox"]').length
       : 0,
     longSkillWrapped,
+    longRoleWrapped,
     spills,
   };
 })()"""
 
 
-@pytest.mark.skipif(
-    not Path("/usr/bin/chromium").exists(), reason="chromium missing"
-)
+@pytest.mark.skipif(chromium_bin() is None, reason="chromium missing")
 async def test_web_settings_skills_tab_real_chromium_no_overflow(
     tmp_path: Path,
 ) -> None:
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient, _spawn_chromium
+
+    from tests.test_dashboard import _CdpClient
 
     cfg, _, _, admin = _make_stack(
         tmp_path / "stack",
@@ -3099,38 +3119,28 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        chrome_port = sock.getsockname()[1]
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     )
     serve_task = asyncio.create_task(server.serve())
-    chrome = _spawn_chromium(tmp_path / "chrome", chrome_port)
+    chrome, browser_ws = await asyncio.to_thread(
+        spawn_chromium, tmp_path / "chrome", window_size="1280,800"
+    )
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
     try:
         for _ in range(100):
             if server.started:
                 break
             await asyncio.sleep(0.05)
         ws_url = ""
-        async with httpx.AsyncClient() as client:
-            for _ in range(100):
-                try:
-                    targets = (
-                        await client.get(
-                            f"http://127.0.0.1:{chrome_port}/json"
-                        )
-                    ).json()
-                    page = next(
-                        (t for t in targets if t.get("type") == "page"), None
-                    )
-                    if page:
-                        ws_url = page["webSocketDebuggerUrl"]
-                        break
-                except httpx.HTTPError:
-                    pass
-                await asyncio.sleep(0.05)
-        assert ws_url
+        async with httpx.AsyncClient(trust_env=False) as client:
+            targets = (await client.get(f"{dbg_http}/json/list")).json()
+            page = next(
+                (t for t in targets if t.get("type") == "page"), None
+            )
+            if page:
+                ws_url = page["webSocketDebuggerUrl"]
+        assert ws_url, f"Chromium page target missing from {dbg_http}/json/list"
         async with websockets.connect(ws_url, max_size=16_000_000) as ws:
             cdp = _CdpClient(ws)
             await cdp.cmd("Page.enable")
@@ -3140,6 +3150,7 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 (1280, 800, False),
                 (768, 800, False),
                 (375, 812, True),
+                (320, 720, True),
             ):
                 await cdp.cmd(
                     "Emulation.setDeviceMetricsOverride",
@@ -3172,22 +3183,64 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 )
                 layout = await cdp.eval(_SKILLS_LAYOUT_AUDIT_JS)
                 assert layout["modalOverflowX"] is False, layout
+                assert layout["pageOverflowX"] is False, layout
                 assert layout["cardCount"] >= 5, layout
                 assert layout["roleCount"] >= 5, layout
                 assert layout["spills"] == [], (width, layout)
                 assert layout["longSkillWrapped"] is True, (width, layout)
-                err_layout = await cdp.eval(
+                stress_layout = await cdp.eval(
                     "(async () => {"
-                    "const btn = document.getElementById("
-                    "'skillsCfgRefreshBtn');"
-                    "const origClick = btn.onclick;"
                     "const { SkillSettingsController } ="
                     " await import('/static/skill_settings.js');"
                     "const ctl = new SkillSettingsController(document,"
-                    " {}, { api: null });"
-                    "btn.onclick = origClick;"
-                    "const longPath = '/tmp/' + 'x'.repeat(120)"
+                    " {refreshBtn: document.createElement('button')},"
+                    " { api: null });"
+                    "const longPath = '/tmp/' + 'x'.repeat(160)"
                     " + '/skills.toml';"
+                    "ctl.setStatus('加载失败: ' + longPath, true);"
+                    "ctl.render({ok: true,"
+                    " roles: ['main', 'coder', 'role_' + 'r'.repeat(59)],"
+                    " skills: [{name: 'wiki', origin: 'builtin', status: 'ok',"
+                    " description: 'd', enabled_roles: ['main'],"
+                    " missing_tools_by_role: {}}]});"
+                    "const out = " + _SKILLS_LAYOUT_AUDIT_JS + ";"
+                    "out.statusRight = Math.round("
+                    "document.getElementById('skillsCfgStatus')"
+                    ".getBoundingClientRect().right);"
+                    "out.modalRight = Math.round("
+                    "document.querySelector('#modelCfgOverlay .model-cfg-card')"
+                    ".getBoundingClientRect().right);"
+                    "return out;"
+                    "})()"
+                )
+                assert stress_layout["spills"] == [], (width, stress_layout)
+                assert stress_layout["modalOverflowX"] is False, (
+                    width,
+                    stress_layout,
+                )
+                assert stress_layout["pageOverflowX"] is False, (
+                    width,
+                    stress_layout,
+                )
+                if width <= 375:
+                    assert stress_layout["longRoleWrapped"] is True, (
+                        width,
+                        stress_layout,
+                    )
+                assert (
+                    stress_layout["statusRight"]
+                    <= stress_layout["modalRight"] - 12
+                ), (width, stress_layout)
+                err_layout = await cdp.eval(
+                    "(async () => {"
+                    "const { SkillSettingsController } ="
+                    " await import('/static/skill_settings.js');"
+                    "const ctl = new SkillSettingsController(document,"
+                    " {refreshBtn: document.createElement('button')},"
+                    " { api: null });"
+                    "const longPath = '/tmp/' + 'x'.repeat(160)"
+                    " + '/skills.toml';"
+                    "ctl.setStatus('', false);"
                     "ctl.render({ok: true, roles: ['main', 'coder'],"
                     " registry_error: longPath, scan_error: longPath,"
                     " skills: []});"
@@ -3201,7 +3254,8 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 )
                 await cdp.wait_for(
                     "document.querySelectorAll('#skillsCfgList > *')"
-                    ".length >= 5"
+                    ".length >= 5 && document.getElementById("
+                    "'skillsCfgStatus').textContent.includes('勾选后')"
                 )
             cur = next(
                 s for s in admin.snapshot()["skills"] if s["name"] == "wiki"
@@ -3224,10 +3278,52 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                         break
                     await asyncio.sleep(0.05)
                 assert ("doc_research" in cur["enabled_roles"]) is want
+            assert ("doc_research" in cur["enabled_roles"]) is True
+            kb = await cdp.eval(
+                "(async () => {"
+                "const skillsTab = document.getElementById('settingsTabSkills');"
+                "skillsTab.focus();"
+                "skillsTab.dispatchEvent(new KeyboardEvent('keydown',"
+                " {key: 'ArrowLeft', bubbles: true}));"
+                "const leftOk = document.activeElement?.id === 'settingsTabModel'"
+                " && document.getElementById('settingsTabModel')"
+                ".getAttribute('aria-selected') === 'true';"
+                "document.getElementById('settingsTabModel').dispatchEvent("
+                "new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));"
+                "await new Promise((r) => setTimeout(r, 150));"
+                "const rightOk = document.activeElement?.id === 'settingsTabSkills'"
+                " && document.getElementById('settingsTabSkills')"
+                ".getAttribute('aria-selected') === 'true';"
+                "const cb = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                "const before = cb.checked;"
+                "cb.focus();"
+                "cb.click();"
+                "for (let i = 0; i < 40; i++) {"
+                "  const now = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                "  if (now && now.checked !== before && !now.disabled) break;"
+                "  await new Promise((r) => setTimeout(r, 50));"
+                "}"
+                "const after = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                "return { leftOk, rightOk, sameNode: cb === after,"
+                " focusKept: document.activeElement === after,"
+                " toggled: after.checked !== before };"
+                "})()"
+            )
+            assert kb == {
+                "leftOk": True,
+                "rightOk": True,
+                "sameNode": True,
+                "focusKept": True,
+                "toggled": True,
+            }, kb
             assert cdp.exceptions == []
             assert cdp.console_errors == []
     finally:
-        chrome.terminate()
-        chrome.wait(timeout=5)
         server.should_exit = True
-        await serve_task
+        await asyncio.wait_for(serve_task, timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(chrome.pid, signal.SIGKILL)
+        await asyncio.to_thread(chrome.wait, 5)
