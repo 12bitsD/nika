@@ -9,8 +9,8 @@ import os
 import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
-from functools import lru_cache
 from pathlib import Path
+from typing import Generic, ParamSpec, TypeVar
 
 from starlette.datastructures import Headers
 from starlette.requests import Request
@@ -45,6 +45,10 @@ def _gzip_inm_scope(scope: Scope) -> Scope:
             v = text.encode("latin-1")
         headers.append((k, v))
     return {**scope, "headers": headers}
+
+
+def _has_range_header(scope: Scope) -> bool:
+    return any(k.lower() == b"range" for k, _ in scope.get("headers") or [])
 
 
 def _is_fingerprinted(scope: Scope) -> bool:
@@ -107,7 +111,10 @@ class _NoCacheStaticFiles(StaticFiles):
         self, path: str, scope: Scope, *, cache_control: str | None = None
     ) -> Response:
         is_compressible_type = Path(path).suffix.lower() in _GZIP_EXTENSIONS
-        wants_gzip = is_compressible_type and _accepts_gzip(scope)
+        has_range = _has_range_header(scope)
+        wants_gzip = (
+            is_compressible_type and not has_range and _accepts_gzip(scope)
+        )
         lookup_scope = (
             _gzip_inm_scope(scope) if wants_gzip else scope
         )
@@ -115,7 +122,16 @@ class _NoCacheStaticFiles(StaticFiles):
         if is_compressible_type:
             response.headers["Vary"] = "Accept-Encoding"
             if wants_gzip and response.status_code in (200, 304):
-                st = getattr(response, "stat_result", None)
+                st: os.stat_result | None = getattr(
+                    response, "stat_result", None
+                )
+                if st is None and response.status_code == 304:
+                    try:
+                        st = await asyncio.to_thread(
+                            os.stat, _STATIC_DIR / path
+                        )
+                    except OSError:
+                        st = None
                 if st is not None and st.st_size >= _GZIP_MIN_BYTES:
                     base_etag = response.headers.get("etag", "")
                     if base_etag.endswith('"') and not base_etag.startswith(
@@ -152,6 +168,8 @@ class _NoCacheStaticFiles(StaticFiles):
             and response.status_code == 200
             and scope.get("method") == "GET"
             and is_compressible_type
+            and not has_range
+            and "content-range" not in response.headers
         )
         if compressible:
             compressed = await self._maybe_gzip(response, scope, full_path)
@@ -230,32 +248,78 @@ def _q_is_zero(param: str) -> bool:
         return False
 
 
-@lru_cache(maxsize=1)
-def _static_manifest() -> tuple[str, dict[str, tuple[int, int]]]:
+_FileStamp = tuple[str, int, int]
+_MANIFEST_SIG: tuple[_FileStamp, ...] | None = None
+_MANIFEST_VALUE: tuple[str, dict[str, tuple[int, int]]] | None = None
+_ASSET_TEXT_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_RENDERED_CACHE: dict[str, tuple[int, int, str, str]] = {}
+
+
+def _static_tree_signature() -> tuple[_FileStamp, ...]:
+    sig: list[_FileStamp] = []
+    for path in sorted(_STATIC_DIR.rglob("*")):
+        try:
+            if not path.is_file():
+                continue
+            st = path.stat()
+        except OSError:
+            continue
+        sig.append(
+            (path.relative_to(_STATIC_DIR).as_posix(), st.st_mtime_ns, st.st_size)
+        )
+    return tuple(sig)
+
+
+def _compute_static_manifest() -> tuple[str, dict[str, tuple[int, int]]]:
+    """Content hash + stat map, rehashed only when the tree stat signature changes."""
+    global _MANIFEST_SIG, _MANIFEST_VALUE
+    sig = _static_tree_signature()
+    if _MANIFEST_VALUE is not None and sig == _MANIFEST_SIG:
+        return _MANIFEST_VALUE
     digest = hashlib.sha256()
     stamp: dict[str, tuple[int, int]] = {}
-    for path in sorted(_STATIC_DIR.rglob("*")):
-        if not path.is_file():
-            continue
-        rel = path.relative_to(_STATIC_DIR).as_posix()
-        raw = path.read_bytes()
-        st = path.stat()
-        stamp[rel] = (st.st_mtime_ns, st.st_size)
+    for rel, mtime_ns, size in sig:
+        raw = (_STATIC_DIR / rel).read_bytes()
+        stamp[rel] = (mtime_ns, size)
         file_hash = hashlib.sha256(raw).hexdigest()
         digest.update(
             rel.encode("utf-8") + b"\0" + file_hash.encode("ascii") + b"\n"
         )
-    return digest.hexdigest()[:16], stamp
+    _MANIFEST_SIG = sig
+    _MANIFEST_VALUE = (digest.hexdigest()[:16], stamp)
+    return _MANIFEST_VALUE
 
 
+def _clear_static_caches() -> None:
+    global _MANIFEST_SIG, _MANIFEST_VALUE
+    _MANIFEST_SIG = None
+    _MANIFEST_VALUE = None
+    _ASSET_TEXT_CACHE.clear()
+    _RENDERED_CACHE.clear()
+
+
+_Args = ParamSpec("_Args")
+_Result = TypeVar("_Result")
+
+
+class _ClearableCache(Generic[_Args, _Result]):
+    def __init__(self, fn: Callable[_Args, _Result]) -> None:
+        self._fn = fn
+
+    def __call__(self, *args: _Args.args, **kwargs: _Args.kwargs) -> _Result:
+        return self._fn(*args, **kwargs)
+
+    def cache_clear(self) -> None:
+        _clear_static_caches()
+
+
+_static_manifest = _ClearableCache(_compute_static_manifest)
+
+
+@_ClearableCache
 def static_asset_rev() -> str:
     """Content-hash revision across all regular files in static/."""
     return _static_manifest()[0]
-
-
-static_asset_rev.cache_clear = (  # type: ignore[attr-defined]
-    _static_manifest.cache_clear
-)
 
 
 _STATIC_URL_RE = re.compile(r"""(['"])/static/(?!_v/)""")
@@ -267,16 +331,30 @@ def rewrite_static_urls(text: str) -> str:
     return _STATIC_URL_RE.sub(lambda m: m.group(1) + prefix, text)
 
 
-@lru_cache(maxsize=1)
+def _render_versioned_asset(filename: str) -> str:
+    rev = static_asset_rev()
+    st = (_STATIC_DIR / filename).stat()
+    key = (st.st_mtime_ns, st.st_size, rev)
+    hit = _RENDERED_CACHE.get(filename)
+    if hit is not None and hit[:3] == key:
+        return hit[3]
+    text = rewrite_static_urls(load_web_asset(filename))
+    if len(_RENDERED_CACHE) >= 16:
+        _RENDERED_CACHE.clear()
+    _RENDERED_CACHE[filename] = (*key, text)
+    return text
+
+
+@_ClearableCache
 def render_index_html() -> str:
     """Rewrite static src/href URLs in index.html to content-versioned paths."""
-    return rewrite_static_urls(load_web_asset("index.html"))
+    return _render_versioned_asset("index.html")
 
 
-@lru_cache(maxsize=1)
+@_ClearableCache
 def render_manifest() -> str:
     """Rewrite icon URLs in manifest.webmanifest to versioned paths."""
-    return rewrite_static_urls(load_web_asset("manifest.webmanifest"))
+    return _render_versioned_asset("manifest.webmanifest")
 
 
 def web_asset_etag(filename: str, content: bytes | str) -> str:
@@ -307,7 +385,18 @@ def create_versioned_static_endpoint() -> (
     return serve_versioned_static
 
 
-@lru_cache(maxsize=16)
+@_ClearableCache
 def load_web_asset(filename: str) -> str:
     """Read one bundled static/ Web/PWA asset by exact filename."""
-    return (_STATIC_DIR / filename).read_text(encoding="utf-8")
+    path = _STATIC_DIR / filename
+    st = path.stat()
+    key = (filename, st.st_mtime_ns, st.st_size)
+    hit = _ASSET_TEXT_CACHE.get(key)
+    if hit is not None:
+        _ASSET_TEXT_CACHE.move_to_end(key)
+        return hit
+    text = path.read_text(encoding="utf-8")
+    _ASSET_TEXT_CACHE[key] = text
+    while len(_ASSET_TEXT_CACHE) > 32:
+        _ASSET_TEXT_CACHE.popitem(last=False)
+    return text

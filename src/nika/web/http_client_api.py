@@ -659,8 +659,10 @@ class ClientThreadApi:
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = thread.updated_at if thread is not None else ""
         read_seq = thread.last_read_seq if thread is not None else 0
+        ledger = self._deps.ledger
+        epoch = ledger.get_db_epoch() if ledger is not None else ""
         etag_src = (
-            f"v3|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"v4|{epoch}|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
             f"|{turn_limit}|{before_turn}|lr:{read_seq}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'

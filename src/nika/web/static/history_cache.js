@@ -12,20 +12,62 @@ const MAX_ETAG_ENTRIES = 16;
 const IDB_STORE = 'history';
 const IDB_VERSION = 1;
 const DEFAULT_IDB_TIMEOUT_MS = 1500;
+const IDB_DEBOUNCE_MS = 300;
+
+// Memoize estimated sizes on the immutable snapshot/turn/event objects so
+// repeated put/prependEarlier calls only walk newly added pages instead of
+// re-serializing the entire session history.
+const _BYTE_MEMO = new WeakMap();
+
+function estimateBytes(value) {
+  if (value === null || value === undefined) return 4;
+  const kind = typeof value;
+  if (kind === 'string') return value.length * 2 + 2;
+  if (kind === 'number' || kind === 'boolean') return 8;
+  if (kind !== 'object') return 4;
+  const cached = _BYTE_MEMO.get(value);
+  if (cached !== undefined) return cached;
+  const seen = new Set();
+  const walk = (node) => {
+    if (node === null || node === undefined) return 4;
+    const t = typeof node;
+    if (t === 'string') return node.length * 2 + 2;
+    if (t === 'number' || t === 'boolean') return 8;
+    if (t !== 'object') return 4;
+    const hit = _BYTE_MEMO.get(node);
+    if (hit !== undefined) return hit;
+    if (seen.has(node)) return Number.POSITIVE_INFINITY;
+    seen.add(node);
+    let total = 2;
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        total += walk(item) + 1;
+        if (!Number.isFinite(total)) break;
+      }
+    } else {
+      for (const k of Object.keys(node)) {
+        total += k.length * 2 + 3 + walk(node[k]) + 1;
+        if (!Number.isFinite(total)) break;
+      }
+    }
+    seen.delete(node);
+    if (Number.isFinite(total) && node !== value) {
+      _BYTE_MEMO.set(node, total);
+    }
+    return total;
+  };
+  try {
+    return walk(value);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
 
 function isValidHistory(data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
   if (data.turns !== undefined && !Array.isArray(data.turns)) return false;
   if (data.events !== undefined && !Array.isArray(data.events)) return false;
   return Array.isArray(data.turns) || Array.isArray(data.events);
-}
-
-function estimateBytes(value) {
-  try {
-    return JSON.stringify(value).length * 2;
-  } catch {
-    return Number.POSITIVE_INFINITY;
-  }
 }
 
 function isTurnOlder(turn, firstNewTurn) {
@@ -145,6 +187,11 @@ export class HistoryCache {
     this._dbPromise = null;
     this._gen = 0;
     this._keyGens = new Map();
+    this._dirtyIdb = new Map();
+    this._persistTimer = null;
+    globalThis.addEventListener?.('pagehide', () => {
+      void this.flush();
+    });
   }
 
   getMemory(threadKey) {
@@ -175,9 +222,12 @@ export class HistoryCache {
     return this.getMemory(key);
   }
 
-  put(threadKey, data, etag = '') {
+  put(threadKey, data, etag = '', byteHint = 0) {
     const key = String(threadKey || '');
     if (!key || !isValidHistory(data)) return;
+    if (Number(byteHint) > 0 && !_BYTE_MEMO.has(data)) {
+      _BYTE_MEMO.set(data, Math.max(64, Number(byteHint) * 2));
+    }
     const prev = this._memory.get(key)?.entry || null;
     const entry = this._buildEntry(key, data, etag, prev);
     const slot = this._setMemory(key, entry);
@@ -188,6 +238,7 @@ export class HistoryCache {
     if (slot.bytes > this.maxIdbItemBytes) {
       // Too large for IDB: drop stale IDB row + ETag hint so F5 never
       // validates a newer ETag against an older persisted snapshot.
+      this._dirtyIdb.delete(key);
       this._removeEtag(key);
       const gen = this._gen;
       const keyGen = this._keyGen(key);
@@ -218,13 +269,16 @@ export class HistoryCache {
     return etag;
   }
 
-  prependEarlier(threadKey, pageData) {
+  prependEarlier(threadKey, pageData, byteHint = 0) {
     const key = String(threadKey || '');
     if (!key || !isValidHistory(pageData)) return;
     const prev = this._memory.get(key)?.entry || null;
     if (!prev) return;
     const prevEpoch = prev.data?.epoch;
     if (prevEpoch && pageData.epoch && prevEpoch !== pageData.epoch) return;
+    if (Number(byteHint) > 0 && !_BYTE_MEMO.has(pageData)) {
+      _BYTE_MEMO.set(pageData, Math.max(64, Number(byteHint) * 2));
+    }
     const baseTurnIds = new Set(
       (prev.data?.turns || []).map((t) => t?.task_id).filter(Boolean),
     );
@@ -262,6 +316,7 @@ export class HistoryCache {
   invalidate(threadKey) {
     const key = String(threadKey || '');
     if (!key) return;
+    this._dirtyIdb.delete(key);
     this._removeEtag(key);
     this._removeMtime(key);
     const slot = this._memory.get(key);
@@ -287,6 +342,11 @@ export class HistoryCache {
     this._memoryBytes = 0;
     this._gen += 1;
     this._keyGens.clear();
+    this._dirtyIdb.clear();
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
     const storage = this._getStorage();
     try {
       storage?.removeItem?.(this.etagStorageKey);
@@ -585,38 +645,69 @@ export class HistoryCache {
 
   _persist(entry, gen, keyGen, bytes = estimateBytes(entry)) {
     if (bytes > this.maxIdbItemBytes) return;
-    void this._openDb()
-      .then((db) => {
-        const key = entry.threadKey;
-        if (!db || gen !== this._gen || keyGen !== this._keyGen(key)) return;
-        this._setMtime(key, entry.cachedAt);
-        return this._runTransaction(db, (store) => {
+    this._dirtyIdb.set(entry.threadKey, { entry, gen, keyGen });
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+    }
+    this._persistTimer = setTimeout(() => {
+      this._persistTimer = null;
+      void this.flush();
+    }, IDB_DEBOUNCE_MS);
+    this._persistTimer.unref?.();
+  }
+
+  async flush() {
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+    }
+    if (!this._dirtyIdb.size) return;
+    const batch = [...this._dirtyIdb.values()];
+    this._dirtyIdb.clear();
+    try {
+      const db = await this._openDb();
+      if (!db) return;
+      const live = batch.filter(
+        ({ entry, gen, keyGen }) =>
+          gen === this._gen && keyGen === this._keyGen(entry.threadKey),
+      );
+      if (!live.length) return;
+      for (const { entry } of live) {
+        this._setMtime(entry.threadKey, entry.cachedAt);
+      }
+      await this._runTransaction(db, (store) => {
+        for (const { entry } of live) {
           store.put(entry);
-          const countReq = store.count();
-          countReq.onsuccess = () => {
-            const excess = (Number(countReq.result) || 0) - this.maxIdbEntries;
-            if (excess <= 0) return;
-            const keysReq = store.getAllKeys();
-            keysReq.onsuccess = () => {
-              const mtimes = this._readMtimeMap();
-              const keys = Array.isArray(keysReq.result) ? keysReq.result : [];
-              const victims = keys
-                .map(String)
-                .filter((k) => k && k !== key)
-                .sort(
-                  (a, b) =>
-                    (Number(mtimes[a]) || 0) - (Number(mtimes[b]) || 0) ||
-                    a.localeCompare(b),
-                );
-              for (let i = 0; i < excess && i < victims.length; i += 1) {
-                store.delete(victims[i]);
-                this._removeMtime(victims[i]);
-                this._removeEtag(victims[i]);
-              }
-            };
+        }
+        const countReq = store.count();
+        countReq.onsuccess = () => {
+          const excess = (Number(countReq.result) || 0) - this.maxIdbEntries;
+          if (excess <= 0) return;
+          const keysReq = store.getAllKeys();
+          keysReq.onsuccess = () => {
+            const mtimes = this._readMtimeMap();
+            const recency = new Map(
+              Object.keys(mtimes).map((k, idx) => [k, idx]),
+            );
+            const keys = Array.isArray(keysReq.result) ? keysReq.result : [];
+            const victims = keys
+              .map(String)
+              .filter(Boolean)
+              .sort(
+                (a, b) =>
+                  (recency.get(a) ?? -1) - (recency.get(b) ?? -1) ||
+                  a.localeCompare(b),
+              );
+            for (let i = 0; i < excess && i < victims.length; i += 1) {
+              store.delete(victims[i]);
+              this._removeMtime(victims[i]);
+              this._removeEtag(victims[i]);
+            }
           };
-        });
-      })
-      .catch(() => {});
+        };
+      });
+    } catch {
+      // Best-effort persistence: in-memory LRU remains authoritative.
+    }
   }
 }

@@ -1383,6 +1383,18 @@ export class FeedView {
         return;
       }
     }
+    const evSeq = Number(ev.seq) || 0;
+    if (
+      ev.kind === 'text_delta'
+      && !this.replaying
+      && existing
+      && evSeq > 0
+      && evSeq <= (existing.historyAppliedSeq || 0)
+    ) {
+      // Already consumed from a /history snapshot (e.g. backfillOpen during
+      // revalidation); SSE replay of the same seq must not append deltas twice.
+      return;
+    }
     const liveBoard = this.board;
     if (this.historicalOnly) {
       this.board = null;
@@ -1394,6 +1406,9 @@ export class FeedView {
     }
     const view = this.turns.get(key);
     if (view) {
+      if (this.replaying && evSeq > 0) {
+        view.historyAppliedSeq = Math.max(view.historyAppliedSeq || 0, evSeq);
+      }
       this.placeTurn(view, ev.seq);
     }
     const activeAgent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
