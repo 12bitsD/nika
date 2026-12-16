@@ -45,25 +45,13 @@ def _build_dreaming_engine(
 ) -> DreamingEngine | None:
     if memory_dir is None:
         return None
-<<<<<<< HEAD
-    provider = fallback_provider
-    if main_routing is not None:
+    def _resolve_provider() -> ModelProvider:
+        if main_routing is None:
+            return fallback_provider
         # Resolve via the shared routing graph (persisted dreaming route >
         # explicit [specialists.dreaming] > [models.dreaming] > catalog
         # default), matching GET /api/models/dreaming rather than pinning main.
         candidate = main_routing.for_specialist("dreaming")
-=======
-    def _resolve_provider() -> ModelProvider:
-        if main_routing is None:
-            return fallback_provider
-        alias = (
-            "dreaming"
-            if "dreaming" in cfg.models
-            and "dreaming" not in cfg.specialists
-            else configured_model_alias(cfg, "dreaming")
-        )
-        candidate = main_routing.for_specialist("dreaming", alias)
->>>>>>> review/pr129-loop
         if candidate.has_usable_backend():
             return candidate
         return fallback_provider

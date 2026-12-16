@@ -454,11 +454,8 @@ def load_specialist_packs(
     available_tools: Sequence[str],
     shared_skills_dir: Path | None = None,
     home_dir: Path | None = None,
-<<<<<<< HEAD
     user_available_tools: Sequence[str] | None = None,
-=======
     wiki_repos: Sequence[str] = (),
->>>>>>> review/pr129-loop
 ) -> dict[Any, SpecialistPack]:
     """Load built-in packs against declared tools and user packs against the
     live catalog (built-ins plus registered extension/plan tools)."""
