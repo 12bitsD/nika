@@ -946,9 +946,6 @@ _SECURITY_TOPIC_RE = re.compile(
     r"生产|强推|DROP|TRUNCATE|rm\s*-rf|未授权|越权|注入|脱敏",
     re.IGNORECASE,
 )
-_AUTO_BLOCK_RE = re.compile(
-    re.escape(_AUTO_BLOCK_START) + r"\n[\s\S]*?\n" + re.escape(_AUTO_BLOCK_END)
-)
 _LEGACY_L0_BACKUP = "MEMORY.md.pre-l0.bak"
 
 
@@ -956,63 +953,36 @@ def _is_security_redline(text: str) -> bool:
     return bool(NEGATION_RE.search(text) and _SECURITY_TOPIC_RE.search(text))
 
 
-def _wrap_auto_block(rendered: str) -> str:
-    return f"{_AUTO_BLOCK_START}\n{rendered.strip()}\n{_AUTO_BLOCK_END}\n"
+def _has_manual_markers(text: str) -> bool:
+    return any(m in text for m in ("## 人工", "## 手写", "<!-- manual"))
 
 
-def _read_sha_record(root: Path) -> tuple[str, str, str]:
+def _domains_nonempty(root: Path) -> bool:
+    dom = root / "domains"
+    return not dom.is_symlink() and dom.is_dir() and any(dom.glob("*.md"))
+
+
+def _read_sha_record(root: Path) -> tuple[str, str]:
     sha_path = root / _L0_RENDER_SHA_FILE
     if not sha_path.is_file() or sha_path.is_symlink():
-        return "", "", ""
+        return "", ""
     try:
         parts = sha_path.read_text(encoding="utf-8").split()
     except OSError:
-        return "", "", ""
-    if len(parts) >= 3:
-        return parts[0], parts[1], parts[2]
-    if len(parts) == 2:
-        return parts[0], parts[1], ""
+        return "", ""
+    if len(parts) >= 2:
+        return parts[0], parts[1]
     if len(parts) == 1:
-        return "clean", parts[0], ""
-    return "", "", ""
+        return "clean", parts[0]
+    return "", ""
 
 
-def split_memory_manual_section(actual: str) -> tuple[str, str | None]:
-    """Split MEMORY.md into (text outside auto block, inner auto text)."""
-    stripped_lines = [
-        ln
-        for ln in actual.splitlines()
-        if ln.strip() not in (_AUTO_BLOCK_START, _AUTO_BLOCK_END)
-    ]
-    if (
-        actual.count(_AUTO_BLOCK_START) == 1
-        and actual.count(_AUTO_BLOCK_END) == 1
-    ):
-        m = _AUTO_BLOCK_RE.search(actual)
-        if m is not None:
-            outside = (actual[: m.start()] + actual[m.end() :]).strip()
-            inner = m.group(0)[
-                len(_AUTO_BLOCK_START) : -len(_AUTO_BLOCK_END)
-            ].strip()
-            return outside, inner
-    return "\n".join(stripped_lines).strip(), None
-
-
-def read_memory_manual_text(memory_dir: Path) -> str:
-    """Return only manual notes outside the machine-managed auto block."""
-    mem = Path(memory_dir) / "MEMORY.md"
-    if mem.is_symlink() or not mem.is_file():
-        return ""
-    try:
-        actual = mem.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return ""
-    outside, _inner = split_memory_manual_section(actual)
-    return outside
+def _write_sha_record(root: Path, mode: str, digest: str) -> None:
+    atomic_write_text(root / _L0_RENDER_SHA_FILE, f"{mode} {digest}\n")
 
 
 def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
-    """True unless MEMORY.md is an untouched pure auto-render (SHA verified)."""
+    """Detect manual MEMORY.md edits via SHA sidecar, markers, or canonical diff."""
     root = Path(memory_dir)
     mem = root / "MEMORY.md"
     if mem.is_symlink():
@@ -1024,12 +994,22 @@ def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
         actual = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return True
-    mode, recorded, _inner_sha = _read_sha_record(root)
-    if not recorded:
+    mode, recorded = _read_sha_record(root)
+    if recorded:
+        if mode == "manual":
+            return True
+        return hashlib.sha256(
+            raw
+        ).hexdigest() != recorded or _has_manual_markers(actual)
+    if _is_legacy_v1_memory(root, actual):
         return False
-    if hashlib.sha256(raw).hexdigest() == recorded:
-        return mode != "clean"
-    return actual != canonical_render
+    return actual != canonical_render or _has_manual_markers(actual)
+
+
+def _is_legacy_v1_memory(root: Path, actual: str) -> bool:
+    if _has_manual_markers(actual):
+        return False
+    return not _domains_nonempty(root) or "# Nika Memory Index" not in actual
 
 
 def _backup_legacy_memory(root: Path, raw: bytes) -> None:
@@ -1040,43 +1020,6 @@ def _backup_legacy_memory(root: Path, raw: bytes) -> None:
         atomic_write_bytes(bak, raw)
     except OSError as exc:
         logger.warning("Could not back up legacy MEMORY.md: %s", exc)
-
-
-def _merged_with_auto_block(actual: str, rendered: str) -> str | None:
-    if (
-        actual.count(_AUTO_BLOCK_START) != 1
-        or actual.count(_AUTO_BLOCK_END) != 1
-    ):
-        return None
-    m = _AUTO_BLOCK_RE.search(actual)
-    if m is None:
-        return None
-    inner = f"{_AUTO_BLOCK_START}\n{rendered.strip()}\n{_AUTO_BLOCK_END}"
-    merged = actual[: m.start()] + inner + actual[m.end() :]
-    if actual.endswith("\n") and not merged.endswith("\n"):
-        merged += "\n"
-    return merged
-
-
-def _plan_l0_write(
-    exists: bool,
-    actual: str,
-    mode: str,
-    recorded: str,
-    digest: str,
-    rendered: str,
-) -> tuple[str, str, bool] | None:
-    if not exists or not actual.strip():
-        return _wrap_auto_block(rendered), "clean", False
-    if not recorded:
-        merged = actual.rstrip() + "\n\n" + _wrap_auto_block(rendered)
-        return merged, "manual", True
-    if digest == recorded and mode == "clean":
-        return _wrap_auto_block(rendered), "clean", False
-    patched = _merged_with_auto_block(actual, rendered)
-    if patched is None:
-        return None
-    return patched, "manual", False
 
 
 def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
@@ -1092,15 +1035,16 @@ def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
     except (OSError, UnicodeDecodeError) as exc:
         logger.warning("Skipping L0 write: cannot decode MEMORY.md (%s)", exc)
         return
-    mode, recorded, _inner_sha = _read_sha_record(root)
+    mode, recorded = _read_sha_record(root)
     digest = hashlib.sha256(raw).hexdigest()
-    plan = _plan_l0_write(exists, actual, mode, recorded, digest, rendered)
-    if plan is None:
-        logger.warning(
-            "Skipping L0 write: MEMORY.md has manual edits outside auto block"
-        )
-        return
-    new_text, new_mode, needs_backup = plan
+    if exists and actual.strip() and recorded:
+        if (
+            mode == "manual"
+            or digest != recorded
+            or _has_manual_markers(actual)
+        ):
+            logger.debug("Skipping L0 write: MEMORY.md has manual edits")
+            return
     try:
         current = mem.read_bytes() if mem.exists() else b""
     except OSError as exc:
@@ -1109,11 +1053,23 @@ def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
     if current != raw:
         logger.warning("Skipping L0 write: MEMORY.md changed concurrently")
         return
-    if needs_backup:
-        _backup_legacy_memory(root, raw)
-    atomic_write_text(mem, new_text)
-    new_sha = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
-    atomic_write_text(root / _L0_RENDER_SHA_FILE, f"{new_mode} {new_sha}\n")
+    new_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    if not exists or not actual.strip():
+        atomic_write_text(mem, rendered)
+        _write_sha_record(root, "clean", new_sha)
+        return
+    if recorded or _is_legacy_v1_memory(root, actual):
+        atomic_write_text(mem, rendered)
+        _write_sha_record(root, "clean", new_sha)
+        return
+    if actual == rendered and not _has_manual_markers(actual):
+        _write_sha_record(root, "clean", digest)
+        return
+    _backup_legacy_memory(root, raw)
+    _write_sha_record(root, "manual", digest)
+    logger.debug(
+        "Preserved hand-maintained MEMORY.md (backed up to .pre-l0.bak)"
+    )
 
 
 def _l0_atom_visible(atom: Atom, role: str) -> bool:

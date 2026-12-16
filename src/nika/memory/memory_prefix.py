@@ -22,7 +22,6 @@ from .memory_store import (
     SCOPE_TAG_RE,
     list_all_atoms,
     memory_md_is_hand_edited,
-    read_memory_manual_text,
     render_l0,
     sanitize_l0_text,
     scope_visible,
@@ -30,9 +29,6 @@ from .memory_store import (
 
 MAX_MEMORY_MD_LINES = 200
 MAX_MEMORY_MD_BYTES = 6000
-MANUAL_MEMORY_MAX_LINES = 40
-MANUAL_MEMORY_MAX_BYTES = 1500
-_AUTO_MARKER_LINES = frozenset({"<!-- auto:start -->", "<!-- auto:end -->"})
 
 
 @dataclass(frozen=True)
@@ -91,11 +87,6 @@ def _filter_scoped_lines(
     for raw_line in raw_lines:
         if len(out) >= max_lines:
             break
-        stripped = raw_line.strip()
-        if stripped in _AUTO_MARKER_LINES or stripped.startswith(
-            "<!-- auto:start"
-        ):
-            continue
         match = SCOPE_TAG_RE.search(raw_line)
         scope = match.group(1) if match else "global"
         if not scope_visible(scope, specialist):
@@ -195,9 +186,9 @@ class FrozenPrefixAssembler:
             if mem_path.is_file():
                 canonical = render_l0(root, specialist="main", write=False)
                 if memory_md_is_hand_edited(root, canonical):
-                    combined = _compose_manual_and_role_l0(root, role)
-                    if combined:
-                        return combined
+                    manual = _read_scoped_memory(mem_path, specialist=role)
+                    if manual:
+                        return manual
             rendered = render_l0(root, specialist=role, write=False)
             lines = [
                 SCOPE_TAG_RE.sub("", ln).rstrip()
@@ -232,35 +223,6 @@ class FrozenPrefixAssembler:
         """Evict cached prefix once a session is permanently closed."""
         for key in [k for k in self._cache if k[0] == session_id]:
             self._cache.pop(key, None)
-
-
-def _compose_manual_and_role_l0(root: Path, role: str) -> str:
-    manual_raw = read_memory_manual_text(root)
-    manual = (
-        _filter_scoped_lines(
-            manual_raw.splitlines(),
-            specialist=role,
-            max_lines=MANUAL_MEMORY_MAX_LINES,
-            max_bytes=MANUAL_MEMORY_MAX_BYTES,
-        )
-        if manual_raw
-        else ""
-    )
-    manual_bytes = len(manual.encode("utf-8"))
-    manual_lines = len(manual.splitlines())
-    auto_bytes = max(1000, MAX_MEMORY_MD_BYTES - manual_bytes - 2)
-    auto_lines = max(30, MAX_MEMORY_MD_LINES - manual_lines - 1)
-    rendered = render_l0(
-        root,
-        specialist=role,
-        write=False,
-        max_bytes=auto_bytes,
-        max_lines=auto_lines,
-    )
-    auto_part = "\n".join(
-        SCOPE_TAG_RE.sub("", ln).rstrip() for ln in rendered.splitlines()
-    ).strip()
-    return "\n\n".join(part for part in (manual, auto_part) if part)
 
 
 TASK_SNAPSHOT_MAX_BYTES = 2048
