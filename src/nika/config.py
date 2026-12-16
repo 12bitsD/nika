@@ -8,6 +8,9 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -143,6 +146,7 @@ class ProviderEntry:
     api_key_env: str
     timeout_seconds: float = 90.0
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    auth: str = ""
 
 
 @dataclass(frozen=True)
@@ -314,6 +318,50 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
     return loaded
 
 
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def upsert_secret_env(secrets_path: Path, key: str, value: str) -> None:
+    """Atomically set one KEY=VALUE in secrets.env (0600), keeping other lines."""
+    clean_key = key.strip()
+    clean_val = value.strip()
+    if not _ENV_KEY_RE.fullmatch(clean_key):
+        raise ValueError(f"Invalid environment variable name: {key!r}")
+    if not clean_val or "\n" in clean_val or "\r" in clean_val:
+        raise ValueError("Secret value must be a non-empty single line")
+    target = secrets_path.expanduser()
+    if target.is_symlink():
+        raise PermissionError(f"Refusing symlink secrets target: {target}")
+    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+    prefix = f"{clean_key}="
+    export_prefix = f"export {clean_key}="
+    replaced = False
+    out_lines: list[str] = []
+    for line in existing.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(prefix) or stripped.startswith(export_prefix):
+            if not replaced:
+                out_lines.append(f"{clean_key}={clean_val}")
+                replaced = True
+            continue
+        out_lines.append(line)
+    if not replaced:
+        out_lines.append(f"{clean_key}={clean_val}")
+    content = "\n".join(out_lines).strip("\n") + "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".secrets-", suffix=".tmp", dir=target.parent
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        os.replace(tmp_path, target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _s(raw: Mapping[str, Any], key: str, default: str = "") -> str:
     return str(raw.get(key, default)).strip()
 
@@ -381,6 +429,7 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
                 cfg.get("timeout_seconds", d.timeout_seconds)
             ),
             parameters=_provider_parameters(cfg),
+            auth=_s(cfg, "auth", d.auth),
         )
         for name, cfg in raw.items()
         if isinstance(cfg, Mapping)
