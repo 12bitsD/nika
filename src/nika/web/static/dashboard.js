@@ -505,10 +505,7 @@ export class DashboardController {
     const byId = new Map(
       this.watches.map((w) => [String(w.watch_id || ''), w]),
     );
-    const pool = [
-      ...(body.querySelectorAll('span') || []),
-      ...(body.querySelectorAll('.dash-compact-sub') || []),
-    ];
+    const pool = body.querySelectorAll('[data-wake-watch]') || [];
     for (const el of pool) {
       const wid = el.dataset?.wakeWatch;
       const w = wid ? byId.get(wid) : null;
@@ -629,19 +626,28 @@ export class DashboardController {
       return;
     }
     const focused = this.doc.activeElement;
-    const editingNotify =
-      focused &&
-      this.notifyCardEl &&
-      isWithin(focused, this.notifyCardEl) &&
-      /^(INPUT|TEXTAREA|SELECT)$/.test(String(focused.tagName || '').toUpperCase());
-    if (quiet && this.tab === 'watches' && editingNotify) {
+    const sameView = this.lastRenderedView === this.viewKey();
+    if (
+      this.tab === 'watches' &&
+      sameView &&
+      this.watchListEl &&
+      isWithin(this.watchListEl, body)
+    ) {
+      const prevScroll = body.scrollTop;
+      const listFocusKey =
+        focused && isWithin(focused, this.watchListEl)
+          ? focused.dataset?.focusKey || ''
+          : '';
       this.syncNotifySummary();
-      if (this.watchListEl) {
-        this.renderWatchList(this.watchListEl);
+      this.syncWatchesFilterChrome();
+      this.renderWatchList(this.watchListEl);
+      body.scrollTop = prevScroll;
+      if (listFocusKey) {
+        this.restoreBodyFocus(this.watchListEl, listFocusKey);
       }
+      this.refreshRelativeTimes();
       return;
     }
-    const sameView = this.lastRenderedView === this.viewKey();
     const prevScrollTop = sameView ? body.scrollTop : 0;
     const detailsState = sameView ? this.snapshotDetails(body) : null;
     const bodyFocusKey =
@@ -724,12 +730,7 @@ export class DashboardController {
   }
 
   restoreBodyFocus(root, focusKey) {
-    const pool = [
-      ...(root.querySelectorAll('button') || []),
-      ...(root.querySelectorAll('select') || []),
-      ...(root.querySelectorAll('input') || []),
-      ...(root.querySelectorAll('summary') || []),
-    ];
+    const pool = root.querySelectorAll('[data-focus-key]') || [];
     const target = pool.find(
       (n) => n.dataset?.focusKey === focusKey && !n.disabled,
     );
@@ -838,10 +839,12 @@ export class DashboardController {
         row.type = 'button';
         const title = this.el('strong', 'dash-upcoming-title', w.name || w.watch_id);
         title.title = w.name || w.watch_id;
+        const wakeEl = this.el('span', 'muted', this.wakeLabelFor(w));
+        wakeEl.dataset.wakeWatch = String(w.watch_id || '');
         row.append(
           this.el('span', `dash-state-badge st-${w.state}`, w.kind === 'schedule' ? '定时' : '盯盘'),
           title,
-          this.el('span', 'muted', formatNextWake(w.next_check_at)),
+          wakeEl,
         );
         row.onclick = () => {
           this.close();
@@ -977,6 +980,7 @@ export class DashboardController {
 
   hideTooltip() {
     this.doc.querySelectorAll('.dash-tooltip').forEach((t) => t.classList.add('hidden'));
+    this.doc.querySelectorAll('.dash-crosshair').forEach((c) => c.setAttribute('visibility', 'hidden'));
   }
 
   buildDonutLegend(specialists) {
@@ -1349,6 +1353,7 @@ export class DashboardController {
       }
     }
     const seg = this.el('div', 'dash-seg dash-filter-types');
+    this.filterKindBtns = {};
     [
       ['all', `全部 ${counts.all}`],
       ['schedule', `定时提醒 ${counts.schedule}`],
@@ -1363,6 +1368,7 @@ export class DashboardController {
         this._saveAutomationFilters();
         this.renderBody({ quiet: true });
       };
+      this.filterKindBtns[id] = btn;
       seg.appendChild(btn);
     });
     bar.appendChild(seg);
@@ -1415,17 +1421,16 @@ export class DashboardController {
     });
     bar.appendChild(search);
     const isFiltered = f.kind !== 'all' || f.status !== 'active' || f.target !== 'all' || f.group || f.q;
-    if (isFiltered) {
-      const clear = this.el('button', 'btn sm subtle', '清空筛选');
-      clear.type = 'button';
-      clear.onclick = () => {
-        this.watchFilter = 'all';
-        this.automationFilters = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
-        this._saveAutomationFilters();
-        this.renderBody({ quiet: true });
-      };
-      bar.appendChild(clear);
-    }
+    const clear = this.el('button', `btn sm subtle${isFiltered ? '' : ' hidden'}`, '清空筛选');
+    clear.type = 'button';
+    clear.onclick = () => {
+      this.watchFilter = 'all';
+      this.automationFilters = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
+      this._saveAutomationFilters();
+      this.renderBody({ quiet: true });
+    };
+    this.clearFiltersBtn = clear;
+    bar.appendChild(clear);
     const createBtn = this.el('button', 'btn sm primary', '＋ 新建盯盘');
     createBtn.type = 'button';
     createBtn.onclick = () => {
@@ -1437,6 +1442,43 @@ export class DashboardController {
     this.watchListEl = this.el('div', 'dash-watch-grid');
     this.renderWatchList(this.watchListEl);
     body.appendChild(this.watchListEl);
+  }
+
+  syncWatchesFilterChrome() {
+    const f = this.automationFilters;
+    if (this.filterKindBtns) {
+      const counts = { all: 0, schedule: 0, watch: 0 };
+      for (const w of this.watches || []) {
+        if (w.state === 'done' && effectiveWatchStatus(w) === 'done') {
+          continue;
+        }
+        counts.all += 1;
+        if (w.kind === 'schedule' || w.schedule_id) {
+          counts.schedule += 1;
+        } else {
+          counts.watch += 1;
+        }
+      }
+      for (const [id, label] of [
+        ['all', `全部 ${counts.all}`],
+        ['schedule', `定时提醒 ${counts.schedule}`],
+        ['watch', `盯盘 ${counts.watch}`],
+      ]) {
+        const btn = this.filterKindBtns[id];
+        if (!btn) {
+          continue;
+        }
+        if (btn.textContent !== label) {
+          btn.textContent = label;
+        }
+        btn.classList.toggle('active', f.kind === id);
+      }
+    }
+    if (this.clearFiltersBtn) {
+      const isFiltered =
+        f.kind !== 'all' || f.status !== 'active' || f.target !== 'all' || f.group || f.q;
+      this.clearFiltersBtn.classList.toggle('hidden', !isFiltered);
+    }
   }
 
   renderWatchList(container) {

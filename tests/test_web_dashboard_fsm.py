@@ -1,0 +1,414 @@
+"""Dashboard quiet-poll interaction contracts and exhaustive BFS check.
+
+Drives the bundled ``dashboard.js`` / ``dashboard_charts.js`` with deterministic
+virtual timers (200ms search debounce) and a DOM stub that tracks node detaches
+and focus loss, checking four invariants across all reachable states:
+
+- I1: unchanged quiet polls skip body rebuild and preserve details/scroll/focus.
+- I2: changed quiet polls render fresh data and preserve details/scroll/focus.
+- I3: once the debounce settles, the visible search input equals ``filters.q``.
+- I4: during IME composition, a changed poll never detaches the search input.
+"""
+
+from __future__ import annotations
+
+from tests.support import REPO_ROOT, STATIC_URI, run_web_module
+
+_DOM_FIDELITY = f"""
+import {{ DashboardController }} from '{STATIC_URI}dashboard.js';
+
+let timers = [];
+let nextTimerId = 1;
+globalThis.setTimeout = (fn, ms) => {{
+  const id = nextTimerId++;
+  timers.push({{ id, fn, ms }});
+  return id;
+}};
+globalThis.clearTimeout = (id) => {{ timers = timers.filter((t) => t.id !== id); }};
+const fireTimers = () => {{
+  const pending = [...timers];
+  timers = [];
+  pending.forEach((t) => t.fn());
+}};
+
+function walk(el, pred, out = []) {{
+  for (const c of el.children || []) {{
+    if (c.tagName) {{ if (pred(c)) out.push(c); walk(c, pred, out); }}
+  }}
+  return out;
+}}
+const proto = Object.getPrototypeOf(fakeDoc.createElement('div'));
+const origReplaceChildren = proto.replaceChildren;
+proto.replaceChildren = function (...nodes) {{
+  let cur = fakeDoc.activeElement, inside = false;
+  while (cur) {{ if (cur === this) {{ inside = true; break; }} cur = cur.parentNode; }}
+  origReplaceChildren.call(this, ...nodes);
+  if (inside) fakeDoc.activeElement = {{ tagName: 'BODY' }};
+}};
+const origQsa = proto.querySelectorAll;
+proto.querySelectorAll = function (sel) {{
+  if (sel.startsWith('[data-focus-key="')) {{
+    return walk(this, (e) => e.dataset?.focusKey === sel.slice(17, -2));
+  }}
+  if (sel === '[data-wake-watch]') {{
+    return walk(this, (e) => Boolean(e.dataset?.wakeWatch));
+  }}
+  if (sel === '[data-focus-key]') {{
+    return walk(this, (e) => Boolean(e.dataset?.focusKey));
+  }}
+  return origQsa.call(this, sel);
+}};
+const origDocQsa = fakeDoc.querySelectorAll.bind(fakeDoc);
+fakeDoc.querySelectorAll = (sel) => proto.querySelectorAll.call(
+  fakeDoc.getElementById('dashboardBody'), sel
+);
+const clone = (x) => JSON.parse(JSON.stringify(x));
+function makeDash(srv) {{
+  return new DashboardController(fakeDoc, {{
+    isMobile: () => false,
+    api: async (url) => {{
+      if (url === '/api/im/status') return {{ ok: false, status: 503, json: async () => ({{}}) }};
+      if (url === '/api/watches') return {{ ok: true, status: 200, json: async () => ({{ watches: clone(srv.watches) }}) }};
+      return {{ ok: true, status: 200, json: async () => clone(srv.dashData) }};
+    }},
+  }});
+}}
+function baseServer(ver) {{
+  return {{
+    dashData: {{
+      overview: {{ active_watches: 2, pending_decisions: 0 }},
+      usage_daily: [], specialists: [], memory: {{}},
+    }},
+    watches: [
+      {{ watch_id: 'w1', name: 'Alpha', kind: 'watch', state: 'active',
+        wake_count: ver, tokens_used: 100, cursor: {{}}, work_keys: {{}},
+        standing_notes: [], next_check_at: '2030-01-01T00:00:00Z' }},
+      {{ watch_id: 'w2', name: 'Beta', kind: 'watch', state: 'sleeping',
+        wake_count: 3, tokens_used: 200, cursor: {{}}, work_keys: {{}},
+        standing_notes: [] }},
+    ],
+  }};
+}}
+function searchBox() {{
+  return walk(fakeDoc.getElementById('dashboardBody'),
+    (e) => e.dataset?.focusKey === 'watch-filter:q')[0] || null;
+}}
+"""
+
+
+def test_dashboard_search_debounce_and_ime_survive_changed_poll() -> None:
+    out = run_web_module(
+        _DOM_FIDELITY
+        + """
+const srv = baseServer(2);
+const dash = makeDash(srv);
+dash.open('watches');
+await new Promise((r) => setImmediate(r));
+
+// Case A: debounce pending when a changed poll arrives.
+const inputA = searchBox();
+inputA.focus();
+inputA.value = 'Al';
+inputA.listeners.input({ target: inputA });
+srv.watches[0].wake_count = 99;
+await dash.refresh(true);
+const sameAfterChanged = searchBox() === inputA;
+const valueAfterChanged = searchBox()?.value;
+fireTimers();
+const qAfterDebounce = dash.automationFilters.q;
+const valueAfterDebounce = searchBox()?.value;
+const listAfterDebounce = fakeDoc.getElementById('dashboardBody').textContent;
+
+// Case B: IME composition in progress when a changed poll arrives.
+const inputB = searchBox();
+inputB.listeners.compositionstart();
+inputB.value = 'zhi';
+inputB.listeners.input({ target: inputB });
+const composingFlag = dash.filterComposing;
+srv.watches[0].wake_count = 100;
+await dash.refresh(true);
+const sameDuringIme = searchBox() === inputB;
+const imeValueKept = searchBox()?.value;
+dash.close();
+process.stdout.write(JSON.stringify({
+  sameAfterChanged, valueAfterChanged, qAfterDebounce, valueAfterDebounce,
+  alphaShown: listAfterDebounce.includes('Alpha'),
+  betaHidden: !listAfterDebounce.includes('Beta'),
+  composingFlag, sameDuringIme, imeValueKept,
+}));
+"""
+    )
+    assert out["sameAfterChanged"] is True, out
+    assert out["valueAfterChanged"] == "Al", out
+    assert out["qAfterDebounce"] == "Al", out
+    assert out["valueAfterDebounce"] == "Al", out
+    assert out["alphaShown"] is True and out["betaHidden"] is True, out
+    assert out["composingFlag"] is True, out
+    assert out["sameDuringIme"] is True, out
+    assert out["imeValueKept"] == "zhi", out
+
+
+def test_dashboard_chart_focus_upcoming_countdown_and_crosshair() -> None:
+    charts_src = (
+        REPO_ROOT / "src/nika/web/static/dashboard_charts.js"
+    ).read_text(encoding="utf-8")
+    assert 'class="dash-hit" data-focus-key=' in charts_src
+
+    out = run_web_module(
+        _DOM_FIDELITY
+        + """
+let now = new Date('2026-12-12T02:22:00Z').getTime();
+Date.now = () => now;
+const srv = baseServer(1);
+srv.watches[0].next_check_at = '2026-12-12T02:23:00Z';
+srv.dashData.overview.upcoming_wakes = [{
+  watch_id: 'w1', name: 'Alpha', kind: 'watch', state: 'active',
+  next_check_at: '2026-12-12T02:23:00Z', owner_thread_key: 'watch:w1',
+}];
+srv.dashData.usage_daily = [
+  { day: '12-11', input_tokens: 100, output_tokens: 50, cached_tokens: 10, est_cost_usd: 0.01 },
+  { day: '12-12', input_tokens: 200, output_tokens: 80, cached_tokens: 20, est_cost_usd: 0.02 },
+];
+const dash = makeDash(srv);
+dash.open('overview');
+await new Promise((r) => setImmediate(r));
+const body = fakeDoc.getElementById('dashboardBody');
+const upcomingWake = body.querySelectorAll('[data-wake-watch]')
+  .find((e) => e.dataset.wakeWatch === 'w1');
+const upcomingBefore = upcomingWake ? upcomingWake.textContent : null;
+now += 70000;
+await dash.refresh(true);
+const upcomingAfter = body.querySelectorAll('[data-wake-watch]')
+  .find((e) => e.dataset.wakeWatch === 'w1')?.textContent || null;
+
+// Materialize SVG hit rects from the generated markup into stub nodes so
+// focus restoration can be exercised across a changed-data poll.
+const materializeHits = () => {
+  const wrap = body.querySelectorAll('.dash-chart-wrap')[0];
+  const keys = [...wrap.innerHTML.matchAll(/data-focus-key="([^"]+)"/g)].map((m) => m[1]);
+  const hits = keys.map((k) => {
+    const r = fakeDoc.createElement('rect');
+    r.classList.add('dash-hit');
+    r.dataset.focusKey = k;
+    wrap.appendChild(r);
+    return r;
+  });
+  const cross = fakeDoc.createElement('g');
+  cross.classList.add('dash-crosshair');
+  cross.setAttribute('visibility', 'hidden');
+  wrap.appendChild(cross);
+  return { wrap, hits, cross };
+};
+let { wrap, hits, cross } = materializeHits();
+const hit = hits[1];
+const hitFocusKey = hit ? hit.dataset?.focusKey : null;
+if (hit) hit.focus();
+srv.dashData.usage_daily[1].input_tokens = 999;
+await dash.refresh(true);
+({ wrap, hits, cross } = materializeHits());
+dash.restoreBodyFocus(body, hitFocusKey);
+const focusedAfterPoll = fakeDoc.activeElement?.dataset?.focusKey || null;
+if (cross) cross.setAttribute('visibility', 'visible');
+dash.hideTooltip();
+const crossAfterHide = cross ? cross.getAttribute('visibility') : null;
+dash.close();
+process.stdout.write(JSON.stringify({
+  hasUpcomingWakeAttr: Boolean(upcomingWake),
+  upcomingBefore, upcomingAfter, hitFocusKey, focusedAfterPoll, crossAfterHide,
+}));
+"""
+    )
+    assert out["hasUpcomingWakeAttr"] is True, out
+    assert out["upcomingBefore"] is not None and "1 分钟" in out["upcomingBefore"], out
+    assert out["upcomingAfter"] is not None and "刚刚到点" in out["upcomingAfter"], out
+    assert out["hitFocusKey"] is not None, out
+    assert out["focusedAfterPoll"] == out["hitFocusKey"], out
+    assert out["crossAfterHide"] == "hidden", out
+
+
+def test_dashboard_polling_fsm_bfs_invariants() -> None:
+    out = run_web_module(
+        _DOM_FIDELITY
+        + """
+function restore(L) {
+  timers = [];
+  const srv = baseServer(L.serverVer);
+  const dash = makeDash(srv);
+  dash.tab = L.tab;
+  dash.data = clone(L.data);
+  dash.watches = clone(L.watches);
+  dash.automationFilters = clone(L.filters);
+  dash.watchFilter = L.watchFilter;
+  dash.renderChrome();
+  dash.renderBody({ quiet: true });
+  dash.lastDataSig = L.lastDataSig;
+  dash.lastRenderedView = L.lastRenderedView;
+  const body = fakeDoc.getElementById('dashboardBody');
+  const det = body.querySelectorAll('details')[0];
+  if (det) det.open = L.detailsOpen;
+  body.scrollTop = L.scrollTop;
+  if (L.tab === 'watches') {
+    const search = searchBox();
+    if (search) {
+      search.value = L.searchDomValue;
+      if (L.pendingDebounceValue !== null) {
+        search.listeners.input({ target: search });
+      }
+      if (L.composing) {
+        search.listeners.compositionstart();
+      }
+    }
+  }
+  if (L.focusKey === 'tab:1') {
+    fakeDoc.getElementById('dashTabs').children[1]?.focus();
+  } else if (L.focusKey) {
+    body.querySelectorAll(`[data-focus-key="${L.focusKey}"]`)[0]?.focus();
+  } else {
+    fakeDoc.activeElement = null;
+  }
+  return { dash, srv, body, searchNode: searchBox() };
+}
+
+function extract(st) {
+  const { dash, body } = st;
+  const search = searchBox();
+  const act = fakeDoc.activeElement;
+  let focusKey = null;
+  if (act?.dataset?.focusKey) focusKey = act.dataset.focusKey;
+  else if (act && fakeDoc.getElementById('dashTabs').children.includes(act)) focusKey = 'tab:1';
+  return {
+    tab: dash.tab,
+    serverVer: st.srv.watches[0].wake_count,
+    data: dash.data,
+    watches: dash.watches,
+    filters: dash.automationFilters,
+    watchFilter: dash.watchFilter,
+    lastDataSig: dash.lastDataSig,
+    lastRenderedView: dash.lastRenderedView,
+    detailsOpen: Boolean(body.querySelectorAll('details')[0]?.open),
+    scrollTop: body.scrollTop,
+    searchDomValue: search ? search.value : '',
+    pendingDebounceValue: timers.length ? 'Al' : null,
+    composing: Boolean(dash.filterComposing),
+    focusKey,
+    renderedWake99: body.textContent.includes('99 次'),
+  };
+}
+
+function keyOf(L) {
+  return JSON.stringify([
+    L.tab, L.serverVer, L.watches[0].wake_count, L.filters.q, L.searchDomValue,
+    L.pendingDebounceValue, L.composing, L.detailsOpen, L.scrollTop, L.focusKey, L.renderedWake99,
+  ]);
+}
+
+const violations = {};
+const traces = {};
+function record(id, trace, detail) {
+  if (!(id in violations)) {
+    violations[id] = detail;
+    traces[id] = trace.join(' -> ');
+  }
+}
+function check(prev, next, action, searchSurvived, trace) {
+  if (action === 'poll_unchanged') {
+    if (prev._firstChild !== next._firstChild) record('I1_QUIET_REBUILT_DOM', trace, 'poll_unchanged rebuilt body');
+    if (prev.detailsOpen !== next.detailsOpen || prev.scrollTop !== next.scrollTop || prev.focusKey !== next.focusKey) {
+      record('I1_QUIET_LOST_UI_STATE', trace, 'lost details/scroll/focus on unchanged poll');
+    }
+  }
+  if (action === 'poll_changed' && next.serverVer === 99) {
+    const alphaFilteredOut = next.tab === 'watches' && next.filters.q && !'alpha'.includes(next.filters.q.toLowerCase());
+    if (!alphaFilteredOut && !next.renderedWake99) record('I2_STALE_AFTER_CHANGE', trace, 'wake_count=99 not rendered');
+    if (next.watches[0].wake_count !== 99) record('I2_MODEL_NOT_UPDATED', trace, 'watches state not updated');
+    if (prev.detailsOpen !== next.detailsOpen || prev.scrollTop !== next.scrollTop) {
+      record('I2_CHANGED_LOST_DETAILS_OR_SCROLL', trace, 'details/scroll lost');
+    }
+    if (prev.focusKey !== next.focusKey) record('I2_CHANGED_LOST_FOCUS', trace, 'focus lost');
+  }
+  if (next.tab === 'watches' && next.pendingDebounceValue === null && !next.composing) {
+    if (next.searchDomValue !== next.filters.q) {
+      record('I3_SEARCH_DIVERGES_FROM_FILTER', trace, `input=${JSON.stringify(next.searchDomValue)} vs q=${JSON.stringify(next.filters.q)}`);
+    }
+  }
+  if (action === 'poll_changed' && prev.tab === 'watches' && prev.composing && !searchSurvived) {
+    record('I4_IME_INPUT_DETACHED', trace, 'search input replaced during IME composition');
+  }
+}
+
+const initSrv = baseServer(2);
+const baseDash = makeDash(initSrv);
+baseDash.tab = 'watches';
+baseDash.data = clone(initSrv.dashData);
+baseDash.watches = clone(initSrv.watches);
+baseDash.renderChrome();
+baseDash.renderBody();
+baseDash.lastDataSig = JSON.stringify([initSrv.dashData, initSrv.watches, null]);
+const initL = extract({ dash: baseDash, srv: initSrv, body: fakeDoc.getElementById('dashboardBody') });
+
+const seen = new Set();
+const queue = [{ L: initL, trace: [] }];
+let states = 0, edges = 0;
+const MAX_DEPTH = 5;
+while (queue.length) {
+  const { L, trace } = queue.shift();
+  const k = keyOf(L);
+  if (seen.has(k)) continue;
+  seen.add(k);
+  states++;
+  if (trace.length >= MAX_DEPTH) continue;
+  const step = async (label, fn) => {
+    const st = restore(L);
+    const firstBefore = st.body.children[0];
+    const searchBefore = st.searchNode;
+    await fn(st);
+    const next = extract(st);
+    next._firstChild = st.body.children[0];
+    L._firstChild = firstBefore;
+    check(L, next, label, searchBox() === searchBefore, [...trace, label]);
+    edges++;
+    queue.push({ L: next, trace: [...trace, label] });
+  };
+  await step('poll_unchanged', async (st) => { await st.dash.refresh(true); });
+  if (L.serverVer !== 99) {
+    await step('poll_changed', async (st) => { st.srv.watches[0].wake_count = 99; await st.dash.refresh(true); });
+  }
+  await step('toggle_details', async (st) => {
+    const d = st.body.querySelectorAll('details')[0];
+    if (d) d.open = !d.open;
+  });
+  await step('scroll', async (st) => { st.body.scrollTop = st.body.scrollTop ? 0 : 240; });
+  await step('focus_tab', async () => { fakeDoc.getElementById('dashTabs').children[1]?.focus(); });
+  if (L.tab === 'watches') {
+    await step('focus_select_w1', async (st) => {
+      st.body.querySelectorAll('[data-focus-key="watch-target:w1"]')[0]?.focus();
+    });
+    await step('type_search_Al', async () => {
+      const s = searchBox();
+      s.focus();
+      s.value = 'Al';
+      s.listeners.input({ target: s });
+    });
+    if (!L.composing) {
+      await step('ime_start', async () => {
+        const s = searchBox();
+        s.focus();
+        s.listeners.compositionstart();
+        s.value = 'zh';
+        s.listeners.input({ target: s });
+      });
+    } else {
+      await step('ime_end', async () => {
+        searchBox().listeners.compositionend();
+      });
+    }
+  }
+  if (L.pendingDebounceValue !== null) {
+    await step('debounce_fire', async () => { fireTimers(); });
+  }
+}
+process.stdout.write(JSON.stringify({ states, edges, violations, traces }));
+"""
+    )
+    assert out["violations"] == {}, out
+    assert out["states"] >= 100, out
