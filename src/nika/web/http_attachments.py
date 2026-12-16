@@ -60,6 +60,15 @@ async def _store_attachment_form(
         )
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=413)
+    if deps.ledger is not None:
+        await deps.ledger.upsert_attachment_meta(
+            attachment_id=ref.attachment_id,
+            session_id=sess_key,
+            kind=ref.kind,
+            filename=ref.filename,
+            mime_type=ref.mime_type,
+            size_bytes=ref.size_bytes,
+        )
     dims = (
         await asyncio.to_thread(probe_image_dimensions, content)
         if ref.kind == "image"
