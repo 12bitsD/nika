@@ -711,3 +711,51 @@ async def test_execution_receipt_falls_back_to_state_check_tool_result(
         assert "1/1 inv | 1/1 mutants killed" in report.content
     finally:
         storage.store.close()
+
+
+async def test_arm_b_bench_adapter_mounts_real_state_check(tmp_path: Path) -> None:
+    from nextloop import ToolRegistry
+
+    from nika.formal.bench_adapter import register_bench_tools
+
+    reg = ToolRegistry()
+    trace: list[str] = []
+    ledger: dict[str, Any] = {}
+    register_bench_tools(
+        reg,
+        tmp_path,
+        trace,
+        arm_cfg={"extra_tools": ["state_check"]},
+        ledger=ledger,
+    )
+    assert "state_check" in {s.name for s in reg.catalog()}
+    payload = {
+        "lang": "python",
+        "module": "src/nika/storage/watch_fsm.py",
+        "step_fn": "step_watch",
+        "state_of": "tests.test_formal_explorer:_watch_snap",
+        "initials": [{"state": "sleeping", "schedule_kind": "once"}],
+        "initial_factory": "tests.test_formal_explorer:_watch_initials",
+        "events": ["claim_wake", "settle_done"],
+        "key_of": "tests.test_formal_explorer:_watch_key",
+        "invariants": {"INV_terminal": "tests.test_formal_explorer:_watch_terminal_inv"},
+        "mutants": [
+            {
+                "name": "lease_leak",
+                "when": {"state": "done"},
+                "set_fields": {"lease": "running"},
+            }
+        ],
+    }
+    out = await reg.execute(
+        ToolCall("b1", "state_check", json.dumps(payload)),
+        payload,
+        session_id="s_b",
+        turn=1,
+        step=1,
+        cancel=asyncio.Event(),
+    )
+    assert isinstance(out, Completed)
+    assert out.is_error is False, out
+    assert json.loads(str(out.content))["ok"] is True
+    assert "bench_task" in ledger["receipts"]
