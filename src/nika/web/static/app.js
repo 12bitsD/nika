@@ -18,6 +18,7 @@ import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
 import { NotificationController } from './notifications.js';
+import { PluginSettingsController } from './plugin_settings.js';
 import { threadStore } from './thread_store.js';
 import { UnreadController } from './unread.js';
 import { SkillSettingsController } from './skill_settings.js';
@@ -414,13 +415,19 @@ class NikaApp {
       api: this.api,
       onChanged: () => this.slashSkills?.invalidate(),
     });
+    this.pluginSettings = new PluginSettingsController(this.doc, {}, {
+      api: this.api,
+    });
     this.modelSettings = new ModelSettingsController(this.doc, {}, {
       api: this.api,
       onTabChange: (tab) => {
         switchSettingsTab(this.doc, tab);
         this.syncInert();
       },
-      onClose: () => this.syncInert(),
+      onClose: () => {
+        this.syncInert();
+        void this.pluginSettings?.discardAll?.();
+      },
       getSpecialist: () => this.composer.specialist || 'main',
       notify: (msg) => this.feed.appendSystem(
         msg,
@@ -639,6 +646,16 @@ class NikaApp {
         this.doc.getElementById('settingsTabSkills')?.focus?.();
       }
       void this.skillSettings.load();
+      return;
+    }
+    if (tab === 'plugins') {
+      switchSettingsTab(this.doc, 'plugins');
+      overlay.classList.remove('hidden');
+      this.syncInert();
+      if (wasHidden) {
+        this.doc.getElementById('settingsTabPlugins')?.focus?.();
+      }
+      void this.pluginSettings.load();
       return;
     }
     if (!wasHidden) {
