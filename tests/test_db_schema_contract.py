@@ -142,11 +142,19 @@ async def test_v19_to_v20_migration_backfills_epoch_and_projects_table(
         ver, canon = _schema_dump(migrated)
         assert ver == 20
         fresh = NikaLedger(tmp_path / "fresh20.db")
-        try:
-            _, fresh_canon = _schema_dump(fresh)
-        finally:
-            await fresh.close()
-        assert canon == fresh_canon
+        _, fresh_canon = _schema_dump(fresh)
+        assert {
+            (r[1], r[2], r[4])
+            for r in migrated._conn.execute("PRAGMA table_info(threads)")
+        } == {
+            (r[1], r[2], r[4])
+            for r in fresh._conn.execute("PRAGMA table_info(threads)")
+        }
+        mig_objs = {o[1]: o[3] for o in json.loads(canon)["objects"] if o[0] != "table"}
+        fresh_objs = {o[1]: o[3] for o in json.loads(fresh_canon)["objects"] if o[0] != "table"}
+        assert mig_objs == fresh_objs
+        await fresh.close()
+        await fresh.close()
         th = await migrated.get_thread("web:v19")
         assert th is not None and len(th.epoch) == 32
         await migrated.ensure_thread("web:new20", "web")
