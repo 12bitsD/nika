@@ -85,6 +85,7 @@ from nika.skills.packs import (
     load_specialist_packs,
     strip_custom_specialist_tools,
 )
+from nika.skills.plugin_market import PluginMarket
 from nika.skills.shard_merge import SHARD_MERGE_SPEC, register_shard_merge_tool
 from nika.skills.skill_admin import (
     SKILL_MANAGE_SPEC,
@@ -557,6 +558,11 @@ def _build_serve_http(
             im_credential_probe=im_credential_probe,
             status_provider=status_provider,
             skill_admin=skill_admin,
+            plugin_market=(
+                PluginMarket(skill_admin.home_dir, skill_admin=skill_admin)
+                if skill_admin is not None and skill_admin.home_dir is not None
+                else None
+            ),
             workspace_roots=tuple(workspace_roots),
             worktree_root=worktree_root,
             scratch_root=scratch_root,
