@@ -34,27 +34,41 @@ export const USER_INPUT_SOURCE = Object.freeze({
   senderSpecialist: '',
 });
 
-const HUMAN_STEER_SOURCES = new Set([
-  '',
-  'web',
-  'feishu',
-  'feishu_dm',
-  'feishu_thread',
-  'feishu_comment',
-  'pocket',
-  'mcp',
-]);
+const MACHINE_EVENT_PREFIXES = [
+  'cron:',
+  'watch:',
+  'watch_notify:',
+  'github:',
+  'internal:',
+];
+const MACHINE_STEER_SOURCES = new Set(['cron', 'github', 'internal', 'watch']);
+
+function hasMachineEventId(meta = {}) {
+  const id = String(meta.origin_event_id || meta.origin_call_id || '')
+    .trim()
+    .toLowerCase();
+  return MACHINE_EVENT_PREFIXES.some((prefix) => id.startsWith(prefix));
+}
 
 /**
- * Classify a turn from the backend's `sender` field, falling back to `kind`
- * for legacy payloads. Only human `ingress` (`sender === 'user'`) belongs to
- * "我的输入"; specialist-originated tasks (dispatch, peer_reply, consult,
- * handoff, wish) render as callbacks/cards and live in the callback section.
+ * Classify a turn from the backend's `sender` field plus machine ingress
+ * prefixes (cron/watch/github wakes are stored as `sender: 'user'`).
+ * Boundary: wire turn payloads do not expose speaker.is_owner, so non-owner
+ * messages inside a Feishu group thread cannot be told apart from the owner's.
  */
 export function resolveTurnSource(meta = {}) {
   const kind = String(meta.kind || '').trim();
   const rawSender = String(meta.sender || '').trim();
   const senderSpecialist = String(meta.sender_specialist || '').trim();
+  const machine = hasMachineEventId(meta);
+  if (machine) {
+    return {
+      kind,
+      sender: rawSender || 'watch',
+      role: 'peer',
+      senderSpecialist,
+    };
+  }
   if (rawSender) {
     return {
       kind,
@@ -71,12 +85,12 @@ export function resolveTurnSource(meta = {}) {
 
 export function resolveSteerSource(meta = {}) {
   const channel = String(meta.source || '').trim().toLowerCase();
-  if (HUMAN_STEER_SOURCES.has(channel)) {
+  if (!MACHINE_STEER_SOURCES.has(channel) && !hasMachineEventId(meta)) {
     return USER_INPUT_SOURCE;
   }
   return {
     kind: 'steer',
-    sender: channel,
+    sender: channel || 'watch',
     role: 'peer',
     senderSpecialist: String(meta.sender_specialist || '').trim(),
   };

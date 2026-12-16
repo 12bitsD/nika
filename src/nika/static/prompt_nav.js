@@ -17,6 +17,61 @@ function entrySourceRole(view, input) {
   return role === 'peer' ? 'peer' : 'user';
 }
 
+// Measure the .turn container: children inside a content-visibility:auto
+// skipped subtree report rect.top = 0, while the turn box keeps its real or
+// contain-intrinsic-size placeholder position.
+function entryRectTop(entry) {
+  const el = entry?.view?.root || entry?.flashEl;
+  if (typeof el?.getBoundingClientRect !== 'function') {
+    return null;
+  }
+  return el.getBoundingClientRect().top;
+}
+
+function syncListActive(list, idx, scrollList) {
+  const buttons = list.children || [];
+  for (let i = 0; i < buttons.length; i++) {
+    buttons[i].classList.toggle('active', i === idx);
+  }
+  const active = buttons[idx];
+  if (scrollList && active && typeof active.scrollIntoView === 'function') {
+    active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+}
+
+export function shouldStepPromptNav(
+  ev,
+  { paletteOpen = false, dashboardOpen = false, rollbackOpen = false } = {},
+) {
+  if (
+    !ev?.altKey ||
+    ev.metaKey ||
+    ev.ctrlKey ||
+    paletteOpen ||
+    dashboardOpen ||
+    rollbackOpen
+  ) {
+    return false;
+  }
+  if (ev.key !== 'ArrowUp' && ev.key !== 'ArrowDown') {
+    return false;
+  }
+  const target = ev.target;
+  if (
+    target?.closest?.(
+      '#dashboardSheet, #wsRollbackOverlay, input, textarea, select, [contenteditable="true"]',
+    )
+  ) {
+    return false;
+  }
+  // Allow Alt+↑/↓ when focus sits on prompt-nav buttons inside #wsDrawer,
+  // while leaving other drawer panes and text inputs untouched.
+  if (target?.closest?.('#wsDrawer') && !target?.closest?.('#promptNav')) {
+    return false;
+  }
+  return true;
+}
+
 export class PromptNavigator {
   constructor(doc, feedEl, navEl = null, hooks = {}) {
     this.doc = doc;
@@ -97,6 +152,9 @@ export class PromptNavigator {
   }
 
   isWide() {
+    if (typeof this.hooks.isWide === 'function') {
+      return Boolean(this.hooks.isWide());
+    }
     const win = this.doc.defaultView || globalThis.window;
     return Boolean(
       win?.matchMedia?.('(min-width: 1680px)')?.matches ??
@@ -161,13 +219,10 @@ export class PromptNavigator {
         }
       }
       // Structured dispatches render as DispatchCard instead of a user-line.
-      // Index peer-originated cards so child-agent tabs can still locate them.
+      // Index peer-originated cards by the card's own source even if the user
+      // has steered that task (which adds userInputs to the same turn).
       const card = view.dispatchCard;
-      if (
-        card?.root &&
-        inputs.length === 0 &&
-        entrySourceRole(view, null) === 'peer'
-      ) {
+      if (card?.root && entrySourceRole(view, null) === 'peer') {
         const text =
           String(card.state?.goal || '').trim() || String(view.promptText || '');
         peer.push({
@@ -226,9 +281,10 @@ export class PromptNavigator {
     if (this.isWide()) {
       return false;
     }
-    const body =
-      this.doc.querySelector?.('.studio-body') || this.root.parentNode;
-    return !body?.classList?.contains('ws-drawer-split');
+    if (typeof this.hooks.isOverlayOpen === 'function') {
+      return Boolean(this.hooks.isOverlayOpen());
+    }
+    return true;
   }
 
   syncPeerSection() {
@@ -293,11 +349,23 @@ export class PromptNavigator {
     }
     const prevUserEntry = this.items[this.activeIdx] || null;
     const prevPeerEntry = this.peerItems[this.activePeerIdx] || null;
-    const sameEntry = (a, b) =>
-      Boolean(a && b) &&
-      a.view.key === b.view.key &&
-      a.input.text === b.input.text &&
-      Boolean(a.input.isSteer) === Boolean(b.input.isSteer);
+    // Prefer live DOM identity so identical steer texts ("继续", "继续")
+    // keep the exact occurrence; fall back to content after a full reload.
+    const findEntry = (list, prev) => {
+      if (!prev) {
+        return -1;
+      }
+      const byEl = list.findIndex((e) => e.input.el === prev.input.el);
+      if (byEl >= 0) {
+        return byEl;
+      }
+      return list.findIndex(
+        (e) =>
+          e.view.key === prev.view.key &&
+          e.input.text === prev.input.text &&
+          Boolean(e.input.isSteer) === Boolean(prev.input.isSteer),
+      );
+    };
     this._syncedInner = inner;
     this.sig = sig;
     this.items = user;
@@ -307,7 +375,7 @@ export class PromptNavigator {
       this.list.appendChild(this.buildUserItem(entry, idx));
     });
     if (prevPeerEntry) {
-      this.activePeerIdx = peer.findIndex((e) => sameEntry(e, prevPeerEntry));
+      this.activePeerIdx = findEntry(peer, prevPeerEntry);
     }
     this.syncPeerSection();
     if (!user.length) {
@@ -316,7 +384,7 @@ export class PromptNavigator {
       this.setActive(user.length - 1, { scrollList: false });
     } else {
       const idx = prevUserEntry
-        ? user.findIndex((e) => sameEntry(e, prevUserEntry))
+        ? findEntry(user, prevUserEntry)
         : this.activeIdx;
       this.setActive(Math.min(idx, user.length - 1), { scrollList: false });
     }
@@ -394,9 +462,16 @@ export class PromptNavigator {
     // Keep the user-input anchor aligned with the located callback so a
     // follow-up Alt+↑/↓ steps relative to this spot (-1 = before #1).
     if (this.items.length) {
+      const peerTop = entryRectTop(entry);
       let anchor = -1;
       for (let i = 0; i < this.items.length; i++) {
-        if (this.items[i].view.firstSeq <= entry.view.firstSeq) {
+        const item = this.items[i];
+        const itemTop = peerTop !== null ? entryRectTop(item) : null;
+        const atOrAbove =
+          peerTop !== null && itemTop !== null
+            ? itemTop <= peerTop
+            : item.view.firstSeq <= entry.view.firstSeq;
+        if (atOrAbove) {
           anchor = i;
         } else {
           break;
@@ -419,26 +494,12 @@ export class PromptNavigator {
 
   setActive(idx, { scrollList = true } = {}) {
     this.activeIdx = idx;
-    const buttons = this.list.children || [];
-    for (let i = 0; i < buttons.length; i++) {
-      buttons[i].classList.toggle('active', i === idx);
-    }
-    const active = buttons[idx];
-    if (scrollList && active && typeof active.scrollIntoView === 'function') {
-      active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
+    syncListActive(this.list, idx, scrollList);
   }
 
   setActivePeer(idx, { scrollList = true } = {}) {
     this.activePeerIdx = idx;
-    const buttons = this.peerList.children || [];
-    for (let i = 0; i < buttons.length; i++) {
-      buttons[i].classList.toggle('active', i === idx);
-    }
-    const active = buttons[idx];
-    if (scrollList && active && typeof active.scrollIntoView === 'function') {
-      active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-    }
+    syncListActive(this.peerList, idx, scrollList);
   }
 
   scheduleSpy() {
@@ -475,14 +536,13 @@ export class PromptNavigator {
       let idx = -1;
       let top = Number.NEGATIVE_INFINITY;
       for (let i = 0; i < list.length; i++) {
-        const el = list[i].flashEl;
-        if (typeof el.getBoundingClientRect !== 'function') {
+        const rectTop = entryRectTop(list[i]);
+        if (rectTop === null) {
           return { idx: -1, top };
         }
-        const rect = el.getBoundingClientRect();
-        if (rect.top <= line) {
+        if (rectTop <= line) {
           idx = i;
-          top = rect.top;
+          top = rectTop;
         } else {
           break;
         }
