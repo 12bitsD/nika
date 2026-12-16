@@ -12,15 +12,7 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import FinishReason, ModelResponse
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-    scheduler_stack,
-)
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -28,24 +20,32 @@ from nika.contracts import (
     ReplyKind,
     ReplyTarget,
     ReportStatus,
+    SpecialistId,
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.feishu import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     RecordedFeishuTransport,
 )
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import (
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import (
     SCHEMA_VERSION,
     ChildTaskSpec,
-    SpecialistId,
     TaskRecord,
 )
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+    scheduler_stack,
+)
 
 
 @asynccontextmanager
@@ -250,7 +250,7 @@ async def test_concurrent_approval_latch_and_reject_does_not_kill_sibling(
                 },
                 "header": {"event_id": "evt_card_approve_1"},
             }
-            from nika.feishu_live import parse_lark_card_action
+            from nika.im.feishu_live import parse_lark_card_action
 
             web_req = client.post(
                 f"/api/threads/{tk}/control",
@@ -392,9 +392,9 @@ async def test_approval_scope_survives_kill9_before_runner(
         async def complete(self, request, *, attempt, cancel):
             observed.append(
                 (
-                    runtime2.has_approval(cont.session_id, "git_host_push"),
+                    runtime2.has_approval(cont.session_id, "git_host_push"),  # type: ignore[union-attr]
                     runtime2.consume_approval(
-                        cont.session_id, "git_host_push"
+                        cont.session_id, "git_host_push"  # type: ignore[union-attr]
                     ),
                 )
             )
@@ -665,7 +665,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
             dec.task.task_id, ReportStatus.NEED_DECISION, "late"
         )
         assert rep_ok is False
-        from nika.delivery import TaskDeliveryOwner
+        from nika.runtime.delivery import TaskDeliveryOwner
 
         latest = await st.ledger.get_task(dec.task.task_id)
         assert latest is not None
@@ -722,7 +722,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
         assert det_ok.async_wait is True
         assert await st.sched._is_orphaned_dispatch(det_ok) is False
         await st.sched.recover()
-        assert (
+        assert (  # type: ignore[union-attr]
             await st.ledger.get_task(det_ok.task_id)
         ).status != TaskStatus.INTERRUPTED
 
@@ -751,7 +751,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
             )
         )
         await st.sched.stop(tk)
-        assert (
+        assert (  # type: ignore[union-attr]
             await st.ledger.get_task(det_stop.task_id)
         ).status == TaskStatus.FAILED
         wakes_before = len(await st.ledger.list_tasks_for_thread(tk))
@@ -764,7 +764,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
         wakes_after = [
             t
             for t in await st.ledger.list_tasks_for_thread(tk)
-            if t.origin_event_id.startswith("peer_reply_")
+            if t.origin_event_id.startswith("peer_reply_")  # type: ignore[union-attr]
         ]
         assert len(wakes_after) == 0
         assert len(await st.ledger.list_tasks_for_thread(tk)) >= wakes_before
@@ -853,7 +853,7 @@ async def test_cancel_peer_task_cascades_and_late_status_writes_blocked(
 
         msg = await st.sched._cancel_peer_task(tk, child.task_id)
         assert "ok=True" in msg
-        assert (await st.ledger.get_task(parent.task_id)).status == (
+        assert (await st.ledger.get_task(parent.task_id)).status == (  # type: ignore[union-attr]
             TaskStatus.RUNNING
         )
         for tid in (child.task_id, grand.task_id):
@@ -940,9 +940,9 @@ async def test_detached_done_parent_wakes_and_client_request_id_validated(
 async def test_concurrent_image_webhook_and_ws_hydrate_once(
     tmp_path: Path,
 ) -> None:
-    from nika.attachments import AttachmentStore
+    from nika.core.attachments import AttachmentStore
     from nika.daemon.assembly import _build_feishu_ws_bridge
-    from nika.feishu_live import FeishuAppCredentials
+    from nika.im.feishu_live import FeishuAppCredentials
 
     fetch_calls = 0
 
@@ -1027,8 +1027,8 @@ async def test_concurrent_image_webhook_and_ws_hydrate_once(
         }
         before = fetch_calls
         await asyncio.gather(
-            bridge._on_message(ws_frame),  # type: ignore[attr-defined]
-            bridge._on_message(ws_frame),  # type: ignore[attr-defined]
+            bridge._on_message(ws_frame),
+            bridge._on_message(ws_frame),
         )
         await st.sched.drain()
         assert fetch_calls - before == 1
@@ -1041,7 +1041,7 @@ async def test_concurrent_image_webhook_and_ws_hydrate_once(
 async def test_burst_merge_preserves_all_mids_against_replay(
     tmp_path: Path,
 ) -> None:
-    from nika.feishu_burst import FeishuBurstBatcher
+    from nika.im.feishu_burst import FeishuBurstBatcher
 
     async with scheduler_stack(tmp_path) as st:
         feishu = FeishuAdapter(
@@ -1306,7 +1306,7 @@ async def test_cancel_queued_task_does_not_cancel_running_same_session(
         rq = st.sched._runs
         rq._loop = _LoopSpy()  # type: ignore[assignment]
 
-        async def _pending():
+        async def _pending() -> None:
             await gate.wait()
 
         exec_task = asyncio.create_task(_pending())
@@ -1394,8 +1394,8 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     tmp_path: Path,
 ) -> None:
     """PR #94 R1 P1: card message_id must never alias distinct actions."""
-    from nika.feishu import build_cardkit2_payload
-    from nika.feishu_live import (
+    from nika.im.feishu import build_cardkit2_payload
+    from nika.im.feishu_live import (
         _normalize_lark_cli_card_action,
         parse_lark_card_action,
     )
@@ -1403,8 +1403,12 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     tk = "feishu:dm:oc_card_scope"
     c1 = build_cardkit2_payload("work", thread_key=tk, state="running")
     c2 = build_cardkit2_payload("work", thread_key=tk, state="running")
-    v1 = c1["body"]["elements"][-1]["actions"][0]["value"]
-    v2 = c2["body"]["elements"][-1]["actions"][0]["value"]
+    v1 = c1["body"]["elements"][-1]["columns"][0]["elements"][0]["behaviors"][
+        0
+    ]["value"]
+    v2 = c2["body"]["elements"][-1]["columns"][0]["elements"][0]["behaviors"][
+        0
+    ]["value"]
     assert v1["action_id"] and v1["action_id"] != v2["action_id"]
 
     # Legacy callbacks without action_id/event_id must not use card mid.
@@ -1415,7 +1419,7 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     })
     assert legacy is not None and legacy.event_id == ""
     cli = parse_lark_card_action(
-        _normalize_lark_cli_card_action({
+        _normalize_lark_cli_card_action({  # type: ignore[arg-type]
             "operator_id": "ou_owner",
             "message_id": "om_same_card",
             "action_value": json.dumps({"action": "stop", "thread_key": tk}),

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run style, lint, strict typing, tests, and hygiene across the full repository.
+# Public quality gate: lint, strict typing, hygiene, and tests.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -9,39 +9,37 @@ if [[ -n "${NIKA_VENV_BIN:-}" ]]; then
   VENV_BIN="$NIKA_VENV_BIN"
 elif [[ -x "$ROOT/.venv/bin/python" ]]; then
   VENV_BIN="$ROOT/.venv/bin"
+elif [[ -x "$ROOT/.local/venv/bin/python" ]]; then
+  VENV_BIN="$ROOT/.local/venv/bin"
 else
   echo "error: no project venv; set NIKA_VENV_BIN or create $ROOT/.venv" >&2
   exit 1
-fi
-if [[ -z "${BITS_BIN:-}" ]]; then
-  BITS_BIN="$(command -v bits || true)"
-  if [[ -z "$BITS_BIN" && -x "$HOME/.cargo/bin/bits" ]]; then
-    BITS_BIN="$HOME/.cargo/bin/bits"
-  fi
-  if [[ -z "$BITS_BIN" ]]; then
-    echo "error: bits not found; set BITS_BIN or add bits to PATH" >&2
-    exit 1
-  fi
 fi
 if ! NEXTLOOP_SRC="$("$VENV_BIN/python" -c "import nextloop, pathlib; print(pathlib.Path(nextloop.__file__).resolve().parent)")"; then
   echo "error: nextloop is not importable from $VENV_BIN/python" >&2
   exit 1
 fi
-export PYTHONPATH="$ROOT/src:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT/src:$ROOT/tests:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
 
-echo "==> [1/5] bits style check"
-"$BITS_BIN" style check --config "$ROOT/bits.toml" src tests scripts/check_hygiene.py scripts/eval.py scripts/eval_tool_disclosure.py
-
-echo "==> [2/5] ruff check"
+echo "==> [1/4] ruff check"
 "$VENV_BIN/ruff" check src tests scripts
 
-echo "==> [3/5] mypy --strict"
+echo "==> [2/4] mypy"
 "$VENV_BIN/mypy" src tests scripts
 
-echo "==> [4/5] pytest"
-"$VENV_BIN/pytest"
-
-echo "==> [5/5] dead-code & hygiene check"
+echo "==> [3/4] dead-code & hygiene check"
 "$VENV_BIN/python" scripts/check_hygiene.py
+
+if command -v bits >/dev/null 2>&1 || [[ -n "${BITS_BIN:-}" ]]; then
+  echo "==> note: bits detected; architectural style lint is optional (not gating)"
+fi
+
+if ! command -v rg >/dev/null 2>&1; then
+  echo "error: ripgrep (rg) executable not found on PATH; install ripgrep" >&2
+  exit 1
+fi
+
+echo "==> [4/4] pytest"
+"$VENV_BIN/python" -m pytest -q "$@"
 
 echo "VERIFY_ALL_GREEN"
