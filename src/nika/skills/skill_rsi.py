@@ -128,11 +128,11 @@ def _render_arm_prompt(
     ]
     if not dirs:
         return base_prompt
+    from .catalog import render_compact_skills_block
+
     specs = SkillRegistry(dirs).list()
-    meta = "\n".join(f"- {s.name}: {s.description}" for s in specs)
-    return (
-        f"{base_prompt}\n\nAvailable Skills:\n{meta}" if meta else base_prompt
-    )
+    block = render_compact_skills_block(specs, budget_chars=0).strip()
+    return f"{base_prompt}\n\n{block}" if block else base_prompt
 
 
 def _reply_text(trial: Mapping[str, Any]) -> str:
