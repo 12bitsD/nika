@@ -613,7 +613,7 @@ def test_repeated_substring_tool_name_fragments_are_not_deduped() -> None:
     assert _merge_tool_name("get_", "et_") == "get_et_"
     assert _merge_tool_name("read_file", "") == "read_file"
     assert _merge_tool_name("read", "read_file") == "read_file"
-    items = [
+    items: list[tuple[Any, Any]] = [
         (
             "step",
             {
