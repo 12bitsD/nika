@@ -967,3 +967,38 @@ def test_compaction_lazy_load_days_flip_back_inflight_does_not_duplicate_fetch()
         "process.stdout.write(JSON.stringify({ requested, loadedDays: dash.compactionsLoadedDays }));"
     )
     assert out == {"requested": ["14"], "loadedDays": 14}
+
+
+def test_compaction_refresh_does_not_double_fetch_or_wipe_focused_note() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let compCalls = 0;\n"
+        "let renders = 0;\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/compactions/cases')) {\n"
+        "      return Promise.resolve({ ok: true, status: 200, json: async () => ({ cases: [] }) });\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions')) {\n"
+        "      compCalls += 1;\n"
+        "      return Promise.resolve({ ok: true, status: 200, json: async () => ({ kpi: {}, daily: [], specialists: [], recent: [] }) });\n"
+        "    }\n"
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({ overview: {}, usage_daily: [], specialists: [] }) });\n"
+        "  },\n"
+        "});\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "await dash.refresh();\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "const initialCalls = compCalls;\n"
+        "const noteInput = { classList: { contains: (c) => c === 'dash-comp-note-input' } };\n"
+        "fakeDoc.activeElement = noteInput;\n"
+        "const origRender = dash.renderCompactionsTab.bind(dash);\n"
+        "dash.renderCompactionsTab = (b) => { renders += 1; return origRender(b); };\n"
+        "dash.renderBody({ quiet: true });\n"
+        "const rendersWhileTyping = renders;\n"
+        "fakeDoc.activeElement = null;\n"
+        "process.stdout.write(JSON.stringify({ initialCalls, rendersWhileTyping }));"
+    )
+    assert out == {"initialCalls": 1, "rendersWhileTyping": 0}

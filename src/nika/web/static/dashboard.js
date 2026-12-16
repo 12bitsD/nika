@@ -618,7 +618,11 @@ export class DashboardController {
         void this.loadUsageData();
       } else if (this.tab === 'overview' && !this.dreaming) {
         void this.ensureDreamingLoaded({ quiet: true });
-      } else if (this.tab === 'compactions') {
+      } else if (
+        this.tab === 'compactions' &&
+        this.compactions &&
+        this.compactionsLoadedDays === this.days
+      ) {
         void this.ensureCompactionsLoaded({ force: true });
       }
     } catch (err) {
@@ -740,6 +744,14 @@ export class DashboardController {
       }
       return;
     }
+    if (
+      quiet &&
+      this.tab === 'compactions' &&
+      focused &&
+      focused.classList?.contains('dash-comp-note-input')
+    ) {
+      return;
+    }
     let focusState = null;
     if (this.notifyCardEl && isWithin(this.notifyCardEl, body)) {
       const active = this.doc.activeElement;
@@ -857,7 +869,7 @@ export class DashboardController {
         this.renderBody({ quiet: true });
       }
     } catch {
-      if (this.tab === 'compactions' && !this.compactions) {
+      if (requestedDays === this.days && this.tab === 'compactions' && !this.compactions) {
         const body = this.bodyEl();
         body?.replaceChildren(
           this.el('div', 'dash-empty', '压缩统计加载失败，请稍后点击刷新重试。'),
@@ -866,7 +878,7 @@ export class DashboardController {
     } finally {
       this.compactionsLoading = false;
       if (
-        succeeded &&
+        (succeeded || requestedDays !== this.days) &&
         this.opened &&
         (this.compactionsPendingReload || this.compactionsLoadedDays !== this.days) &&
         this.tab === 'compactions'
