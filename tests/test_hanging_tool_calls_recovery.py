@@ -816,3 +816,411 @@ async def test_graceful_close_keeps_inflight_task_recoverable_on_next_boot(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_pre_turn_repair_never_delivers_old_final_as_new_task_reply(
+    tmp_path: Path,
+) -> None:
+    """Historical pending FinalMessage must not settle the new RUNNING task."""
+    from nextloop import ModelResponse, NewEvent, SurfaceOp
+
+    db_path = tmp_path / "old_final.db"
+    storage = build_ledger_store(db_path)
+    tk = "feishu:dm:oc_old_final"
+    target = ReplyTarget(ReplyKind.FEISHU_CARD, "oc_old_final")
+    try:
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_old_1",
+                "feishu",
+                tk,
+                "turn 1 prompt",
+                target,
+            )
+        )
+        assert dec.task is not None
+        sid = dec.task.session_id
+        await _seed_killed_tool_turn(
+            storage.store,
+            sid,
+            input_id="ev_old_1",
+            prompt="turn 1 prompt",
+            calls=(("call_old_1", "consult_peer"),),
+        )
+        epoch, last_seq, _ = await storage.store.attach_writer(sid, force=True)
+        await storage.store.append(
+            sid,
+            epoch,
+            last_seq + 1,
+            [
+                NewEvent(
+                    event_type=EventType.FINAL_MESSAGE,
+                    turn=1,
+                    step=2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "final_message_id": "fm_old_turn1",
+                        "content": "old reply from turn 1",
+                    },
+                )
+            ],
+        )
+        await storage.ledger.set_task_status(
+            dec.task.task_id, TaskStatus.FAILED
+        )
+        assert _open_turns(db_path, sid) == [1]
+
+        provider = StaticModelProvider(
+            ModelResponse(
+                content="new reply from turn 2",
+                finish_reason=FinishReason.STOP,
+            )
+        )
+        sched = NikaScheduler(
+            make_scheduler_deps(
+                storage, provider, NikaToolRuntime(), packs=_packs()
+            )
+        )
+        try:
+            next_id = await sched.ingest(
+                IngressEnvelope(
+                    "ev_new_2",
+                    "feishu",
+                    tk,
+                    "turn 2 prompt",
+                    target,
+                )
+            )
+            await sched.drain()
+            settled = await storage.ledger.get_task(next_id)
+            assert settled is not None
+            assert settled.status == TaskStatus.DONE
+            assert settled.final_message_id != "fm_old_turn1"
+            assert settled.summary == "new reply from turn 2"
+        finally:
+            await sched.close()
+
+        _, rows = await storage.ledger.read_snapshot(
+            lambda conn, _seq: conn.execute(
+                "SELECT task_id, text FROM delivery_outbox "
+                "WHERE thread_key = ?",
+                (tk,),
+            ).fetchall()
+        )
+        texts = [str(r[1]) for r in rows]
+        assert any("new reply from turn 2" in t for t in texts)
+        assert not any("old reply from turn 1" in t for t in texts)
+        assert all(r[0] == next_id for r in rows)
+    finally:
+        await storage.close()
+
+
+async def test_pre_turn_repair_failure_still_runs_new_turn_with_model_guard(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """If pre-turn recover() raises on corrupt history, new turn still runs."""
+    db_path = tmp_path / "repair_raises.db"
+    storage = build_ledger_store(db_path)
+    request_bodies: list[dict[str, Any]] = []
+
+    def _openai_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        request_bodies.append(body)
+        try:
+            _validate_chat_messages(body["messages"])
+        except ValueError as exc:
+            return httpx.Response(400, json={"error": {"message": str(exc)}})
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_chat_text_sse("survived corrupt recovery"),
+        )
+
+    backend = OpenAIProvider(
+        model_id="gpt-test",
+        base_url="https://api.test/v1",
+        api_key="test-key",
+    )
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_openai_handler))
+    backend._clients._external = client
+    provider = RoutingModelProvider(
+        models={"gpt-test": ModelEntry("gpt-test", "openai", "gpt-test")},
+        backends={"gpt-test": backend},
+        model_alias="gpt-test",
+    )
+    tk = "web:repair_raises"
+    try:
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_c1",
+                "web",
+                tk,
+                "legacy turn",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        sid = dec.task.session_id
+        await _seed_killed_tool_turn(
+            storage.store, sid, input_id="ev_c1", prompt="legacy turn"
+        )
+        await storage.ledger.set_task_status(
+            dec.task.task_id, TaskStatus.FAILED
+        )
+
+        sched = NikaScheduler(
+            make_scheduler_deps(
+                storage, provider, NikaToolRuntime(), packs=_packs()
+            )
+        )
+
+        async def _broken_recover(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("corrupt legacy history")
+
+        monkeypatch.setattr(sched._loop, "recover", _broken_recover)
+        try:
+            next_id = await sched.ingest(
+                IngressEnvelope(
+                    "ev_c2",
+                    "web",
+                    tk,
+                    "next turn",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            await sched.drain()
+            settled = await storage.ledger.get_task(next_id)
+            assert settled is not None
+            assert settled.status == TaskStatus.DONE
+            assert settled.summary == "survived corrupt recovery"
+        finally:
+            await sched.close()
+        assert request_bodies
+    finally:
+        await provider.close()
+        await client.aclose()
+        await storage.close()
+
+
+async def _assert_vision_image_placement(
+    protocol: str, req: CandidateRequest, b64: str
+) -> None:
+
+    from nika.models.models import VisionModelProvider
+
+    captured: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        captured.append(body)
+        if protocol == "openai":
+            _validate_chat_messages(body["messages"])
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {"content": "vision ok"},
+                            "finish_reason": "stop",
+                        }
+                    ]
+                },
+            )
+        _validate_responses_input(body["input"])
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [
+                            {"type": "output_text", "text": "vision ok"}
+                        ],
+                    }
+                ],
+            },
+        )
+
+    inner = (
+        OpenAIProvider(
+            model_id="gpt-vis",
+            base_url="https://api.test/v1",
+            api_key="k",
+        )
+        if protocol == "openai"
+        else OpenAIResponsesProvider(
+            model_id="gpt-vis",
+            base_url="https://api.test/v1",
+            api_key="k",
+        )
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler)
+    ) as http_client:
+        vis = VisionModelProvider(
+            inner,
+            vision=True,
+            protocol=protocol,
+            base_url="https://api.test/v1",
+            api_key="k",
+            model_id="gpt-vis",
+            http=http_client,
+        )
+        resp = await vis.complete(req, attempt=1, cancel=asyncio.Event())
+        assert resp.content == "vision ok"
+        await asyncio.sleep(0)
+
+    body = captured[0]
+    if protocol == "openai":
+        image_msgs = [
+            m
+            for m in body["messages"]
+            if isinstance(m.get("content"), list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+        ]
+        assert len(image_msgs) == 1
+        assert image_msgs[0]["role"] == "user"
+        text_parts = [
+            p["text"] for p in image_msgs[0]["content"] if p["type"] == "text"
+        ]
+        assert "Describe this screenshot" in text_parts[0]
+        assert b64 in json.dumps(image_msgs[0])
+        return
+    image_items = [
+        item
+        for item in body["input"]
+        if isinstance(item.get("content"), list)
+        and any(p.get("type") == "input_image" for p in item["content"])
+    ]
+    assert len(image_items) == 1
+    assert image_items[0]["role"] == "user"
+    assert b64 in json.dumps(image_items[0])
+
+
+async def test_vision_pairs_tool_calls_before_locating_image_message(
+    tmp_path: Path,
+) -> None:
+    """Synthesized tool messages must not shift the image message index."""
+    img = tmp_path / "shot.png"
+    import base64
+
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+    b64 = base64.b64encode(img.read_bytes()).decode()
+    prompt = (
+        "Describe this screenshot\n\n[Attachments]\n"
+        f"- image:att_1 (shot.png, image/png, path={img})"
+    )
+    messages = (
+        Message(role="system", content="sys"),
+        Message(role="user", content="check files first"),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(
+                ToolCall("consult_peer:178", "consult_peer", "{}"),
+                ToolCall("consult_peer:179", "consult_peer", "{}"),
+            ),
+        ),
+        Message(role="user", content=prompt),
+    )
+    req = CandidateRequest(
+        session_id="sess_vis",
+        turn=2,
+        step=1,
+        messages=messages,
+        tools=(),
+    )
+    for protocol in ("openai", "openai-responses"):
+        await _assert_vision_image_placement(protocol, req, b64)
+
+
+async def test_session_ctl_inspect_reads_outcomes_from_real_sqlite_store(
+    tmp_path: Path,
+) -> None:
+    """inspect on a real SQLiteEventStore must show interrupted/failed notes."""
+    from nextloop import AgentLoop
+
+    from nika.core.tools import NikaToolRuntime as Runtime
+    from nika.runtime.sessions import register_session_tools
+
+    db_path = tmp_path / "inspect_sqlite.db"
+    storage = build_ledger_store(db_path)
+    runtime = Runtime()
+    register_session_tools(runtime, storage.store, storage.ledger)
+    sid = "sess_real_inspect"
+    try:
+        await _seed_killed_tool_turn(
+            storage.store,
+            sid,
+            turn=1,
+            input_id="ev_i1",
+            prompt="refactor turn",
+            calls=(("call_i1", "consult_peer"),),
+        )
+        loop = AgentLoop()
+
+        class _Owner:
+            async def deliver(self, message: Any) -> None:
+                return None
+
+        await loop.recover(sid, storage.store, _Owner(), force=True)
+
+        # Second turn fails before any assistant reply (e.g. OpenAI 400).
+        from nextloop import NewEvent, SurfaceOp
+
+        epoch, last_seq, _ = await storage.store.attach_writer(sid, force=True)
+        await storage.store.append(
+            sid,
+            epoch,
+            last_seq + 1,
+            [
+                NewEvent(
+                    event_type=EventType.INPUT_ACCEPTED,
+                    turn=2,
+                    step=0,
+                    payload={"input_id": "ev_i2", "content": "retry"},
+                ),
+                NewEvent(
+                    event_type=EventType.TURN_START,
+                    turn=2,
+                    step=0,
+                    payload={},
+                ),
+                NewEvent(
+                    event_type=EventType.USER_MESSAGE,
+                    turn=2,
+                    step=1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "input_id": "ev_i2",
+                        "message": {"role": "user", "content": "retry"},
+                    },
+                ),
+                NewEvent(
+                    event_type=EventType.TURN_END,
+                    turn=2,
+                    step=1,
+                    payload={
+                        "status": "failed",
+                        "error": "OpenAI HTTP 400: invalid",
+                    },
+                ),
+            ],
+        )
+
+        out = await runtime.execute(
+            ToolCall(call_id="c_inspect", name="session_ctl", arguments="{}"),
+            {"action": "inspect", "session_id": sid, "last_turns": 2},
+            session_id="sess_caller",
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert isinstance(out, Completed)
+        assert not out.is_error
+        assert "[interrupted" in out.content
+        assert "[failed: OpenAI HTTP 400: invalid]" in out.content
+    finally:
+        await storage.close()

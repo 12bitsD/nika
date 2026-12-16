@@ -2023,9 +2023,7 @@ class NikaScheduler:
                 await start_fn()
             if await self._stopped_before_loop(task_id):
                 return self._pre_loop_cancelled(ctx.session_id)
-            await self._repair_unclosed_turns_before_run(
-                ctx.session_id, ctx.delivery
-            )
+            await self._repair_unclosed_turns_before_run(ctx.session_id)
             latest = await self._deps.ledger.get_task(task_id)
             grant = (latest.granted_approval_scope if latest else "") or ""
             if grant.startswith("native:") or (
@@ -2734,20 +2732,32 @@ class NikaScheduler:
         # (or when the session has no events yet).
         return await read_last_seq(self._deps.store, session_id) > 0
 
-    async def _repair_unclosed_turns_before_run(
-        self, session_id: str, delivery: Any
-    ) -> None:
-        """Close orphaned historical turns before starting a new turn."""
-        if not await self._session_has_open_turns(session_id):
-            return
-        logger.warning(
-            "Repairing unclosed historical turn(s) in session %s "
-            "before starting new turn",
-            session_id,
-        )
-        await self._loop.recover(
-            session_id, self._deps.store, delivery, force=True
-        )
+    async def _repair_unclosed_turns_before_run(self, session_id: str) -> None:
+        """Close orphaned historical turns before starting a new turn.
+
+        Uses a no-op delivery owner: replaying an old turn's pending
+        FinalMessage through the current task's owner would misdeliver it as
+        the new reply and prematurely settle the new RUNNING task as DONE.
+        """
+        try:
+            if not await self._session_has_open_turns(session_id):
+                return
+            logger.warning(
+                "Repairing unclosed historical turn(s) in session %s "
+                "before starting new turn",
+                session_id,
+            )
+            await self._loop.recover(
+                session_id, self._deps.store, _NoopDeliveryOwner(), force=True
+            )
+        except Exception:
+            # Degrade to Loop.run + the request-layer tool pairing guard rather
+            # than bricking the session when legacy history cannot be repaired.
+            logger.exception(
+                "Pre-turn repair failed for session %s; continuing with "
+                "request-layer tool pairing fallback",
+                session_id,
+            )
 
     async def _candidate_open_turn_sessions(self) -> tuple[str, ...] | None:
         """Read session_meta.open_turns when sharing the ledger's SQLite DB."""
