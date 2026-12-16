@@ -335,14 +335,15 @@ def test_prompt_nav_review_fixes_anchor_sources_split_and_empty_state() -> None:
         "let width = 1400;\n"
         "const win = { innerWidth: 1400, matchMedia: (q) => ({ matches: q.includes('1680') ? width >= 1680 : false }) };\n"
         "const doc = { ...fakeDoc, defaultView: win };\n"
-        "const body = new FakeEl('div');\n"
-        "body.className = 'studio-body ws-drawer-split';\n"
-        "doc.querySelector = (sel) => sel === '.studio-body' ? body : null;\n"
         "const root = new FakeEl('main');\n"
         "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
         "const feed = makeFeedView(FeedView, { activeAgent: () => 'coder' }, root);\n"
         "let closed = 0;\n"
-        "const nav = new PromptNavigator(doc, root, null, { onCloseOverlay: () => { closed += 1; } });\n"
+        "const nav = new PromptNavigator(doc, root, null, {\n"
+        "  onCloseOverlay: () => { closed += 1; },\n"
+        "  isWide: () => false,\n"
+        "  isOverlayOpen: () => false,\n"
+        "});\n"
         "feed.applyHistory([\n"
         "  { task_id: 'd1', kind: 'dispatch', sender: 'agent', sender_specialist: 'main', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '首个派单', dispatch: { goal: '首个派单目标', files: [] }, first_seq: 1, last_seq: 1 },\n"
         "  { task_id: 'h1', kind: 'dispatch', sender: 'handoff', sender_specialist: 'main', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '转交的任务', dispatch: { goal: '转交的任务目标', files: [] }, first_seq: 2, last_seq: 2 },\n"
@@ -408,8 +409,8 @@ def test_prompt_nav_keeps_user_anchor_at_callbacks_and_rebinds_after_reload() ->
         "const jumps = [];\n"
         "nav.items.forEach((item, i) => { item.flashEl.scrollIntoView = () => jumps.push(i); });\n"
         "const setTops = (userTops, peerTops) => {\n"
-        "  nav.items.forEach((item, i) => { item.flashEl.getBoundingClientRect = () => ({ top: userTops[i] }); });\n"
-        "  nav.peerItems.forEach((item, i) => { item.flashEl.getBoundingClientRect = () => ({ top: peerTops[i] }); });\n"
+        "  nav.items.forEach((item, i) => { item.view.root.getBoundingClientRect = () => ({ top: userTops[i] }); });\n"
+        "  nav.peerItems.forEach((item, i) => { item.view.root.getBoundingClientRect = () => ({ top: peerTops[i] }); });\n"
         "};\n"
         "feed.scroller.pinned = false;\n"
         "setTops([-300, -120, 20, 260, 480], [80]);\n"
@@ -444,3 +445,78 @@ def test_prompt_nav_keeps_user_anchor_at_callbacks_and_rebinds_after_reload() ->
     assert out["sigUnchanged"] is True
     assert out["reboundToLiveDom"] is True
     assert out["freshClicked"] is True
+
+
+def test_prompt_nav_cv_skipped_rects_alt_keys_and_machine_ingress() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator, shouldStepPromptNav }} from '{_STATIC}prompt_nav.js';\n"
+        "const root = new FakeEl('main');\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'running', prompt: '甲', first_seq: 1, last_seq: 1 },\n"
+        "  { task_id: 'w1', kind: 'ingress', sender: 'user', origin_event_id: 'watch_notify:w9:2', specialist: 'main', session_id: 'sm', status: 'done', prompt: 'Watch 触发：CI 失败', first_seq: 2, last_seq: 2 },\n"
+        "  { task_id: 'c1', kind: 'ingress', sender: 'user', origin_event_id: 'cron:s1:123', specialist: 'main', session_id: 'sm', status: 'done', prompt: '定时检查', first_seq: 3, last_seq: 3 },\n"
+        "  { task_id: 'u2', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'running', prompt: '乙', first_seq: 4, last_seq: 4 },\n"
+        "  { task_id: 'u3', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '丙', first_seq: 6, last_seq: 6 },\n"
+        "], []);\n"
+        "feed.handleSteerSync({ task_id: 'u1', specialist: 'main' }, { state: 'steered', source: 'web', text: '继续' }, 'u1', 'sm');\n"
+        "feed.handleSteerSync({ task_id: 'u2', specialist: 'main' }, { state: 'steered', source: 'web', text: '继续' }, 'u2', 'sm');\n"
+        "nav.sync(feed);\n"
+        "const userTexts = nav.items.map((e) => e.input.text);\n"
+        "const peerTexts = nav.peerItems.map((e) => e.input.text);\n"
+        "// Simulate content-visibility:auto skipped subtrees: child rects are 0,\n"
+        "// only turn roots carry layout positions.\n"
+        "const turnTops = { u1: -400, w1: -250, c1: -150, u2: -40, u3: 600 };\n"
+        "for (const view of new Set(feed.turns.values())) {\n"
+        "  view.root.getBoundingClientRect = () => ({ top: turnTops[view.key] ?? 1200 });\n"
+        "  for (const inp of view.userInputs) { inp.el.getBoundingClientRect = () => ({ top: 0 }); }\n"
+        "}\n"
+        "feed.scroller.pinned = false;\n"
+        "nav.updateSpy();\n"
+        "const spyIdxWithSkippedChildren = nav.activeIdx;\n"
+        "const secondContinueIdx = nav.items.findIndex((e, i) => e.input.text === '继续' && i > 2);\n"
+        "nav.setActive(secondContinueIdx);\n"
+        "feed.applyHistory([{ task_id: 'p9', kind: 'dispatch', sender: 'peer_reply', sender_specialist: 'coder', specialist: 'main', session_id: 'sm', status: 'done', prompt: '回包', first_seq: 9, last_seq: 9 }], [], { historicalOnly: true });\n"
+        "const anchorOnSecondContinue = nav.activeIdx === secondContinueIdx;\n"
+        "nav.peerToggle.onclick();\n"
+        "const watchPeerIdx = nav.peerItems.findIndex((e) => e.input.text.includes('Watch'));\n"
+        "nav.peerList.children[watchPeerIdx].onclick();\n"
+        "const anchorAfterPeerJump = nav.activeIdx;\n"
+        "// DispatchCard with a user steer on the same task remains in callbacks.\n"
+        "feed.applyHistory([{ task_id: 'd1', kind: 'dispatch', sender: 'agent', sender_specialist: 'main', specialist: 'main', session_id: 'sm', status: 'running', prompt: '派单', dispatch: { goal: '卡片目标', files: [] }, first_seq: 10, last_seq: 10 }], [], { historicalOnly: true });\n"
+        "feed.handleSteerSync({ task_id: 'd1', specialist: 'main' }, { state: 'steered', source: 'web', text: '给卡片的插话' }, 'd1', 'sm');\n"
+        "nav.sync(feed);\n"
+        "const finalUserTexts = nav.items.map((e) => e.input.text);\n"
+        "const cardStillIndexed = nav.peerItems.some((e) => e.input.isDispatch && e.view.key === 'd1');\n"
+        "const mkTarget = (matches) => ({ closest: (sel) => sel.split(',').some((s) => matches.includes(s.trim())) ? {} : null });\n"
+        "const navBtnTarget = mkTarget(['#wsDrawer', '#promptNav']);\n"
+        "const otherDrawerTarget = mkTarget(['#wsDrawer']);\n"
+        "const textareaTarget = mkTarget(['textarea', '#wsDrawer']);\n"
+        "const keys = {\n"
+        "  navBtn: shouldStepPromptNav({ altKey: true, key: 'ArrowUp', target: navBtnTarget }),\n"
+        "  otherDrawer: shouldStepPromptNav({ altKey: true, key: 'ArrowUp', target: otherDrawerTarget }),\n"
+        "  textarea: shouldStepPromptNav({ altKey: true, key: 'ArrowUp', target: textareaTarget }),\n"
+        "  plainKey: shouldStepPromptNav({ altKey: false, key: 'ArrowUp', target: navBtnTarget }),\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  userTexts, finalUserTexts, peerTexts, spyIdxWithSkippedChildren, secondContinueIdx,\n"
+        "  anchorOnSecondContinue, anchorAfterPeerJump, cardStillIndexed, keys,\n"
+        "}));"
+    )
+    assert out["userTexts"] == ["甲", "继续", "乙", "继续", "丙"]
+    assert out["finalUserTexts"] == ["甲", "继续", "乙", "继续", "丙", "给卡片的插话"]
+    assert out["peerTexts"] == ["Watch 触发：CI 失败", "定时检查"]
+    assert out["spyIdxWithSkippedChildren"] == 3
+    assert out["secondContinueIdx"] == 3
+    assert out["anchorOnSecondContinue"] is True
+    assert out["anchorAfterPeerJump"] == 1
+    assert out["cardStillIndexed"] is True
+    assert out["keys"] == {
+        "navBtn": True,
+        "otherDrawer": False,
+        "textarea": False,
+        "plainKey": False,
+    }

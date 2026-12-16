@@ -24,7 +24,7 @@ import { SkillSettingsController } from './skill_settings.js';
 import { SlashSkillCatalog, isSlashQuery } from './slash_skills.js';
 import { CommandPalette } from './palette.js';
 import { bindWorkspacePathLinks } from './path_links.js';
-import { PromptNavigator } from './prompt_nav.js';
+import { PromptNavigator, shouldStepPromptNav } from './prompt_nav.js';
 import { QueueBar } from './queue_bar.js';
 import {
   buildModelPaletteItems,
@@ -146,6 +146,8 @@ class NikaApp {
       {
         onToggle: () => this.wsDrawer?.toggle('prompts'),
         onCloseOverlay: () => this.wsDrawer?.closeOverlay(),
+        isWide: () => this.wsDrawer?.isWide?.(),
+        isOverlayOpen: () => this.wsDrawer?.isOverlayOpen?.(),
       },
     );
     this.feed.hooks.onPromptIndex = () => this.promptNav.sync(this.feed);
@@ -824,20 +826,16 @@ class NikaApp {
       });
     this.doc.addEventListener('keydown', (ev) => {
       if (
-        !ev.altKey ||
-        ev.metaKey ||
-        ev.ctrlKey ||
-        this.palette.isOpen() ||
-        this.dashboard.isOpen() ||
-        this.wsDrawer?.isRollbackOpen() ||
-        ev.target?.closest?.('#wsDrawer, #dashboardSheet, #wsRollbackOverlay, input, textarea, select')
+        !shouldStepPromptNav(ev, {
+          paletteOpen: this.palette.isOpen(),
+          dashboardOpen: this.dashboard.isOpen(),
+          rollbackOpen: Boolean(this.wsDrawer?.isRollbackOpen()),
+        })
       ) {
         return;
       }
-      if (ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
-        ev.preventDefault();
-        this.promptNav.step(ev.key === 'ArrowUp' ? -1 : 1);
-      }
+      ev.preventDefault();
+      this.promptNav.step(ev.key === 'ArrowUp' ? -1 : 1);
     });
     let wasMobile = this.isMobile();
     this.win.addEventListener('resize', () => {
