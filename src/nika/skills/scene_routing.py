@@ -193,12 +193,12 @@ _SCENE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "视觉",
             "交互",
             "网页",
-            "html",
             "css",
             "ui",
             "ux",
             "dashboard",
             "组件",
+            "frontend",
         ),
     ),
     (
@@ -210,8 +210,9 @@ _SCENE_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "构建",
             "gitlab",
             "pipeline",
-            "job",
             "ci/cd",
+            "ci",
+            "jenkins",
             "持续集成",
             "合并请求",
         ),
@@ -492,19 +493,54 @@ def extract_explicit_skills(prompt: str) -> tuple[str, ...]:
     return (match.group(1),) if match else ()
 
 
+_NEGATION_RE = re.compile(
+    r"do\s+not\s+use|don't\s+use|do\s+not|don't|not\s+for\b|"
+    r"not\s+intended|not\s+suitable|avoid\s+using|never\s+use|"
+    r"不用于|不要用于|不适用于|不适用|不适合|避免用于|切勿|非用于",
+    re.IGNORECASE,
+)
+
+
+def strip_negation_clauses(text: str) -> str:
+    """Drop exclusion clauses ('do NOT use for ...', '不用于...') per sentence."""
+    kept: list[str] = []
+    for sentence in re.split(r"[.!?;。！？；\n]+", text):
+        m = _NEGATION_RE.search(sentence)
+        kept.append(sentence[: m.start()] if m else sentence)
+    return " ".join(kept)
+
+
+def _scene_evidence(scene: str, keywords: Sequence[str], text: str) -> int:
+    terms = _COURSE_TERMS + ("公式拆解",) if scene == "course" else keywords
+    return sum(1 for kw in terms if _keyword_in(kw, text))
+
+
+def _top_inferred_scenes(
+    primary_text: str, secondary_text: str
+) -> tuple[str, ...]:
+    scored: list[tuple[float, str]] = []
+    for scene, keywords in _SCENE_KEYWORDS:
+        hits = 3 * _scene_evidence(scene, keywords, primary_text)
+        hits += _scene_evidence(scene, keywords, secondary_text)
+        if hits > 0:
+            scored.append((-float(hits), scene))
+    scored.sort()
+    if not scored:
+        return ()
+    best = -scored[0][0]
+    top = [s for neg, s in scored[:2] if -neg >= best * 0.5]
+    return tuple(top)
+
+
 def infer_skill_scenes(doc: SkillDoc) -> tuple[str, ...]:
-    """Extract scene priors from description/name/triggers when unset."""
+    """Extract <=2 high-confidence scene priors, ignoring negated clauses."""
     if doc.scenes:
         return tuple(s.lower() for s in doc.scenes)
-    text = f"{doc.name} {doc.description} {' '.join(doc.triggers)}".lower()
-    found: list[str] = []
-    for scene, keywords in _SCENE_KEYWORDS:
-        if scene == "course":
-            if any(kw in text for kw in _COURSE_TERMS) or "公式拆解" in text:
-                found.append(scene)
-        elif any(kw in text for kw in keywords):
-            found.append(scene)
-    return tuple(found)
+    primary = strip_negation_clauses(
+        f"{doc.name.replace('-', ' ')} {' '.join(doc.triggers)}"
+    ).lower()
+    secondary = strip_negation_clauses(doc.description).lower()
+    return _top_inferred_scenes(primary, secondary)
 
 
 def _workspace_match(doc: SkillDoc, workspace: str) -> bool:
@@ -672,6 +708,13 @@ def _resolve_overrides(
     return tuple(dict.fromkeys(p for p in pairs if p is not None))
 
 
+@dataclass(frozen=True)
+class _CandidateScore:
+    score: float
+    has_lexical: bool
+    reasons: tuple[str, ...]
+
+
 def _select_stable(
     visible: Sequence[SkillDoc],
     request: SceneRequest,
@@ -679,9 +722,10 @@ def _select_stable(
     scene: str,
     explicit: frozenset[str],
     inherited: frozenset[str],
+    scores: Mapping[str, _CandidateScore],
 ) -> tuple[tuple[SkillDoc, ...], int]:
     budget = max(1, int(request.max_stable))
-    ranked: list[tuple[int, str, SkillDoc]] = []
+    ranked: list[tuple[int, float, str, SkillDoc]] = []
     for doc in visible:
         tier = _stable_tier(
             doc,
@@ -691,21 +735,46 @@ def _select_stable(
             explicit=explicit,
         )
         if tier is not None:
-            ranked.append((tier, doc.name, doc))
-    ranked.sort(key=lambda x: (x[0], x[1]))
-    return tuple(x[2] for x in ranked[:budget]), max(0, len(ranked) - budget)
+            rel = max(0.0, scores[doc.name].score)
+            ranked.append((tier, -rel, doc.name, doc))
+    ranked.sort(key=lambda x: (x[0], x[1], x[2]))
+    return tuple(x[3] for x in ranked[:budget]), max(0, len(ranked) - budget)
 
 
 def _recommend_skills(
     visible: Sequence[SkillDoc],
-    request: SceneRequest,
+    scores: Mapping[str, _CandidateScore],
     *,
-    scene: str,
+    max_recommendations: int,
     exclude: frozenset[str],
 ) -> tuple[SkillRecommendation, ...]:
-    query = f"{request.prompt}\n{request.thread_title}".strip()
-    if not query or request.max_recommendations <= 0:
+    if max_recommendations <= 0:
         return ()
+    scored: list[tuple[float, str, SkillRecommendation]] = []
+    for doc in visible:
+        if doc.name in exclude:
+            continue
+        cand = scores[doc.name]
+        if cand.score < MIN_RECOMMENDATION_SCORE or not cand.has_lexical:
+            continue
+        rec = SkillRecommendation(
+            name=doc.name,
+            description=doc.description,
+            score=round(cand.score, 2),
+            reason="；".join(dict.fromkeys(cand.reasons)) or "描述语义相关",
+            overrides=doc.overrides,
+        )
+        scored.append((-cand.score, doc.name, rec))
+    scored.sort(key=lambda x: (x[0], x[1]))
+    return tuple(x[2] for x in scored[: int(max_recommendations)])
+
+
+def _score_visible(
+    visible: Sequence[SkillDoc], request: SceneRequest, *, scene: str
+) -> dict[str, _CandidateScore]:
+    query = f"{request.prompt}\n{request.thread_title}".strip()
+    if not query:
+        return {d.name: _CandidateScore(0.0, False, ()) for d in visible}
     idf, counts, avgdl = _corpus_stats(visible)
     ctx = _RoutingContext(
         scene=scene,
@@ -714,23 +783,11 @@ def _recommend_skills(
         counts=counts,
         avgdl=avgdl,
     )
-    scored: list[tuple[float, str, SkillRecommendation]] = []
+    out: dict[str, _CandidateScore] = {}
     for doc in visible:
-        if doc.name in exclude:
-            continue
         score, has_lexical, reasons = _score_candidate(doc, query, ctx)
-        if score < MIN_RECOMMENDATION_SCORE or not has_lexical:
-            continue
-        rec = SkillRecommendation(
-            name=doc.name,
-            description=doc.description,
-            score=round(score, 2),
-            reason="；".join(dict.fromkeys(reasons)) or "描述语义相关",
-            overrides=doc.overrides,
-        )
-        scored.append((-score, doc.name, rec))
-    scored.sort(key=lambda x: (x[0], x[1]))
-    return tuple(x[2] for x in scored[: int(request.max_recommendations)])
+        out[doc.name] = _CandidateScore(score, has_lexical, tuple(reasons))
+    return out
 
 
 def route_scene_skills(
@@ -764,12 +821,21 @@ def route_scene_skills(
         & names
     )
     inherited = inherited & names
+    scores = _score_visible(visible, request, scene=scene)
     stable, dropped = _select_stable(
-        visible, request, scene=scene, explicit=explicit, inherited=inherited
+        visible,
+        request,
+        scene=scene,
+        explicit=explicit,
+        inherited=inherited,
+        scores=scores,
     )
     stable_names = frozenset(s.name for s in stable)
     recs = _recommend_skills(
-        visible, request, scene=scene, exclude=stable_names
+        visible,
+        scores,
+        max_recommendations=int(request.max_recommendations),
+        exclude=stable_names,
     )
     extra = (
         explicit | inherited | frozenset(r.name for r in recs)
@@ -846,8 +912,9 @@ def select_dispatch_skills(
         s.name for s in all_skills if s.visibility not in ("private", "admin")
     }
     candidates = [
-        *(s.name for s in plan.stable_skills),
         *(r.name for r in plan.recommended_skills),
+        *(s.name for s in plan.stable_skills if not s.core),
+        *(s.name for s in plan.stable_skills if s.core),
     ]
     out: list[str] = []
     for name in candidates:
