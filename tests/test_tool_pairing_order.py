@@ -871,3 +871,196 @@ def test_pairing_scales_linearly_on_long_reused_call_id_history() -> None:
         )
         assert tool_contents[turn] == expected
     assert elapsed < 0.5, f"pairing took {elapsed:.3f}s for 1600 messages"
+
+
+def test_same_tool_multi_turn_interrupted_recovered_after_last_assistant(
+) -> None:
+    """Recovered results overflowing the last assistant stay in turn order."""
+    for with_names in (True, False):
+        t_name = "read" if with_names else None
+        msgs = (
+            Message(role="user", content="turn 1"),
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", '{"path":"a.py"}'),),
+            ),
+            Message(role="user", content="turn 2"),
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", '{"path":"b.py"}'),),
+            ),
+            Message(
+                role="tool",
+                tool_call_id="call_0",
+                name=t_name,
+                content="recovered turn 1: a.py",
+            ),
+            Message(
+                role="tool",
+                tool_call_id="call_0",
+                name=t_name,
+                content="recovered turn 2: b.py",
+            ),
+            Message(role="user", content="done?"),
+        )
+        out = _ensure_tool_response_pairing(msgs)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.role == "assistant"]
+        assert out[out.index(assistants[0]) + 1].content == (
+            "recovered turn 1: a.py"
+        )
+        assert out[out.index(assistants[1]) + 1].content == (
+            "recovered turn 2: b.py"
+        )
+
+    # Three consecutive interrupted turns recovered in order after A3.
+    triple: list[Message] = []
+    for n in (1, 2, 3):
+        triple.append(Message(role="user", content=f"turn {n}"))
+        triple.append(
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", f'{{"p":{n}}}'),),
+            )
+        )
+    for n in (1, 2, 3):
+        triple.append(
+            Message(
+                role="tool",
+                tool_call_id="call_0",
+                name="read",
+                content=f"[UNCERTAIN_EFFECT_HANGING] r{n}",
+            )
+        )
+    out3 = _ensure_tool_response_pairing(tuple(triple))
+    _validate_all_protocols(out3)
+    a3 = [m for m in out3 if m.role == "assistant"]
+    for n, a in enumerate(a3, start=1):
+        assert out3[out3.index(a) + 1].content.endswith(f"r{n}")
+
+
+def test_named_late_tool_never_displaced_by_mismatched_named_orphan() -> None:
+    """A named orphan from another tool must not steal A1's (call_0, read)."""
+    msgs = (
+        Message(role="user", content="t1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"a"}'),),
+        ),
+        Message(role="user", content="t2"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"b"}'),),
+        ),
+        Message(role="user", content="t3"),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="bash",
+            content="stray bash output",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="r1 for a",
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    assistants = [m for m in out if m.role == "assistant"]
+    assert out[out.index(assistants[0]) + 1].content == "r1 for a"
+    assert out[out.index(assistants[1]) + 1].content == _INTERRUPTED
+    assert all(m.content != "stray bash output" for m in out)
+
+
+def test_pairing_fuzz_protocol_idempotence_and_name_consistency() -> None:
+    import random
+
+    rng = random.Random(20261216)
+    tool_names = ("read", "bash", "grep")
+    for _case in range(200):
+        msgs: list[Message] = [Message(role="system", content="sys")]
+        pending_late: list[Message] = []
+        for turn in range(rng.randint(2, 8)):
+            msgs.append(Message(role="user", content=f"u{turn}"))
+            k = rng.randint(1, 3)
+            calls = tuple(
+                ToolCall(
+                    f"call_{rng.randint(0, 2)}", rng.choice(tool_names), "{}"
+                )
+                for _ in range(k)
+            )
+            # Ensure distinct call_ids within one assistant block.
+            seen: set[str] = set()
+            deduped = []
+            for c in calls:
+                if c.call_id not in seen:
+                    seen.add(c.call_id)
+                    deduped.append(c)
+            calls = tuple(deduped)
+            msgs.append(Message(role="assistant", tool_calls=calls))
+            mode = rng.choice(("local", "local_rev", "interrupted"))
+            if mode == "interrupted":
+                for c in calls:
+                    pending_late.append(
+                        Message(
+                            role="tool",
+                            tool_call_id=c.call_id,
+                            name=c.name if rng.random() < 0.85 else None,
+                            content=f"late t{turn} {c.name}",
+                        )
+                    )
+                continue
+            results = [
+                Message(
+                    role="tool",
+                    tool_call_id=c.call_id,
+                    name=c.name,
+                    content=f"local t{turn} {c.name}",
+                )
+                for c in calls
+            ]
+            if mode == "local_rev":
+                results.reverse()
+            msgs.extend(results)
+        rng.shuffle(pending_late)
+        for m in pending_late:
+            if rng.random() < 0.5:
+                m = Message(
+                    role="tool",
+                    tool_call_id=m.tool_call_id,
+                    name=m.name,
+                    content=f"[UNCERTAIN_EFFECT_HANGING]\n{m.content}",
+                )
+            msgs.append(m)
+        for _ in range(rng.randint(0, 3)):
+            msgs.append(
+                Message(
+                    role="tool",
+                    tool_call_id=f"call_{rng.randint(0, 2)}",
+                    name=rng.choice(tool_names),
+                    content="orphan",
+                )
+            )
+        msgs.append(Message(role="user", content="final"))
+
+        raw = tuple(msgs)
+        out = _ensure_tool_response_pairing(raw)
+        _validate_all_protocols(out)
+        assert _ensure_tool_response_pairing(out) is out
+
+        # Every emitted real tool preserves an original message and matches
+        # the tool name of the call it answers.
+        for idx, m in enumerate(out):
+            if m.role != "assistant" or not m.tool_calls:
+                continue
+            calls_by_id = {c.call_id: c for c in m.tool_calls}
+            for offset in range(1, len(m.tool_calls) + 1):
+                t = out[idx + offset]
+                assert t.role == "tool"
+                call = calls_by_id[t.tool_call_id or ""]
+                if t.content != _INTERRUPTED:
+                    assert t in raw
+                    if t.name:
+                        assert t.name == call.name

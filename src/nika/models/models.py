@@ -197,12 +197,37 @@ def _match_unnamed_block_tools(
     return hits
 
 
+_HANGING_MARKER = "UNCERTAIN_EFFECT_HANGING"
+
+
+def _is_late_overflow_block(
+    calls: Sequence[ToolCall],
+    block: Sequence[Message],
+    prior_unfilled: Counter[str],
+) -> bool:
+    """True when recovered/late results likely spilled into this block.
+
+    A synchronous batch writes at most len(calls) adjacent results. Overflow,
+    or an UNCERTAIN_EFFECT_HANGING result while an earlier turn still lacks a
+    result for that call_id, means Loop.recover() appended earlier turns'
+    results here; defer to Stage 2's chronological FIFO matcher.
+    """
+    if len(block) > len(calls):
+        return True
+    return any(
+        _HANGING_MARKER in (t.content or "")
+        and prior_unfilled[t.tool_call_id or ""] > 0
+        for t in block
+    )
+
+
 def _bind_adjacent_blocks(
     messages: tuple[Message, ...],
 ) -> tuple[dict[int, list[int]], set[int]]:
-    """Stage 1: bind contiguous tool blocks to their preceding assistant."""
+    """Stage 1: bind normal contiguous tool blocks to their assistant."""
     claimed: dict[int, list[int]] = {}
     bound: set[int] = set()
+    prior_unfilled: Counter[str] = Counter()
     i = 0
     while i < len(messages):
         msg = messages[i]
@@ -213,12 +238,17 @@ def _bind_adjacent_blocks(
         while end < len(messages) and messages[end].role == _ROLE_TOOL:
             end += 1
         block = messages[i + 1 : end]
+        if _is_late_overflow_block(msg.tool_calls, block, prior_unfilled):
+            prior_unfilled.update(_call_quotas(msg.tool_calls))
+            i = end
+            continue
         named_hits, left = _match_named_block_tools(
             msg.tool_calls, block, i + 1
         )
         hits = named_hits + _match_unnamed_block_tools(
             block, i + 1, left, set(named_hits)
         )
+        prior_unfilled.update(+left)
         if hits:
             claimed[i] = hits
             bound.update(hits)
@@ -262,13 +292,17 @@ def _pop_prior_owner(
     all_q: dict[str, deque[int]],
     named_q: dict[tuple[str, str], deque[int]],
 ) -> int | None:
-    """Earliest unfilled prior slot, preferring a matching tool name."""
+    """Earliest unfilled prior slot; named tools only match same-name calls.
+
+    A named tool never falls back to all_q: stealing a different tool's slot
+    would displace that call's real late result; unmatched named tools are
+    orphans from compacted-away turns and are dropped.
+    """
     if name:
         nq = named_q.get((cid, name))
         while nq and quotas[nq[0]][cid] <= 0:
             nq.popleft()
-        if nq:
-            return nq[0]
+        return nq[0] if nq else None
     aq = all_q.get(cid)
     while aq and quotas[aq[0]][cid] <= 0:
         aq.popleft()
@@ -363,20 +397,20 @@ def _emit_paired_tools(
     claimed: Sequence[int],
     messages: tuple[Message, ...],
 ) -> list[Message]:
-    pool = list(claimed)
+    by_cid: dict[str, deque[int]] = {}
+    for t_idx in claimed:
+        cid = messages[t_idx].tool_call_id
+        if cid:
+            by_cid.setdefault(cid, deque()).append(t_idx)
     block: list[Message] = []
     for call in calls:
-        match = next(
-            (t for t in pool if messages[t].tool_call_id == call.call_id),
-            None,
-        )
-        if match is not None:
-            pool.remove(match)
-            block.append(messages[match])
+        queue = by_cid.get(call.call_id)
+        if call.call_id and queue:
+            block.append(messages[queue.popleft()])
         else:
             block.append(
                 Message(
-                    role="tool",
+                    role=_ROLE_TOOL,
                     content=_INTERRUPTED_TOOL_RESULT,
                     name=call.name,
                     tool_call_id=call.call_id,
