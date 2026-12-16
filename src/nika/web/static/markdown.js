@@ -5,13 +5,17 @@ import {
   isLanguageLoaded,
   normalizeLang,
 } from './highlight.js';
-import { mathMarkedOptions, stepDisplayMathFence } from './math_render.js';
+import {
+  createMathLexer,
+  mathMarkedOptions,
+  stepDisplayMathFence,
+} from './math_render.js';
 import {
   SANITIZE_CONFIG,
   createDomPurifySanitizer,
   isSafeUrl,
 } from './sanitize.js';
-import { Lexer, Marked } from './vendor/marked.esm.js?v=20261204';
+import { Marked } from './vendor/marked.esm.js?v=20261204';
 
 const PREVIEW_BUTTON =
   '<button type="button" class="code-preview" data-code-preview ' +
@@ -191,26 +195,34 @@ function closesFence(line, state) {
 
 function stepTopLevelLine(state, line) {
   const lead = line.match(/^[ \t]*/)[0];
-  if (lead.length > 3 || lead.includes('\t')) {
-    return;
-  }
-  const rest = line.slice(lead.length);
-  if (LIST_MARKER_RE.test(rest)) {
-    state.listActive = true;
-    return;
-  }
-  state.listActive = false;
-  const open = rest.match(FENCE_OPEN_RE);
+  const rest = lead.length <= 3 && !lead.includes('\t') ? line.slice(lead.length) : '';
+  const isList = LIST_MARKER_RE.test(rest);
+  const open = !isList && rest.match(FENCE_OPEN_RE);
   if (open && (open[1][0] !== '`' || !open[2].includes('`'))) {
+    state.listActive = false;
     state.fence = open[1];
     state.fenceIndent = lead.length;
     return;
   }
-  if (rest.includes('$') || rest.includes('\\[')) {
-    stepDisplayMathFence(state, rest);
+  if (state.codeTicks || line.includes('$') || line.includes('\\[') || line.includes('`')) {
+    stepDisplayMathFence(state, line);
     if (state.mathEnd) {
+      state.listActive = false;
       return;
     }
+  }
+  if (lead.length > 3 || lead.includes('\t')) {
+    return;
+  }
+  const lm = isList ? rest.match(LIST_MARKER_RE) : null;
+  if (lm) {
+    state.listActive = true;
+    state.listIndent = lead.length + lm[0].length;
+    return;
+  }
+  state.listActive = false;
+  if (rest.trim() && lead.length < (state.listIndent || 0)) {
+    state.listIndent = 0;
   }
   if (!rest.startsWith('<')) {
     return;
@@ -266,7 +278,8 @@ function isSettledBoundary(state) {
 
 function findSafeFrontier(text, start) {
   const state = {
-    fence: '', fenceIndent: 0, htmlDepth: 0, htmlEnd: '', mathEnd: '', listActive: false,
+    fence: '', fenceIndent: 0, htmlDepth: 0, htmlEnd: '', mathEnd: '',
+    codeTicks: 0, listActive: false, listIndent: 0,
   };
   let pos = start;
   let candidate = -1;
@@ -643,7 +656,7 @@ class BlockRenderCache {
     if (!knownLinks || Object.keys(knownLinks).length === 0) {
       return this.active.lexer(source);
     }
-    const lexer = new Lexer(this.active.defaults);
+    const lexer = createMathLexer(this.active.defaults);
     Object.assign(lexer.tokens.links, knownLinks);
     return lexer.lex(source);
   }
