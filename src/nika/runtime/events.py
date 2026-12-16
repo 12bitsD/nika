@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from nextloop import EventType, PreviewEvent, PreviewKind, ToolCallTrace
 
@@ -26,11 +26,13 @@ from nika.contracts import OutputEvent, OutputEventKind
 from nika.core.context_meter import CONTEXT_METERS
 from nika.core.progress import PreviewProgressBridge
 from nika.error_view import redact_display_text
-from nika.storage.db import NikaLedger
 from nika.workspace.workspace_browser import (
     WorkspaceActivityTracker,
     extract_tool_ws_hint,
 )
+
+if TYPE_CHECKING:
+    from nika.storage.db import NikaLedger
 
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200

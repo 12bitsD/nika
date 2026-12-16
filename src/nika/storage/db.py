@@ -161,6 +161,13 @@ from .search_index import (
     query_search_docs,
     search_backlog_size,
 )
+from .turn_projection_store import (
+    PendingProjection,
+    backfill_thread_projections_sync,
+    compute_terminal_projections_sync,
+    persist_computed_projections_sync,
+    persist_pending_projections_sync,
+)
 from .watch_store import _UNSET, _WATCH_LEASE_SECONDS, _Unset
 
 _T = TypeVar("_T")
@@ -319,7 +326,8 @@ CREATE TABLE IF NOT EXISTS threads (
     forked_from_thread_key TEXT,
     forked_from_task_id TEXT,
     fork_request_id TEXT,
-    last_read_seq INTEGER NOT NULL DEFAULT 0
+    last_read_seq INTEGER NOT NULL DEFAULT 0,
+    epoch TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -338,6 +346,31 @@ CREATE INDEX IF NOT EXISTS tasks_async_unwoken_idx
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_peer_reply_call_idx
     ON tasks (parent_task_id, origin_call_id)
     WHERE origin_call_id LIKE 'peer_reply_%';
+CREATE INDEX IF NOT EXISTS tasks_thread_open_idx
+    ON tasks(thread_key, created_at)
+    WHERE status NOT IN ('done', 'failed', 'interrupted', 'blocked');
+
+CREATE TABLE IF NOT EXISTS turn_projections (
+    thread_key      TEXT NOT NULL,
+    turn_ordinal    INTEGER NOT NULL,
+    task_id         TEXT NOT NULL UNIQUE,
+    last_seq        INTEGER NOT NULL,
+    task_updated_at TEXT NOT NULL,
+    is_terminal     INTEGER NOT NULL,
+    turn_json       TEXT NOT NULL,
+    events_json     TEXT NOT NULL,
+    PRIMARY KEY (thread_key, turn_ordinal)
+);
+CREATE INDEX IF NOT EXISTS turn_projections_tail_idx
+    ON turn_projections(thread_key, turn_ordinal DESC);
+
+CREATE TRIGGER IF NOT EXISTS threads_epoch_init
+AFTER INSERT ON threads
+WHEN NEW.epoch = ''
+BEGIN
+    UPDATE threads SET epoch = lower(hex(randomblob(16)))
+    WHERE rowid = NEW.rowid;
+END;
 
 {_OUTBOX_TABLE_SQL}
 
@@ -357,6 +390,9 @@ CREATE INDEX IF NOT EXISTS output_events_thread_seq_idx
     ON output_events(thread_key, seq);
 CREATE INDEX IF NOT EXISTS output_events_thread_task_seq_idx
     ON output_events(thread_key, task_id, seq);
+CREATE INDEX IF NOT EXISTS output_events_task_started_idx
+    ON output_events(thread_key, task_id, seq)
+    WHERE kind = 'task_started';
 
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id   TEXT PRIMARY KEY,
@@ -806,6 +842,9 @@ class NikaLedger:
         self._snapshot_conn: sqlite3.Connection | None = None
         self._snapshot_lock = threading.Lock()
         self._daily_cost_cache: dict[str, float] = {}
+        self._dirty_terminal_tasks: set[tuple[str, str]] = set()
+        self._queued_projection_keys: set[tuple[str, str]] = set()
+        self._projection_tasks: set[asyncio.Task[Any]] = set()
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
             with suppress(OSError):
@@ -820,6 +859,7 @@ class NikaLedger:
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._conn.execute("PRAGMA busy_timeout=5000")
                 self._init_or_migrate_locked()
+                self._init_projection_tracking_locked()
                 self._secure_db_files()
                 self._read_conn = self._open_fast_reader()
                 self._snapshot_conn = (
@@ -866,14 +906,115 @@ class NikaLedger:
     def _init_or_migrate_locked(self) -> None:
         db_migrations.init_or_migrate(self._conn, SCHEMA_SQL, SCHEMA_VERSION)
 
+    def _init_projection_tracking_locked(self) -> None:
+        """Track terminal task transitions in a connection-local TEMP table."""
+        self._conn.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS _terminal_task_dirty ("
+            "thread_key TEXT NOT NULL, task_id TEXT NOT NULL, "
+            "PRIMARY KEY (thread_key, task_id))"
+        )
+        self._conn.execute(
+            "CREATE TEMP TRIGGER IF NOT EXISTS _trg_terminal_task_dirty "
+            "AFTER UPDATE OF status, summary, prompt, report_status ON tasks "
+            "WHEN NEW.status IN ('done', 'failed', 'interrupted', 'blocked') "
+            "BEGIN "
+            "INSERT OR IGNORE INTO temp._terminal_task_dirty(thread_key, task_id) "
+            "VALUES (NEW.thread_key, NEW.task_id); END"
+        )
+        self._conn.execute(
+            "CREATE TEMP TRIGGER IF NOT EXISTS _trg_terminal_task_insert "
+            "AFTER INSERT ON tasks "
+            "WHEN NEW.status IN ('done', 'failed', 'interrupted', 'blocked') "
+            "BEGIN "
+            "INSERT OR IGNORE INTO temp._terminal_task_dirty(thread_key, task_id) "
+            "VALUES (NEW.thread_key, NEW.task_id); END"
+        )
+
+    def _harvest_terminal_tasks_locked(self) -> None:
+        rows = self._conn.execute(
+            "SELECT thread_key, task_id FROM temp._terminal_task_dirty"
+        ).fetchall()
+        if rows:
+            self._conn.execute("DELETE FROM temp._terminal_task_dirty")
+            self._dirty_terminal_tasks.update(
+                (str(r["thread_key"]), str(r["task_id"])) for r in rows
+            )
+
+    def _track_projection_task(
+        self, coro: Any
+    ) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self._projection_tasks.add(task)
+        task.add_done_callback(self._projection_tasks.discard)
+        return task
+
+    def _schedule_projection_materialization(self) -> None:
+        fresh = self._dirty_terminal_tasks - self._queued_projection_keys
+        self._dirty_terminal_tasks.clear()
+        if not fresh:
+            return
+        self._queued_projection_keys.update(fresh)
+        self._track_projection_task(self._materialize_queued_projections())
+
+    async def _materialize_queued_projections(self) -> None:
+        """Read raw events off-loop, then persist projections in short writes."""
+        while self._queued_projection_keys and not self._is_closed_for_caller():
+            batch = sorted(self._queued_projection_keys)[:32]
+            self._queued_projection_keys.difference_update(batch)
+            try:
+                _, computed = await self.read_snapshot_locked(
+                    lambda conn, _seq, b=batch: compute_terminal_projections_sync(conn, b)
+                )
+                if computed and not self._is_closed_for_caller():
+                    await self._run_write(
+                        lambda conn, items=computed: persist_computed_projections_sync(conn, items)
+                    )
+            except Exception:  # noqa: BLE001
+                logger.warning("Turn projection materialization failed", exc_info=True)
+
+    async def drain_projection_tasks(self) -> None:
+        """Wait until all scheduled projection writes have settled."""
+        while self._projection_tasks:
+            await asyncio.gather(*tuple(self._projection_tasks), return_exceptions=True)
+
+    def schedule_projection_persistence(
+        self, items: Sequence[PendingProjection]
+    ) -> None:
+        """Persist read-through projections asynchronously after a read snapshot."""
+        if not items or self._is_closed_for_caller():
+            return
+        copied = list(items)
+
+        async def _write() -> None:
+            try:
+                await self._run_write(
+                    lambda conn: persist_pending_projections_sync(conn, copied)
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("Read-through projection write failed", exc_info=True)
+
+        self._track_projection_task(_write())
+
+    async def backfill_thread_projections(
+        self, thread_key: str, *, only_missing: bool = True
+    ) -> tuple[int, int]:
+        """Materialize one thread's terminal turns in batches off the read path."""
+        return await self._run_write(
+            lambda conn: backfill_thread_projections_sync(
+                conn, thread_key, only_missing=only_missing
+            )
+        )
+
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
+                self._harvest_terminal_tasks_locked()
                 self._conn.execute("COMMIT")
             except BaseException:
+                self._conn.execute("DELETE FROM temp._terminal_task_dirty")
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
@@ -910,7 +1051,10 @@ class NikaLedger:
                 loop.call_soon_threadsafe(_deliver, (True, res))
 
         self._executor.submit(_work)
-        return await fut
+        result = await fut
+        if self._dirty_terminal_tasks and not self._is_closed_for_caller():
+            self._schedule_projection_materialization()
+        return result
 
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
@@ -1442,6 +1586,12 @@ class NikaLedger:
         await asyncio.shield(self._close_task)
 
     async def _close_impl(self) -> None:
+        pending_proj = tuple(self._projection_tasks)
+        for task in pending_proj:
+            task.cancel()
+        if pending_proj:
+            await asyncio.gather(*pending_proj, return_exceptions=True)
+
         def _close() -> None:
             try:
                 self._secure_db_files()
@@ -4456,8 +4606,41 @@ class NikaLedger:
                         "DELETE FROM search_docs WHERE session_id = ?",
                         (sid,),
                     )
+                conn.execute(
+                    "DELETE FROM turn_projections WHERE thread_key = ?",
+                    (thread_key,),
+                )
+                conn.execute(
+                    "UPDATE threads SET epoch = lower(hex(randomblob(16))) "
+                    "WHERE thread_key = ?",
+                    (thread_key,),
+                )
 
         await self._submit(_delete)
+
+    async def delete_thread_data(self, thread_key: str) -> None:
+        """Clear all card-local rows and rotate threads.epoch atomically."""
+
+        def _delete(conn: sqlite3.Connection) -> None:
+            for table in (
+                "turn_projections",
+                "output_events",
+                "tasks",
+                "delivery_outbox",
+                "search_docs",
+                "ingress_events",
+            ):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE thread_key = ?", (thread_key,)
+                )
+            conn.execute(
+                "UPDATE threads SET epoch = lower(hex(randomblob(16))), "
+                "active_task_id = NULL, last_output_seq = 0 "
+                "WHERE thread_key = ?",
+                (thread_key,),
+            )
+
+        await self._run_write(_delete)
 
     async def list_undreamed_threads(
         self, *, limit: int | None = 50

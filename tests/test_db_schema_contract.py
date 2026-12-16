@@ -15,9 +15,10 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # ingress_events.actor_id/is_owner and dreamed_sessions via additive ALTER in
 # init_or_migrate, keeping user_version=18). Refreshed for PR #116 (v19 adds
 # dreaming_runs, task_approvals, attachments_meta, and usage_stats lineage).
+# Refreshed for v20 (turn_projections, threads.epoch, partial indexes).
 # Intentional schema changes must regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "a4427de67ae601ed43fc945b81a8026af1765eca0e7b695c9fa691e99f744e13"
+    "84ae1ea77a27f8f76733c2eff4918d6e065ad2121f116f8e9826b78dab0eedf5"
 )
 
 
@@ -112,3 +113,45 @@ async def test_user_version_migration_paths_reach_current_schema(
             assert migrated_cols == fresh_cols, tbl
     finally:
         await ledger14.close()
+
+
+async def test_v19_to_v20_migration_backfills_epoch_and_projects_table(
+    tmp_path: Path,
+) -> None:
+    db_file = tmp_path / "v19.db"
+    seed = NikaLedger(db_file)
+    await seed.close()
+    raw = sqlite3.connect(db_file)
+    raw.row_factory = sqlite3.Row
+    raw.execute("DROP TRIGGER threads_epoch_init")
+    raw.execute("ALTER TABLE threads DROP COLUMN epoch")
+    raw.execute("DROP TABLE turn_projections")
+    raw.execute("DROP INDEX IF EXISTS turn_projections_tail_idx")
+    raw.execute("DROP INDEX IF EXISTS output_events_task_started_idx")
+    raw.execute("DROP INDEX IF EXISTS tasks_thread_open_idx")
+    raw.execute(
+        "INSERT INTO threads(thread_key, source, updated_at) "
+        "VALUES ('web:v19', 'web', '2026-01-01T00:00:00Z')"
+    )
+    raw.execute("PRAGMA user_version = 19")
+    raw.commit()
+    raw.close()
+
+    migrated = NikaLedger(db_file)
+    try:
+        ver, canon = _schema_dump(migrated)
+        assert ver == 20
+        fresh = NikaLedger(tmp_path / "fresh20.db")
+        try:
+            _, fresh_canon = _schema_dump(fresh)
+        finally:
+            await fresh.close()
+        assert canon == fresh_canon
+        th = await migrated.get_thread("web:v19")
+        assert th is not None and len(th.epoch) == 32
+        await migrated.ensure_thread("web:new20", "web")
+        th_new = await migrated.get_thread("web:new20")
+        assert th_new is not None and len(th_new.epoch) == 32
+        assert th_new.epoch != th.epoch
+    finally:
+        await migrated.close()

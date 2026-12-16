@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from enum import StrEnum
 
 from nika.contracts import SpecialistId, TaskKind
 from nika.core.wish_mode import WISH_SPECIALIST, is_wish_mission_call
-from nika.storage.db import NikaLedger, QueueRowSnapshot
 from nika.storage.ledger_records import (
     TaskRecord,
     ThreadRecord,
     task_prompt_preview,
 )
+
+if TYPE_CHECKING:
+    from nika.storage.db import NikaLedger, QueueRowSnapshot
 
 USER_STEER_PREFIX = "[来自 牢大（本人插话，优先响应）]"
 _QUEUE_PREVIEW_LIMIT = 3
