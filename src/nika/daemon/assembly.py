@@ -323,9 +323,7 @@ def _feishu_sender_and_message(
     raw_event = payload.get("event")
     event = raw_event if isinstance(raw_event, Mapping) else payload
     sender = event.get("sender")
-    sender_id = (
-        sender.get("sender_id") if isinstance(sender, Mapping) else None
-    )
+    sender_id = sender.get("sender_id") if isinstance(sender, Mapping) else None
     actor_id = (
         str(sender_id.get("open_id", "")).strip()
         if isinstance(sender_id, Mapping)
@@ -686,9 +684,7 @@ def _register_configured_wiki_tools(
             runtime,
             WikiMount(
                 work=(
-                    cfg.wikis["work"].root_path
-                    if "work" in cfg.wikis
-                    else None
+                    cfg.wikis["work"].root_path if "work" in cfg.wikis else None
                 ),
                 personal=(
                     cfg.wikis["personal"].root_path
@@ -900,6 +896,7 @@ def _load_serve_packs(
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
         home_dir=cfg.runtime.home_dir if cfg is not None else None,
+        wiki_repos=sorted(cfg.wikis) if cfg is not None else (),
     )
     default_roles: dict[str, set[str]] = {}
     narrowed: dict[Any, SpecialistPack] = {}
@@ -970,9 +967,7 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = strip_custom_specialist_tools(
-            name, frozenset(route.tools)
-        )
+        configured = strip_custom_specialist_tools(name, frozenset(route.tools))
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})
