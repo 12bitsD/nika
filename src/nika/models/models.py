@@ -17,8 +17,7 @@ import re
 import ssl
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -56,6 +55,10 @@ from nika.config import (
 )
 from nika.contracts import UsageEvent as UsageEvent
 from nika.core.context_meter import CONTEXT_METERS
+from nika.core.request_scope import (
+    compaction_request_scope as compaction_request_scope,
+)
+from nika.core.request_scope import is_compaction_request
 from nika.model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
     CatalogEntry,
@@ -116,19 +119,6 @@ def _normalize_responses_params(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 _REASONING_PARAM_KEYS = ("thinking", "reasoning_effort", "reasoning")
 _THINKING_PARAM_KEY = "thinking"
-_COMPACTION_REQUEST_ACTIVE: ContextVar[bool] = ContextVar(
-    "nika_compaction_request_active", default=False
-)
-
-
-@contextmanager
-def compaction_request_scope() -> Iterator[None]:
-    """Mark outbound calls as compaction so explicit output budgets win."""
-    token = _COMPACTION_REQUEST_ACTIVE.set(True)
-    try:
-        yield
-    finally:
-        _COMPACTION_REQUEST_ACTIVE.reset(token)
 _REASONING_400_HINTS = (
     "thinking",
     "reasoning_effort",
@@ -1475,7 +1465,7 @@ class RoutingModelProvider:
         est_in = _estimate_input_tokens(request)
         raw_remaining = model.context_window - est_in - 512
         if request_cap is not None and (
-            _COMPACTION_REQUEST_ACTIVE.get() or raw_remaining < _MIN_OUTPUT_CAP
+            is_compaction_request() or raw_remaining < _MIN_OUTPUT_CAP
         ):
             return {key: cap}
         bucketed = (raw_remaining // _REMAINING_TOKEN_BUCKET) * (

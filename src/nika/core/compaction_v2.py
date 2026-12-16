@@ -43,7 +43,7 @@ from nextloop.events.project import (
 )
 from nextloop.execute.model import ModelCaller
 
-from nika.models.models import compaction_request_scope
+from nika.core.request_scope import compaction_request_scope
 
 logger = logging.getLogger(__name__)
 
