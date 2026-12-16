@@ -621,8 +621,17 @@ class WatchRunner:
             and _parse_iso(watch.next_check_at) > ref
         ):
             nxt = watch.next_check_at
+        # Re-read the receipt AFTER any awaits: an explicit resume/pause/cancel
+        # issued while collect_watch_facts was running clears _manual_* in DB,
+        # and must not be undone by a pre-await snapshot.
+        current = await self._ledger.get_watch(watch.watch_id)
+        live_receipt = (
+            current.last_receipt
+            if current is not None and isinstance(current.last_receipt, dict)
+            else watch.last_receipt
+        )
         manual_receipt = (
-            watch.last_receipt if isinstance(watch.last_receipt, dict) else {}
+            live_receipt if isinstance(live_receipt, dict) else {}
         )
         manual_prev = (
             str(manual_receipt.get("_manual_prev_state") or "")
@@ -640,7 +649,6 @@ class WatchRunner:
             final_fails = int(manual_receipt.get("_manual_prev_fails") or 0)
             nxt = None
             release_lease = True
-        current = await self._ledger.get_watch(watch.watch_id)
         live_tokens = (
             current.tokens_used if current is not None else watch.tokens_used
         )

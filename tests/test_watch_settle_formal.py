@@ -121,6 +121,19 @@ async def _seed_db(path: Path, tmp_path: Path, outcome: str) -> bytes:
             await ledger.update_watch_state(
                 w.watch_id, "done", next_check_at=None, release_lease=True
             )
+        elif outcome == "paused_manual_done":
+            from nika.watch.watches import WatchRunner as _WR
+
+            await ledger.set_task_status(task.task_id, TaskStatus.DONE)
+            await ledger.update_watch_state(
+                w.watch_id, "sleeping", release_lease=True
+            )
+            runner = _WR(ledger, _FakeSched(ledger))  # type: ignore[arg-type]
+            await runner.control_watch(w.watch_id, "pause")
+            await runner.control_watch(w.watch_id, "run_now")
+            cur = await ledger.get_watch(w.watch_id)
+            assert cur is not None and cur.lease_task_id
+            await ledger.set_task_status(cur.lease_task_id, TaskStatus.DONE)
         return _db_bytes(ledger, tmp_path)
     finally:
         await ledger.close()
@@ -181,7 +194,7 @@ async def test_watch_pause_vs_settle_bfs_invariants(
             await _seed_db(tmp_path / f"seed_{oc}.db", snap_dir, oc),
             0,
         )
-        for oc in ("completed", "interrupted", "running", "done_watch")
+        for oc in ("completed", "interrupted", "running", "done_watch", "paused_manual_done")
     }
     gate.release = False
     queue: list[tuple[dict[str, Any], list[str]]] = []
@@ -197,6 +210,7 @@ async def test_watch_pause_vs_settle_bfs_invariants(
     edges = 0
     max_depth = 5
     suspend_entries = 0
+    resume_during_manual_settle = 0
     while queue:
         state, trace = queue.pop(0)
         key = json.dumps(
@@ -215,7 +229,7 @@ async def test_watch_pause_vs_settle_bfs_invariants(
             user_acts = [
                 s
                 for s in trace
-                if s.startswith(("user_", "pause_during_settle"))
+                if s.startswith(("user_", "pause_during_settle", "resume_during_settle"))
             ]
             last_user = user_acts[-1] if user_acts else ""
             if last_user.startswith(("user_pause", "pause_during_settle")):
@@ -230,17 +244,21 @@ async def test_watch_pause_vs_settle_bfs_invariants(
                         "W2_PAUSE_COUNTED_AS_FAILURE",
                         f"{' -> '.join(trace)} => fails={state['fails']}",
                     )
-            # Stale _manual_prev_state from an earlier done->run_now->pause
-            # must not force a later resumed run back into done.
+            # General W4: an explicit resume (with no later pause/cancel) must
+            # never be rolled back into paused/done/failed by an in-flight
+            # settle reading a pre-await receipt snapshot.
             joined = " -> ".join(trace)
             if (
-                "user_run_now -> user_pause -> user_resume" in joined
-                and state["state"] == "done"
-                and any(s.startswith("seed_done") for s in trace[:1])
+                "resume_during_settle" in trace
+                and "user_run_now" in trace
+            ):
+                resume_during_manual_settle += 1
+            if last_user.startswith(("user_resume", "resume_during_settle")) and (
+                state["state"] in ("paused", "done", "failed")
             ):
                 violations.setdefault(
-                    "W4_STALE_MANUAL_MARKER_FORCES_DONE",
-                    joined,
+                    "W4_EXPLICIT_RESUME_ROLLED_BACK",
+                    f"{joined} => state={state['state']}",
                 )
             if "user_pause -> user_run_now" in joined:
                 tail = joined.split("user_pause -> user_run_now", 1)[1]
@@ -389,6 +407,7 @@ async def test_watch_pause_vs_settle_bfs_invariants(
 
     assert violations == {}, violations
     assert suspend_entries > 0, "BFS never entered a suspended settle!"
+    assert resume_during_manual_settle > 0, "BFS never covered resume during manual settle!"
     assert len(seen) >= 15, len(seen)
     assert edges >= 40, edges
 
