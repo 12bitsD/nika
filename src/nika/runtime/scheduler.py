@@ -1415,17 +1415,17 @@ class NikaScheduler:
         return presented, loop_cfg
 
     def _skills_prompt_block(self, pack: SpecialistPack) -> str:
+        from nika.config import SkillsConfig
         from nika.skills.catalog import render_compact_skills_block
 
         if pack.skill_registry is None:
             return ""
-        cfg = getattr(self._deps, "skills_config", None)
-        budget = int(getattr(cfg, "catalog_budget_chars", 16000))
-        entry = int(getattr(cfg, "catalog_entry_chars", 160))
+        raw_cfg = getattr(self._deps, "skills_config", None)
+        cfg = raw_cfg if isinstance(raw_cfg, SkillsConfig) else SkillsConfig()
         return render_compact_skills_block(
             pack.skill_registry.list(),
-            entry_max_chars=entry,
-            budget_chars=budget,
+            entry_max_chars=cfg.catalog_entry_chars,
+            budget_chars=cfg.catalog_budget_chars,
         )
 
     async def _inherit_peer_scene_skills(
