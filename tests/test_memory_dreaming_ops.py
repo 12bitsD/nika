@@ -32,21 +32,10 @@ from nextloop import (
     TurnStatus,
 )
 from nextloop.events.codec import message_to_data
-from support import (
-    REPO_ROOT,
-    chat_message_payload,
-    init_git_repo,
-    record_session_turn,
-    seed_dreamed_db,
-    wait_for_condition,
-    write_minimal_config,
-)
 
-import nika.dreaming as dreaming_module
-import nika.wiki_registry as wiki_module
+import nika.daemon.dreaming as dreaming_module
+import nika.memory.wiki_registry as wiki_module
 from nika import cli as nika_cli
-from nika.attachments import AttachmentStore
-from nika.auth import write_auth_hash
 from nika.config import (
     WikiRepoConfig,
     load_nika_config,
@@ -61,37 +50,48 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.attachments import AttachmentStore
+from nika.core.markdown_sections import extract_h2_section
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import _build_routing_provider_graph
-from nika.daemon.lifecycle import ServeSpec
-from nika.daemon.maintenance import _build_dreaming_engine, _ServeMaintenance
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.dreaming import (
+from nika.daemon.dreaming import (
     DreamingEngine,
     DreamingProposal,
     WikiCandidate,
     format_untrusted_trace_block,
     make_model_analyzer,
 )
-from nika.events import OutputEventBus
-from nika.feishu import RecordedFeishuTransport
-from nika.http_app import NikaHttpServer
-from nika.markdown_sections import extract_h2_section
-from nika.models import RoutingModelProvider
-from nika.packs import SpecialistPack
-from nika.scheduler import NikaScheduler
-from nika.schedules import (
-    ScheduleRunner,
-    compute_next_cron_run,
-    register_schedule_tools,
-)
-from nika.tools import NikaToolRuntime
-from nika.trace_tools import purge_eligible_threads, register_trace_tools
-from nika.wiki_registry import (
+from nika.daemon.lifecycle import ServeSpec
+from nika.daemon.maintenance import _build_dreaming_engine, _ServeMaintenance
+from nika.im.feishu import RecordedFeishuTransport
+from nika.memory.wiki_registry import (
     WikiRegistry,
     distill_to_wiki,
     lint_wiki_repos,
     register_wiki_registry_tools,
+)
+from nika.models.models import RoutingModelProvider
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack
+from nika.skills.trace_tools import purge_eligible_threads, register_trace_tools
+from nika.storage.db import NikaLedger
+from nika.watch.schedules import (
+    ScheduleRunner,
+    compute_next_cron_run,
+    register_schedule_tools,
+)
+from nika.web.auth import write_auth_hash
+from nika.web.http_app import NikaHttpServer
+from tests.support import (
+    REPO_ROOT,
+    chat_message_payload,
+    init_git_repo,
+    record_session_turn,
+    seed_dreamed_db,
+    wait_for_condition,
+    write_minimal_config,
 )
 
 
@@ -164,7 +164,7 @@ async def test_dreaming_injection_defense_200_line_cap_and_git_revert(
         },
     )
     original_memory = (mem_dir / "MEMORY.md").read_text(encoding="utf-8")
-    db_path = tmp_path / "nika.db"
+    db_path = tmp_path / "nika.storage.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     try:
@@ -496,7 +496,7 @@ async def test_wiki_model_curate_flag_rejected_and_grant_single_use(
 
 
 async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
-    db_path = tmp_path / "nika.db"
+    db_path = tmp_path / "nika.storage.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     attachments = AttachmentStore(tmp_path / "attachments")
@@ -594,7 +594,7 @@ async def test_two_stage_safe_purge_and_search_trace(tmp_path: Path) -> None:
 
 
 async def test_sleep_catchup_dreaming_and_schedules(tmp_path: Path) -> None:
-    db_path = tmp_path / "nika.db"
+    db_path = tmp_path / "nika.storage.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     runtime = NikaToolRuntime()
@@ -673,7 +673,7 @@ async def test_sleep_catchup_dreaming_and_schedules(tmp_path: Path) -> None:
 async def test_interrupted_recovery_one_click_resume_and_pocket_archive(
     tmp_path: Path,
 ) -> None:
-    db_path = tmp_path / "nika.db"
+    db_path = tmp_path / "nika.storage.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     bus = OutputEventBus(ledger)
@@ -1259,7 +1259,7 @@ def test_untrusted_trace_block_escapes_closing_tag_variants() -> None:
 def test_extract_json_block_warns_and_returns_empty_for_malformed_json(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    caplog.set_level(logging.WARNING, logger="nika.dreaming")
+    caplog.set_level(logging.WARNING, logger="nika.daemon.dreaming")
     assert dreaming_module._extract_json_block("not valid json") == {}
     assert "Failed to parse Dreaming JSON" in caplog.text
 
@@ -1543,7 +1543,7 @@ async def test_schedule_poll_isolates_each_schedule_failure(
                 raise RuntimeError("ingest failed")
             return envelope.event_id
 
-        caplog.set_level(logging.WARNING, logger="nika.schedules")
+        caplog.set_level(logging.WARNING, logger="nika.watch.schedules")
         runner = ScheduleRunner(ledger, _ingest)
         fired = await runner.poll_due(
             now=datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
@@ -1572,7 +1572,7 @@ def test_memory_index_normalizes_multiline_facts(tmp_path: Path) -> None:
     assert "- line1 line2" in lines
     assert "- cr1 cr2" in lines
     dreaming_module._update_memory_index(
-        tmp_path, (f"extra {index}" for index in range(260)), rejected
+        tmp_path, [f"extra {index}" for index in range(260)], rejected
     )
     capped = tmp_path.joinpath("MEMORY.md").read_text(encoding="utf-8")
     assert len(capped.splitlines()) <= 200
@@ -1765,7 +1765,7 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         assert deps.specialist_mcp_configs is not None
         assert deps.specialist_mcp_configs["main"][0].namespace == "demo"
         async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
+            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0, trust_env=False
         ) as http:
             login = await http.post(
                 "/auth/login", json={"password": "serve-pass-123"}
@@ -2486,7 +2486,7 @@ async def test_sighup_reloads_full_runtime_and_drains_replaced_resources(
 
 async def test_open_card_tasks_block_dreaming_and_purge(tmp_path: Path) -> None:
     from nika.contracts import IngressSource
-    from nika.db import ChildTaskSpec
+    from nika.storage.db import ChildTaskSpec
 
     ledger = NikaLedger(tmp_path / "lifecycle_guard.db")
     try:
@@ -2555,7 +2555,9 @@ async def test_serve_sighup_reload_failure_keeps_live_skill_admin_bound(
 
     monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
     built: list[Any] = []
-    real_build = nika_cli._build_configured_serve_runtime
+    from nika.daemon.assembly import (
+        build_configured_serve_runtime as real_build,
+    )
 
     def _record_build(**kwargs: Any) -> Any:
         out = real_build(**kwargs)
