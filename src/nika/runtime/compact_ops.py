@@ -523,6 +523,11 @@ async def compact_for_action(
     existing = _COMPACT_LOCKS.get(sid)
     if existing is not None and existing.locked():
         return _fail("compact_in_progress", specialist=role)
+    from .clear_ops import clear_lock_for
+
+    clear_lock = clear_lock_for(sid)
+    if clear_lock is not None and clear_lock.locked():
+        return _fail("concurrent_update", specialist=role)
     lock = asyncio.Lock()
     cancel_ev = asyncio.Event()
     _COMPACT_LOCKS[sid] = lock

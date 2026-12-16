@@ -213,6 +213,13 @@ MESSAGE_PEER_SPEC = ToolSpec(
                 "type": "string",
                 "description": "作废本卡某个仍在排队未执行的旧任务 task_id（可选）",
             },
+            "clear_context": {
+                "type": "boolean",
+                "description": (
+                    "派单前原地清空该分身历史上下文（仅目标分身空闲时生效；"
+                    "若分身忙或清空失败则直接报错、不派发任务，适合抛开旧历史做独立 Review）"
+                ),
+            },
         },
         "required": ["specialist"],
         "additionalProperties": False,
@@ -373,6 +380,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         else ()
     )
     raw_wait = args.get("wait", False)
+    raw_clear = args.get("clear_context", False)
     return PeerMessageRequest(
         specialist=parse_specialist(str(args["specialist"]).strip()),
         message=str(args.get("message") or ""),
@@ -381,6 +389,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         acceptance=str(args.get("acceptance") or ""),
         wait=raw_wait if isinstance(raw_wait, bool) else False,
         cancel_task_id=str(args.get("cancel_task_id") or ""),
+        clear_context=raw_clear if isinstance(raw_clear, bool) else False,
     )
 
 
@@ -577,6 +586,7 @@ class NikaScheduler:
             self._deps.ledger,
             self._deps.store,
             specialists=peers,
+            scheduler=self,
         )
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
@@ -1123,13 +1133,36 @@ class NikaScheduler:
         cancel_note = await self._cancel_peer_task(
             parent.thread_key, req.cancel_task_id
         )
+        clear_note = ""
+        if req.clear_context:
+            from .clear_ops import clear_for_session
+
+            cleared = await clear_for_session(
+                self,
+                thread_key=parent.thread_key,
+                specialist=str(req.specialist),
+            )
+            if not cleared.get("ok"):
+                code = str(cleared.get("code") or "clear_failed")
+                err = str(cleared.get("error") or "清空上下文失败")
+                return Completed(
+                    f"{cancel_note}"
+                    f"[clear_context failed | specialist={req.specialist} "
+                    f"| code={code}] {err}\n未清空上下文，未派发新任务。"
+                )
+            before = int(cleared.get("before_tokens") or 0) / 1000
+            after = int(cleared.get("after_tokens") or 0) / 1000
+            clear_note = (
+                f"[cleared {req.specialist} context: "
+                f"{before:.1f}k -> {after:.1f}k tokens]\n"
+            )
         if not req.message:
-            return Completed(cancel_note.strip())
+            return Completed(f"{cancel_note}{clear_note}".strip())
         call_key = ctx.operation_id or f"message_{ctx.turn}_{ctx.step}"
         result = await self._execute_peer_message_child(
             parent, req, call_key=call_key
         )
-        return Completed(f"{cancel_note}{result.content}")
+        return Completed(f"{clear_note}{cancel_note}{result.content}")
 
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Resolve the active (or freshly rotated) DM topic for one chat."""
@@ -3660,6 +3693,37 @@ class NikaScheduler:
         )
         return res
 
+    async def _control_clear(self, action: ControlAction) -> dict[str, Any]:
+        from nika.core.progress import specialist_label
+
+        from .clear_ops import clear_for_session
+
+        res = await clear_for_session(
+            self, thread_key=action.thread_key, specialist=action.target
+        )
+        role = str(res.get("specialist") or "main")
+        detail: dict[str, Any] = {"specialist": role}
+        if res.get("ok"):
+            before = int(res.get("before_tokens") or 0) / 1000
+            after = int(res.get("after_tokens") or 0) / 1000
+            detail["text"] = (
+                f"🧹 已清空 {specialist_label(role)} 上下文"
+                f"（{before:.1f}k → {after:.1f}k tokens）"
+            )
+            ctx = res.get("context")
+            if isinstance(ctx, dict):
+                detail["context"] = ctx
+        else:
+            detail["text"] = str(res.get("error") or "清空上下文失败")
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail=detail,
+        )
+        return res
+
     async def _control_resume(self, action: ControlAction) -> dict[str, Any]:
         tid = await self.resume_interrupted(action.thread_key, note=action.text)
         if tid is None:
@@ -4000,6 +4064,8 @@ class NikaScheduler:
                 return {**receipt, "duplicate": True}
         if action.action == ControlActionKind.COMPACT:
             res = await self._control_compact(action)
+        elif action.action == ControlActionKind.CLEAR:
+            res = await self._control_clear(action)
         else:
             handlers = {
                 ControlActionKind.STOP: self._control_stop,

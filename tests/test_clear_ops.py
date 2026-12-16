@@ -1,0 +1,872 @@
+"""Adversarial and end-to-end tests for `/clear` (in-place EPOCH)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import (
+    ApprovalPolicy,
+    Event,
+    EventStore,
+    EventType,
+    LoopConfig,
+    Message,
+    NewEvent,
+    SurfaceOp,
+    ToolCall,
+    ToolEffect,
+    ToolSpec,
+    ValidatedCall,
+)
+from nextloop.adapters.capabilities import attach_writer_with_check
+from nextloop.events.approval import (
+    approval_requested_event,
+    make_approval_request,
+)
+from nextloop.events.codec import message_to_data
+from nextloop.events.project import (
+    make_working_context_message,
+    project_events,
+)
+from nextloop.events.repair import repair_events
+
+from nika.contracts import (
+    ReplyKind,
+    ReplyTarget,
+    SessionIdentity,
+    SpecialistId,
+    TaskKind,
+    TaskStatus,
+)
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.clear_ops import clear_for_session
+from nika.runtime.feishu_commands import handle_feishu_slash_command
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import (
+    REPO_ROOT,
+    StaticModelProvider,
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+)
+
+_STATIC = Path(REPO_ROOT) / "src/nika/web/static"
+
+
+def _packs() -> Any:
+    return make_minimal_packs(
+        SpecialistId.MAIN, SpecialistId.CODER, SpecialistId.EVAL
+    )
+
+
+def _user_ev(turn: int, text: str, *, input_id: str = "") -> NewEvent:
+    payload: dict[str, Any] = {
+        "message": message_to_data(Message("user", text))
+    }
+    if input_id:
+        payload["input_id"] = input_id
+    return NewEvent(
+        EventType.USER_MESSAGE,
+        turn,
+        1,
+        surface_op=SurfaceOp.APPEND,
+        payload=payload,
+    )
+
+
+def _assistant_ev(
+    turn: int, text: str, *, calls: Sequence[ToolCall] = ()
+) -> NewEvent:
+    return NewEvent(
+        EventType.ASSISTANT_MESSAGE,
+        turn,
+        1,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "message": message_to_data(
+                Message("assistant", text, tool_calls=tuple(calls))
+            )
+        },
+    )
+
+
+def _closed_turn(turn: int = 1, text_size: int = 4_000) -> list[NewEvent]:
+    text = f"turn{turn} secret_context " * max(4, text_size // 22)
+    call = ToolCall(call_id=f"c{turn}", name="read", arguments='{"path":"a"}')
+    return [
+        NewEvent(
+            EventType.INPUT_ACCEPTED,
+            turn,
+            0,
+            payload={"input_id": f"in{turn}", "content": text},
+        ),
+        NewEvent(EventType.TURN_START, turn, 0),
+        NewEvent(EventType.STEP_START, turn, 1),
+        _user_ev(turn, text, input_id=f"in{turn}"),
+        _assistant_ev(turn, f"answer_{turn} " * 120, calls=[call]),
+        NewEvent(
+            EventType.TOOL_CALL,
+            turn,
+            1,
+            payload={"call_id": f"c{turn}", "name": "read", "arguments": "{}"},
+        ),
+        NewEvent(
+            EventType.TOOL_RESULT,
+            turn,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "call_id": f"c{turn}",
+                "name": "read",
+                "outcome": {"kind": "completed", "result": "TOOL_SECRET"},
+                "message": message_to_data(
+                    Message(
+                        "tool",
+                        "TOOL_SECRET",
+                        tool_call_id=f"c{turn}",
+                        name="read",
+                    )
+                ),
+            },
+        ),
+        NewEvent(EventType.STEP_END, turn, 1, payload={"status": "final"}),
+        NewEvent(
+            EventType.TURN_END, turn, 1, payload={"status": "succeeded"}
+        ),
+    ]
+
+
+async def _write_events(
+    store: EventStore, sid: str, drafts: Sequence[NewEvent]
+) -> tuple[Event, ...]:
+    epoch, seq, _ = await store.attach_writer(sid, force=True)
+    if drafts:
+        await store.append(sid, epoch, seq + 1, drafts)
+    return tuple(await store.load_recovery(sid))
+
+
+async def _seed_done_specialist(
+    sched: NikaScheduler,
+    tk: str,
+    role: str = "coder",
+    *,
+    event_suffix: str = "1",
+) -> str:
+    task = await sched._deps.ledger.create_card_agent_task(
+        ChildTaskSpec(
+            parent_task_id=None,
+            origin_event_id=f"ev_seed_{role}_{event_suffix}",
+            origin_call_id=None,
+            thread_key=tk,
+            kind=TaskKind.DISPATCH,
+            specialist=role,
+            depth=0,
+            prompt=f"seed {role}",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    await sched._deps.ledger.set_task_status(task.task_id, TaskStatus.DONE)
+    await _write_events(sched._deps.store, task.session_id, _closed_turn())
+    return task.session_id
+
+
+def _project_texts(surface: Sequence[Event], sid: str) -> tuple[str, Any]:
+    proj = project_events(
+        surface,
+        session_id=sid,
+        turn=10,
+        step=1,
+        config=LoopConfig(system_prompt="coder"),
+        tools=(),
+    )
+    return "\n".join(m.content for m in proj.request.messages), proj
+
+
+async def test_clear_epoch_drops_history_and_working_context(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_basic"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk)
+        wc = make_working_context_message(
+            "TOP_SECRET_WORKING_CONTEXT", scope="session"
+        )
+        await _write_events(
+            storage.store,
+            sid,
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": message_to_data(wc),
+                        "working_context": wc.provider_data["working_context"],
+                    },
+                )
+            ],
+        )
+        before_surface = tuple(await storage.store.load_surface(sid))
+        _, before_proj = _project_texts(before_surface, sid)
+        assert before_proj.working_context is not None
+
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is True
+        assert res["action"] == "clear"
+        assert res["after_tokens"] < res["before_tokens"]
+
+        surface = tuple(await storage.store.load_surface(sid))
+        assert len(surface) == 1
+        assert surface[0].event_type == EventType.COMPACTION
+        assert surface[0].surface_op == SurfaceOp.EPOCH
+        text, proj = _project_texts(surface, sid)
+        assert "secret_context" not in text
+        assert "answer_1" not in text
+        assert "TOOL_SECRET" not in text
+        assert "TOP_SECRET_WORKING_CONTEXT" not in text
+        assert proj.working_context is None
+
+        # Second clear is idempotent: no extra EPOCH appended.
+        res2 = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res2["ok"] is True
+        assert res2["before_tokens"] == res2["after_tokens"]
+        assert len(await storage.store.load_surface(sid)) == 1
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_main_running_clears_idle_peer_via_team_ctl_and_message_peer(
+    tmp_path: Path,
+) -> None:
+    provider = StaticModelProvider("fresh review done")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, runtime, packs=_packs())
+    )
+    tk = "web:clear_from_main"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        main_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_main_run",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="orchestrate",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.mark_task_running(main_task.task_id)
+        thread = await sched._deps.ledger.get_thread(tk)
+        assert thread is not None and thread.active_task_id == main_task.task_id
+        sid = await _seed_done_specialist(sched, tk, "coder")
+        eval_sid = await _seed_done_specialist(sched, tk, "eval")
+
+        ident = SessionIdentity(
+            session_id=main_task.session_id,
+            task_id=main_task.task_id,
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+        scoped = runtime.scope(ident, frozenset({"team_ctl", "message_peer"}))
+
+        # 1) team_ctl(action="clear") while main itself is RUNNING.
+        out = await scoped.execute(
+            ToolCall("tc1", "team_ctl", '{"action":"clear","specialist":"eval"}'),
+            {"action": "clear", "specialist": "eval"},
+            session_id=main_task.session_id,
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert getattr(out, "is_error", False) is False
+        assert "eval" in str(getattr(out, "content", ""))
+        eval_surface = await storage.store.load_surface(eval_sid)
+        assert len(eval_surface) == 1
+        assert eval_surface[0].surface_op == SurfaceOp.EPOCH
+
+        # 2) message_peer(clear_context=True) atomically clears then dispatches.
+        out2 = await scoped.execute(
+            ToolCall(
+                "tc2",
+                "message_peer",
+                json.dumps(
+                    {
+                        "specialist": "coder",
+                        "message": "review fresh diff",
+                        "clear_context": True,
+                    }
+                ),
+            ),
+            {
+                "specialist": "coder",
+                "message": "review fresh diff",
+                "clear_context": True,
+            },
+            session_id=main_task.session_id,
+            turn=1,
+            step=2,
+            cancel=asyncio.Event(),
+        )
+        assert getattr(out2, "is_error", False) is False
+        assert "task_id=" in str(getattr(out2, "content", ""))
+        coder_surface = tuple(await storage.store.load_surface(sid))
+        assert len(coder_surface) == 1
+        assert coder_surface[0].surface_op == SurfaceOp.EPOCH
+
+        await sched._deps.ledger.set_task_status(
+            main_task.task_id, TaskStatus.DONE
+        )
+        await sched.drain()
+        coder_reqs = [
+            "\n".join(m.content for m in req.messages)
+            for req in provider.requests
+            if any("review fresh diff" in m.content for m in req.messages)
+        ]
+        assert coder_reqs, "coder follow-up should have called the model"
+        sent = coder_reqs[0]
+        assert "secret_context" not in sent
+        assert "TOOL_SECRET" not in sent
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_rejects_busy_target_and_message_peer_fails_closed(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), runtime, packs=_packs())
+    )
+    tk = "web:clear_busy"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        main_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_main_busy",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="orchestrate",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.set_task_status(
+            main_task.task_id, TaskStatus.DONE
+        )
+        coder_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_coder_busy",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="running work",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        sid = coder_task.session_id
+        await _write_events(storage.store, sid, _closed_turn())
+        before_history = await storage.store.load_recovery(sid)
+
+        # Queued target task -> busy.
+        res_q = await clear_for_session(
+            sched, thread_key=tk, specialist="coder"
+        )
+        assert res_q["ok"] is False and res_q["code"] == "session_busy"
+
+        # Running target task -> busy, and message_peer(clear_context=True)
+        # must fail closed without creating a new child task.
+        await sched._deps.ledger.mark_task_running(coder_task.task_id)
+        res_r = await clear_for_session(
+            sched, thread_key=tk, specialist="coder"
+        )
+        assert res_r["ok"] is False and res_r["code"] == "session_busy"
+
+        ident = SessionIdentity(
+            session_id=main_task.session_id,
+            task_id=main_task.task_id,
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+        scoped = runtime.scope(ident, frozenset({"message_peer"}))
+        out = await scoped.execute(
+            ToolCall(
+                "tc_busy",
+                "message_peer",
+                '{"specialist":"coder","message":"should not dispatch","clear_context":true}',
+            ),
+            {
+                "specialist": "coder",
+                "message": "should not dispatch",
+                "clear_context": True,
+            },
+            session_id=main_task.session_id,
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        text = str(getattr(out, "content", ""))
+        assert "session_busy" in text or "正在运行" in text
+        tasks = await sched._deps.ledger.list_tasks_for_thread(tk)
+        assert [t.task_id for t in tasks if t.specialist == "coder"] == [
+            coder_task.task_id
+        ]
+        assert await storage.store.load_recovery(sid) == before_history
+        await sched._deps.ledger.set_task_status(
+            coder_task.task_id, TaskStatus.FAILED
+        )
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_rejects_pending_approval_and_pending_inputs(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_guards"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk)
+        spec = ToolSpec(
+            name="bash",
+            description="run",
+            parameters={"type": "object", "properties": {}},
+            effect=ToolEffect.NON_IDEMPOTENT,
+            approval=ApprovalPolicy(version="1"),
+        )
+        call = ToolCall(
+            call_id="c1",
+            name="bash",
+            arguments='{"command":"ls"}',
+            operation_id="op1",
+        )
+        req = make_approval_request(
+            [ValidatedCall(call=call, spec=spec, arguments={"command": "ls"})],
+            turn=1,
+            step=1,
+        )
+        assert req is not None
+        await _write_events(
+            storage.store, sid, [approval_requested_event(req)]
+        )
+        seq_before = (await storage.store.load_recovery(sid))[-1].seq
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is False and res["code"] == "approval_pending"
+        assert (await storage.store.load_recovery(sid))[-1].seq == seq_before
+
+        # Resolve approval, then leave an unconsumed INPUT_ACCEPTED.
+        await _write_events(
+            storage.store,
+            sid,
+            [
+                NewEvent(
+                    EventType.APPROVAL_REJECTED,
+                    1,
+                    1,
+                    payload={
+                        "approval_id": req.approval_id,
+                        "origin_turn": 1,
+                        "origin_step": 1,
+                        "decisions": {"op1": False},
+                    },
+                ),
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    2,
+                    0,
+                    payload={"input_id": "unconsumed", "content": "pending msg"},
+                ),
+            ],
+        )
+        res2 = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res2["ok"] is False and res2["code"] == "pending_inputs"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_repairs_interrupted_turn_before_epoch(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_repair"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk)
+        # Simulate a crashed turn 2 with an unclosed tool call.
+        call = ToolCall(call_id="c2", name="bash", arguments='{"command":"ls"}')
+        await _write_events(
+            storage.store,
+            sid,
+            [
+                NewEvent(EventType.TURN_START, 2, 0),
+                NewEvent(EventType.STEP_START, 2, 1),
+                _user_ev(2, "crash turn", input_id="in2"),
+                _assistant_ev(2, "", calls=[call]),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    2,
+                    1,
+                    payload={
+                        "call_id": "c2",
+                        "name": "bash",
+                        "arguments": "{}",
+                        "resources": ["bash"],
+                    },
+                ),
+            ],
+        )
+        history = await storage.store.load_recovery(sid)
+        assert repair_events(history).interrupted_turns == (2,)
+
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is True
+        after_history = await storage.store.load_recovery(sid)
+        assert repair_events(after_history).interrupted_turns == ()
+        surface = tuple(await storage.store.load_surface(sid))
+        assert len(surface) == 1
+        assert surface[0].surface_op == SurfaceOp.EPOCH
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_cas_concurrent_write_rolls_back(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_cas"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk)
+        real_attach = attach_writer_with_check
+
+        async def _racing_attach(
+            store: Any, session_id: str, check: Any, **kwargs: Any
+        ) -> Any:
+            epoch, seq, _ = await store.attach_writer(session_id)
+            await store.append(
+                session_id,
+                epoch,
+                seq + 1,
+                [
+                    NewEvent(
+                        EventType.USER_MESSAGE,
+                        2,
+                        1,
+                        surface_op=SurfaceOp.APPEND,
+                        payload={
+                            "message": message_to_data(
+                                Message("user", "concurrent human input")
+                            )
+                        },
+                    )
+                ],
+            )
+            return await real_attach(store, session_id, check, **kwargs)
+
+        monkeypatch.setattr(
+            "nika.runtime.clear_ops.attach_writer_with_check", _racing_attach
+        )
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is False and res["code"] == "concurrent_update"
+        history = await storage.store.load_recovery(sid)
+        assert not any(e.surface_op == SurfaceOp.EPOCH for e in history)
+        assert "concurrent human input" in str(history[-1].payload)
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+@asynccontextmanager
+async def _http_client(deps: HttpDaemonDeps) -> AsyncIterator[httpx.AsyncClient]:
+    app = create_http_app(deps)
+    client = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    )
+    login = await client.post("/auth/login", json={"password": "pw"})
+    client.cookies.set("nika_session", login.cookies["nika_session"])
+    try:
+        yield client
+    finally:
+        await client.aclose()
+
+
+async def test_web_post_control_and_feishu_slash_clear_routes(
+    tmp_path: Path,
+) -> None:
+    from nika.im.feishu import FeishuAdapter
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "feishu:dm:oc_clear"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "feishu")
+        coder_sid = await _seed_done_specialist(sched, tk, "coder", event_suffix="a")
+        main_sid = await _seed_done_specialist(sched, tk, "main", event_suffix="b")
+
+        deps = HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(scheduler=sched, allowlist=frozenset()),
+            auth=SingleUserAuth.from_plaintext("pw"),
+            ledger=sched._deps.ledger,
+            scheduler=sched,
+            event_bus=sched._deps.event_bus,
+        )
+        async with _http_client(deps) as client:
+            res = await client.post(
+                f"/api/threads/{tk}/control",
+                json={"action": "clear", "target": "coder"},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["ok"] is True and body["action"] == "clear"
+            assert body["context"]["session_id"] == coder_sid
+        surface = await storage.store.load_surface(coder_sid)
+        assert len(surface) == 1 and surface[0].surface_op == SurfaceOp.EPOCH
+
+        # Feishu `/clear` clears the focused specialist (main by default).
+        reply = await handle_feishu_slash_command(
+            "/clear", thread_key=tk, actor_id="ou_u", scheduler=sched
+        )
+        assert reply is not None and "已清空" in reply
+        main_surface = await storage.store.load_surface(main_sid)
+        assert len(main_surface) == 1
+        assert main_surface[0].surface_op == SurfaceOp.EPOCH
+
+        # `/clear coder` after new history + unknown role guard.
+        await _write_events(storage.store, coder_sid, _closed_turn(turn=5))
+        reply2 = await handle_feishu_slash_command(
+            "/clear coder", thread_key=tk, actor_id="ou_u", scheduler=sched
+        )
+        assert reply2 is not None and "coder" in reply2 and "已清空" in reply2
+        assert len(await storage.store.load_surface(coder_sid)) == 1
+
+        bad = await handle_feishu_slash_command(
+            "/clear nonexistent", thread_key=tk, actor_id="ou_u", scheduler=sched
+        )
+        assert bad is not None and "未知分身" in bad
+
+        # File paths like `/clear/notes.md` are not intercepted as commands.
+        passthrough = await handle_feishu_slash_command(
+            "/clear/notes.md", thread_key=tk, actor_id="ou_u", scheduler=sched
+        )
+        assert passthrough is None
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def _run_node(script: str) -> dict[str, Any]:
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    return dict(json.loads(proc.stdout))
+
+
+def test_web_slash_clear_router_and_hud() -> None:
+    out = _run_node(
+        f"import {{ RESERVED_SLASH_NAMES }} from '{_STATIC}/slash_skills.js';\n"
+        f"import {{ SlashCommandRouter }} from '{_STATIC}/slash_commands.js';\n"
+        f"import {{ buildSlashDefinitions, buildRootCommands }} from '{_STATIC}/palette_items.js';\n"
+        "const calls = [];\n"
+        "const actions = { clearContext: (arg) => calls.push(arg || '') };\n"
+        "const defs = buildSlashDefinitions(actions);\n"
+        "const roots = buildRootCommands(() => ({ specialist: 'main' }), actions);\n"
+        "const router = new SlashCommandRouter(null, {\n"
+        "  clearContext: (arg) => calls.push('router:' + (arg || '')),\n"
+        "  slashCommands: () => defs,\n"
+        "});\n"
+        "const r1 = router.execute('/clear');\n"
+        "const r2 = router.execute('/clear coder');\n"
+        "const r3 = router.execute('/clear/notes.md');\n"
+        "const r4 = router.execute('/clear.py');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  r1, r2, r3, r4, calls,\n"
+        "  reserved: RESERVED_SLASH_NAMES.has('clear'),\n"
+        "  inSlash: defs.some((d) => d.cmd === '/clear'),\n"
+        "  inRoot: roots.some((d) => d.hint === '/clear'),\n"
+        "}));"
+    )
+    assert out["r1"] == "handled"
+    assert out["r2"] == "handled"
+    assert out["r3"] is False
+    assert out["r4"] is False
+    assert out["calls"] == ["router:", "router:coder"]
+    assert out["reserved"] is True
+    assert out["inSlash"] is True
+    assert out["inRoot"] is True
+
+    hud_out = _run_node(
+        f"import {{ ContextHudController }} from '{_STATIC}/context_hud.js';\n"
+        "const posts = [];\n"
+        "const notes = [];\n"
+        "let failNext = false;\n"
+        "const doc = { addEventListener: () => {}, getElementById: () => null };\n"
+        "const win = { setTimeout: () => 1, clearTimeout: () => {} };\n"
+        "const hud = new ContextHudController(doc, win, {\n"
+        "  api: async (path, opts) => {\n"
+        "    posts.push({ path, body: JSON.parse(opts.body) });\n"
+        "    const payload = failNext\n"
+        "      ? { ok: false, action: 'clear', error: '分身正在运行' }\n"
+        "      : { ok: true, action: 'clear', context: { session_id: 's1', used_tokens: 42, updated_seq: 9, totals: {} } };\n"
+        "    return { ok: true, status: 200, json: async () => payload };\n"
+        "  },\n"
+        "  notify: (msg) => notes.push(msg),\n"
+        "});\n"
+        "hud.target = { threadKey: 'web:t', specialist: 'coder', sessionId: 's1' };\n"
+        "await hud.clear('');\n"
+        "const stored = hud.bySession.get('s1')?.used_tokens;\n"
+        "failNext = true;\n"
+        "await hud.clear('eval');\n"
+        "process.stdout.write(JSON.stringify({ posts, stored, notes }));"
+    )
+    assert hud_out["posts"] == [
+        {
+            "path": "/api/threads/web%3At/control",
+            "body": {"action": "clear", "target": "coder"},
+        },
+        {
+            "path": "/api/threads/web%3At/control",
+            "body": {"action": "clear", "target": "eval"},
+        },
+    ]
+    assert hud_out["stored"] == 42
+    assert hud_out["notes"] and "分身正在运行" in hud_out["notes"][0]
+
+
+async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import nika.runtime.clear_ops as clear_ops_mod
+    from nika.runtime.compact_ops import _COMPACT_LOCKS
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_locks"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk, "coder")
+        nd_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_coder_nd",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="plan pending",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert nd_task.session_id == sid
+        await sched._deps.ledger.mark_task_running(nd_task.task_id)
+        await sched._deps.ledger.set_task_status(
+            nd_task.task_id, TaskStatus.NEED_DECISION
+        )
+        res_nd = await clear_for_session(
+            sched, thread_key=tk, specialist="coder"
+        )
+        assert res_nd["ok"] is False and res_nd["code"] == "approval_pending"
+        await sched._deps.ledger.set_task_status(nd_task.task_id, TaskStatus.DONE)
+
+        # While /compact holds the session lock, /clear backs off cleanly.
+        compact_lock = asyncio.Lock()
+        await compact_lock.acquire()
+        _COMPACT_LOCKS[sid] = compact_lock
+        try:
+            res_c = await clear_for_session(
+                sched, thread_key=tk, specialist="coder"
+            )
+            assert res_c["ok"] is False and res_c["code"] == "compact_in_progress"
+        finally:
+            compact_lock.release()
+            _COMPACT_LOCKS.pop(sid, None)
+
+        # Two concurrent /clear calls: the second gets clear_in_progress.
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        real_execute = clear_ops_mod._execute_clear
+
+        async def _slow_execute(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            entered.set()
+            await release.wait()
+            return await real_execute(*args, **kwargs)
+
+        monkeypatch.setattr(clear_ops_mod, "_execute_clear", _slow_execute)
+        first = asyncio.create_task(
+            clear_for_session(sched, thread_key=tk, specialist="coder")
+        )
+        await entered.wait()
+        second = await clear_for_session(
+            sched, thread_key=tk, specialist="coder"
+        )
+        assert second["ok"] is False and second["code"] == "clear_in_progress"
+        release.set()
+        first_res = await first
+        assert first_res["ok"] is True
+        assert clear_ops_mod.clear_lock_for(sid) is None
+    finally:
+        await sched.close()
+        await storage.close()
