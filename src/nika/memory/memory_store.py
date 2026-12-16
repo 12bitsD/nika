@@ -32,6 +32,10 @@ logger = logging.getLogger(__name__)
 L0_MAX_BYTES = 6000
 L0_MAX_LINES = 200
 MAX_PREFERENCES_PER_DOMAIN = 32
+MAX_L0_PREFERENCES = 40
+_L0_RENDER_SHA_FILE = ".l0_render.sha256"
+_AUTO_BLOCK_START = "<!-- auto:start -->"
+_AUTO_BLOCK_END = "<!-- auto:end -->"
 
 CANONICAL_DOMAINS: dict[str, str] = {
     "user_profile": (
@@ -932,40 +936,64 @@ def _trigrams(text: str) -> set[str]:
     return {compact[i : i + 3] for i in range(max(1, len(compact) - 2))}
 
 
-def _latest_domain_mtime_ns(memory_dir: Path) -> int:
-    dom = Path(memory_dir) / "domains"
-    if dom.is_symlink() or not dom.is_dir():
-        return 0
-    latest = 0
-    for p in dom.glob("*.md"):
-        if p.is_symlink():
-            continue
-        try:
-            latest = max(latest, p.stat().st_mtime_ns)
-        except OSError:
-            continue
-    return latest
+def _has_manual_markers(text: str) -> bool:
+    return any(m in text for m in ("## 人工", "## 手写", "<!-- manual"))
 
 
 def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
-    """Detect a human-edited MEMORY.md that must not be silently overwritten."""
-    mem = Path(memory_dir) / "MEMORY.md"
+    """Detect human edits via last-autogen SHA-256 sidecar and manual markers."""
+    root = Path(memory_dir)
+    mem = root / "MEMORY.md"
     if mem.is_symlink() or not mem.is_file():
         return False
     try:
-        actual = mem.read_text(encoding="utf-8")
-        mtime = mem.stat().st_mtime_ns
-    except OSError:
+        raw = mem.read_bytes()
+        actual = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
         return False
-    if actual.strip() == canonical_render.strip():
-        return False
-    if any(
-        marker in actual for marker in ("## 人工", "## 手写", "<!-- manual")
-    ):
+    if _has_manual_markers(actual):
         return True
-    return bool(actual.strip()) and mtime >= _latest_domain_mtime_ns(
-        Path(memory_dir)
-    )
+    sha_path = root / _L0_RENDER_SHA_FILE
+    if sha_path.is_file() and not sha_path.is_symlink():
+        try:
+            recorded = sha_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            recorded = ""
+        if recorded and hashlib.sha256(raw).hexdigest() == recorded:
+            return False
+    elif "# Nika Memory Index" not in actual:
+        # Legacy pre-L0 MEMORY.md being migrated into domains/ + L0 index.
+        return False
+    return actual != canonical_render
+
+
+def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
+    root = Path(memory_dir)
+    mem = root / "MEMORY.md"
+    if not memory_md_is_hand_edited(root, rendered):
+        atomic_write_text(mem, rendered)
+        digest = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+        try:
+            (root / _L0_RENDER_SHA_FILE).write_text(
+                f"{digest}\n", encoding="utf-8"
+            )
+        except OSError as exc:
+            logger.debug("Could not record L0 render hash: %s", exc)
+        return
+    try:
+        actual = mem.read_text(encoding="utf-8")
+    except OSError:
+        return
+    if _AUTO_BLOCK_START in actual and _AUTO_BLOCK_END in actual:
+        head, rest = actual.split(_AUTO_BLOCK_START, 1)
+        _, tail = rest.split(_AUTO_BLOCK_END, 1)
+        merged = (
+            f"{head}{_AUTO_BLOCK_START}\n{rendered.strip()}\n"
+            f"{_AUTO_BLOCK_END}{tail}"
+        )
+        atomic_write_text(mem, merged)
+        return
+    logger.debug("Skipping L0 auto-write: MEMORY.md contains manual edits")
 
 
 def _l0_atom_visible(atom: Atom, role: str) -> bool:
@@ -1069,27 +1097,30 @@ def render_l0(
     core_line_budget = max(0, max_lines - fixed_lines)
     core_byte_budget = max(0, max_bytes - fixed_bytes)
 
-    if prefs_all or lessons:
-        lesson_quota = lessons[:L0_MAX_LESSONS]
+    redline_lessons = [a for a in lessons if L0_PRIORITY_RE.search(a.text)]
+    redline_ids = {a.id for a in redline_lessons}
+    other_lessons = [a for a in lessons if a.id not in redline_ids]
+    if prefs_all or other_lessons:
+        lesson_quota = other_lessons[:L0_MAX_LESSONS]
         fact_quota = facts[:L0_MAX_FACTS]
     else:
-        lesson_quota = lessons
+        lesson_quota = other_lessons
         fact_quota = facts
-    protected_lessons = lesson_quota[: min(3, len(lesson_quota))]
-    rest_lessons = lesson_quota[len(protected_lessons) :]
     core_prefs = [a for a in high_prefs if _pref_tier(a.text) >= 60]
-    contract_prefs = [a for a in high_prefs if _pref_tier(a.text) < 60]
+    remaining_prefs = [
+        *(a for a in high_prefs if _pref_tier(a.text) < 60),
+        *normal_prefs,
+    ][:MAX_L0_PREFERENCES]
     primary = [
         *core_prefs,
-        *contract_prefs,
-        *normal_prefs,
-        *protected_lessons,
-        *rest_lessons,
+        *redline_lessons,
+        *remaining_prefs,
+        *lesson_quota,
         *fact_quota,
     ]
     primary_ids = {a.id for a in primary}
     overflow = [
-        *[a for a in lessons if a.id not in primary_ids],
+        *[a for a in other_lessons if a.id not in primary_ids],
         *[a for a in facts if a.id not in primary_ids],
     ]
 
@@ -1136,10 +1167,8 @@ def render_l0(
         encoded = rendered.encode()[:max_bytes]
         rendered = encoded.decode("utf-8", errors="ignore")
         rendered = rendered.rsplit("\n", 1)[0] + "\n"
-    if write and not (
-        role == "main" and memory_md_is_hand_edited(Path(memory_dir), rendered)
-    ):
-        atomic_write_text(Path(memory_dir) / "MEMORY.md", rendered)
+    if write:
+        _write_l0_preserving_manual(Path(memory_dir), rendered)
     return rendered
 
 
