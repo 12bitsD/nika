@@ -1956,3 +1956,107 @@ def test_dashboard_quiet_poll_advances_wake_countdown_without_rebuild() -> None:
     assert "刚刚到点" in out["compactBefore"]
     assert "1 分钟后" in out["compactMid"]
     assert out["compactAfter"].endswith("刚刚到点")
+
+
+@pytest.mark.skipif(chromium_bin() is None, reason="chromium missing")
+async def test_dashboard_focus_refresh_debounce_clear_real_chromium(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+
+    import websockets
+
+    base, token, serve_task, server, ledger = await _seed_visual_stack(tmp_path / "focus")
+    for name in ("Alpha", "Beta"):
+        await ledger.create_watch(owner_thread_key="web:o", name=name, goal="g", state="sleeping")
+    chrome, browser_ws = await asyncio.to_thread(spawn_chromium, tmp_path / "chrome")
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
+    try:
+        ws_url = ""
+        async with httpx.AsyncClient(trust_env=False) as hc:
+            targets = (await hc.get(f"{dbg_http}/json/list")).json()
+            page = next((t for t in targets if t.get("type") == "page"), None)
+            if page:
+                ws_url = page["webSocketDebuggerUrl"]
+        assert ws_url
+        host_port = base.split("://", 1)[1]
+        host = host_port.split(":")[0]
+        async with websockets.connect(ws_url, max_size=16_000_000) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd("Runtime.enable")
+            await cdp.cmd(
+                "Network.setCookie",
+                {"name": "nika_session", "value": token, "domain": host, "path": "/"},
+            )
+            await cdp.cmd(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+            )
+            await cdp.cmd("Page.navigate", {"url": base + "/"})
+            await cdp.wait_for("!document.getElementById('appView').classList.contains('hidden')")
+            await cdp.eval("document.getElementById('dashboardBtn').click()")
+            await cdp.wait_for("Boolean(document.querySelector('#dashboardBody .dash-card-link'))")
+            # 1. Focus a [data-focus-key] element and click refresh (full reload),
+            #    then quiet poll. NodeList has no .find() in real Chromium.
+            focus_probe = await cdp.eval(
+                "(async () => {"
+                "const btn = document.querySelector('#dashboardBody [data-focus-key]');"
+                "const key = btn?.dataset?.focusKey || '';"
+                "btn?.focus();"
+                "document.getElementById('dashRefreshBtn').click();"
+                "await new Promise((r) => setTimeout(r, 350));"
+                "const status = document.getElementById('dashboardBody').textContent || '';"
+                "const focusedAfterRefresh = document.activeElement?.dataset?.focusKey || '';"
+                "btn?.focus();"
+                "window.dispatchEvent(new Event('focus'));"
+                "await new Promise((r) => setTimeout(r, 100));"
+                "const focusedAfterPoll = document.activeElement?.dataset?.focusKey || '';"
+                "return { key, focusedAfterRefresh, focusedAfterPoll,"
+                "  loadFailed: status.includes('看板数据加载失败') };"
+                "})()"
+            )
+            assert focus_probe["key"], focus_probe
+            assert focus_probe["loadFailed"] is False, focus_probe
+            assert focus_probe["focusedAfterRefresh"] == focus_probe["key"], focus_probe
+            assert focus_probe["focusedAfterPoll"] == focus_probe["key"], focus_probe
+
+            # 2. Switch to watches, type into search, click clear within 200ms:
+            #    stale debounce must not resurrect the cleared query.
+            debounce_probe = await cdp.eval(
+                "(async () => {"
+                "[...document.querySelectorAll('#dashTabs .dash-tab')].find((b) => b.textContent.trim() === '自动化').click();"
+                "await new Promise((r) => setTimeout(r, 100));"
+                "const s = document.querySelector('#dashboardBody .dash-filter-search');"
+                "s.focus();"
+                "s.value = 'Alpha';"
+                "s.dispatchEvent(new Event('input', { bubbles: true }));"
+                "await new Promise((r) => setTimeout(r, 250));"
+                "const qApplied = s.value;"
+                "const activeHidden = !document.querySelector('#dashboardBody .dash-watch-grid').textContent.includes('Beta');"
+                "s.value = 'Beta';"
+                "s.dispatchEvent(new Event('input', { bubbles: true }));"
+                "document.querySelector('#dashboardBody .dash-filter-bar .hidden, #dashboardBody .dash-filter-bar button:not(.hidden)') && [...document.querySelectorAll('#dashboardBody .dash-filter-bar button')].find((b) => b.textContent.includes('清空筛选')).click();"
+                "await new Promise((r) => setTimeout(r, 300));"
+                "const sAfter = document.querySelector('#dashboardBody .dash-filter-search');"
+                "const liveClear = [...document.querySelectorAll('#dashboardBody .dash-filter-bar button')].find((b) => b.textContent.includes('清空筛选'));"
+                "return { qApplied, activeHidden, clearHidden: liveClear.classList.contains('hidden'),"
+                "  domAfterClear: sAfter.value,"
+                "  alphaShown: document.querySelector('#dashboardBody .dash-watch-grid').textContent.includes('Alpha') };"
+                "})()"
+            )
+            assert debounce_probe == {
+                "qApplied": "Alpha",
+                "activeHidden": True,
+                "clearHidden": True,
+                "domAfterClear": "",
+                "alphaShown": True,
+            }, debounce_probe
+            assert cdp.exceptions == [], cdp.exceptions
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(chrome.pid, signal.SIGKILL)
+        await asyncio.to_thread(chrome.wait, 5)
+        await ledger.close()
