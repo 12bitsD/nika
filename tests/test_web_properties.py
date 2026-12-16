@@ -263,6 +263,8 @@ def test_prop_math_stream_splits_currency_and_code_safety() -> None:
         "- **理论最快**：首屏与 $N$ 无关（$\\Theta(\\log N + V)$）\n",
         "未闭合 $u + v 与 \\(w 保留字面，",
         "下一行 $z_0$ 正常闭合。\n\n",
+        "> 引用内 $q_1$\n>\n> $$\n> q = 2\n> $$\n\n",
+        "- 列表项 $l_1$\n\n  $$\n  l = 2\n  $$\n\n",
     ]
     docs = [
         "".join(rng.choice(fragments) for _ in range(rng.randint(2, 6)))

@@ -16,7 +16,7 @@ export function isKatexLoaded() {
   return Boolean(katexLib);
 }
 
-export function ensureKatexCss(doc = globalThis.document) {
+function ensureKatexCss(doc = globalThis.document) {
   const head = doc?.head || doc?.querySelector?.('head');
   if (!head?.appendChild) {
     return;
@@ -59,19 +59,27 @@ export function onKatexLoaded(fn) {
   return () => katexListeners.delete(fn);
 }
 
-function findMathClose(src, start, closer, multiline) {
+const MD_LINK_DEST_RE = /\]\((?:[a-z][a-z0-9+.-]*:|\/|#|\.\.?\/)/i;
+
+function findMathClose(src, start, closer, { multiline = false, blankLines = false } = {}) {
+  let end = src.length;
   if (multiline) {
-    // A display opener immediately followed by a blank paragraph break is a
-    // stray delimiter, not a formula block.
-    const beforeBlank = src.slice(start).split(/\r?\n[ \t]*\r?\n/, 1)[0];
-    if (!/\S/.test(beforeBlank)) {
+    const rest = src.slice(start);
+    const blankIdx = rest.search(/\r?\n[ \t]*\r?\n/);
+    if (!blankLines) {
+      if (blankIdx !== -1) {
+        end = start + blankIdx;
+      }
+    } else if (blankIdx !== -1 && !/\S/.test(rest.slice(0, blankIdx))) {
+      // A lone display opener immediately followed by a blank paragraph break
+      // is a stray delimiter, not a formula block.
       return -1;
     }
   }
   let j = start;
-  while (j < src.length) {
+  while (j < end) {
     const ch = src[j];
-    if (!multiline && (ch === '\n' || ch === '\r')) {
+    if (!multiline && (ch === '\n' || ch === '\r' || ch === '`' || MD_LINK_DEST_RE.test(src.slice(j, j + 12)))) {
       return -1;
     }
     if (ch === '\\') {
@@ -101,7 +109,7 @@ function scanInlineDollar(src) {
   let j = 1;
   while (j < src.length) {
     const ch = src[j];
-    if (ch === '\n' || ch === '\r') {
+    if (ch === '\n' || ch === '\r' || ch === '`' || (ch === ']' && MD_LINK_DEST_RE.test(src.slice(j, j + 12)))) {
       return null;
     }
     if (ch === '\\') {
@@ -129,29 +137,30 @@ function scanInlineDollar(src) {
   return null;
 }
 
+function scanDisplayMath(src, closer) {
+  const firstLine = src.slice(2).split(/\r?\n/, 1)[0];
+  const close = findMathClose(src, 2, closer, {
+    multiline: true,
+    blankLines: !firstLine.trim(),
+  });
+  if (close > 2) {
+    const tex = src.slice(2, close).trim();
+    if (tex) {
+      return { raw: src.slice(0, close + 2), tex, display: true };
+    }
+  }
+  return null;
+}
+
 function scanMathAt(src) {
   if (src.startsWith('$$')) {
-    const close = findMathClose(src, 2, '$$', true);
-    if (close > 2) {
-      const tex = src.slice(2, close).trim();
-      if (tex) {
-        return { raw: src.slice(0, close + 2), tex, display: true };
-      }
-    }
-    return null;
+    return scanDisplayMath(src, '$$');
   }
   if (src.startsWith('\\[')) {
-    const close = findMathClose(src, 2, '\\]', true);
-    if (close > 2) {
-      const tex = src.slice(2, close).trim();
-      if (tex) {
-        return { raw: src.slice(0, close + 2), tex, display: true };
-      }
-    }
-    return null;
+    return scanDisplayMath(src, '\\]');
   }
   if (src.startsWith('\\(')) {
-    const close = findMathClose(src, 2, '\\)', false);
+    const close = findMathClose(src, 2, '\\)');
     if (close > 2) {
       const tex = src.slice(2, close).trim();
       if (tex) {
@@ -193,7 +202,7 @@ function mathBlockTokenizer(src) {
     return null;
   }
   const after = body.slice(hit.raw.length);
-  if (!hit.raw.includes('\n') && after && !after.startsWith('\n') && after.trim()) {
+  if (!hit.raw.includes('\n') && after.split('\n', 1)[0].trim()) {
     return null;
   }
   const raw = lead + hit.raw;
@@ -302,14 +311,14 @@ function findOnLine(src, start, needle) {
 // outside code fences so IncrementalBlockStream never settles half a formula.
 export function stepDisplayMathFence(state, line) {
   if (state.mathEnd) {
-    if (state.mathAwaitContent && !line.trim()) {
-      state.mathEnd = '';
-      state.mathAwaitContent = false;
-      return false;
+    if (!line.trim()) {
+      if (!state.mathAllowBlank || state.mathAwaitContent) {
+        state.mathEnd = '';
+        return false;
+      }
+      return true;
     }
-    if (line.trim()) {
-      state.mathAwaitContent = false;
-    }
+    state.mathAwaitContent = false;
     const close = findOnLine(line, 0, state.mathEnd);
     if (close !== -1) {
       const after = line.slice(close + state.mathEnd.length).trimStart();
@@ -327,8 +336,10 @@ export function stepDisplayMathFence(state, line) {
   }
   const close = findOnLine(rest, 2, opener);
   if (close === -1) {
+    const openerAlone = !rest.slice(2).trim();
     state.mathEnd = opener;
-    state.mathAwaitContent = !rest.slice(2).trim();
+    state.mathAllowBlank = openerAlone;
+    state.mathAwaitContent = openerAlone;
     return true;
   }
   const after = rest.slice(close + 2).trimStart();
@@ -367,6 +378,8 @@ function renderMathItem(doc, item, lib, loadError) {
       throwOnError: true,
       strict: 'ignore',
       trust: false,
+      maxSize: 10,
+      maxExpand: 1000,
       output: 'htmlAndMathml',
     });
     return span;
@@ -404,7 +417,13 @@ export function hydrateMathElements(root, { doc, katex } = {}) {
   }
   const lib = katex || katexLib;
   if (!lib) {
-    void loadKatex(d).catch(() => {});
+    void loadKatex(d)
+      .then((loaded) => {
+        if (root.isConnected !== false) {
+          hydrateMathElements(root, { doc: d, katex: loaded });
+        }
+      })
+      .catch(() => {});
     return true;
   }
   ensureKatexCss(d);
@@ -445,9 +464,8 @@ export function extractMathSegments(markdownText) {
     const trimmed = line.trim();
     if (!fence && (trimmed.startsWith('$$') || trimmed.startsWith('\\['))) {
       const closer = trimmed.startsWith('$$') ? '$$' : '\\]';
-      const openerLen = 2;
-      const afterOpen = trimmed.slice(openerLen);
-      const closeInLine = findMathClose(afterOpen, 0, closer, false);
+      const afterOpen = trimmed.slice(2);
+      const closeInLine = findMathClose(afterOpen, 0, closer);
       if (closeInLine > 0 && afterOpen.slice(0, closeInLine).trim()) {
         const tex = afterOpen.slice(0, closeInLine).trim();
         const id = items.push({ tex, display: true, raw: line }) - 1;
@@ -458,7 +476,7 @@ export function extractMathSegments(markdownText) {
       let endIdx = idx + 1;
       let closed = false;
       while (endIdx < lines.length) {
-        const closeAt = findMathClose(lines[endIdx], 0, closer, false);
+        const closeAt = findMathClose(lines[endIdx], 0, closer);
         if (closeAt !== -1) {
           const tail = lines[endIdx].slice(0, closeAt).trim();
           if (tail) body.push(tail);

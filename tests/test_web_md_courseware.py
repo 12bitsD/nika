@@ -50,6 +50,26 @@ def test_plain_note_renders_without_toc_or_rich_assets() -> None:
     assert out["mathTex"] == ["a+b"]
 
 
+def test_courseware_extracts_paren_and_bracket_math_delimiters() -> None:
+    out = _run_node(
+        f"import {{ extractMathSegments, hydrateMath }} from '{_STATIC}md_courseware.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const seg = extractMathSegments('行内 \\\\(a+b\\\\) 与\\n\\n\\\\[\\nx = 1\\n\\\\]');\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const p = fakeDoc.createElement('p');\n"
+        "p.appendChild(fakeDoc.createTextNode('MDMATHPLACEHOLDER0TOKEN'));\n"
+        "p.appendChild(fakeDoc.createTextNode('MDMATHPLACEHOLDER1TOKEN'));\n"
+        "host.appendChild(p);\n"
+        "await hydrateMath(host, seg.items, { katex, doc: fakeDoc });\n"
+        "const classes = [];\n"
+        "const walk = (e) => { if (String(e.className || '').startsWith('md-math')) classes.push(e.className); (e.children || []).forEach(walk); };\n"
+        "walk(host);\n"
+        "process.stdout.write(JSON.stringify({ items: seg.items, classes }));"
+    )
+    assert [i["tex"] for i in out["items"]] == ["a+b", "x = 1"]
+    assert out["classes"] == ["md-math", "md-math md-math-display"]
+
+
 def test_math_katex_offline_render_and_syntax_error_reporting() -> None:
     out = _run_node(
         f"import {{ extractMathSegments, hydrateMath }} from '{_STATIC}md_courseware.js';\n"
@@ -852,6 +872,8 @@ async def test_real_browser_chat_stream_math_offline(tmp_path: Path) -> None:
                     '$$' + longTerm + '$$',
                     '',
                     '坏公式 $\\\\frac{1}{$ 结束。',
+                    '',
+                    '遮盖测试 $\\\\smash{\\\\rule[-500em]{1000em}{1000em}}$ 不应溢出。',
                   ].join('\\n');
                   for (let p = 0; p < full.length; p += 17) {
                     view.update(full.slice(0, p + 17), true);
@@ -879,6 +901,9 @@ async def test_real_browser_chat_stream_math_offline(tmp_path: Path) -> None:
                     themeColors[theme] = { katexColor, fg: getComputedStyle(document.documentElement).getPropertyValue('--fg').trim(), bodyColor };
                   }
                   const externalResources = resources.filter((u) => !u.startsWith(location.origin) && !u.startsWith('data:') && !u.startsWith('blob:'));
+                  const ruleEl = host.querySelector('.mord.rule');
+                  const ruleHtml = ruleEl?.closest('.katex-html');
+                  const clipPath = ruleHtml ? getComputedStyle(ruleHtml).clipPath : '';
                   const res = {
                     katexBeforeMath,
                     katexCount: host.querySelectorAll('.katex').length,
@@ -901,6 +926,7 @@ async def test_real_browser_chat_stream_math_offline(tmp_path: Path) -> None:
                     shortDisplayAlign: displays[0] ? getComputedStyle(displays[0]).textAlign : '',
                     themeColors,
                     externalResources,
+                    ruleClipped: clipPath !== '' && clipPath !== 'none',
                   };
                   view.dispose();
                   bubble.remove();
@@ -909,8 +935,9 @@ async def test_real_browser_chat_stream_math_offline(tmp_path: Path) -> None:
             )
             assert isinstance(result, dict), result
             assert result["katexBeforeMath"] == 0, result
-            assert result["katexCount"] >= 8, result
+            assert result["katexCount"] >= 9, result
             assert result["displayCount"] == 3, result
+            assert result["ruleClipped"] is True, result
             assert result["errorCount"] == 1, result
             assert "公式语法错误" in result["errorText"], result
             assert result["currencyKept"] is True, result

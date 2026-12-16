@@ -4693,6 +4693,9 @@ mark.find-hit.active,
 .ap-toc-d4 { padding-left: 34px; opacity: .85; }
 .md-math { padding: 0 1px; vertical-align: baseline; }
 .md-math .katex { font-size: 1.08em; color: inherit; }
+/* Clip smashed/negative-offset TeX boxes (\smash, \rule[-500em]) without
+   changing inline baseline metrics (clip-path is paint-only, unlike overflow). */
+.md-math .katex-html { clip-path: inset(-1em); }
 .md-math-display {
   display: block; max-width: 100%; overflow-x: auto; margin: 10px 0;
   padding: 4px 0; text-align: center;
