@@ -445,9 +445,12 @@ a:hover { border-bottom-color: var(--accent); }
   color: var(--fg);
   font: inherit;
 }
-.th-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; font-size: 11px; line-height: 1.45; color: var(--muted); }
-.th-meta-src { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.th-meta-time { flex: 0 0 auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.th-meta { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 11px; line-height: 1.45; color: var(--muted); }
+/* 静态来源/工作区先省略，动态运行状态与时间戳优先完整保留。 */
+.th-meta-src { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.th-meta-act { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-dim); }
+.th-meta-act:empty { display: none; }
+.th-meta-time { flex: 0 0 auto; margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .th-empty { padding: 20px 10px; color: var(--muted); font-size: 12.5px; text-align: center; }
 .side-foot { padding: 12px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .side-foot .ghost-btn.sm { flex-shrink: 0; min-height: 32px; padding: 3px 6px; gap: 4px; }
@@ -1528,8 +1531,8 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
   .app-view[data-mobile-page="guide"] #mobileGuide { transform: translateX(0); visibility: visible; }
   .m-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: calc(10px + env(safe-area-inset-top)) 12px 10px; border-bottom: 1px solid var(--line); background: var(--surface); min-height: 52px; }
   .m-head-actions { display: flex; flex-shrink: 0; gap: 6px; align-items: center; }
-  .m-title { font-size: 14px; font-weight: 600; white-space: nowrap; }
-  .m-spacer { width: 56px; }
+  .m-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 600; white-space: nowrap; }
+  .m-spacer { width: 56px; flex-shrink: 0; }
   .m-body { flex: 1; overflow-y: auto; padding: 14px 14px calc(24px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 12px; }
   .m-search { padding: 10px 12px; }
   .m-guide-link { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 13px 14px; border: 1px solid var(--line); border-radius: var(--radius-md); background: var(--surface); color: var(--accent); font-size: 13.5px; min-height: 48px; }
@@ -4611,6 +4614,12 @@ mark.find-hit.active,
   .dash-today-card .dash-kpi-value { font-size: 17px; }
   .dash-trace-head { flex-direction: column; align-items: stretch; }
   .dash-trace-actions { justify-content: flex-end; }
+}
+/* ≤360px（含 320px）：收紧移动端页头间距与按钮水平内边距，保住右侧 padding，触控高度仍 ≥36px。 */
+@media (max-width: 360px) {
+  .m-head { gap: 4px; padding-left: calc(8px + env(safe-area-inset-left)); padding-right: calc(8px + env(safe-area-inset-right)); }
+  .m-head-actions { gap: 4px; }
+  .m-head .btn.sm { padding-left: 8px; padding-right: 8px; }
 }
 
 @media (max-width: 380px) {

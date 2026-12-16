@@ -819,9 +819,11 @@ function buildThreadRow(doc, model, row, hooks = {}) {
   meta.className = 'th-meta';
   const src = doc.createElement('span');
   src.className = 'th-meta-src';
+  const act = doc.createElement('span');
+  act.className = 'th-meta-act';
   const time = doc.createElement('span');
   time.className = 'th-meta-time';
-  meta.append(src, time);
+  meta.append(src, act, time);
   item.append(title, meta);
   const begin = (e) => {
     e.stopPropagation();
@@ -909,7 +911,6 @@ function syncThreadRowMeta(model, item, row) {
   const arch = row.archived_at ? ' · 已归档' : '';
   const ws = row.workspace ? ' · ' + row.workspace : '';
   const metaPrefix = sourceLabel(row.source) + arch + ws;
-  const srcText = metaPrefix + (actLabel ? ' · ' + actLabel : '');
   const srcFullText = metaPrefix + (actFullLabel ? ' · ' + actFullLabel : '');
   const timeText = formatTime(row.updated_at);
   const rowTitle = model.titleFor(row.thread_key);
@@ -922,12 +923,21 @@ function syncThreadRowMeta(model, item, row) {
   if (item.getAttribute('aria-label') !== ariaText) {
     item.setAttribute('aria-label', ariaText);
   }
-  const meta = item.children[1];
-  if (meta.children[0].textContent !== srcText) {
-    meta.children[0].textContent = srcText;
+  const meta = item.querySelector('.th-meta');
+  if (!meta) {
+    return;
   }
-  if (meta.children[1].textContent !== timeText) {
-    meta.children[1].textContent = timeText;
+  const srcEl = meta.querySelector('.th-meta-src');
+  const actEl = meta.querySelector('.th-meta-act');
+  const timeEl = meta.querySelector('.th-meta-time');
+  if (srcEl && srcEl.textContent !== metaPrefix) {
+    srcEl.textContent = metaPrefix;
+  }
+  if (actEl && actEl.textContent !== actLabel) {
+    actEl.textContent = actLabel;
+  }
+  if (timeEl && timeEl.textContent !== timeText) {
+    timeEl.textContent = timeText;
   }
 }
 
