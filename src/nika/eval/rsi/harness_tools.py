@@ -211,14 +211,16 @@ def register_main_skill_view(
     repo_root: Path | None,
     trace: list[str],
     state: MainSandboxState,
+    *,
+    skills_dir: Path | None = None,
 ) -> None:
-    """Register skill_view backed by repo skills/ when available."""
-    if repo_root is None:
+    """Register skill_view backed by skills_dir (or repo skills/) if present."""
+    resolved = skills_dir if skills_dir is not None else (
+        repo_root / "skills" if repo_root is not None else None
+    )
+    if resolved is None or not resolved.is_dir():
         return
-    skills_dir = repo_root / "skills"
-    if not skills_dir.is_dir():
-        return
-    skill_reg = SkillRegistry([skills_dir])
+    skill_reg = SkillRegistry([resolved])
     handler = skill_view(skill_reg)
 
     def _wrapped(args: Mapping[str, Any], ctx: ToolContext) -> Any:
