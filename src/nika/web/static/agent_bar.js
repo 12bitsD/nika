@@ -1,13 +1,11 @@
 import { postControl } from './controls.js';
-import { transitionAgentFocus } from './session_state.js';
+import { HIDDEN_AGENTS, transitionAgentFocus } from './session_state.js';
 import {
   TERMINAL_RUN_STATUSES,
   isResumePayload,
   terminalEventStatus,
   threadStore,
 } from './thread_store.js';
-
-const HIDDEN_AGENTS = new Set(['wish']);
 
 const CLOSED_STATES = new Set(['stopped', 'interrupted', 'archived', 'blocked']);
 const SETTLED_KINDS = new Set(['final', 'agent_report', 'error']);
@@ -88,7 +86,12 @@ export class AgentBar {
   }
 
   load(data, threadKey = this.threadKey) {
+    const prevKey = this.threadKey;
+    const prevFocus = this.focus;
     const next = transitionAgentFocus(this, { type: 'sync', threadKey });
+    if (next.threadKey !== (threadKey || '')) {
+      return;
+    }
     this.threadKey = next.threadKey;
     this.focus = next.focus;
     this.agents = new Map();
@@ -119,7 +122,11 @@ export class AgentBar {
     }
     this.agents.set(this.focus, this.agents.get(this.focus) || 'idle');
     this.render();
-    this.hooks.onFocus(this.focus);
+    if (!prevKey || next.focus !== prevFocus || next.threadKey !== prevKey) {
+      this.hooks.onFocus(this.focus);
+    } else {
+      this.hooks.onSession?.();
+    }
   }
 
   trackSession(ev) {
@@ -430,9 +437,10 @@ export class AgentBar {
     }
   }
 
-  refreshAgents(list, seq) {
+  refreshAgents(list, seq = 0) {
+    const items = Array.isArray(list) ? list : [];
     const snapshotSpecs = new Set([this.focus]);
-    for (const a of list || []) {
+    for (const a of items) {
       const spec = String(a?.specialist || '');
       if (spec && !HIDDEN_AGENTS.has(spec)) {
         snapshotSpecs.add(spec);
@@ -445,7 +453,7 @@ export class AgentBar {
         this.presence.delete(spec);
       }
     }
-    this.applyAgentsSnapshot(list, seq);
+    this.applyAgentsSnapshot(items, seq);
     if (!this.agents.has(this.focus)) {
       this.agents.set(this.focus, 'idle');
     }

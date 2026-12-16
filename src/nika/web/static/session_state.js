@@ -1,4 +1,7 @@
-// Pure SSE watermark, terminal-state, turn-order, and resume-parent gates.
+// Pure session UI gates: focus ownership, SSE watermark, terminal-state,
+// turn-order, and resume-parent rules.
+// Focus ownership: fresh entry ('enter') focuses 'main'; explicit user
+// selection ('switch') owns focus changes; background 'sync' never writes focus.
 // NOTE: output_events.seq is a GLOBAL SQLite lastrowid, NOT a per-thread +1 counter.
 // Gaps like 40 -> 103 within one session are normal cross-thread interleaving;
 // missed frames are replayed from SQLite via /events?after_seq=<lastSeq> on reconnect.
@@ -22,9 +25,10 @@ export function shouldRepositionTurn(prevFirstSeq, nextFirstSeq) {
 }
 
 export const DEFAULT_FOCUS = 'main';
+export const HIDDEN_AGENTS = new Set(['wish']);
 
 function sanitizeFocus(spec) {
-  return spec && spec !== 'wish' ? spec : DEFAULT_FOCUS;
+  return spec && !HIDDEN_AGENTS.has(spec) ? spec : DEFAULT_FOCUS;
 }
 
 /**
@@ -35,6 +39,7 @@ function sanitizeFocus(spec) {
  * - 'sync' (history load, agents refresh, epoch reload, reconnect) is the
  *   identity on focus for the bound thread; server-persisted focus_specialist
  *   is intentionally ignored so background updates never steal focus.
+ *   An unbound bar binds on first sync; a mismatched threadKey is ignored.
  */
 export function transitionAgentFocus(state, action) {
   const threadKey = state?.threadKey || '';
@@ -46,10 +51,10 @@ export function transitionAgentFocus(state, action) {
     return { threadKey, focus: sanitizeFocus(action.specialist) };
   }
   const target = action.threadKey || '';
-  if (target !== threadKey) {
-    return { threadKey: target, focus: DEFAULT_FOCUS };
+  if (threadKey && target !== threadKey) {
+    return { threadKey, focus };
   }
-  return { threadKey, focus };
+  return { threadKey: target, focus };
 }
 
 export function isSameOpenSession({
@@ -57,12 +62,14 @@ export function isSameOpenSession({
   currentKey,
   openedKey,
   sessionKey,
+  agentBarKey = targetKey,
 }) {
   return Boolean(
     targetKey &&
       targetKey === currentKey &&
       openedKey === targetKey &&
-      sessionKey === targetKey,
+      sessionKey === targetKey &&
+      agentBarKey === targetKey,
   );
 }
 
