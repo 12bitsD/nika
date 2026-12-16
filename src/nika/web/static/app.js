@@ -334,7 +334,13 @@ class NikaApp {
         this.findBar?.onThreadChange(tk);
       },
       onConnState: (text) => this.handleConnState(text),
-      runningSuffix: () => describeConnectionUi(this.connState).runningSuffix,
+      runningSuffix: () => {
+        const suffix = describeConnectionUi(this.connState).runningSuffix;
+        if (suffix && String(this.runLabel || '').includes('待同步')) {
+          return '';
+        }
+        return suffix;
+      },
       onThreadOpen: (tk) => {
         this.ctxHud?.reset(tk);
         this.notifications?.notifyThreadSeen(tk);
@@ -525,6 +531,7 @@ class NikaApp {
       status: text,
       now: Date.now(),
     });
+    this.feed?.setConnectionState(this.connState.status);
     if (this.connState.status === 'live') {
       if (this.connTimer !== null) {
         clearTimeout(this.connTimer);
