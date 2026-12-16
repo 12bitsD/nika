@@ -462,3 +462,34 @@ def test_loading_css_uses_shared_token_and_single_reduced_motion_block() -> None
     assert "font-size: var(--text-sm);" in rule
     assert "12.5px" not in rule
     assert css.count(".feed-loading-dots i") == 3
+
+
+def test_horizontal_touch_swipe_does_not_unpin_while_vertical_drag_does() -> None:
+    out = _run_node(
+        f"import {{ SmartScrollController }} from '{_STATIC}smart_scroll.js';\n"
+        "const el = new FakeEl('main');\n"
+        "el.clientHeight = 600;\n"
+        "el.scrollHeight = 9000;\n"
+        "el.scrollTop = 8400;\n"
+        "const sc = new SmartScrollController(fakeDoc, el);\n"
+        "sc.lastTop = 8400;\n"
+        "sc.pinned = true;\n"
+        "sc._settle = { active: true };\n"
+        "el.listeners.touchstart({ touches: [{ clientX: 500, clientY: 300 }] });\n"
+        "el.listeners.touchmove({ touches: [{ clientX: 380, clientY: 309 }] });\n"
+        "const pinnedAfterHorizontal = sc.pinned;\n"
+        "const pillHiddenAfterHorizontal = !sc.pill.classList.contains('hidden');\n"
+        "const settleAfterHorizontal = sc._settle.active;\n"
+        "el.listeners.touchend();\n"
+        "el.listeners.touchstart({ touches: [{ clientX: 500, clientY: 300 }] });\n"
+        "el.listeners.touchmove({ touches: [{ clientX: 498, clientY: 310 }] });\n"
+        "el.listeners.touchend();\n"
+        "const modeAfterVertical = sc.mode;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  pinnedAfterHorizontal, pillHiddenAfterHorizontal, settleAfterHorizontal, modeAfterVertical,\n"
+        "}));"
+    )
+    assert out["pinnedAfterHorizontal"] is True
+    assert out["pillHiddenAfterHorizontal"] is False
+    assert out["settleAfterHorizontal"] is True
+    assert out["modeAfterVertical"] == "READING"
