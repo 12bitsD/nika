@@ -49,7 +49,9 @@ def _tgz(files: dict[str, bytes], *, declared_size: int | None = None) -> bytes:
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for name, data in files.items():
             info = tarfile.TarInfo(name)
-            info.size = declared_size if declared_size is not None else len(data)
+            info.size = (
+                declared_size if declared_size is not None else len(data)
+            )
             tf.addfile(info, io.BytesIO(data))
     return buf.getvalue()
 
@@ -92,7 +94,9 @@ def test_invalid_skill_leaves_no_staging_and_plans_are_bounded(
     assert _staging_dirs(tmp_path) == []
 
     clock = [1000.0]
-    monkeypatch.setattr(plugin_convert, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(
+        plugin_convert, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
     review = mgr.review(_skill_snapshot())
     plan_id = review["plan_id"]
     assert plan_id
@@ -105,7 +109,9 @@ def test_invalid_skill_leaves_no_staging_and_plans_are_bounded(
     assert _staging_dirs(tmp_path) == []
 
 
-def test_install_consumes_plan_and_discard_cleans_pending(tmp_path: Path) -> None:
+def test_install_consumes_plan_and_discard_cleans_pending(
+    tmp_path: Path,
+) -> None:
     mgr = ConversionManager(tmp_path)
     review = mgr.review(_skill_snapshot())
     plan_id = review["plan_id"]
@@ -147,7 +153,8 @@ def test_pure_skill_rejects_scripts_dsh_and_override_bypass(
     if use_override:
         with pytest.raises(ValueError):
             mgr.review_override(
-                snap, {"kind": "skill_doc", "skill_path": "skills/demo/SKILL.md"}
+                snap,
+                {"kind": "skill_doc", "skill_path": "skills/demo/SKILL.md"},
             )
         return
     review = mgr.review(snap)
@@ -161,7 +168,10 @@ def test_mcp_dsh_expression_rejected(tmp_path: Path) -> None:
         "evil",
         "1.0.0",
         {},
-        {"package.json": b"{}", "mcp.json": json.dumps({"command": "!!js/evil"}).encode()},
+        {
+            "package.json": b"{}",
+            "mcp.json": json.dumps({"command": "!!js/evil"}).encode(),
+        },
     )
     review = mgr.review(snap)
     assert not review["plan_id"]
@@ -183,7 +193,10 @@ def test_mcp_install_preserves_multiline_toml_and_custom_roles(
     parsed = tomllib.loads(config.read_text(encoding="utf-8"))
     assert parsed["models"]["kimi"]["model_id"] == "k3.1-pro"
     assert parsed["specialists"]["main"]["model"] == "kimi"
-    assert sorted(parsed["specialists"]["main"]["mcp"]) == ["demo_mcp", "existing"]
+    assert sorted(parsed["specialists"]["main"]["mcp"]) == [
+        "demo_mcp",
+        "existing",
+    ]
     assert parsed["specialists"]["wish"]["mcp"] == ["demo_mcp"]
     assert parsed["mcp"]["demo_mcp"]["command"] == ["node", "server.js"]
 
@@ -209,7 +222,12 @@ def test_tar_member_declared_size_aborts_before_full_read(
 
     with pytest.raises(ValueError, match="不安全路径"):
         plugin_market._archive_files(
-            _tgz({"package/package.json": b"{}", r"package/..\..\escape.txt": b"x"})
+            _tgz(
+                {
+                    "package/package.json": b"{}",
+                    r"package/..\..\escape.txt": b"x",
+                }
+            )
         )
 
 
@@ -236,8 +254,10 @@ async def test_streaming_download_aborts_over_limit_and_pins_ip() -> None:
 
         def aiter_bytes(self, chunk_size: int = 65536) -> Any:
             if self._payload is not None:
+
                 async def _small() -> Any:
                     yield self._payload
+
                 return _small()
             return _chunks()
 
@@ -248,7 +268,9 @@ async def test_streaming_download_aborts_over_limit_and_pins_ip() -> None:
             stream_kwargs.append(kwargs)
             return _Resp()
 
-    market = PluginMarket(Path("/tmp/unused-plugin-home"), http_client=_StreamClient())
+    market = PluginMarket(
+        Path("/tmp/unused-plugin-home"), http_client=_StreamClient()
+    )
     with (
         patch.object(plugin_market, "_assert_public_dns", lambda _h: None),
         pytest.raises(ValueError, match="大小限制"),
@@ -286,7 +308,9 @@ async def test_streaming_download_aborts_over_limit_and_pins_ip() -> None:
         patch.object(plugin_market, "_resolve_public_git_ip", _fake_resolve),
         patch.object(plugin_market, "_assert_public_dns", lambda _h: None),
         patch.object(httpx.AsyncClient, "__init__", _spy_init),
-        patch.object(httpx.AsyncClient, "stream", lambda self, *a, **k: _Resp(b"{}")),
+        patch.object(
+            httpx.AsyncClient, "stream", lambda self, *a, **k: _Resp(b"{}")
+        ),
     ):
         await PluginMarket(Path("/tmp/unused-plugin-home"))._read_bytes(
             "https://market.test/index.json", 1024
@@ -295,7 +319,9 @@ async def test_streaming_download_aborts_over_limit_and_pins_ip() -> None:
     assert seen_proxy == ["http://127.0.0.1:12345"]
 
 
-def test_skill_install_atomic_directory_leaves_no_half_state(tmp_path: Path) -> None:
+def test_skill_install_atomic_directory_leaves_no_half_state(
+    tmp_path: Path,
+) -> None:
     mgr = ConversionManager(tmp_path)
     good = mgr.review(_skill_snapshot())
     dest = tmp_path / "skills" / "demo"
@@ -373,6 +399,7 @@ const api = async (url, options = {}) => {
     return { ok: true, json: async () => ({
       ok: true, plan_id: 'p1', kind: 'mcp_stdio', summary: 'compatible',
       command: ['npx', '-y', 'demo-mcp'], env_keys: ['API_KEY'], warnings: [],
+      env: { API_KEY: 'test-secret-value-987654' },
     }) };
   }
   return { ok: true, json: async () => ({ ok: true, destination: '/home/.nika/config.toml' }) };
@@ -380,7 +407,7 @@ const api = async (url, options = {}) => {
 fakeDoc.getElementById('pluginsSourceList').value = 'file:///m.json';
 const ctl = new PluginSettingsController(fakeDoc, {}, { api, confirm: () => true });
 const row = ctl.renderPlugin({ name: 'demo', title: 'Demo', version: '1.0.0', description: 'd' });
-await ctl.inspect(row.querySelectorAll('button')[0] ? { name: 'demo', version: '1.0.0' } : { name: 'demo', version: '1.0.0' }, row, row.children[2]);
+await ctl.inspect({ name: 'demo', version: '1.0.0' }, row, row.children[2]);
 await ctl.inspect({ name: 'demo', version: '1.0.0' }, row, row.children[2]);
 const rowText = row.textContent;
 const buttons = row.querySelectorAll('button').map((b) => b.textContent);
@@ -394,7 +421,7 @@ const listText = fakeDoc.getElementById('pluginsList').textContent;
 process.stdout.write(JSON.stringify({
   showsCommand: rowText.includes('"npx" "-y" "demo-mcp'),
   showsEnvKey: rowText.includes('API_KEY'),
-  hidesEnvSecret: !rowText.includes('secret'),
+  hidesEnvSecret: !rowText.includes('test-secret-value-987654'),
   buttons, reviewCount,
   fastKept: listText.includes('New') && !listText.includes('Old'),
 }));
@@ -411,12 +438,15 @@ process.stdout.write(JSON.stringify({
 def _build_fixtures() -> dict[str, dict[str, bytes]]:
     fixtures: dict[str, dict[str, bytes]] = {}
 
-    def add(kind: str, files: dict[str, bytes], *, tamper: bool = False) -> None:
+    def add(
+        kind: str, files: dict[str, bytes], *, tamper: bool = False
+    ) -> None:
         raw = _tgz(files)
         if tamper:
             raw = raw[:-4] + b"\x00\x00\x00\x00"
         integrity = (
-            "sha512-" + base64.b64encode(hashlib.sha512(_tgz(files)).digest()).decode()
+            "sha512-"
+            + base64.b64encode(hashlib.sha512(_tgz(files)).digest()).decode()
         )
         meta = {
             "dist": {
@@ -429,7 +459,10 @@ def _build_fixtures() -> dict[str, dict[str, bytes]]:
             meta["dist"]["tarball"]: raw,
         }
 
-    add("good_skill", {"package/package.json": b"{}", "package/SKILL.md": SKILL_OK})
+    add(
+        "good_skill",
+        {"package/package.json": b"{}", "package/SKILL.md": SKILL_OK},
+    )
     add(
         "good_mcp",
         {
@@ -446,16 +479,35 @@ def _build_fixtures() -> dict[str, dict[str, bytes]]:
     )
     add(
         "traversal",
-        {"package/package.json": b"{}", "package/../../evil": b"x", "package/SKILL.md": SKILL_OK},
+        {
+            "package/package.json": b"{}",
+            "package/../../evil": b"x",
+            "package/SKILL.md": SKILL_OK,
+        },
     )
     add(
         "unsupported",
-        {"package/package.json": json.dumps({"bin": {"demo": "cli.js"}}).encode(), "package/cli.js": b"1"},
+        {
+            "package/package.json": json.dumps(
+                {"bin": {"demo": "cli.js"}}
+            ).encode(),
+            "package/cli.js": b"1",
+        },
     )
-    add("invalid_skill", {"package/package.json": b"{}", "package/SKILL.md": b"not valid frontmatter"})
+    add(
+        "invalid_skill",
+        {
+            "package/package.json": b"{}",
+            "package/SKILL.md": b"not valid frontmatter",
+        },
+    )
     add(
         "skill_with_script",
-        {"package/package.json": b"{}", "package/SKILL.md": SKILL_OK, "package/scripts/run": b"#!/bin/sh\nid\n"},
+        {
+            "package/package.json": b"{}",
+            "package/SKILL.md": SKILL_OK,
+            "package/scripts/run": b"#!/bin/sh\nid\n",
+        },
     )
     return fixtures
 
@@ -519,7 +571,9 @@ def test_plugin_market_bfs_invariants(tmp_path: Path) -> None:
                 m._converter._created[entry["plan_id"]] = entry["created"]
         return m
 
-    def snap(m: PluginMarket, pkg: str, exec_calls: int, cancelled: bool) -> dict[str, Any]:
+    def snap(
+        m: PluginMarket, pkg: str, exec_calls: int, cancelled: bool
+    ) -> dict[str, Any]:
         mgr = m._converter
         payloads = getattr(mgr, "_payloads", {})
         created = getattr(mgr, "_created", {})
@@ -555,7 +609,9 @@ def test_plugin_market_bfs_invariants(tmp_path: Path) -> None:
         return json.dumps(
             {
                 "formal": formal,
-                "cfg": L["fs"].get("config.toml", b"").decode("utf-8", "replace"),
+                "cfg": L["fs"]
+                .get("config.toml", b"")
+                .decode("utf-8", "replace"),
                 "kinds": kinds,
                 "pkg": L["pkg"],
                 "exec": L["exec"],
@@ -577,7 +633,9 @@ def test_plugin_market_bfs_invariants(tmp_path: Path) -> None:
 
     violations: dict[str, str] = {}
     with (
-        patch.object(plugin_convert, "secrets", SimpleNamespace(token_hex=_det_token)),
+        patch.object(
+            plugin_convert, "secrets", SimpleNamespace(token_hex=_det_token)
+        ),
         patch.object(plugin_market, "_assert_public_dns", lambda _h: None),
         patch.object(subprocess, "Popen", _forbid_exec),
         patch.object(os, "system", _forbid_exec),
@@ -597,14 +655,23 @@ def test_plugin_market_bfs_invariants(tmp_path: Path) -> None:
             formal_paths = _formal_paths(L["fs"])
             tmp_dirs = [p for p in L["fs"] if p.startswith("skills/.plugin-")]
             if L["formal_changed"] and not L["ever_installed"]:
-                violations.setdefault("J1_WRITE_BEFORE_CONFIRM", " -> ".join(trace))
+                violations.setdefault(
+                    "J1_WRITE_BEFORE_CONFIRM", " -> ".join(trace)
+                )
             if L["exec"] > 0:
                 violations.setdefault("J2_CODE_EXECUTED", " -> ".join(trace))
             if tmp_dirs:
                 violations.setdefault("J5_TEMP_DIR_LEAK", " -> ".join(trace))
-            if trace and trace[-1] == "cancel_and_close" and (L["plans"] or tmp_dirs):
+            if (
+                trace
+                and trace[-1] == "cancel_and_close"
+                and (L["plans"] or tmp_dirs)
+            ):
                 violations.setdefault("J6_CANCEL_RESIDUE", " -> ".join(trace))
-            if any(p.startswith("skills/") and "/scripts/" in p for p in formal_paths):
+            if any(
+                p.startswith("skills/") and "/scripts/" in p
+                for p in formal_paths
+            ):
                 violations.setdefault("J7_SCRIPT_INSTALLED", " -> ".join(trace))
             if len(trace) >= 4:
                 continue
@@ -639,30 +706,58 @@ def test_plugin_market_bfs_invariants(tmp_path: Path) -> None:
                 if label.startswith("inspect("):
                     pkg = label[8:-1]
                     if pkg in ("bad_hash", "traversal", "unsupported") and (
-                        len(nxt["plans"]) != len(L["plans"]) or nxt_formal != formal_paths
+                        len(nxt["plans"]) != len(L["plans"])
+                        or nxt_formal != formal_paths
                     ):
-                        violations.setdefault("J3_REJECT_POLLUTED_STATE", " -> ".join([*trace, label]))
-                    if pkg == "invalid_skill" and len(nxt["plans"]) != len(L["plans"]):
-                        violations.setdefault("J4_INVALID_SKILL_RESIDUE", " -> ".join([*trace, label]))
+                        violations.setdefault(
+                            "J3_REJECT_POLLUTED_STATE",
+                            " -> ".join([*trace, label]),
+                        )
+                    if pkg == "invalid_skill" and len(nxt["plans"]) != len(
+                        L["plans"]
+                    ):
+                        violations.setdefault(
+                            "J4_INVALID_SKILL_RESIDUE",
+                            " -> ".join([*trace, label]),
+                        )
                 if ok and label.startswith("confirm_install("):
                     installed_id = label[len("confirm_install(") : -1]
                     if any(p["plan_id"] == installed_id for p in nxt["plans"]):
-                        violations.setdefault("J5_INSTALL_PLAN_NOT_CONSUMED", " -> ".join([*trace, label]))
+                        violations.setdefault(
+                            "J5_INSTALL_PLAN_NOT_CONSUMED",
+                            " -> ".join([*trace, label]),
+                        )
                 queue.append((nxt, [*trace, label]))
 
-            step("add_source", lambda m, _b, _c: m.add_source("https://market.test/index.json"))
+            step(
+                "add_source",
+                lambda m, _b, _c: m.add_source(
+                    "https://market.test/index.json"
+                ),
+            )
             for pkg in fixtures:
 
-                def _inspect(m: PluginMarket, box: list[str], _c: list[bool], pkg: str = pkg) -> None:
+                def _inspect(
+                    m: PluginMarket,
+                    box: list[str],
+                    _c: list[bool],
+                    pkg: str = pkg,
+                ) -> None:
                     box[0] = pkg
                     cast(Any, m._client).active_pkg = pkg
                     asyncio.run(
-                        m.inspect(source="https://market.test/index.json", name="demo", version="1.0.0")
+                        m.inspect(
+                            source="https://market.test/index.json",
+                            name="demo",
+                            version="1.0.0",
+                        )
                     )
 
                 step(f"inspect({pkg})", _inspect)
 
-            def _cancel(m: PluginMarket, _b: list[str], cancelled: list[bool]) -> None:
+            def _cancel(
+                m: PluginMarket, _b: list[str], cancelled: list[bool]
+            ) -> None:
                 cancelled[0] = True
                 discard = getattr(m._converter, "discard", None)
                 if callable(discard):
@@ -710,7 +805,29 @@ def test_pure_skill_rejects_reserved_names_and_colon(tmp_path: Path) -> None:
 async def test_http_api_handles_network_corrupt_tar_and_corrupt_sources(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "plugin_sources.json").write_text("{broken json", encoding="utf-8")
+    (tmp_path / "plugin_sources.json").write_text(
+        "{broken json", encoding="utf-8"
+    )
+    # Valid local DSH format-1 index so /api/plugins/inspect passes source
+    # validation and reaches the npm metadata + tarball download/gunzip path.
+    market_index = tmp_path / "market.json"
+    market_index.write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "title": "Test",
+                "plugins": [
+                    {
+                        "name": "demo",
+                        "title": "Demo",
+                        "versions": [{"version": "1.0.0"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_tgz = b"not a valid gzip"
 
     async def _handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -720,12 +837,15 @@ async def test_http_api_handles_network_corrupt_tar_and_corrupt_sources(
                 json={
                     "dist": {
                         "tarball": "https://registry.npmjs.org/demo/-/demo.tgz",
-                        "integrity": "sha512-" + base64.b64encode(hashlib.sha512(b"corrupt").digest()).decode(),
+                        "integrity": "sha512-"
+                        + base64.b64encode(
+                            hashlib.sha512(bad_tgz).digest()
+                        ).decode(),
                     }
                 },
             )
         if url.endswith(".tgz"):
-            return httpx.Response(200, content=b"not a valid gzip")
+            return httpx.Response(200, content=bad_tgz)
         raise httpx.ConnectError("offline")
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
@@ -746,25 +866,31 @@ async def test_http_api_handles_network_corrupt_tar_and_corrupt_sources(
             src = await c.get("/api/plugins/sources")
             assert src.status_code == 200
             assert src.json()["sources"] == []
+            # dshopen.org is in _PUBLIC_MARKET_HOSTS, so this skips DNS checks
+            # and hits MockTransport -> ConnectError -> UpstreamNetworkError.
             m = await c.get(
                 "/api/plugins/market",
-                params={"source": "https://market.test/index.json"},
+                params={"source": "https://dshopen.org/index.json"},
             )
-            assert m.status_code in (400, 502)
+            assert m.status_code == 502, (m.status_code, m.text)
+            assert "上游网络请求失败" in m.json()["error"]
             ins = await c.post(
                 "/api/plugins/inspect",
                 json={
-                    "source": "file:///tmp/x.json",
+                    "source": str(market_index),
                     "name": "demo",
                     "version": "1.0.0",
                 },
             )
-            assert ins.status_code in (400, 502)
+            assert ins.status_code == 400, (ins.status_code, ins.text)
+            assert "压缩包" in ins.json()["error"], ins.json()
     finally:
         await client.aclose()
 
 
-async def test_dns_check_does_not_block_event_loop_and_tar_header_bomb_capped() -> None:
+async def test_dns_check_does_not_block_event_loop_and_tar_header_bomb_capped() -> (
+    None
+):
     loop_tid = threading.get_ident()
     seen_tids: list[int] = []
 
@@ -787,7 +913,9 @@ async def test_dns_check_does_not_block_event_loop_and_tar_header_bomb_capped() 
 
             return _R()
 
-    market = PluginMarket(Path("/tmp/unused-plugin-home"), http_client=_Client())
+    market = PluginMarket(
+        Path("/tmp/unused-plugin-home"), http_client=_Client()
+    )
     with patch.object(plugin_market, "_assert_public_dns", _slow_dns):
         await market._read_bytes("https://custom-market.test/index.json", 1024)
     assert seen_tids and seen_tids[0] != loop_tid
@@ -829,7 +957,10 @@ def test_mcp_install_preserves_comments_and_existing_mcp_servers_table(
     effective_mcp = parsed.get("mcp") or parsed.get("mcp_servers") or {}
     assert "existing" in effective_mcp
     assert "demo_mcp" in effective_mcp
-    assert sorted(parsed["specialists"]["main"]["mcp"]) == ["demo_mcp", "existing"]
+    assert sorted(parsed["specialists"]["main"]["mcp"]) == [
+        "demo_mcp",
+        "existing",
+    ]
 
 
 def test_failed_install_keeps_plan_for_retry_and_ui_shows_warnings(
@@ -926,10 +1057,7 @@ def test_mcp_install_ignores_table_headers_and_keys_inside_multiline_strings(
         'closing [mcp.fake] header"""'
     )
     literal_ml = (
-        "'''Literal block\n"
-        "[specialists.main]\n"
-        'mcp = ["also_fake"]\n'
-        "'''"
+        "'''Literal block\n[specialists.main]\nmcp = [\"also_fake\"]\n'''"
     )
     original = (
         "# top comment\n"
@@ -948,11 +1076,20 @@ def test_mcp_install_ignores_table_headers_and_keys_inside_multiline_strings(
     after = config.read_text(encoding="utf-8")
     parsed = tomllib.loads(after)
     before_parsed = tomllib.loads(original)
-    assert parsed["models"]["kimi"]["system_prompt"] == before_parsed["models"]["kimi"]["system_prompt"]
-    assert parsed["models"]["kimi"]["notes"] == before_parsed["models"]["kimi"]["notes"]
+    assert (
+        parsed["models"]["kimi"]["system_prompt"]
+        == before_parsed["models"]["kimi"]["system_prompt"]
+    )
+    assert (
+        parsed["models"]["kimi"]["notes"]
+        == before_parsed["models"]["kimi"]["notes"]
+    )
     assert prompt_ml in after
     assert literal_ml in after
-    assert sorted(parsed["specialists"]["main"]["mcp"]) == ["demo_mcp", "existing"], parsed["specialists"]
+    assert sorted(parsed["specialists"]["main"]["mcp"]) == [
+        "demo_mcp",
+        "existing",
+    ], parsed["specialists"]
     servers = parsed.get("mcp") or parsed.get("mcp_servers") or {}
     assert "demo_mcp" in servers
     assert "fake" not in servers

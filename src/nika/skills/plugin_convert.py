@@ -45,7 +45,9 @@ _DOC_SUFFIXES = frozenset(
     }
 )
 _EXEC_MAGIC = (b"#!", b"\x7fELF", b"MZ")
-_DSH_EXPR_RE = re.compile(r"!!(?:js|dsh)(?:[/\s]|$)|<!(?:sh|js)>", re.IGNORECASE)
+_DSH_EXPR_RE = re.compile(
+    r"!!(?:js|dsh)(?:[/\s]|$)|<!(?:sh|js)>", re.IGNORECASE
+)
 _ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _PLAN_TTL_SECONDS = 600.0
 _MAX_PENDING_PLANS = 32
@@ -161,7 +163,15 @@ def _select_pure_skill_files(
             raise ValueError(f"纯 Skill 仅允许文档与静态资源: {base}")
         if data.startswith(_EXEC_MAGIC):
             raise ValueError(f"纯 Skill 不允许包含可执行文件: {base}")
-        if suffix in {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml"}:
+        if suffix in {
+            ".md",
+            ".markdown",
+            ".txt",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".toml",
+        }:
             _check_no_dsh(data.decode("utf-8", errors="replace"))
         selected[rel] = data
     text = snapshot.files[skill_path].decode("utf-8")
@@ -198,7 +208,9 @@ def _unsupported(
 class ConversionManager:
     """Hold bounded, expiring in-memory plans and install once confirmed."""
 
-    def __init__(self, home_dir: Path, *, skill_admin: Any | None = None) -> None:
+    def __init__(
+        self, home_dir: Path, *, skill_admin: Any | None = None
+    ) -> None:
         self._home = home_dir.expanduser().resolve()
         self._skill_admin = skill_admin
         self._plans: dict[str, ConversionPlan] = {}
@@ -225,7 +237,10 @@ class ConversionManager:
         if total > _MAX_PENDING_BYTES:
             for pid in sorted(self._created, key=lambda k: self._created[k]):
                 total -= sum(
-                    len(v) for v in self._payloads.get(pid, {}).get("files", {}).values()
+                    len(v)
+                    for v in self._payloads.get(pid, {})
+                    .get("files", {})
+                    .values()
                 )
                 self._drop(pid)
                 if total <= _MAX_PENDING_BYTES:
@@ -236,7 +251,9 @@ class ConversionManager:
         self._payloads.pop(plan_id, None)
         self._created.pop(plan_id, None)
 
-    def _register(self, plan: ConversionPlan, payload: dict[str, Any]) -> dict[str, Any]:
+    def _register(
+        self, plan: ConversionPlan, payload: dict[str, Any]
+    ) -> dict[str, Any]:
         self._plans[plan.plan_id] = plan
         self._payloads[plan.plan_id] = payload
         self._created[plan.plan_id] = time.monotonic()
@@ -348,7 +365,10 @@ class ConversionManager:
         return roles
 
     def _install_mcp(
-        self, plan: ConversionPlan, payload: Mapping[str, Any], roles: Sequence[str]
+        self,
+        plan: ConversionPlan,
+        payload: Mapping[str, Any],
+        roles: Sequence[str],
     ) -> dict[str, Any]:
         checked_roles = self._roles(roles)
         namespace = str(payload["namespace"])
@@ -360,9 +380,13 @@ class ConversionManager:
             else ""
         )
         try:
-            current: dict[str, Any] = tomllib.loads(text) if text.strip() else {}
+            current: dict[str, Any] = (
+                tomllib.loads(text) if text.strip() else {}
+            )
         except tomllib.TOMLDecodeError as exc:
-            raise ValueError(f"config.toml 解析失败，未修改配置: {exc}") from exc
+            raise ValueError(
+                f"config.toml 解析失败，未修改配置: {exc}"
+            ) from exc
         # config.py reads `[mcp]` first and falls back to `[mcp_servers]`: keep
         # writing into whichever table already holds the user's MCP servers so
         # legacy `[mcp_servers.*]` entries stay visible.
@@ -384,7 +408,9 @@ class ConversionManager:
         for role in checked_roles:
             entry = specialists.get(role) or {}
             if not isinstance(entry, Mapping):
-                raise ValueError(f"config.toml 中 [specialists.{role}] 必须是表")
+                raise ValueError(
+                    f"config.toml 中 [specialists.{role}] 必须是表"
+                )
             existing = entry.get("mcp", [])
             if not isinstance(existing, list):
                 raise ValueError(f"specialists.{role}.mcp 必须是数组")
@@ -407,7 +433,10 @@ class ConversionManager:
         }
 
     def _install_skill(
-        self, plan: ConversionPlan, payload: Mapping[str, Any], roles: Sequence[str]
+        self,
+        plan: ConversionPlan,
+        payload: Mapping[str, Any],
+        roles: Sequence[str],
     ) -> dict[str, Any]:
         checked_roles = self._roles(roles)
         skill_name = str(payload["skill"])
@@ -417,7 +446,9 @@ class ConversionManager:
         destination = skills_root / skill_name
         if destination.exists():
             raise ValueError(f"Skill 已存在: {skill_name}")
-        tmp_parent = Path(tempfile.mkdtemp(prefix=".plugin-skill-", dir=skills_root))
+        tmp_parent = Path(
+            tempfile.mkdtemp(prefix=".plugin-skill-", dir=skills_root)
+        )
         try:
             stage_dir = tmp_parent / skill_name
             stage_dir.mkdir()
@@ -482,26 +513,52 @@ def _write_binary_atomic(target: Path, content: bytes) -> None:
 
 
 def _toml_key(key: str) -> str:
-    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key, ensure_ascii=False)
+    return (
+        key
+        if re.fullmatch(r"[A-Za-z0-9_-]+", key)
+        else json.dumps(key, ensure_ascii=False)
+    )
 
 
-_SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+def _unquote_toml_key(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return str(json.loads(s))
+        except ValueError:
+            return s[1:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1]
+    return s
 
 
 def _section_path(header_inner: str) -> tuple[str, ...]:
     parts: list[str] = []
     buf = ""
-    in_quote = False
-    for ch in header_inner.strip():
-        if ch == '"':
-            in_quote = not in_quote
-        elif ch == "." and not in_quote:
-            parts.append(buf.strip().strip('"'))
+    quote = ""
+    i = 0
+    text = header_inner.strip()
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if quote == '"' and ch == "\\" and i + 1 < len(text):
+                buf += text[i : i + 2]
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            buf += ch
+        elif ch in ('"', "'"):
+            quote = ch
+            buf += ch
+        elif ch == ".":
+            parts.append(_unquote_toml_key(buf))
             buf = ""
         else:
             buf += ch
+        i += 1
     if buf.strip():
-        parts.append(buf.strip().strip('"'))
+        parts.append(_unquote_toml_key(buf))
     return tuple(parts)
 
 
@@ -557,35 +614,77 @@ def _scan_toml(text: str) -> tuple[bytearray, list[int]]:
     return code, depth_at
 
 
-def _table_spans(text: str) -> list[tuple[tuple[str, ...], int, int]]:
-    """Return (table_path, body_start_offset, body_end_offset) for each table."""
+def _table_spans(
+    text: str,
+) -> list[tuple[tuple[str, ...], bool, int, int]]:
+    """Return (table_path, is_array_table, body_start, body_end) per header.
+
+    Headers are recognized lexically at line start when bracket depth moves
+    0->1 (`[table]`) or 0->2 (`[[array_of_tables]]`), so `[`/`]` inside quoted
+    keys never confuse table boundaries.
+    """
     code, depth_at = _scan_toml(text)
     lines = text.splitlines(keepends=True)
-    headers: list[tuple[tuple[str, ...], int, int]] = []
+    headers: list[tuple[tuple[str, ...], bool, int, int]] = []
     offset = 0
     for line in lines:
-        m = _SECTION_RE.match(line)
-        if m:
-            bracket_col = line.find("[")
-            pos = offset + bracket_col
-            if bracket_col >= 0 and code[pos] and depth_at[pos] == 1:
-                headers.append((_section_path(m.group(1)), offset, offset + len(line)))
+        stripped = line.lstrip(" \t")
+        col = len(line) - len(stripped)
+        pos = offset + col
+        if (
+            stripped.startswith("[")
+            and pos < len(text)
+            and code[pos]
+            and depth_at[pos] == 1
+        ):
+            is_array = (
+                pos + 1 < len(text)
+                and text[pos + 1] == "["
+                and bool(code[pos + 1])
+                and depth_at[pos + 1] == 2
+            )
+            close_rel = -1
+            for j in range(col + 1, len(line)):
+                gpos = offset + j
+                if code[gpos] and depth_at[gpos] == 0:
+                    close_rel = j
+                    break
+            if close_rel > col and not any(
+                code[offset + k] and text[offset + k] not in "\r\n"
+                for k in range(close_rel + 1, len(line))
+            ):
+                inner_start = col + (2 if is_array else 1)
+                inner_end = close_rel - (1 if is_array else 0)
+                headers.append(
+                    (
+                        _section_path(line[inner_start:inner_end]),
+                        is_array,
+                        offset,
+                        offset + len(line),
+                    )
+                )
         offset += len(line)
-    spans: list[tuple[tuple[str, ...], int, int]] = []
-    for idx, (path, _h_start, body_start) in enumerate(headers):
-        body_end = headers[idx + 1][1] if idx + 1 < len(headers) else len(text)
-        spans.append((path, body_start, body_end))
+    spans: list[tuple[tuple[str, ...], bool, int, int]] = []
+    for idx, (path, is_array, _h_start, body_start) in enumerate(headers):
+        body_end = headers[idx + 1][2] if idx + 1 < len(headers) else len(text)
+        spans.append((path, is_array, body_start, body_end))
     return spans
 
 
 def _replace_key_in_span(body: str, key: str, new_line: str) -> str | None:
-    """Replace a top-level key (including multi-line arrays) inside a table body."""
+    """Replace a top-level bare/quoted key (incl. multi-line arrays) in a table."""
     code, depth_at = _scan_toml(body)
-    pattern = re.compile(rf"(?m)^(\s*){re.escape(key)}\s*=")
+    quoted_double = json.dumps(key, ensure_ascii=False)
+    alternatives = [re.escape(key), re.escape(quoted_double)]
+    if "'" not in key:
+        alternatives.append(re.escape(f"'{key}'"))
+    pattern = re.compile(rf"(?m)^([ \t]*)(?:{'|'.join(alternatives)})[ \t]*=")
     match: re.Match[str] | None = None
     for candidate in pattern.finditer(body):
-        key_pos = candidate.start() + len(candidate.group(1))
-        if code[key_pos] and depth_at[key_pos] == 0:
+        # Quoted keys are lexed as strings (code==0), so anchor on the '='
+        # sign that follows the key: it is always outside quotes at depth 0.
+        eq_pos = candidate.end() - 1
+        if code[eq_pos] and depth_at[eq_pos] == 0:
             match = candidate
             break
     if match is None:
@@ -598,7 +697,9 @@ def _replace_key_in_span(body: str, key: str, new_line: str) -> str | None:
         pos += 1
     end = pos + 1 if pos < len(body) and body[pos] == "\n" else pos
     indent = m.group(1)
-    return body[: m.start()] + indent + new_line.rstrip("\n") + "\n" + body[end:]
+    return (
+        body[: m.start()] + indent + new_line.rstrip("\n") + "\n" + body[end:]
+    )
 
 
 def _patch_config_toml(
@@ -610,33 +711,68 @@ def _patch_config_toml(
     role_mcp: Mapping[str, list[str]],
 ) -> str:
     """Apply targeted, comment-preserving edits and verify with tomllib."""
+    orig = tomllib.loads(text)
     spans = _table_spans(text)
+    orig_specialists = orig.get("specialists")
+    if orig_specialists is not None and not isinstance(
+        orig_specialists, Mapping
+    ):
+        raise ValueError(
+            "config.toml 中 specialists 不是表结构（例如使用了 [[specialists]] "
+            "数组表），请改为 [specialists.<role>] 表头后再安装插件"
+        )
     edits: list[tuple[int, int, str]] = []
     for role, values in role_mcp.items():
         target = ("specialists", role)
+        header = "[" + ".".join(_toml_key(p) for p in target) + "]"
         line = f"mcp = {json.dumps(values, ensure_ascii=False)}"
         found = False
-        for path, start, end in spans:
-            if path == target:
+        for path, is_array, start, end in spans:
+            if path == target and not is_array:
                 body = text[start:end]
                 replaced = _replace_key_in_span(body, "mcp", line)
-                new_body = replaced if replaced is not None else line + "\n" + body
+                new_body = (
+                    replaced if replaced is not None else line + "\n" + body
+                )
                 edits.append((start, end, new_body))
                 found = True
                 break
         if not found:
-            header = "[" + ".".join(_toml_key(p) for p in target) + "]"
+            if (
+                isinstance(orig_specialists, Mapping)
+                and role in orig_specialists
+            ):
+                raise ValueError(
+                    f"config.toml 中 specialists.{role} 已用点号键、内联表或数组表定义，"
+                    f"请改为 {header} 表头后再安装插件"
+                )
             edits.append((len(text), len(text), f"\n{header}\n{line}\n"))
     mcp_header = f"[{_toml_key(mcp_section)}.{_toml_key(namespace)}]"
     mcp_line = f"command = {json.dumps(command, ensure_ascii=False)}"
     edits.append((len(text), len(text), f"\n{mcp_header}\n{mcp_line}\n"))
     out = text
-    for start, end, replacement in sorted(edits, key=lambda e: e[0], reverse=True):
+    for start, end, replacement in sorted(
+        edits, key=lambda e: e[0], reverse=True
+    ):
         out = out[:start] + replacement + out[end:]
     if out and not out.endswith("\n"):
         out += "\n"
-    parsed = tomllib.loads(out)
+    try:
+        parsed = tomllib.loads(out)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(
+            "config.toml 写入后解析失败，请检查是否用点号键或内联表重复定义了表"
+        ) from exc
     servers = parsed.get(mcp_section) or {}
     if not isinstance(servers, Mapping) or namespace not in servers:
         raise ValueError("config.toml 写入校验失败")
+    specialists = parsed.get("specialists")
+    for role, values in role_mcp.items():
+        entry = (
+            specialists.get(role) if isinstance(specialists, Mapping) else None
+        )
+        if not isinstance(entry, Mapping) or entry.get("mcp") != values:
+            raise ValueError(
+                f"config.toml 写入校验失败: specialists.{role}.mcp 未生效"
+            )
     return out
