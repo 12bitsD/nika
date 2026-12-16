@@ -927,6 +927,7 @@ export class DashboardController {
       this.restoreBodyFocus(body, bodyFocusKey);
     }
     this.lastRenderedView = this.viewKey();
+    this._lastViewKey = this.lastRenderedView;
     if (this.tab === 'memory' && !this.data?.memory) {
       void this.ensureMemoryLoaded();
     }
@@ -1271,7 +1272,9 @@ export class DashboardController {
       body.appendChild(upCard);
     }
 
-    const abnormal = Array.isArray(aq.abnormal_watches) ? aq.abnormal_watches : [];
+    const rawAbnormal =
+      (this.summary && this.summary.abnormal_watches) || aq.abnormal_watches || [];
+    const abnormal = Array.isArray(rawAbnormal) ? rawAbnormal : [];
     const bottomRow = this.el('div', 'dash-grid-1-1');
     const watchCard = this.sectionCard(
       abnormal.length ? `异常自动化 (${abnormal.length})` : '自动化动态',
@@ -1762,6 +1765,7 @@ export class DashboardController {
       this.automationFilters = { ...this.automationFilters, [key]: sel.value };
       this._saveAutomationFilters();
       this.lastRenderedView = this.viewKey();
+      this._lastViewKey = this.lastRenderedView;
       this.syncWatchesFilterChrome();
       if (this.watchListEl) {
         this.renderWatchList(this.watchListEl);
