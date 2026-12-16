@@ -45,13 +45,13 @@ def test_agent_bar_cross_card_busy_and_local_stop_preserves_remote() -> None:
         "  afterText: coderBtnAfter.textContent,\n"
         "}));"
     )
-    assert "◐" in out["busyText"]
+    assert "忙别卡" in out["busyText"]
     assert "#1" in out["busyText"]
     assert "本卡可并行 · 其他卡执行中" in out["busyTitle"]
     assert out["kept"] is True
     assert out["evalAfter"] == "done"
     assert out["afterStatus"] == "busy"
-    assert "◐" in out["afterText"]
+    assert "忙别卡" in out["afterText"]
 
 
 def test_main_tab_keeps_running_indicator_and_stop_for_other_specialists() -> None:
@@ -80,9 +80,9 @@ def test_main_tab_keeps_running_indicator_and_stop_for_other_specialists() -> No
         "const stopHiddenAfterAll = fakeDoc.getElementById('stopBtn').classList.contains('hidden');\n"
         "process.stdout.write(JSON.stringify({ singleLabel, stopVisibleOnMain, multiLabel, stopHiddenAfterAll }));"
     )
-    assert out["singleLabel"] == "coder · running"
+    assert out["singleLabel"] == "coder · 运行中"
     assert out["stopVisibleOnMain"] is True
-    assert out["multiLabel"] in ("coder +1 · running", "eval +1 · running")
+    assert out["multiLabel"] in ("coder +1 · 运行中", "eval +1 · 运行中")
     assert out["stopHiddenAfterAll"] is True
 
 
@@ -230,7 +230,7 @@ def test_dispatch_board_empty_clears_stale_remote_busy() -> None:
     assert out["before"] == "busy"
     assert out["after"] == "done"
     assert out["busy"] is False
-    assert "◐" not in out["text"]
+    assert "忙别卡" not in out["text"]
 
 
 def test_queued_event_does_not_steal_running_specialist_label() -> None:
@@ -246,7 +246,7 @@ def test_queued_event_does_not_steal_running_specialist_label() -> None:
         "feed.applyEvent({ kind: 'state_sync', task_id: 'e1', specialist: 'eval', payload: { state: 'queued' } });\n"
         "process.stdout.write(JSON.stringify({ last: labels[labels.length - 1] }));"
     )
-    assert out["last"] == "coder · running"
+    assert out["last"] == "coder · 运行中"
 
 
 def test_waiting_clears_stale_running_ui_and_polls_serialize() -> None:
@@ -399,7 +399,7 @@ def test_dispatch_board_unified_agents_keep_remote_busy_and_ahead_sig() -> None:
     )
     assert out["afterEvalPush"]["busy"] is True
     assert out["afterEvalPush"]["status"] == "busy"
-    assert "◐" in out["afterEvalPush"]["text"]
+    assert "忙别卡" in out["afterEvalPush"]["text"]
     assert "前面还有 2 单" in out["afterEvalPush"]["title"]
     assert "前面还有 1 单" in out["titleAfterAheadChange"]
 

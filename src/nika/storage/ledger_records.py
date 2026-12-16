@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -304,7 +305,9 @@ def normalize_watch_target_source(
         raw = default
     if raw not in WATCH_TARGET_SOURCES:
         allowed = ", ".join(sorted(WATCH_TARGET_SOURCES))
-        raise ValueError(f"invalid watch target_source: {raw} (allowed: {allowed})")
+        raise ValueError(
+            f"invalid watch target_source: {raw} (allowed: {allowed})"
+        )
     return raw
 
 
@@ -533,9 +536,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             if "group_id" in keys and row["group_id"]
             else None
         ),
-        sort_order=(
-            int(row["sort_order"] or 0) if "sort_order" in keys else 0
-        ),
+        sort_order=(int(row["sort_order"] or 0) if "sort_order" in keys else 0),
         forked_from_thread_key=(
             row["forked_from_thread_key"]
             if "forked_from_thread_key" in keys
@@ -576,6 +577,12 @@ def _row_to_thread_group(row: sqlite3.Row) -> ThreadGroupRecord:
 
 def _row_to_output(row: sqlite3.Row) -> OutputEvent:
     kind: OutputEventKind = row["kind"]
+    raw_payload = json.loads(str(row["payload_json"]))
+    payload = (
+        dict(raw_payload)
+        if isinstance(raw_payload, Mapping)
+        else {"legacy": raw_payload}
+    )
     return OutputEvent(
         seq=int(row["seq"]),
         thread_key=str(row["thread_key"]),
@@ -583,7 +590,7 @@ def _row_to_output(row: sqlite3.Row) -> OutputEvent:
         session_id=str(row["session_id"]),
         specialist=str(row["specialist"]),
         kind=kind,
-        payload=json.loads(str(row["payload_json"])),
+        payload=payload,
         created_at=str(row["created_at"]),
     )
 
@@ -617,12 +624,21 @@ def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
         consecutive_failures=int(row["consecutive_failures"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
-        schedule_id=(
-            str(row["schedule_id"]) if row["schedule_id"] else None
-        ),
+        schedule_id=(str(row["schedule_id"]) if row["schedule_id"] else None),
         target_source=str(row["target_source"] or ""),
         last_run_at=row["last_run_at"],
     )
+
+
+def _schedule_pending(watch: WatchRecord) -> bool:
+    if watch.state in ("paused", "done", "failed"):
+        return False
+    once_fired = (
+        watch.wake_spec.get("kind") == "once"
+        and watch.wake_count > 0
+        and not watch.next_check_at
+    )
+    return not once_fired
 
 
 def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
@@ -634,7 +650,7 @@ def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
         expr=str(spec.get("expr") or ""),
         prompt=watch.step_prompt,
         target_source=watch.target_source or "feishu_dm",
-        enabled=watch.state not in ("paused", "done", "failed"),
+        enabled=_schedule_pending(watch),
         last_run_at=watch.last_run_at,
         next_run_at=watch.next_check_at or "",
         created_at=watch.created_at,
