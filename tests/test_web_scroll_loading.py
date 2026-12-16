@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_bottom_settle_tracks_height_growth_and_stops_when_quiet() -> None:
@@ -457,7 +457,9 @@ def test_history_retry_backs_off_and_terminates_after_max_attempts() -> None:
 
 
 def test_loading_css_uses_shared_token_and_single_reduced_motion_block() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
+        encoding="utf-8"
+    )
     rule = css.split(".feed-loading {", 1)[1].split("}", 1)[0]
     assert "font-size: var(--text-sm);" in rule
     assert "12.5px" not in rule
