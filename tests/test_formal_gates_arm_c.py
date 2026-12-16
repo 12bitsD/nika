@@ -43,13 +43,13 @@ def _spec_payload(tier: str = "high") -> dict[str, Any]:
                 "id": "INV-1_terminal",
                 "kind": "safety",
                 "expr": "terminal state has no running lease",
-                "check_ref": "tests/test_formal_explorer.py::test_watch_fsm_terminal_invariants_and_guard_mutation_receipt",
+                "check_ref": "tests/test_formal_watch.py",
             }
         ],
         "optimality_contract": {
             "level": "det",
             "metrics": ["loc", "e2e_ms"],
-            "budget": "e2e_ms <= baseline * 1.05",
+            "budget": "e2e_ms <= 1000ms",
             "stop_rounds": 2,
         },
     }
@@ -167,17 +167,24 @@ def test_spec_contract_changed_blocks_unexplained_assertion_edits(
 def test_patch_accretion_halt_blocks_runaway_patching(tmp_path: Path) -> None:
     keeper = ProveGateKeeper(tmp_path)
     target = tmp_path / "models.py"
-    v0 = "\n".join(["def f(x):"] + [f"    y_{i} = {i}" for i in range(20)]) + "\n"
+    v0 = "\n".join(["def f(x):"] + [f"    y_{i} = {i}" for i in range(24)]) + "\n"
     target.write_text(v0, encoding="utf-8")
-    assert keeper.track_edit("task_acc", target, content=v0, action="write") == ""
+    assert (
+        keeper.track_edit("task_acc", target, content=v0, before=v0, action="write")
+        == ""
+    )
 
     blocked_at = -1
+    prev = v0
     for round_idx in range(1, 7):
         grown = "\n".join(
             ["def f(x):"]
-            + [f"    y_{i} = {i}" for i in range(20 + round_idx * 8)]
+            + [f"    y_{i} = {i}" for i in range(24 + round_idx * 8)]
         ) + "\n"
-        msg = keeper.track_edit("task_acc", target, content=grown, action="edit")
+        msg = keeper.track_edit(
+            "task_acc", target, content=grown, before=prev, action="edit"
+        )
+        prev = grown
         if msg:
             blocked_at = round_idx
             assert "PATCH_ACCRETION_HALT" in msg
@@ -249,10 +256,10 @@ async def test_prove_guard_enforces_frame_and_close_beats(tmp_path: Path) -> Non
     )
     assert blocked_write.startswith("PROVE_FRAME_REQUIRED")
 
-    run_spec_card(
-        {**_spec_payload("low"), "task_id": "task_prove_guard", "scope": {"entrypoints": []}},
-        root=tmp_path,
-    )
+    med_card = _spec_payload("medium")
+    med_card["scope"] = {"entrypoints": ["a.py"]}
+    med_card["optimality_contract"]["level"] = "trace"
+    run_spec_card({**med_card, "task_id": "task_prove_guard"}, root=tmp_path)
     assert keeper.pre_tool_gate(
         "write", {"path": "a.py", "content": "x = 1\n"}, "task_prove_guard"
     ) == ""
@@ -261,6 +268,10 @@ async def test_prove_guard_enforces_frame_and_close_beats(tmp_path: Path) -> Non
     )
     assert blocked_close.startswith("PROVE_CLOSE_REQUIRED")
 
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "tests" / "test_formal_watch.py").write_text(
+        "def test_small_fix():\n    assert True\n", encoding="utf-8"
+    )
     keeper.record_measurements("task_prove_guard", {"loc": 1, "e2e_ms": 1})
     audited = run_prove_audit({"task_id": "task_prove_guard"}, root=tmp_path)
     assert audited["ok"] is True

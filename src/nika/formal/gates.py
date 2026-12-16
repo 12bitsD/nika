@@ -1,18 +1,23 @@
 """`prove_audit` convergence gate, `SPEC_CONTRACT_CHANGED`, `PATCH_ACCRETION_HALT`.
 
-Maintains a per-task JSON ledger under `.nika/prove_ledger/<task_id>.json`
-(never touching SQLite or `db_migrations.py`). Low-risk UI/copy tasks close in
-one round; medium/high tasks must pass G1-G4 before `/prove` allows completion.
+State lives in per-workspace `.nika/prove_ledger/<task_id>.json` (no DB changes).
+Roots are resolved per session via the exact same workspace mount helper used by
+`spec_card` / `prove_audit` tools, so multi-worktree `/prove` never deadlocks.
 """
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import json
+import operator
+import os
 import re
+import signal
 import subprocess
-from collections import Counter
-from collections.abc import Mapping
+import sys
+import tempfile
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +29,7 @@ from nextloop import (
     ToolSpec,
 )
 
+from nika.contracts import is_prove_prompt
 from nika.core.tools import NikaToolRuntime
 from nika.formal.receipt import (
     load_receipt,
@@ -31,8 +37,11 @@ from nika.formal.receipt import (
     validate_task_id,
     write_json_atomic,
 )
-from nika.formal.spec_card import load_spec_card
-from nika.workspace.workspace import WorkspaceMount, _allowed_roots_for
+from nika.formal.spec_card import audit_spec_card, load_spec_card
+from nika.workspace.workspace import (
+    WorkspaceMount,
+    _allowed_roots_for,
+)
 
 PROVE_AUDIT_SPEC = ToolSpec(
     name="prove_audit",
@@ -46,7 +55,7 @@ PROVE_AUDIT_SPEC = ToolSpec(
             },
             "base_ref": {
                 "type": "string",
-                "description": "对比基线 git ref（默认 origin/main）",
+                "description": "对比基线 git ref（默认空，按首触快照比对）",
             },
             "action": {
                 "type": "string",
@@ -57,6 +66,13 @@ PROVE_AUDIT_SPEC = ToolSpec(
                 "type": "object",
                 "description": "record_metrics 时的实测指标（如 loc、e2e_ms）",
             },
+            "verdict_summary": {"type": "string"},
+            "evidence_level": {
+                "type": "string",
+                "enum": ["PROVED-DET", "TRACE-VERIFIED", "EVAL-EMPIRICAL"],
+            },
+            "unmodeled": {"type": "string"},
+            "contract_change_reason": {"type": "string"},
         },
         "additionalProperties": True,
     },
@@ -66,9 +82,27 @@ PROVE_AUDIT_SPEC = ToolSpec(
 
 _CONTRACT_GLOBS = ("*_fsm.py", "*_state.js", "test_*formal*")
 _DEF_RE = re.compile(r"^\s*(?:async\s+def\s+|def\s+|function\s+)", re.MULTILINE)
-_GUARD_TOKEN_RE = re.compile(
-    r"^\s*(?:assert\b|if\b|elif\b)|\b(?:TERMINAL_[A-Z_]*|max_states|MAX_STATES|INV-\d+)\b"
+_SOLVER_CLAIM_RE = re.compile(r"\bz3\b|\btla\+\b|k-induction", re.IGNORECASE)
+_OPTIMALITY_CLAIM_RE = re.compile(
+    r"最小\s*DFA\s*下界|数学证明全局最优|minimal\s+dfa\s+lower\s+bound",
+    re.IGNORECASE,
 )
+_BUDGET_NUM_RE = re.compile(
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(<=|>=|==|<|>)\s*([0-9]+(?:\.[0-9]+)?)\s*[a-zA-Z%]*"
+)
+_OPS: dict[str, Callable[[float, float], bool]] = {
+    "<=": operator.le,
+    ">=": operator.ge,
+    "<": operator.lt,
+    ">": operator.gt,
+    "==": operator.eq,
+}
+_REVIEWER_ROLES = frozenset({"eval", "main", "top_talent"})
+
+
+def is_prove_task_prompt(prompt: str, *, parent_is_prove: bool = False) -> bool:
+    """Only explicit `/prove ...` input or prove-lineage children enter hard gates."""
+    return bool(is_prove_prompt(prompt.strip())) or parent_is_prove
 
 
 def _count_loc(text: str) -> int:
@@ -83,10 +117,116 @@ def _is_contract_path(name: str) -> bool:
     return any(fnmatch.fnmatch(name, pat) for pat in _CONTRACT_GLOBS)
 
 
-def _sensitive_lines(text: str) -> Counter[str]:
-    return Counter(
-        ln.strip() for ln in text.splitlines() if _GUARD_TOKEN_RE.search(ln)
-    )
+def _code_signature(text: str) -> str:
+    """AST dump for Python (catches helper-predicate edits); stripped lines for JS."""
+    stripped = text.lstrip()
+    if stripped.startswith(("//", "export ", "import ", "const ", "function ")):
+        return "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
+    try:
+        return ast.dump(ast.parse(text))
+    except SyntaxError:
+        return "\n".join(ln.strip() for ln in text.splitlines() if ln.strip())
+
+
+def _meaningful_reason(reason: str) -> bool:
+    compact = "".join(reason.split())
+    return len(compact) >= 15 and len(set(compact)) >= 6
+
+
+def _budget_rules(opt: Mapping[str, Any]) -> list[tuple[str, str, float]]:
+    rules: list[tuple[str, str, float]] = []
+    for raw in opt.get("budgets") or ():
+        if not isinstance(raw, Mapping):
+            continue
+        metric = str(raw.get("metric") or "").strip()
+        op = str(raw.get("op") or "").strip()
+        try:
+            val = float(raw["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if metric and op in _OPS:
+            rules.append((metric, op, val))
+    budget_text = str(opt.get("budget") or "")
+    if "baseline" not in budget_text:
+        for m in _BUDGET_NUM_RE.finditer(budget_text):
+            rules.append((m.group(1), m.group(2), float(m.group(3))))
+    return rules
+
+
+def _run_pytest_refs(root: Path, refs: Sequence[str], timeout: float = 30.0) -> bool:
+    if not refs:
+        return False
+    with tempfile.TemporaryDirectory(prefix="prove_g2_") as bt:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                f"--basetemp={bt}",
+                *refs,
+            ],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+            return False
+        return proc.returncode == 0
+
+
+def _spec_claim_problems(
+    root: Path, verdict: str, tier: str, loc_delta: int, states: int
+) -> tuple[list[str], list[str]]:
+    problems: list[str] = []
+    warnings: list[str] = []
+    probe_files = [
+        p
+        for base in (root, root / "tests")
+        if base.is_dir()
+        for p in base.iterdir()
+        if p.is_file() and p.name.startswith(("test_", "check_", "verify_"))
+    ]
+    for p in probe_files:
+        text = p.read_text(encoding="utf-8", errors="replace")
+        has_print = bool(re.search(r"\bprint\s*\(|console\.log\s*\(", text))
+        has_assert = bool(
+            re.search(
+                r"\bassert\b|strictEqual|process\.exit\(1\)|raise\s+AssertionError",
+                text,
+            )
+        )
+        if has_print and not has_assert:
+            problems.append(f"PROBE_WITHOUT_ASSERT:{p.name}")
+    if _SOLVER_CLAIM_RE.search(verdict):
+        has_solver_artifact = any(
+            p.suffix in {".smt2", ".tla", ".als"}
+            or ("z3" in p.name.lower() and p.suffix == ".py")
+            for p in root.rglob("*")
+            if p.is_file() and ".git" not in p.parts and ".venv" not in p.parts
+        )
+        if not has_solver_artifact:
+            problems.append("UNSOUND_SOLVER_CLAIM")
+    if _OPTIMALITY_CLAIM_RE.search(verdict):
+        has_proof_script = any(
+            p.is_file()
+            and p.suffix in {".py", ".mjs", ".tla", ".als"}
+            and any(k in p.name.lower() for k in ("proof", "minimi", "lower_bound"))
+            for p in root.rglob("*")
+            if ".git" not in p.parts and ".venv" not in p.parts
+        )
+        if not has_proof_script:
+            problems.append("UNSOUND_OPTIMALITY_CLAIM")
+    if tier == "low" and (loc_delta > 200 or states > 2000):
+        warnings.append("TIER_BUDGET_EXCEEDED")
+    return problems, warnings
 
 
 class ProveGateKeeper:
@@ -129,6 +269,14 @@ class ProveGateKeeper:
         except ValueError:
             return path.name
 
+    def bind_author(self, task_id: str, session_id: str, *, role: str = "") -> None:
+        if not task_id:
+            return
+        data = self._load(task_id)
+        data.setdefault("author_session_id", session_id)
+        data.setdefault("author_role", role)
+        self._save(task_id, data)
+
     def record_spec(self, task_id: str, card: Mapping[str, Any]) -> None:
         data = self._load(task_id)
         data["tier"] = card.get("tier", "medium")
@@ -146,6 +294,8 @@ class ProveGateKeeper:
                         "baseline_helpers": _count_helpers(text),
                         "current_loc": _count_loc(text),
                         "current_helpers": _count_helpers(text),
+                        "baseline_sig": _code_signature(text),
+                        "is_new": False,
                         "edits": 0,
                     },
                 )
@@ -180,7 +330,7 @@ class ProveGateKeeper:
         before: str | None = None,
         reason: str = "",
     ) -> str:
-        """Return a blocking message if locked assertions/guards changed silently."""
+        """Block unexplained edits to formal assertions, helper predicates, or FSM guards."""
         if load_spec_card(task_id, self.root) is None:
             return ""
         if not _is_contract_path(path.name) or before is None:
@@ -188,16 +338,13 @@ class ProveGateKeeper:
         after = content
         if after is None and path.is_file():
             after = path.read_text(encoding="utf-8", errors="replace")
-        if after is None:
+        if after is None or _code_signature(before) == _code_signature(after):
             return ""
-        removed = _sensitive_lines(before) - _sensitive_lines(after)
-        if not removed:
-            return ""
-        if len(reason.strip()) < 8:
+        if not _meaningful_reason(reason):
             return (
-                f"SPEC_CONTRACT_CHANGED: 检测到修改形式化断言/守卫（{path.name}）。"
-                "请在 write/edit 参数中填写 contract_change_reason（说明原保护什么、"
-                "为何变更、是否放宽保护），并交独立盲审。"
+                f"SPEC_CONTRACT_CHANGED: 检测到修改形式化断言/谓词/守卫（{path.name}）。"
+                "请在 write/edit 参数中填写具体的 contract_change_reason（≥15字："
+                "说明原保护什么、为何变更、是否放宽保护），并交独立会话盲审确认。"
             )
         data = self._load(task_id)
         data.setdefault("contract_events", []).append(
@@ -212,6 +359,39 @@ class ProveGateKeeper:
         self._save(task_id, data)
         return ""
 
+    def _refresh_accretion(self, data: dict[str, Any]) -> list[str]:
+        """Recompute accretion from CURRENT snapshots (refactoring clears halt)."""
+        files = data.get("files") or {}
+        accreted: list[str] = []
+        grown_existing = 0
+        total_edits_existing = 0
+        for rel, entry in files.items():
+            if entry.get("is_new"):
+                entry["accreted"] = False
+                continue
+            base_loc = int(entry.get("baseline_loc") or 0)
+            cur_loc = int(entry.get("current_loc") or 0)
+            edits = int(entry.get("edits") or 0)
+            base_helpers = int(entry.get("baseline_helpers") or 0)
+            cur_helpers = int(entry.get("current_helpers") or 0)
+            grew = cur_loc > 2 * max(1, base_loc) or (
+                base_helpers >= 2 and cur_helpers >= 2 * base_helpers
+            )
+            hit = bool(base_loc >= 20 and edits >= 6 and grew)
+            entry["accreted"] = hit
+            if hit:
+                accreted.append(rel)
+            if base_loc >= 20:
+                total_edits_existing += edits
+                if grew:
+                    grown_existing += 1
+        data["distributed_accreted"] = bool(
+            grown_existing >= 3 and total_edits_existing >= 12
+        )
+        if data["distributed_accreted"] and not accreted:
+            accreted.append("<distributed>")
+        return accreted
+
     def track_edit(
         self,
         task_id: str,
@@ -221,7 +401,10 @@ class ProveGateKeeper:
         before: str | None = None,
         action: str = "edit",
     ) -> str:
-        """Track per-file edit churn; halt when >=6 edits and >2x growth."""
+        """Record churn and return an advisory `[PATCH_ACCRETION_HALT]` warning.
+
+        Per spec, editing itself does not crash/block; `prove_audit` enforces G3.
+        """
         text = content
         if text is None and path.is_file():
             text = path.read_text(encoding="utf-8", errors="replace")
@@ -233,6 +416,7 @@ class ProveGateKeeper:
         helpers = _count_helpers(text)
         entry = files.get(rel)
         if entry is None:
+            is_new = not before
             base_loc = _count_loc(before) if before else loc
             base_helpers = _count_helpers(before) if before else helpers
             entry = {
@@ -240,82 +424,67 @@ class ProveGateKeeper:
                 "baseline_helpers": base_helpers,
                 "current_loc": loc,
                 "current_helpers": helpers,
-                "edits": 0 if action == "write" and not before else 1,
+                "baseline_sig": _code_signature(before if before else text),
+                "is_new": is_new,
+                "edits": 0 if action == "write" else 1,
             }
             files[rel] = entry
         else:
             entry["edits"] = int(entry.get("edits") or 0) + 1
             entry["current_loc"] = loc
             entry["current_helpers"] = helpers
-        base_loc = max(1, int(entry.get("baseline_loc") or 1))
-        base_helpers = int(entry.get("baseline_helpers") or 0)
-        grew = loc > 2 * base_loc or (
-            base_helpers >= 1 and helpers >= 2 * base_helpers
-        )
-        if int(entry["edits"]) >= 6 and grew:
-            msg = (
-                f"BLOCK: PATCH_ACCRETION_HALT — 文件 {rel} 已修改 {entry['edits']} 次，"
-                f"行数 {entry['baseline_loc']} -> {loc}（>2x）。"
-                "停止局部叠补丁，回到信息完整的上游状态转移层重构。"
-            )
-            data.setdefault("events", []).append(
-                {
-                    "code": "PATCH_ACCRETION_HALT",
-                    "path": rel,
-                    "edits": entry["edits"],
-                    "baseline_loc": entry["baseline_loc"],
-                    "current_loc": loc,
-                }
-            )
-            self._save(task_id, data)
-            return msg
+        accreted = self._refresh_accretion(data)
         self._save(task_id, data)
+        if rel in accreted or "<distributed>" in accreted:
+            return (
+                f"[PATCH_ACCRETION_HALT] 文件 {rel} 已修改 {entry['edits']} 次且行数"
+                f" {entry['baseline_loc']} -> {loc}（>2x）：停止在下游堆特判，"
+                "请回到 spec_card 检查是否修在了信息有损层，并重构到上游状态层；"
+                "重构收敛后该告警自动解除。"
+            )
         return ""
 
-    def _regression_test_evidence(
-        self, card: Mapping[str, Any] | None, base_ref: str
-    ) -> list[str]:
-        candidates: list[Path] = []
-        for inv in (card or {}).get("invariants") or ():
-            ref = str(inv.get("check_ref") or "").split("::", 1)[0].strip()
-            if ref.endswith(".py"):
-                candidates.append(self.root / ref)
-        tests_dir = self.root / "tests"
-        if tests_dir.is_dir():
-            candidates.extend(sorted(tests_dir.glob("test_*formal*.py")))
-        found: list[str] = []
-        seen: set[Path] = set()
-        for p in candidates:
-            rp = p.resolve()
-            if rp in seen or not p.is_file():
+    def _contract_drift(self, data: Mapping[str, Any]) -> list[str]:
+        """Catch contract-file edits that bypassed write/edit hooks (e.g. bash sed)."""
+        drift: list[str] = []
+        documented = {
+            str(e.get("path")) for e in data.get("contract_events") or ()
+        }
+        for rel, entry in (data.get("files") or {}).items():
+            if not _is_contract_path(Path(rel).name) or rel in documented:
                 continue
-            seen.add(rp)
-            text = p.read_text(encoding="utf-8", errors="replace")
-            if "def test_" not in text or "assert" not in text:
+            sig0 = str(entry.get("baseline_sig") or "")
+            p = self.root / rel
+            if not p.is_file():
                 continue
-            if base_ref and (self.root / ".git").exists():
-                proc = subprocess.run(
-                    ["git", "-C", str(self.root), "diff", "--quiet", base_ref, "--", str(p)],
-                    capture_output=True,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    continue
-            found.append(self._rel(p))
-        return found
+            cur = p.read_text(encoding="utf-8", errors="replace")
+            if sig0 and _code_signature(cur) != sig0 and not entry.get("is_new"):
+                drift.append(rel)
+        return drift
 
     def audit(
         self,
         task_id: str,
         *,
-        base_ref: str = "origin/main",
+        base_ref: str = "",
         confirm_review: bool = False,
+        session_id: str = "",
+        role: str = "",
+        verdict_summary: str = "",
     ) -> dict[str, Any]:
         data = self._load(task_id)
         card = load_spec_card(task_id, self.root)
-        tier = str((card or {}).get("tier") or data.get("tier") or "medium")
+        touched = list((data.get("files") or {}).keys())
+        card_audit = audit_spec_card(
+            task_id, root=self.root, touched_paths=touched
+        )
+        tier = str(card_audit.get("tier") or data.get("tier") or "medium")
+        spec_ok = bool(card_audit["ok"])
         receipt = load_receipt(receipt_path_for(task_id, self.root / ".nika"))
         has_sm = bool(((card or {}).get("scope") or {}).get("state_machine"))
+        opt_level = str(
+            ((card or {}).get("optimality_contract") or {}).get("level") or "trace"
+        )
         if receipt is not None:
             g1 = (
                 receipt.ok
@@ -325,62 +494,89 @@ class ProveGateKeeper:
                 and len(receipt.mutants_killed) >= 1
             )
         else:
-            g1 = tier == "low" and not has_sm
+            # Spec G1: state_check receipt OR a passing pytest suite (checked in G2)
+            # when no finite state machine / det-level proof was contracted.
+            g1 = bool(card is not None and not has_sm and opt_level != "det")
 
-        tests_found = self._regression_test_evidence(card, base_ref)
-        g2 = bool(tests_found) or (tier == "low" and card is not None)
+        refs: list[str] = []
+        for inv in (card or {}).get("invariants") or ():
+            ref = str(inv.get("check_ref") or "").strip()
+            if ref and (self.root / ref.split("::", 1)[0]).is_file():
+                refs.append(ref)
+        if not refs:
+            for p in sorted((self.root / "tests").glob("test_*formal*.py")):
+                refs.append(str(p.relative_to(self.root)))
+            for p in sorted(self.root.glob("test_*.py")):
+                refs.append(p.name)
+        g2 = _run_pytest_refs(self.root, refs) if (refs or tier != "low") else False
 
-        halted = any(
-            e.get("code") == "PATCH_ACCRETION_HALT"
-            for e in data.get("events") or ()
-        )
-        rounds = int(data.get("review_rounds") or 0)
-        accreted_files = [
-            rel
-            for rel, f in (data.get("files") or {}).items()
-            if rounds >= 2
-            and (
-                int(f.get("current_loc") or 0)
-                >= 2 * max(1, int(f.get("baseline_loc") or 1))
-                or (
-                    int(f.get("baseline_helpers") or 0) >= 1
-                    and int(f.get("current_helpers") or 0)
-                    >= 2 * int(f.get("baseline_helpers") or 1)
-                )
-            )
-        ]
-        g3 = not halted and not accreted_files
+        accreted = self._refresh_accretion(data)
+        g3 = not accreted and spec_ok
 
-        wanted_metrics = list(
-            ((card or {}).get("optimality_contract") or data.get("optimality_contract") or {}).get(
-                "metrics"
-            )
-            or ()
-        )
+        opt = (card or {}).get("optimality_contract") or data.get(
+            "optimality_contract"
+        ) or {}
+        wanted_metrics = [str(m) for m in opt.get("metrics") or ()]
         measured = data.get("measurements") or {}
-        g4 = (
+        metrics_present = (
             all(m in measured for m in wanted_metrics)
             if wanted_metrics
-            else tier == "low"
+            else bool(measured)
         )
+        budget_ok = True
+        for metric, op, limit in _budget_rules(opt):
+            raw_val: Any = measured.get(metric)
+            try:
+                num = float(str(raw_val)) if raw_val is not None else float("nan")
+            except (TypeError, ValueError):
+                budget_ok = False
+                break
+            if not _OPS[op](num, limit):
+                budget_ok = False
+                break
+        g4 = bool(metrics_present and budget_ok and card is not None)
+
         pending_review = [
             e
             for e in data.get("contract_events") or ()
             if e.get("needs_blind_review") and not e.get("blind_review_done")
         ]
-        if confirm_review and pending_review:
+        independent = (
+            bool(session_id)
+            and session_id != str(data.get("author_session_id") or "")
+            and str(role) in _REVIEWER_ROLES
+        )
+        if confirm_review and pending_review and independent:
             for ev in pending_review:
                 ev["blind_review_done"] = True
+                ev["reviewer_session_id"] = session_id
+                ev["reviewer_role"] = role
             pending_review = []
             self._save(task_id, data)
-        review_ok = not pending_review or tier == "low"
+        drift = self._contract_drift(data)
+        review_ok = not pending_review and not drift and card is not None
 
-        ok = bool(g1 and g2 and g3 and g4 and review_ok)
+        loc_delta = sum(
+            max(0, int(f.get("current_loc") or 0) - int(f.get("baseline_loc") or 0))
+            for f in (data.get("files") or {}).values()
+        )
+        problems, warnings = _spec_claim_problems(
+            self.root,
+            verdict_summary,
+            tier,
+            loc_delta,
+            receipt.reachable_states if receipt is not None else 0,
+        )
+
+        ok = bool(g1 and g2 and g3 and g4 and review_ok and not problems)
         stop_rounds = int(
             ((card or {}).get("optimality_contract") or {}).get("stop_rounds")
             or (1 if tier == "low" else 2 if tier == "medium" else 3)
         )
-        if not g3:
+        rounds = int(data.get("review_rounds") or 0)
+        if problems:
+            decision = f"BLOCK: {', '.join(problems)}"
+        elif not g3:
             decision = "BLOCK: PATCH_ACCRETION"
         elif ok:
             decision = "CLOSE"
@@ -417,7 +613,7 @@ class ProveGateKeeper:
                 det_line,
                 "",
                 "## 2. 轨迹与回归证据",
-                f"- [TRACE-VERIFIED] 回归测试：{', '.join(tests_found) or '未找到'}",
+                f"- [TRACE-VERIFIED] pytest 实测：{', '.join(refs) or '未找到'} -> {'PASS' if g2 else 'FAIL'}",
                 "",
                 "## 3. 工程与经验指标",
                 f"- [EVAL-EMPIRICAL] 实测指标：{json.dumps(measured, ensure_ascii=False) or '未记录'}",
@@ -427,7 +623,7 @@ class ProveGateKeeper:
                 f"- G1 证明有效：{'PASS' if g1 else 'FAIL'}",
                 f"- G2 反例固化：{'PASS' if g2 else 'FAIL'}",
                 f"- G3 复杂度与膨胀：{'PASS' if g3 else 'BLOCK: PATCH_ACCRETION'}",
-                f"- G4 最优性预算：{'PASS' if g4 else 'PENDING_MEASUREMENT'}",
+                f"- G4 最优性预算：{'PASS' if g4 else 'FAIL'}",
             ]
         )
         data["audit_ok"] = ok
@@ -438,6 +634,10 @@ class ProveGateKeeper:
             "task_id": task_id,
             "tier": tier,
             "stop_rounds": stop_rounds,
+            "problems": problems,
+            "warnings": warnings,
+            "spec_findings": card_audit["findings"],
+            "undocumented_contract_drift": drift,
             "gates": {
                 "G1_proof_valid": bool(g1),
                 "G2_counterexample_tests": bool(g2),
@@ -445,7 +645,7 @@ class ProveGateKeeper:
                 "G4_optimality_budget": bool(g4),
                 "contract_blind_review": bool(review_ok),
             },
-            "accreted_files": accreted_files,
+            "accreted_files": accreted,
             "summary_md": summary_md,
         }
 
@@ -454,8 +654,11 @@ class ProveGateKeeper:
         tool_name: str,
         args: Mapping[str, Any],
         task_id: str,
+        *,
+        session_id: str = "",
     ) -> str:
         """Return non-empty block reason for `/prove` guard hooks."""
+        del session_id
         if not task_id or task_id not in self.prove_tasks:
             return ""
         card = load_spec_card(task_id, self.root)
@@ -465,6 +668,10 @@ class ProveGateKeeper:
                     "PROVE_FRAME_REQUIRED: /prove Beat 1 (Frame) 必须先调用 "
                     "spec_card(action='init') 锁定范围、不变式与最优口径，再改代码。"
                 )
+            card_audit = audit_spec_card(task_id, root=self.root)
+            if not card_audit["ok"]:
+                codes = ", ".join(f["code"] for f in card_audit["findings"])
+                return f"SPEC_CARD_INVALID: {codes}；请先补全/修正 spec_card 再改代码。"
             raw_path = str(args.get("path") or "")
             target = (self.root / raw_path).resolve()
             before = (
@@ -485,26 +692,102 @@ class ProveGateKeeper:
             )
             if blocked:
                 return blocked
-            return self.track_edit(
-                task_id,
-                target,
-                content=after,
-                before=before,
-                action=tool_name,
+            self.track_edit(
+                task_id, target, content=after, before=before, action=tool_name
             )
-        if tool_name == "report_task" and str(args.get("status") or "") == "done":
+            return ""
+        if tool_name == "report_task" and str(args.get("status") or "") in {
+            "done",
+            "handoff",
+        }:
             if card is None:
                 return "PROVE_FRAME_REQUIRED: 请先 spec_card(action='init') 再收尾。"
             if not self._load(task_id).get("audit_ok"):
                 return (
                     "PROVE_CLOSE_REQUIRED: /prove Beat 4 (Close) 需要 prove_audit "
-                    "四道门禁全绿（或达到 stop_rounds 上限向用户拍板）后才能 report_task(done)。"
+                    "四道门禁全绿（或达到 stop_rounds 上限向用户拍板）后才能结束任务。"
                 )
         return ""
 
 
+class ProveGateRouter:
+    """Resolve a `ProveGateKeeper` per session root (never a global singleton root)."""
+
+    def __init__(
+        self,
+        runtime: NikaToolRuntime,
+        mount: WorkspaceMount | None = None,
+        *,
+        default_root: Path | None = None,
+    ) -> None:
+        self.runtime = runtime
+        self.mount = mount
+        self.default_root = (default_root or Path.cwd()).resolve()
+        self.prove_tasks: set[str] = set()
+        self._keepers: dict[Path, ProveGateKeeper] = {}
+
+    def keeper_for(self, session_id: str = "") -> ProveGateKeeper:
+        if self.mount is not None and session_id:
+            roots = _allowed_roots_for(self.runtime, session_id, self.mount)
+            root = roots[0] if roots else self.default_root
+        else:
+            root = self.default_root
+        keeper = self._keepers.get(root)
+        if keeper is None:
+            keeper = ProveGateKeeper(root, prove_tasks=self.prove_tasks)
+            self._keepers[root] = keeper
+        return keeper
+
+    def mark_prove_task(
+        self,
+        task_id: str,
+        session_id: str = "",
+        *,
+        role: str = "",
+    ) -> None:
+        self.prove_tasks.add(task_id)
+        self.keeper_for(session_id).bind_author(task_id, session_id, role=role)
+
+    def pre_tool_gate(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        task_id: str,
+        *,
+        session_id: str = "",
+    ) -> str:
+        return self.keeper_for(session_id).pre_tool_gate(
+            tool_name, args, task_id, session_id=session_id
+        )
+
+    def record_measurements(
+        self, task_id: str, metrics: Mapping[str, Any], *, session_id: str = ""
+    ) -> None:
+        self.keeper_for(session_id).record_measurements(task_id, metrics)
+
+    async def hook(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any],
+        session_id: str,
+        task_id: str,
+    ) -> tuple[bool, str]:
+        if not task_id or task_id not in self.prove_tasks:
+            return True, ""
+        keeper = self.keeper_for(session_id)
+        msg = keeper.pre_tool_gate(
+            tool_name, args, task_id, session_id=session_id
+        )
+        return (False, msg) if msg else (True, "")
+
+
 def run_prove_audit(
-    args: Mapping[str, Any], *, root: Path, default_task_id: str = ""
+    args: Mapping[str, Any],
+    *,
+    root: Path,
+    default_task_id: str = "",
+    session_id: str = "",
+    role: str = "",
 ) -> dict[str, Any]:
     task_id = validate_task_id(str(args.get("task_id") or default_task_id))
     keeper = ProveGateKeeper(root)
@@ -518,31 +801,53 @@ def run_prove_audit(
             raise ValueError("metrics must be an object")
         keeper.record_measurements(task_id, metrics)
         return {"ok": True, "task_id": task_id, "measurements": dict(metrics)}
+    sid = str(args.get("session_id") or session_id)
+    r = str(args.get("role") or role)
+    reason = str(
+        args.get("contract_change_reason") or args.get("reason") or ""
+    ).strip()
+    if reason and action == "audit":
+        # Document a contract change made out-of-band (e.g. via bash) with reason.
+        for rel in keeper._contract_drift(keeper._load(task_id)):
+            if _meaningful_reason(reason):
+                data = keeper._load(task_id)
+                data.setdefault("contract_events", []).append(
+                    {
+                        "code": "SPEC_CONTRACT_CHANGED",
+                        "path": rel,
+                        "reason": reason,
+                        "needs_blind_review": True,
+                        "blind_review_done": False,
+                    }
+                )
+                keeper._save(task_id, data)
     return keeper.audit(
         task_id,
         base_ref=str(args.get("base_ref") or ""),
         confirm_review=action == "confirm_review" or bool(args.get("confirm_review")),
+        session_id=sid,
+        role=r,
+        verdict_summary=str(args.get("verdict_summary") or ""),
     )
 
 
 def install_prove_guard(
-    runtime: NikaToolRuntime, root: Path, *, keeper: ProveGateKeeper | None = None
-) -> ProveGateKeeper:
+    runtime: NikaToolRuntime,
+    mount_or_root: WorkspaceMount | Path,
+    *,
+    keeper: ProveGateKeeper | None = None,
+) -> ProveGateRouter:
     """Attach `/prove` + contract/accretion hard gates to a NikaToolRuntime."""
-    gate = keeper if keeper is not None else ProveGateKeeper(root)
-
-    async def _hook(
-        tool_name: str,
-        args: Mapping[str, Any],
-        session_id: str,
-        task_id: str,
-    ) -> tuple[bool, str]:
-        del session_id
-        msg = gate.pre_tool_gate(tool_name, args, task_id)
-        return (False, msg) if msg else (True, "")
-
-    runtime.add_guard_hook(_hook)
-    return gate
+    if keeper is not None:
+        router = ProveGateRouter(runtime, default_root=keeper.root)
+        router._keepers[keeper.root] = keeper
+        router.prove_tasks = keeper.prove_tasks
+    elif isinstance(mount_or_root, WorkspaceMount):
+        router = ProveGateRouter(runtime, mount_or_root)
+    else:
+        router = ProveGateRouter(runtime, default_root=Path(mount_or_root))
+    runtime.add_guard_hook(router.hook)
+    return router
 
 
 def register_prove_audit_tool(
@@ -554,7 +859,14 @@ def register_prove_audit_tool(
             raise PermissionError("No permitted roots for prove_audit")
         ident = runtime.get_identity(ctx.session_id)
         task_id = ident.task_id if ident is not None else ""
-        result = run_prove_audit(args, root=roots[0], default_task_id=task_id)
+        role = str(ident.specialist) if ident is not None else ""
+        result = run_prove_audit(
+            args,
+            root=roots[0],
+            default_task_id=task_id,
+            session_id=ctx.session_id,
+            role=role,
+        )
         return Completed(json.dumps(result, ensure_ascii=False))
 
     runtime.register(
