@@ -865,3 +865,68 @@ process.stdout.write(JSON.stringify({ focusAfterTitle }));
 """
     )
     assert out["focusAfterTitle"] == "BODY", out
+
+
+def test_cross_cell_toggle_body_order_cannot_clobber_newer_snapshot() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + """
+const srv = makeServer({ main: 'wiki' });
+let t1BodyGate = null;
+let toggleCalls = 0;
+const realApi = srv.api;
+const ctl = new SkillSettingsController(fakeDoc, {}, {
+  api: async (url, opt) => {
+    const r = await realApi(url, opt);
+    if (opt && opt.method) {
+      toggleCalls += 1;
+      if (toggleCalls === 1) {
+        return {
+          ok: r.ok, status: r.status,
+          json: () => new Promise((resolve) => {
+            t1BodyGate = async () => resolve(await r.json());
+          }),
+        };
+      }
+    }
+    return r;
+  },
+});
+openModal();
+const l0 = ctl.load();
+srv.pending.shift().deliver();
+await l0;
+
+const t1 = ctl.toggle('wiki', 'main', false);
+await srv.tick();
+srv.pending.find((x) => x.kind === 'toggle').deliver(true);
+for (let i = 0; i < 8; i++) await Promise.resolve();
+
+// Start second toggle on coder while toggle1's body is still unread.
+let t2Settled = false;
+const t2 = ctl.toggle('wiki', 'coder', true).then(() => { t2Settled = true; });
+await srv.tick();
+const pendingToggle2 = srv.pending.find((x) => x.kind === 'toggle');
+if (pendingToggle2) pendingToggle2.deliver(true);
+for (let i = 0; i < 10; i++) await Promise.resolve();
+// Release toggle1's body after toggle2 had a chance to finish first.
+if (t1BodyGate) t1BodyGate();
+await t1;
+await srv.tick();
+for (const p of [...srv.pending]) if (p.kind === 'toggle') p.deliver(true);
+await t2;
+await srv.tick();
+process.stdout.write(JSON.stringify({
+  t2SettledBeforeT1Body: t2Settled,
+  mainChecked: findInput('wiki', 'main').checked,
+  coderChecked: findInput('wiki', 'coder').checked,
+  confirmedRoles: (ctl._confirmedSkills.get('wiki')?.enabled_roles || []).slice().sort(),
+  serverMain: srv.enabled.has('main'),
+  serverCoder: srv.enabled.has('coder'),
+}));
+"""
+    )
+    assert out["serverMain"] is False and out["serverCoder"] is True, out
+    assert out["mainChecked"] is False, out
+    assert out["coderChecked"] is True, out
+    assert out["confirmedRoles"] == ["coder"], out
