@@ -209,19 +209,46 @@ def _wiki_sources(mount: WikiMount, repo_filter: str) -> list[Any]:
     ]
 
 
-def _workspace_slug(workspace: str) -> str:
-    cleaned = workspace.strip().rstrip("/")
-    if not cleaned:
-        return ""
-    name = cleaned.rsplit("/", 1)[-1]
-    return re.sub(r"[^\w.+-]+", "-", name).strip("-").lower()[:64]
+def _is_atom_block_boundary(line: str, prev_blank: bool) -> bool:
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("#") or re.match(r"^[-*+]\s", line):
+        return True
+    return prev_blank and not line[0].isspace()
+
+
+def _memory_file_scopes(fp: Path) -> dict[int, str]:
+    """Map 1-based line numbers to inherited atom scope (blocks, not lines)."""
+    from nika.memory.kb_search import _SCOPE_ATOM_RE
+
+    try:
+        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}
+    scopes: dict[int, str] = {}
+    current = "global"
+    prev_blank = True
+    for idx, line in enumerate(lines, start=1):
+        m = _SCOPE_ATOM_RE.search(line)
+        if m:
+            current = m.group(1)
+        elif _is_atom_block_boundary(line, prev_blank):
+            current = "global"
+        scopes[idx] = current
+        prev_blank = not line.strip()
+    return scopes
 
 
 def _memory_source(
     memory_dir: Path | None, role: str, workspace: str
 ) -> Any | None:
-    from nika.memory.kb_search import _SCOPE_ATOM_RE, SearchSource
-    from nika.memory.memory_prefix import _resolve_contained_file
+    from nika.memory.kb_search import SearchSource
+    from nika.memory.memory_prefix import (
+        _resolve_contained_file,
+        _scope_allowed,
+        _workspace_slug,
+    )
 
     if memory_dir is None:
         return None
@@ -245,14 +272,16 @@ def _memory_source(
         if rp is not None and rp.is_file():
             candidates.append(rp)
 
-    allowed_scopes = {"global", "", role}
+    allowed_scopes = {"global", role}
     ws_slug = _workspace_slug(workspace)
     if ws_slug:
         allowed_scopes.add(f"workspace:{ws_slug}")
+    hint_lower = f"{workspace} {ws_slug}".lower()
+    file_scopes = {fp: _memory_file_scopes(fp) for fp in candidates}
 
-    def _allowed(_fp: Path, _lno: int, text: str) -> bool:
-        m = _SCOPE_ATOM_RE.search(text)
-        return m is None or m.group(1) in allowed_scopes
+    def _allowed(fp: Path, lno: int, _text: str) -> bool:
+        scope = file_scopes.get(fp, {}).get(lno, "global")
+        return _scope_allowed(scope, allowed_scopes, hint_lower)
 
     return SearchSource(
         label="memory",
@@ -260,6 +289,7 @@ def _memory_source(
         root=root,
         files=tuple(candidates),
         line_allowed=_allowed,
+        cache_tag=f"role={role};ws={ws_slug}",
     )
 
 
@@ -366,9 +396,7 @@ def search_knowledge(
         limit=limit,
         offset=offset,
     )
-    return Completed(
-        text, structured={"semantic_available": sem_avail}
-    )
+    return Completed(text, structured={"semantic_available": sem_avail})
 
 
 def _git_run(cwd: Path, args: Sequence[str]) -> str:
@@ -389,9 +417,7 @@ def git_head_sha(root: Path) -> str:
 
 
 def _open_parent_nofollow(target: Path) -> int:
-    return os.open(
-        target.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW
-    )
+    return os.open(target.parent, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
 
 
 def _is_link_or_junction(path: Path, st: os.stat_result) -> bool:
@@ -720,7 +746,8 @@ def _list_dir_direct(target: Path, *, root: Path | None = None) -> str | None:
         safe_dir = _rooted_dir_nofollow(target, root)
         with os.scandir(safe_dir) as entries:
             names = sorted(
-                entry.name + ("/" if entry.is_dir(follow_symlinks=False) else "")
+                entry.name
+                + ("/" if entry.is_dir(follow_symlinks=False) else "")
                 for entry in entries
                 if entry.name != ".git"
             )
@@ -729,9 +756,7 @@ def _list_dir_direct(target: Path, *, root: Path | None = None) -> str | None:
     return "\n".join(names) if names else "(empty directory)"
 
 
-def _list_dir_nofollow(
-    target: Path, *, root: Path | None = None
-) -> str | None:
+def _list_dir_nofollow(target: Path, *, root: Path | None = None) -> str | None:
     if not _HAS_NOFOLLOW_DIR_FD:
         return _list_dir_direct(target, root=root)
     try:
@@ -744,9 +769,7 @@ def _list_dir_nofollow(
             + (
                 "/"
                 if stat.S_ISDIR(
-                    os.stat(
-                        name, dir_fd=dir_fd, follow_symlinks=False
-                    ).st_mode
+                    os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
                 )
                 else ""
             )
@@ -1086,6 +1109,7 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
         ident = runtime.get_identity(ctx.session_id)
         if ident is not None and ident.kind == TaskKind.CONSULT:
             return Completed("Consult peer review is read-only", is_error=True)
+
         async def _write_and_record() -> str:
             receipt = await _run_wiki_write(
                 action, repo_name, repos[repo_name], args
