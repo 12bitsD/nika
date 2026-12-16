@@ -63,7 +63,10 @@ from nika.contracts import (
     TaskStatus,
     verify_nextloop_version,
 )
-from nika.daemon.assembly import _build_routing_provider_graph
+from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
+    _build_routing_provider_graph,
+)
 from nika.daemon.lifecycle import _remove_owned_pid
 from nika.db import NikaLedger
 from nika.delivery import SchedulerDeps
@@ -81,7 +84,7 @@ from nika.http_app import HttpDaemonDeps, NikaHttpServer
 from nika.ledger_records import SCHEMA_VERSION, IngressAction
 from nika.models import RoutingModelProvider, UsageEvent
 from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from tests.support import (
     REPO_ROOT,
@@ -368,20 +371,7 @@ async def test_routing_provider_fallback_streaming_usage_and_budget_alert(
     runtime = NikaToolRuntime()
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     sched = NikaScheduler(
         SchedulerDeps(
@@ -451,20 +441,7 @@ async def test_control_action_state_sync_sse_resume_and_two_stage_cleanup(
     runtime = NikaToolRuntime()
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     sched = NikaScheduler(
         SchedulerDeps(
@@ -646,20 +623,7 @@ async def test_specialist_provider_resolver_uses_alias_and_usage_identity(
     coder_router = main_router.for_specialist("coder", "reasoning")
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     sched = NikaScheduler(
         SchedulerDeps(

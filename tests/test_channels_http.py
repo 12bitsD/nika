@@ -50,6 +50,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
     _build_feishu_ws_bridge,
     _feishu_allowlist,
     _select_feishu_transport,
@@ -85,7 +86,7 @@ from nika.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
 from tests.support import (
     REPO_ROOT,
@@ -131,20 +132,7 @@ async def _m1_wait_for_condition(predicate: Callable[[], bool]) -> None:
 def _m1_all_packs() -> dict[SpecialistId, Any]:
     return load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
 
 
