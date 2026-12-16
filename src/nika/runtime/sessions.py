@@ -20,6 +20,7 @@ from nextloop import (
     Event,
     EventStore,
     EventType,
+    SurfaceOp,
     ToolContext,
     ToolEffect,
     ToolExecutionMode,
@@ -71,7 +72,8 @@ def iter_surface_messages(
             ):
                 content = rest
         if exclude_working_context and (
-            ev.event_type
+            ev.surface_op == SurfaceOp.NONE
+            or ev.event_type
             not in (EventType.USER_MESSAGE, EventType.ASSISTANT_MESSAGE)
             or not content.strip()
             or content.startswith("[WorkingContext")
@@ -147,7 +149,7 @@ async def _thread_title_for(ledger: NikaLedger, thread_key: str) -> str:
 async def _summarize_session(
     store: EventStore, ledger: NikaLedger, sid: str
 ) -> tuple[str, str] | None:
-    turns = _extract_turns(await store.load_surface(sid))
+    turns = _extract_turns(await store.load_recovery(sid))
     if not turns:
         return None
     updated_at = turns[-1][0]
@@ -283,7 +285,7 @@ async def _inspect_session(
         cleaned = await _resolve_session_id_by_title(ledger, title.strip())
     if not cleaned:
         raise ValueError("session_id or title is required for inspect")
-    turns = _extract_turns(await store.load_surface(cleaned))
+    turns = _extract_turns(await store.load_recovery(cleaned))
     if not turns:
         return Completed(f"Session '{cleaned}' has no recorded turns.")
     blocks = [

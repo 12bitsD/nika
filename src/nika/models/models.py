@@ -2275,8 +2275,13 @@ class VisionModelProvider:
             return ModelResponse(
                 content="", finish_reason=FinishReason.CANCELLED
             )
+        # Pair dangling tool_calls first: synthesized tool messages shift
+        # message indices, so image lookup must run on the paired request.
+        prepared = _with_paired_tool_responses(
+            request, purpose="vision request"
+        )
         idx, images = (
-            await self._extract_images(request) if self._vision else (-1, [])
+            await self._extract_images(prepared) if self._vision else (-1, [])
         )
         if cancel.is_set():
             return ModelResponse(
@@ -2284,11 +2289,8 @@ class VisionModelProvider:
             )
         if idx < 0 or not self._base_url or not self._model_id:
             return await self._delegate(
-                request, attempt=attempt, cancel=cancel, emit=emit
+                prepared, attempt=attempt, cancel=cancel, emit=emit
             )
-        prepared = _with_paired_tool_responses(
-            request, purpose="vision request"
-        )
         url, body, headers = self._payload(prepared, idx, images)
         resp = await self._post_vision(url, body, headers)
         if resp.status_code >= 400:
