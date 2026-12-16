@@ -1,12 +1,26 @@
 // Deterministic bounded BFS bridge for production ES modules (`state_check`).
 // Reads one JSON job from stdin, imports the real production module via file://
-// URL, explores reachable states, checks invariants, and prints one JSON result.
-// Never re-implements production logic and never writes to the workspace.
+// URL, explores reachable states with pre-step structuredClone snapshots,
+// checks invariants on every concrete successor, and prints one JSON result.
+// Caller-supplied predicate expressions run inside an isolated vm context with
+// no `process` / `require` / host prototypes.
 import fs from 'node:fs';
+import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 
+const exprContext = vm.createContext(Object.create(null), {
+  codeGeneration: { strings: false, wasm: false },
+});
+
 function compileFn(source) {
-  return new Function(`return (${source});`)();
+  return vm.runInContext(`(${source})`, exprContext, { timeout: 2000 });
+}
+
+function intoSandbox(value) {
+  const json = JSON.stringify(value === undefined ? null : value);
+  return vm.runInContext(`JSON.parse(${JSON.stringify(json)})`, exprContext, {
+    timeout: 2000,
+  });
 }
 
 function eventLabel(ev) {
@@ -34,7 +48,9 @@ function matchesWhen(state, ev, when) {
 function buildStep(origStep, mutant) {
   if (!mutant) return origStep;
   if (mutant.step_expr) {
-    return compileFn(mutant.step_expr)(origStep);
+    const wrapper = compileFn(mutant.step_expr);
+    const wrapped = wrapper(origStep);
+    return (state, ev) => wrapped(intoSandbox(state), intoSandbox(ev));
   }
   return (state, ev) => {
     if (!matchesWhen(state, ev, mutant.when)) {
@@ -61,19 +77,20 @@ function replay(nodes, key, lastEv) {
   return trace.reverse();
 }
 
-function checkPredicates(entries, args) {
+function checkPredicates(entries, mode, state, ev, nextState) {
   for (const [name, pred] of entries) {
-    if (pred.arity === 1 && args.length !== 1) continue;
-    if (pred.arity >= 2 && args.length !== 3) continue;
-    let ok;
+    if (mode === 'state' && pred.arity !== 1) continue;
+    if (mode === 'transition' && pred.arity === 1) continue;
     try {
-      if (pred.arity === 1) ok = pred.fn(args[0]);
-      else if (pred.arity === 2) ok = pred.fn(args[0], args[2]);
-      else ok = pred.fn(args[0], args[1], args[2]);
+      const s = intoSandbox(state);
+      let ok;
+      if (pred.arity === 1) ok = pred.fn(s);
+      else if (pred.arity === 2) ok = pred.fn(s, intoSandbox(nextState));
+      else ok = pred.fn(s, intoSandbox(ev), intoSandbox(nextState));
+      if (!ok) return { kind: 'fail', name, detail: 'predicate returned false' };
     } catch (err) {
-      return [name, String(err && err.stack ? err.stack : err)];
+      return { kind: 'error', name, detail: String((err && err.message) || err) };
     }
-    if (!ok) return [name, 'predicate returned false'];
   }
   return null;
 }
@@ -87,15 +104,11 @@ if (typeof origStep !== 'function') {
 const initials = payload.initial_fn
   ? [mod[payload.initial_fn]()]
   : payload.initials;
-const eventsFor = payload.events_expr
-  ? compileFn(payload.events_expr)
-  : () => payload.events;
-const keyOf = payload.key_expr
-  ? compileFn(payload.key_expr)
-  : (s) => JSON.stringify(s);
+const eventsFn = payload.events_expr ? compileFn(payload.events_expr) : null;
+const keyFn = payload.key_expr ? compileFn(payload.key_expr) : null;
 const invariantEntries = Object.entries(payload.invariants || {}).map(
   ([name, src]) => {
-    const fn = typeof src === 'function' ? src : compileFn(src);
+    const fn = compileFn(src);
     return [name, { fn, arity: fn.length }];
   },
 );
@@ -105,57 +118,63 @@ const step = buildStep(origStep, payload.mutant || null);
 const nodes = new Map();
 const queue = [];
 const invariants = {};
+const invariantErrors = {};
 const counterexamples = {};
 for (const [name] of invariantEntries) invariants[name] = 'PASS';
 let transitions = 0;
 let truncated = false;
 
 function recordViolation(key, ev, state, bad) {
-  const [name, detail] = bad;
-  invariants[name] = 'FAIL';
-  if (!counterexamples[name]) {
-    counterexamples[name] = {
-      invariant: name,
+  if (bad.kind === 'error') {
+    invariants[bad.name] = 'ERROR';
+    if (!invariantErrors[bad.name]) invariantErrors[bad.name] = bad.detail;
+    return;
+  }
+  invariants[bad.name] = 'FAIL';
+  if (!counterexamples[bad.name]) {
+    counterexamples[bad.name] = {
+      invariant: bad.name,
       events: replay(nodes, key, ev),
       state,
-      detail,
+      detail: bad.detail,
     };
   }
 }
 
-for (const init of initials) {
-  const k = String(keyOf(init));
-  if (nodes.has(k)) continue;
-  if (nodes.size >= maxStates) {
+for (const rawInit of initials) {
+  const init = structuredClone(rawInit);
+  const k = String(keyFn ? keyFn(intoSandbox(init)) : JSON.stringify(init));
+  if (!nodes.has(k)) nodes.set(k, { state: init, parent: null, ev: null });
+  const bad = checkPredicates(invariantEntries, 'state', init);
+  if (bad) recordViolation(k, undefined, init, bad);
+  if (nodes.get(k).parent !== null || queue.includes(k)) continue;
+  if (queue.length >= maxStates) {
     truncated = true;
     break;
   }
-  nodes.set(k, { state: init, parent: null, ev: null });
   queue.push(k);
-  const bad = checkPredicates(invariantEntries, [init]);
-  if (bad) recordViolation(k, undefined, init, bad);
 }
 
 for (let head = 0; head < queue.length && !truncated; head += 1) {
   const key = queue[head];
   const state = nodes.get(key).state;
-  for (const ev of eventsFor(state)) {
-    const next = step(state, ev);
+  const evs = eventsFn ? eventsFn(intoSandbox(state)) : payload.events;
+  for (const ev of evs) {
+    const before = structuredClone(state);
+    const next = step(structuredClone(before), structuredClone(ev));
     transitions += 1;
-    const nk = String(keyOf(next));
-    const badTr = checkPredicates(invariantEntries, [state, ev, next]);
-    if (badTr) {
-      recordViolation(key, ev, next, badTr);
-    }
+    const nk = String(keyFn ? keyFn(intoSandbox(next)) : JSON.stringify(next));
+    const badTr = checkPredicates(invariantEntries, 'transition', before, ev, next);
+    if (badTr) recordViolation(key, ev, next, badTr);
+    const badSt = checkPredicates(invariantEntries, 'state', next);
+    if (badSt) recordViolation(key, ev, next, badSt);
     if (nodes.has(nk)) continue;
     if (nodes.size >= maxStates) {
       truncated = true;
       break;
     }
-    nodes.set(nk, { state: next, parent: key, ev });
+    nodes.set(nk, { state: structuredClone(next), parent: key, ev });
     queue.push(nk);
-    const badState = checkPredicates(invariantEntries, [next]);
-    if (badState) recordViolation(nk, undefined, next, badState);
   }
 }
 
@@ -170,6 +189,7 @@ process.stdout.write(
     transitions,
     truncated,
     invariants,
+    invariant_errors: invariantErrors,
     shortest_counterexample: shortest,
   }),
 );

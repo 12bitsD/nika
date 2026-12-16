@@ -6,7 +6,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -74,12 +74,18 @@ def validate_task_id(task_id: str) -> str:
     return tid
 
 
+def resolve_receipts_dir(out_dir: Path | None = None) -> Path:
+    """Canonicalize `<out_dir>/formal_receipts` (default `.nika/formal_receipts`)."""
+    base = (
+        out_dir if out_dir is not None else Path.cwd() / ".nika"
+    ).expanduser().resolve()
+    return base if base.name == "formal_receipts" else base / "formal_receipts"
+
+
 def receipt_path_for(task_id: str, out_dir: Path | None = None) -> Path:
     """Resolve `<out_dir>/formal_receipts/<task_id>.json` (default `.nika/`)."""
     tid = validate_task_id(task_id)
-    base = (out_dir if out_dir is not None else Path.cwd() / ".nika").expanduser()
-    folder = base if base.name == "formal_receipts" else base / "formal_receipts"
-    return folder / f"{tid}.json"
+    return resolve_receipts_dir(out_dir) / f"{tid}.json"
 
 
 def write_receipt(receipt: FormalReceipt, path: Path) -> Path:
@@ -119,39 +125,15 @@ def format_receipt_line(receipt: FormalReceipt) -> str:
         flags.append("TRUNCATED")
     if receipt.vacuous_proof:
         flags.append("VACUOUS_PROOF")
+    if receipt.bypass_writes:
+        flags.append("WARN_BYPASS")
     if not receipt.ok:
         flags.append("FAIL")
     line = (
         f"formal: {receipt.reachable_states} states | {inv_pass}/{inv_total} inv | "
         f"{len(receipt.mutants_killed)}/{mut_total} mutants killed | "
-        f"unmodeled=[{unmodeled}]"
+        f"unmodeled=[{unmodeled}] | bypass_writes={len(receipt.bypass_writes)}"
     )
     if flags:
         line += " | " + " ".join(flags)
     return line
-
-
-def find_formal_receipt_line(
-    task_id: str, search_dirs: Sequence[Path]
-) -> str:
-    """Locate `<dir>/{.nika/,}formal_receipts/<task_id>.json` and format it."""
-    try:
-        tid = validate_task_id(task_id)
-    except ValueError:
-        return ""
-    seen: set[Path] = set()
-    for root in search_dirs:
-        for base in (root, root / ".nika"):
-            path = receipt_path_for(tid, base)
-            if path in seen:
-                continue
-            seen.add(path)
-            if not path.is_file():
-                continue
-            try:
-                receipt = load_receipt(path)
-            except (OSError, ValueError):
-                return f"formal: unreadable receipt ({path.name}) | FAIL"
-            if receipt is not None:
-                return format_receipt_line(receipt)
-    return ""

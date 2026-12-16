@@ -106,6 +106,7 @@ BTW_FORBIDDEN_TOOLS = frozenset(
         "transfer",
         "wiki_propose_or_write",
         "search_trace",
+        "state_check",
     }
 )
 
