@@ -44,11 +44,20 @@ import {
   syncThemeControls,
 } from './sidebar.js';
 import {
+  createConnectionState,
+  describeConnectionUi,
+  formatHealthTooltip,
+  resolveThreadLocation,
+  stepConnection,
+} from './connection_state.js';
+import {
+  DEFAULT_THREAD,
   IDS,
   STORAGE_KEYS,
   THEMES,
   applyThemeName,
   readText,
+  threadApiUrl,
   writeText,
 } from './store.js';
 import { ThreadActions } from './thread_actions.js';
@@ -69,6 +78,10 @@ class NikaApp {
     this.win = win;
     this.curTheme = 'amber';
     this.executionMode = 'normal';
+    this.connState = createConnectionState();
+    this.connTimer = null;
+    this.runLabel = '';
+    win.__nikaApp = this;
     this.api = this.api.bind(this);
     this.wsApi = new WorkspaceApiClient(this.api);
     this.initModules();
@@ -87,7 +100,14 @@ class NikaApp {
         this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
       },
-      onRunning: (running, label, ctx) => this.nav.syncRunningUi(running, label, ctx),
+      onRunning: (running, label, ctx) => {
+        this.runLabel = running ? String(label || '') : '';
+        this.connState = stepConnection(this.connState, {
+          type: 'running',
+          value: running,
+        });
+        this.nav.syncRunningUi(running, label, ctx);
+      },
       onWaitingFirstToken: () => {
         this.feed?.syncRunning();
       },
@@ -306,7 +326,15 @@ class NikaApp {
       },
       onHistory: (data) => this.queueBar?.applyHistory(data),
       onEvent: (ev) => this.queueBar?.onEvent(ev),
-      onThreadWillOpen: (tk) => this.findBar?.onThreadChange(tk),
+      onThreadWillOpen: (tk) => {
+        if (tk !== this._routeNoticeThread) {
+          this._routeNoticeThread = '';
+          byId(this.doc, 'routeNotice')?.classList.add('hidden');
+        }
+        this.findBar?.onThreadChange(tk);
+      },
+      onConnState: (text) => this.handleConnState(text),
+      runningSuffix: () => describeConnectionUi(this.connState).runningSuffix,
       onThreadOpen: (tk) => {
         this.ctxHud?.reset(tk);
         this.notifications?.notifyThreadSeen(tk);
@@ -318,6 +346,7 @@ class NikaApp {
       doc: this.doc,
       win: this.win,
       getCurrentThread: () => this.nav?.curThread || '',
+      getThreadTitle: (tk) => this.model?.byKey?.get?.(tk)?.custom_title || '',
       onOpenThread: (tk) => this.nav?.navigate(tk),
       onGlobalSnapshot: (snap) => {
         const { epochChanged } = threadStore.applyGlobalSnapshot(snap);
@@ -481,6 +510,192 @@ class NikaApp {
     }
     byId(this.doc, IDS.appView).dataset.mobilePage = page;
     this.syncInert();
+    if (this.connState) {
+      this.connState = stepConnection(this.connState, {
+        type: 'mobile_nav',
+        page,
+      });
+      this.syncConnectionChrome();
+    }
+  }
+
+  handleConnState(text) {
+    this.connState = stepConnection(this.connState, {
+      type: 'sse',
+      status: text,
+      now: Date.now(),
+    });
+    if (this.connState.status === 'live') {
+      if (this.connTimer !== null) {
+        clearTimeout(this.connTimer);
+        this.connTimer = null;
+      }
+    } else if (
+      this.connTimer === null &&
+      this.connState.durationBucket !== 'long'
+    ) {
+      this.scheduleDisconnectTick();
+    }
+    this.syncConnectionChrome();
+  }
+
+  scheduleDisconnectTick() {
+    if (this.connTimer !== null) {
+      clearTimeout(this.connTimer);
+    }
+    const t0 = Number(this.connState.disconnectedAt) || Date.now();
+    const wait = Math.max(0, 2000 - (Date.now() - t0)) + 20;
+    this.connTimer = setTimeout(() => {
+      this.connTimer = null;
+      if (this.connState.status === 'live' || this.connState.durationBucket === 'long') {
+        return;
+      }
+      this.connState = stepConnection(this.connState, {
+        type: 'tick',
+        now: Date.now(),
+      });
+      if (this.connState.durationBucket !== 'long') {
+        this.scheduleDisconnectTick();
+        return;
+      }
+      this.syncConnectionChrome();
+    }, wait);
+    this.connTimer?.unref?.();
+  }
+
+  syncConnectionChrome() {
+    const ui = describeConnectionUi(this.connState, {
+      viewportWidth: this.win.innerWidth || 1440,
+    });
+    const banner = byId(this.doc, 'connBanner');
+    if (banner) {
+      banner.classList.toggle('hidden', !ui.bannerVisible);
+      if (ui.bannerVisible && banner.textContent !== ui.bannerText) {
+        banner.textContent = ui.bannerText;
+      }
+    }
+    for (const id of [IDS.connState, 'mConnState']) {
+      const el = byId(this.doc, id);
+      if (el && el.textContent !== ui.connStateText) {
+        el.textContent = ui.connStateText;
+      }
+    }
+    const dot = byId(this.doc, IDS.healthDot);
+    if (dot) {
+      const dotText = '● ' + ui.healthText;
+      if (dot.textContent !== dotText) dot.textContent = dotText;
+      if (dot.title !== ui.healthTitle) dot.title = ui.healthTitle;
+    }
+    if (this.nav && this.runLabel) {
+      this.nav.syncRunningUi(true, this.runLabel);
+    }
+  }
+
+  showRouteNotice(text, threadKey = '') {
+    const notice = byId(this.doc, 'routeNotice');
+    if (!notice) return;
+    if (text) {
+      this._routeNoticeThread = threadKey || this.nav?.curThread || '';
+      if (notice.textContent !== text) notice.textContent = text;
+      notice.classList.remove('hidden');
+    } else {
+      notice.classList.add('hidden');
+    }
+  }
+
+  resolveInitialRoute() {
+    const search = this.win.location?.search || '';
+    const hash = this.win.location?.hash || '';
+    const lastThread = readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD;
+    const loc = resolveThreadLocation({ hash, search, lastThread });
+    this.pendingRouteRequest = loc.explicit ? { hash, search, lastThread } : null;
+    this.routeFallbackThread = lastThread;
+    this.nav.curThread = loc.openThread;
+  }
+
+  async probeThreadExists(tk) {
+    try {
+      const r = await this.api(threadApiUrl(tk, '/history?agents_only=1'));
+      if (!r || !r.ok) return true;
+      const data = await r.json();
+      return data.thread_exists !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  async finalizeQueryRoute() {
+    const pending = this.pendingRouteRequest;
+    this.pendingRouteRequest = null;
+    if (!pending) {
+      return;
+    }
+    const knownThreads = [...this.model.byKey.keys()];
+    const loc = resolveThreadLocation({
+      hash: pending.hash,
+      search: pending.search,
+      lastThread: pending.lastThread,
+      knownThreads,
+    });
+    if (!loc.explicit) {
+      return;
+    }
+    if (!loc.found && loc.requestedKey && (await this.probeThreadExists(loc.requestedKey))) {
+      // Live/headless card not yet listed in the sidebar: open it normally.
+      if (pending.search) {
+        this.win.history?.replaceState?.(null, '', '#' + encodeURIComponent(loc.requestedKey));
+      }
+      void this.nav.refresh();
+      return;
+    }
+    if (loc.found) {
+      if (pending.search || decodeURIComponent((this.win.location?.hash || '').slice(1)) !== loc.openThread) {
+        this.win.history?.replaceState?.(
+          null,
+          '',
+          '#' + encodeURIComponent(loc.openThread),
+        );
+      }
+      return;
+    }
+    const fallback = loc.openThread || this.routeFallbackThread || DEFAULT_THREAD;
+    this._routeNoticeThread = fallback;
+    if (this.nav.curThread !== fallback) {
+      this.nav.navigate(fallback);
+    }
+    this.win.history?.replaceState?.(
+      null,
+      '',
+      '#' + encodeURIComponent(fallback),
+    );
+    this.showRouteNotice(loc.notice, fallback);
+  }
+
+  async handleHashRoute(tk, routeInfo = {}) {
+    if (routeInfo.found === false) {
+      let requested = '';
+      try {
+        requested = decodeURIComponent((this.win.location?.hash || '').slice(1));
+      } catch {
+        requested = (this.win.location?.hash || '').slice(1);
+      }
+      if (requested && (await this.probeThreadExists(requested))) {
+        this.showRouteNotice('');
+        if (requested !== this.nav.curThread) {
+          this.nav.open(requested);
+        }
+        return;
+      }
+      if (routeInfo.notice) {
+        this.showRouteNotice(routeInfo.notice, tk);
+      }
+      this.win.history?.replaceState?.(null, '', '#' + encodeURIComponent(tk));
+    } else if (tk !== this._routeNoticeThread) {
+      this.showRouteNotice('');
+    }
+    if (tk !== this.nav.curThread) {
+      this.nav.open(tk);
+    }
   }
 
   syncInert() {
@@ -561,7 +776,9 @@ class NikaApp {
   showApp() {
     byId(this.doc, IDS.loginView).classList.add('hidden');
     byId(this.doc, IDS.appView).classList.remove('hidden');
-    void this.nav.refresh();
+    this.resolveInitialRoute();
+    void this.nav.refresh().then(() => this.finalizeQueryRoute());
+    this.syncConnectionChrome();
     void this.loadStatus();
     void this.syncModelChip();
     this.slashSkills?.list();
@@ -702,19 +919,27 @@ class NikaApp {
   }
 
   async loadStatus() {
+    const dashBtn = byId(this.doc, 'dashboardBtn');
+    if (dashBtn) {
+      dashBtn.title = '盯盘与通知投递 · 分身与用量 · 共享记忆';
+    }
     try {
       const r = await this.api('/api/status');
       if (!r.ok) {
         return;
       }
       const d = await r.json();
+      this.connState = stepConnection(this.connState, {
+        type: 'health',
+        data: d,
+      });
+      this.syncConnectionChrome();
+    } catch {
       const dot = byId(this.doc, IDS.healthDot);
-      dot.title = JSON.stringify(d);
-      const raw = d.execution || d.ws || '';
-      const status = raw && raw !== 'ready' ? raw : '就绪';
-      dot.textContent = '● ' + status;
-    } catch (err) {
-      byId(this.doc, IDS.healthDot).textContent = '● 离线';
+      if (dot) {
+        dot.textContent = '● 离线';
+        dot.title = '无法连接服务';
+      }
     }
   }
 
@@ -852,10 +1077,10 @@ class NikaApp {
       onOpenFind: () => this.openFindFromShortcut(),
       onEscape: () => this.handleEscape(),
       onDecide: (d) => this.actions.decide(d),
-      onHashThread: (tk) => {
-        if (tk !== this.nav.curThread) {
-          this.nav.open(tk);
-        }
+      getKnownThreads: () => [...this.model.byKey.keys()],
+      getLastThread: () => this.routeFallbackThread || readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD,
+      onHashThread: (tk, routeInfo = {}) => {
+        void this.handleHashRoute(tk, routeInfo);
       },
     });
     byId(this.doc, 'promptNavBtn')?.addEventListener('click', () => {

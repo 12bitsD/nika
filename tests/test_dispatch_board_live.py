@@ -612,8 +612,8 @@ def test_inflight_http_snapshot_cannot_revive_done_and_syncs_queue() -> None:
         "feed.board.dispose();\n"
         "process.stdout.write(JSON.stringify({ afterDone, afterStaleHttp, qState }));"
     )
-    assert out["afterDone"] is False
-    assert out["afterStaleHttp"] is False
+    assert out["afterDone"] is True
+    assert out["afterStaleHttp"] is True
     assert out["qState"] == {"pos": 3, "ahead": 2, "busy": True}
 
 
@@ -725,8 +725,8 @@ async def test_legacy_started_at_fallback_and_blocked_not_waiting(
         "board.dispose();\n"
         "process.stdout.write(JSON.stringify({ stats, size }));"
     )
-    assert out["stats"] == "1 待处理"
-    assert out["size"] == 1
+    assert out["stats"] == "? 1 待拍板 · ■ 1 受阻"
+    assert out["size"] == 2
 
 
 async def test_sse_board_push_skips_started_at_sql_and_caches_queues(

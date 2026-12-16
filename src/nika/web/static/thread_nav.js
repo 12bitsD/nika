@@ -383,7 +383,10 @@ export class ThreadNavigator {
             })),
           ]
         : null);
-    const uiCtx = runningTasks ? { ...ctx, runningTasks } : ctx;
+    const uiCtx = {
+      ...(runningTasks ? { ...ctx, runningTasks } : ctx),
+      runningSuffix: this.deps.runningSuffix?.() || '',
+    };
     if (running || pending || cardRunning) {
       const specs = act.specs.filter(Boolean);
       const fallback = specs.length
@@ -1221,10 +1224,14 @@ export class ThreadNavigator {
           }
           this.scheduleActivityRefreshSoon();
         }
-        byId(doc, IDS.connState).textContent = text;
-        const mobile = byId(doc, 'mConnState');
-        if (mobile) {
-          mobile.textContent = text;
+        if (this.deps.onConnState) {
+          this.deps.onConnState(text);
+        } else {
+          byId(doc, IDS.connState).textContent = text;
+          const mobile = byId(doc, 'mConnState');
+          if (mobile) {
+            mobile.textContent = text;
+          }
         }
       },
       onError: (msg) => feed.setConnectionNotice?.(msg),
