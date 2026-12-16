@@ -616,7 +616,14 @@ class WatchRunner:
             and _parse_iso(watch.next_check_at) > ref
         ):
             nxt = watch.next_check_at
-        manual_prev = str((watch.last_receipt or {}).get("_manual_prev_state") or "")
+        manual_receipt = (
+            watch.last_receipt if isinstance(watch.last_receipt, dict) else {}
+        )
+        manual_prev = (
+            str(manual_receipt.get("_manual_prev_state") or "")
+            if manual_receipt.get("_manual_lease_task_id") == watch.lease_task_id
+            else ""
+        )
         final_state = tr.snap.state
         final_dirty = tr.snap.dirty
         release_lease = tr.release_lease
@@ -810,6 +817,10 @@ class WatchRunner:
             await self._sched.stop(watch_thread_key(watch))
             return await self._ledger.get_watch(watch_id)
         tr = step_watch(snap, event)
+        if action == "resume" and not tr.wake and tr.snap.state == watch.state:
+            # Already running/sleeping: do not release an active lease or wipe
+            # the schedule on a redundant resume.
+            return watch
         nxt = (
             next_watch_check(watch.wake_spec, datetime.now(UTC))
             if tr.snap.state == "sleeping"

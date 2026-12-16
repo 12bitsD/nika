@@ -600,6 +600,8 @@ export class DashboardController {
       this.lastError = '';
       this.renderChrome();
       this.renderBody({ quiet: false });
+      this._lastWatchesSig = JSON.stringify([this.watches, this.imStatus || null]);
+      this._lastViewKey = this.viewKey();
       void sumChanged;
       if (this.tab === 'specialists') {
         void this.loadUsageData();
@@ -2477,7 +2479,7 @@ export class DashboardController {
           const meta = this.el(
             'div',
             'dash-usage-meta',
-            `${t.specialist || '-'} · ${t.workspace || '默认工作区'} · ` +
+            `${t.specialist || '-'} · ${t.workspace || 'local'} · ` +
               `调用 ${t.calls || 0}${(t.error_calls || 0) > 0 ? ` · 报错 ${t.error_calls}` : ''} · ` +
               `TTFT ${t.avg_ttft_ms ? `${Math.round(t.avg_ttft_ms)}ms` : '-'}`,
           );

@@ -822,7 +822,6 @@ class NikaLedger:
                 self._init_or_migrate_locked()
                 self._secure_db_files()
                 self._read_conn = self._open_fast_reader()
-                self._write_seq = 0
                 self._snapshot_conn = (
                     self._open_fast_reader()
                     if self._read_conn is not None
@@ -874,7 +873,6 @@ class NikaLedger:
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
-                self._write_seq += 1
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -947,23 +945,24 @@ class NikaLedger:
 
         return await asyncio.to_thread(_run)
 
-    async def usage_cache_fingerprint(self) -> tuple[int, int, str, int]:
-        """Cheap monotonic fingerprint covering usage rows and thread workspaces."""
+    @staticmethod
+    def usage_cache_fingerprint_locked(
+        conn: sqlite3.Connection,
+    ) -> tuple[int, str]:
+        """Fingerprint usage_stats rows and thread workspace assignments."""
+        row = conn.execute(
+            "SELECT (SELECT COALESCE(MAX(id), 0) FROM usage_stats) AS uid, "
+            "(SELECT COALESCE(GROUP_CONCAT("
+            "thread_key || '=' || workspace, '|'), '') FROM ("
+            "SELECT thread_key, COALESCE(workspace, '') AS workspace "
+            "FROM threads WHERE workspace IS NOT NULL AND workspace != '' "
+            "ORDER BY thread_key)) AS ws"
+        ).fetchone()
+        return int(row["uid"]), str(row["ws"])
 
-        def _read(conn: sqlite3.Connection) -> tuple[int, int, str, int]:
-            row = conn.execute(
-                "SELECT (SELECT COALESCE(MAX(id), 0) FROM usage_stats) AS uid, "
-                "(SELECT COALESCE(MAX(rowid), 0) FROM threads) AS tid, "
-                "(SELECT COALESCE(MAX(updated_at), '') FROM threads) AS tupd"
-            ).fetchone()
-            return (
-                int(row["uid"]),
-                int(row["tid"]),
-                str(row["tupd"]),
-                self._write_seq,
-            )
-
-        return await self._read_fast(_read)
+    async def usage_cache_fingerprint(self) -> tuple[int, str]:
+        """Cheap fingerprint covering only usage rows and thread workspaces."""
+        return await self._read_fast(self.usage_cache_fingerprint_locked)
 
     async def _read_fast(
         self, fn: Callable[[sqlite3.Connection], _T]

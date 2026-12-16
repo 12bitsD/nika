@@ -1089,6 +1089,7 @@ def try_wake_watch(
             prev_receipt = {}
         prev_receipt["_manual_prev_state"] = state
         prev_receipt["_manual_prev_fails"] = int(row["consecutive_failures"] or 0)
+        prev_receipt["_manual_lease_task_id"] = task.task_id
         receipt_sql = ", last_receipt_json = ?"
         receipt_params.append(json.dumps(prev_receipt, ensure_ascii=False))
     conn.execute(
@@ -1131,7 +1132,7 @@ def rollback_watch_wake(
         (task_id,),
     )
     row = conn.execute(
-        "SELECT lease_task_id FROM watches WHERE watch_id = ?",
+        "SELECT lease_task_id, last_receipt_json FROM watches WHERE watch_id = ?",
         (watch_id,),
     ).fetchone()
     lease = (
@@ -1139,17 +1140,46 @@ def rollback_watch_wake(
         if row is not None and row["lease_task_id"] == task_id
         else "none"
     )
-    tr = step_watch(WatchSnapshot(state=state, lease=lease), "rollback_wake")
+    restore_state: str | None = None
+    restore_fails: int | None = None
+    cleaned_receipt: str | None = None
+    if lease == "running" and row is not None:
+        try:
+            rec = json.loads(str(row["last_receipt_json"] or "{}"))
+        except ValueError:
+            rec = {}
+        if (
+            isinstance(rec, dict)
+            and rec.get("_manual_lease_task_id") == task_id
+        ):
+            prev_state = str(rec.get("_manual_prev_state") or "")
+            if prev_state in ("paused", "done", "failed"):
+                restore_state = prev_state
+                next_check_at = None
+                restore_fails = int(rec.get("_manual_prev_fails") or 0)
+            for k in (
+                "_manual_prev_state",
+                "_manual_prev_fails",
+                "_manual_lease_task_id",
+            ):
+                rec.pop(k, None)
+            cleaned_receipt = json.dumps(rec, ensure_ascii=False)
+    if restore_state is None:
+        tr = step_watch(WatchSnapshot(state=state, lease=lease), "rollback_wake")
+        restore_state = tr.snap.state
+    extra = ""
+    params: list[Any] = [restore_state, next_check_at, utc_now()]
+    if restore_fails is not None:
+        extra += ", consecutive_failures = ?"
+        params.append(restore_fails)
+    if cleaned_receipt is not None:
+        extra += ", last_receipt_json = ?"
+        params.append(cleaned_receipt)
+    params.extend([watch_id, task_id])
     conn.execute(
         "UPDATE watches SET state = ?, next_check_at = ?, "
         "lease_task_id = NULL, lease_until = NULL, "
-        "wake_count = MAX(0, wake_count - 1), updated_at = ? "
+        f"wake_count = MAX(0, wake_count - 1), updated_at = ?{extra} "
         "WHERE watch_id = ? AND lease_task_id = ?",
-        (
-            tr.snap.state,
-            next_check_at,
-            utc_now(),
-            watch_id,
-            task_id,
-        ),
+        tuple(params),
     )
