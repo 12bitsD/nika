@@ -21,6 +21,51 @@ export function shouldRepositionTurn(prevFirstSeq, nextFirstSeq) {
   return Number.isFinite(nextFirstSeq) && nextFirstSeq < prevFirstSeq;
 }
 
+export const DEFAULT_FOCUS = 'main';
+
+function sanitizeFocus(spec) {
+  return spec && spec !== 'wish' ? spec : DEFAULT_FOCUS;
+}
+
+/**
+ * Pure focus ownership FSM ({ threadKey, focus }).
+ *
+ * - 'enter' (fresh session entry) always focuses DEFAULT_FOCUS ('main').
+ * - 'switch' (explicit user selection) focuses the chosen specialist.
+ * - 'sync' (history load, agents refresh, epoch reload, reconnect) is the
+ *   identity on focus for the bound thread; server-persisted focus_specialist
+ *   is intentionally ignored so background updates never steal focus.
+ */
+export function transitionAgentFocus(state, action) {
+  const threadKey = state?.threadKey || '';
+  const focus = sanitizeFocus(state?.focus);
+  if (action.type === 'enter') {
+    return { threadKey: action.threadKey || '', focus: DEFAULT_FOCUS };
+  }
+  if (action.type === 'switch') {
+    return { threadKey, focus: sanitizeFocus(action.specialist) };
+  }
+  const target = action.threadKey || '';
+  if (target !== threadKey) {
+    return { threadKey: target, focus: DEFAULT_FOCUS };
+  }
+  return { threadKey, focus };
+}
+
+export function isSameOpenSession({
+  targetKey,
+  currentKey,
+  openedKey,
+  sessionKey,
+}) {
+  return Boolean(
+    targetKey &&
+      targetKey === currentKey &&
+      openedKey === targetKey &&
+      sessionKey === targetKey,
+  );
+}
+
 function isDecisionResumePrompt(prompt) {
   return typeof prompt === 'string' && DECISION_PROMPT_RE.test(prompt.trim());
 }
