@@ -272,7 +272,11 @@ MIN_RECOMMENDATION_SCORE = 4.5
 
 @dataclass(frozen=True)
 class SkillDoc:
-    """Role-scoped skill metadata used by the router."""
+    """Role-scoped skill metadata used by the router.
+
+    ``roles`` lists roles where the skill is enabled and active; an empty
+    tuple means the skill is not enabled for any role (deny by default).
+    """
 
     name: str
     description: str = ""
@@ -286,6 +290,7 @@ class SkillDoc:
     roles: tuple[str, ...] = ()
     origin: str = "user"
     visibility: str = "shareable"
+    disabled_roles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -790,6 +795,21 @@ def _score_visible(
     return out
 
 
+def _role_visible(doc: SkillDoc, role: str) -> bool:
+    return (
+        bool(doc.roles) and role in doc.roles and role not in doc.disabled_roles
+    )
+
+
+def _can_inherit(doc: SkillDoc, role: str) -> bool:
+    if doc.core or not doc.roles:
+        return False
+    return (
+        doc.visibility not in ("private", "admin")
+        and role not in doc.disabled_roles
+    )
+
+
 def route_scene_skills(
     skills: Sequence[SkillDoc], request: SceneRequest
 ) -> SceneSkillPlan:
@@ -799,10 +819,8 @@ def route_scene_skills(
         (
             s
             for s in skills
-            if (not s.roles or request.role in s.roles)
-            or (
-                s.name in inherited and s.visibility not in ("private", "admin")
-            )
+            if _role_visible(s, request.role)
+            or (s.name in inherited and _can_inherit(s, request.role))
         ),
         key=lambda s: s.name,
     )
@@ -907,18 +925,19 @@ def select_dispatch_skills(
     ``skill_view`` only loads Markdown instructions and grants no tools; the
     child specialist keeps its own tool allowlist unchanged.
     """
-    del target_role
-    shareable = {
-        s.name for s in all_skills if s.visibility not in ("private", "admin")
-    }
+    by_name = {s.name: s for s in all_skills}
     candidates = [
         *(r.name for r in plan.recommended_skills),
         *(s.name for s in plan.stable_skills if not s.core),
-        *(s.name for s in plan.stable_skills if s.core),
     ]
     out: list[str] = []
     for name in candidates:
-        if name in shareable and name not in out:
+        doc = by_name.get(name)
+        if (
+            doc is not None
+            and _can_inherit(doc, target_role)
+            and name not in out
+        ):
             out.append(name)
         if len(out) >= max(0, limit):
             break

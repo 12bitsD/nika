@@ -124,6 +124,7 @@ class SkillEntry:
     default_roles: tuple[str, ...] = ()
     enabled_roles: tuple[str, ...] = ()
     active_roles: tuple[str, ...] = ()
+    disabled_roles: tuple[str, ...] = ()
     requires_tools: tuple[str, ...] = ()
     missing_tools_by_role: Mapping[str, tuple[str, ...]] = field(
         default_factory=dict
@@ -619,6 +620,7 @@ class SkillAdmin:
             default_roles=tuple(sorted(defaults)),
             enabled_roles=tuple(sorted(effective)),
             active_roles=tuple(active),
+            disabled_roles=tuple(sorted(delta.disabled)),
             requires_tools=required,
             missing_tools_by_role=missing,
             has_scripts=scanned.has_scripts,
@@ -803,20 +805,29 @@ class SkillAdmin:
                         core=parsed.core or is_core,
                         roles=tuple(entry.active_roles),
                         origin=entry.origin,
+                        disabled_roles=entry.disabled_roles,
                     )
                 )
             return tuple(out)
 
-    def skill_paths(self, names: Sequence[str]) -> list[str]:
-        """Resolve SKILL.md paths for valid catalog skills (read-only view)."""
+    def skill_paths(
+        self, names: Sequence[str], *, role: str = ""
+    ) -> list[str]:
+        """Resolve SKILL.md paths for enabled catalog skills (read-only view)."""
         with self._lock:
             out: list[str] = []
             for name in names:
                 entry = self._catalog.get(name)
-                if entry is not None and entry.status == "ok":
-                    path = str(entry.path / "SKILL.md")
-                    if path not in out:
-                        out.append(path)
+                if (
+                    entry is None
+                    or entry.status != "ok"
+                    or not entry.active_roles
+                    or (role and role in entry.disabled_roles)
+                ):
+                    continue
+                path = str(entry.path / "SKILL.md")
+                if path not in out:
+                    out.append(path)
             return out
 
     def _require_store(self) -> SkillConfigStore:

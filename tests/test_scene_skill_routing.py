@@ -189,7 +189,7 @@ def test_explicit_slash_and_dispatch_permission_filtering() -> None:
         parent, target_role="coder", all_skills=skills
     )
     assert "html-courseware" in child_skills
-    assert "wiki" in child_skills
+    assert "wiki" not in child_skills
     assert "owner-private-notes" not in child_skills
 
 
@@ -414,10 +414,12 @@ def test_v2_boilerplate_does_not_outrank_precise_short_description() -> None:
             "支持公式计算、单元格格式设置，帮助用户管理工作文件、生成报表并给出结果，"
             "自动化处理日常办公数据内容与统计信息。"
         ),
+        roles=("main", "coder"),
     )
     teaching = SkillDoc(
         name="exam-formula-craft",
         description="整理课程复习讲义，按考点拆解公式推导步骤并配例题手算。",
+        roles=("main", "coder"),
     )
     skills = [noisy_lark, teaching]
     plan = route_scene_skills(
@@ -437,14 +439,17 @@ def test_v2_negative_control_cli_batch_rename_recommends_zero() -> None:
         SkillDoc(
             name="lark-sheets",
             description="使用本技能处理飞书电子表格文件，支持批量替换单元格里的内容并给出汇总。",
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="lark-apps",
             description="飞书多维表格工作台，支持批量管理记录文件与团队协作流程。",
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="lark-slides",
             description="在飞书里生成演示文稿，支持批量替换占位符与导入文本文件。",
+            roles=("main", "coder"),
         ),
     ]
     plan = route_scene_skills(
@@ -462,14 +467,17 @@ def test_v2_chinese_paraphrase_recalls_course_skill_without_triggers() -> None:
         SkillDoc(
             name="teach",
             description="面向考试复习讲解概念与例题，按考频整理公式和解题步骤，输出课程复习讲义。",
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="lark-doc",
             description="创建与编辑飞书云文档，支持在线协作评论和目录排版。",
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="frontend-design",
             description="构建高质量前端界面、交互组件与视觉排版。",
+            roles=("main", "coder"),
         ),
     ]
     plan = route_scene_skills(
@@ -542,7 +550,7 @@ def test_v2_draft_generation_enriches_routing_frontmatter() -> None:
         trigger="期末复习、整理课程讲义、拆解公式考点",
         do_instead="按考频排序考点并配手算例题，输出黑白极简 HTML 讲义。",
     )
-    doc = parse_skill_metadata(draft)
+    doc = parse_skill_metadata(draft, roles=("main",))
     assert doc.triggers
     assert "course" in doc.scenes
     assert doc.when_not
@@ -566,7 +574,10 @@ def test_v3_dispatch_prioritizes_turn_recommendations_over_full_stable() -> (
     skills: list[SkillDoc] = [
         *[
             SkillDoc(
-                name=f"core-{i:02d}", description="Core helper.", core=True
+                name=f"core-{i:02d}",
+                description="Core helper.",
+                core=True,
+                roles=("main", "coder"),
             )
             for i in range(6)
         ],
@@ -574,16 +585,19 @@ def test_v3_dispatch_prioritizes_turn_recommendations_over_full_stable() -> (
             name="aaa-gif-tool",
             description="把录屏转成 GIF 动图与表情包。",
             triggers=("GIF 动图",),
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="zzz-ui-layout",
             description="前端界面排版与视觉设计规范，适合看板与交互页面。",
             triggers=("视觉设计规范",),
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="frontend-design",
             description="构建精致的前端看板与交互界面，遵循现代视觉层次与组件规范。",
             triggers=("前端看板",),
+            roles=("main", "coder"),
         ),
     ]
     assert "frontend" in infer_skill_scenes(skills[-1])
@@ -610,11 +624,13 @@ def test_v3_dispatch_prioritizes_turn_recommendations_over_full_stable() -> (
             "Create a sprint-pack HTML handout for exam review and formula drills. "
             "Do NOT use for engineering design docs or general Wiki articles."
         ),
+        roles=("main", "coder"),
     )
     assert infer_skill_scenes(neg_doc) == ("course",)
     zh_neg = SkillDoc(
         name="course-handout",
         description="整理期末复习讲义并输出 HTML，不用于制作前端交互看板或工程 Wiki",
+        roles=("main", "coder"),
     )
     assert "course" in infer_skill_scenes(zh_neg)
     assert "frontend" not in infer_skill_scenes(zh_neg)
@@ -632,10 +648,12 @@ def test_v3_stable_scene_tier_ranks_by_relevance_not_alphabet() -> None:
         SkillDoc(
             name="aaa-deploy-runbook",
             description="生产环境部署发布检查清单与回滚流程。",
+            roles=("main", "coder"),
         ),
         SkillDoc(
             name="zzz-frontend-ui",
             description="前端界面视觉排版、看板布局与交互组件规范。",
+            roles=("main", "coder"),
         ),
     ]
     plan = route_scene_skills(
@@ -647,3 +665,193 @@ def test_v3_stable_scene_tier_ranks_by_relevance_not_alphabet() -> None:
         ),
     )
     assert plan.stable_skills[0].name == "zzz-frontend-ui"
+
+
+async def test_v4_coder_dispatch_registry_skips_incompatible_without_crashing(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import (
+        IngressEnvelope,
+        ReplyKind,
+        ReplyTarget,
+        SpeakerContext,
+    )
+    from nika.core.tools import NikaToolRuntime
+    from nika.daemon.assembly import ALL_DECLARED_TOOLS
+    from nika.im.feishu import RecordedFeishuTransport
+    from nika.runtime.delivery import SchedulerDeps
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.skills.packs import load_specialist_packs
+    from nika.skills.skill_admin import SkillAdmin
+    from tests.support import AckModelProvider, build_ledger_store
+
+    home = tmp_path / "home"
+    specs = {
+        "main-only-tool-skill": (
+            "requires_tools: [message_peer]\ntriggers: [HTML 课件]\n"
+        ),
+        "ui-layout-guide": "requires_tools: [read]\ntriggers: [界面排版]\n",
+    }
+    for name, extra in specs.items():
+        d = home / "skills" / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} workflow\n{extra}---\n# {name}\n",
+            encoding="utf-8",
+        )
+    (home / "skills.toml").write_text(
+        "".join(f'[skills.{n}]\nenabled = ["main"]\n' for n in specs),
+        encoding="utf-8",
+    )
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists", available_tools=ALL_DECLARED_TOOLS
+    )
+    admin = SkillAdmin(
+        repo_root=REPO_ROOT,
+        home_dir=home,
+        packs=packs,
+        runtime=NikaToolRuntime(),
+    )
+    storage = build_ledger_store(tmp_path / "v4.db")
+    sched = NikaScheduler(
+        SchedulerDeps(
+            ledger=storage.ledger,
+            store=storage.store,
+            provider=AckModelProvider(),
+            runtime=NikaToolRuntime(),
+            packs=admin._packs,
+            feishu_transport=RecordedFeishuTransport(),
+            skill_admin=admin,
+            skill_routing=SkillRoutingConfig(enabled=True),
+        )
+    )
+    try:
+        docs = admin.skill_docs()
+        plan = route_scene_skills(
+            docs,
+            SceneRequest(role="main", prompt="做 HTML 课件并优化界面排版"),
+        )
+        inherited = select_dispatch_skills(
+            plan, target_role="coder", all_skills=docs
+        )
+        assert "ui-layout-guide" in inherited
+        assert "wiki" not in inherited
+        assert "feishu_doc" not in inherited
+        assert "team_ops" not in inherited
+
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_v4",
+                "web",
+                "web:v4",
+                "优化界面排版",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+                speaker=SpeakerContext(actor_id="owner", is_owner=True),
+            )
+        )
+        dummy_task = dec.task
+        assert dummy_task is not None
+        sched._card_scene_skills[("web:v4", "main")] = inherited
+        main_pack = next(
+            p for p in admin._packs.values() if str(p.specialist) == "main"
+        )
+        coder_pack = next(
+            p for p in admin._packs.values() if str(p.specialist) == "coder"
+        )
+        scoped, _cfg = sched._assemble_runtime_and_config(dummy_task, main_pack)
+        assert scoped is not None
+        reg = sched._skill_registry_for_task(dummy_task, coder_pack)
+        assert reg is not None
+        names = {s.name for s in reg.list()}
+        assert "ui-layout-guide" in names
+        assert "main-only-tool-skill" not in names
+        assert "wiki" not in names
+        assert "message_peer" not in coder_pack.tools
+        assert "wiki" not in coder_pack.tools
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def test_v4_disabled_and_unenabled_skills_never_leak(tmp_path: Path) -> None:
+    from nika.core.tools import NikaToolRuntime
+    from nika.daemon.assembly import ALL_DECLARED_TOOLS
+    from nika.skills.packs import load_specialist_packs
+    from nika.skills.skill_admin import SkillAdmin
+
+    home = tmp_path / "home"
+    for name in (
+        "never-enabled",
+        "globally-disabled",
+        "coder-disabled",
+        "main-workflow",
+    ):
+        d = home / "skills" / name
+        d.mkdir(parents=True)
+        (d / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: {name} 复习讲义工作流\n"
+            f"triggers: [复习讲义]\nscenes: [course]\n---\n# {name}\n",
+            encoding="utf-8",
+        )
+    (home / "skills.toml").write_text(
+        '[skills.globally-disabled]\nenabled = ["main"]\ndisabled = ["main"]\n'
+        '[skills.coder-disabled]\nenabled = ["main", "coder"]\ndisabled = ["coder"]\n'
+        '[skills.main-workflow]\nenabled = ["main"]\n',
+        encoding="utf-8",
+    )
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists", available_tools=ALL_DECLARED_TOOLS
+    )
+    admin = SkillAdmin(
+        repo_root=REPO_ROOT,
+        home_dir=home,
+        packs=packs,
+        runtime=NikaToolRuntime(),
+    )
+    docs = admin.skill_docs()
+    by_name = {d.name: d for d in docs}
+    assert by_name["never-enabled"].roles == ()
+    assert by_name["globally-disabled"].roles == ()
+    assert "coder" in by_name["coder-disabled"].disabled_roles
+
+    main_plan = route_scene_skills(
+        docs, SceneRequest(role="main", prompt="整理复习讲义")
+    )
+    assert "main-workflow" in main_plan.allowed_skills
+    assert "coder-disabled" in main_plan.allowed_skills
+    assert "never-enabled" not in main_plan.allowed_skills
+    assert "globally-disabled" not in main_plan.allowed_skills
+
+    inherited = select_dispatch_skills(
+        main_plan, target_role="coder", all_skills=docs
+    )
+    assert "main-workflow" in inherited
+    assert "coder-disabled" not in inherited
+    assert "never-enabled" not in inherited
+    assert "globally-disabled" not in inherited
+
+    coder_plan = route_scene_skills(
+        docs,
+        SceneRequest(
+            role="coder",
+            prompt="整理复习讲义",
+            inherited_skills=(
+                "never-enabled",
+                "globally-disabled",
+                "coder-disabled",
+                "main-workflow",
+            ),
+        ),
+    )
+    assert coder_plan.allowed_skills == ("main-workflow",)
+
+    paths = admin.skill_paths(
+        [
+            "never-enabled",
+            "globally-disabled",
+            "coder-disabled",
+            "main-workflow",
+        ],
+        role="coder",
+    )
+    assert len(paths) == 1 and paths[0].endswith("main-workflow/SKILL.md")
