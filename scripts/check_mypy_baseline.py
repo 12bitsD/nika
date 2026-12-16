@@ -124,6 +124,11 @@ def _report(
             suffix = f" [{code}]" if code else ""
             sys.stderr.write(f"  {file}: {msg}{suffix} (x{count})\n")
         return 1
+    if returncode < 0:
+        sys.stderr.write(
+            f"MYPY_SIGNAL_EXIT: mypy killed by signal {-returncode}\n"
+        )
+        return 1
     if returncode > 1:
         sys.stderr.write(f"MYPY_FATAL_EXIT: mypy exited with {returncode}\n")
         return returncode
