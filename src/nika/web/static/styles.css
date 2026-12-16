@@ -4356,3 +4356,20 @@ mark.find-hit.active,
   }
   .composer-box .send-btn { width: 44px; height: 44px; min-height: 44px; margin: 0; }
 }
+
+/* Wave 2.1: keep '+' picker reachable without horizontal scrolling; card-wide board empty state */
+.agent-bar-more {
+  position: sticky;
+  right: 0;
+  margin-left: auto;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: -8px 0 10px -4px var(--surface);
+}
+.dispatch-board-empty {
+  padding: 8px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.dispatch-board-row.status-failed .dispatch-board-badge { color: var(--danger); }

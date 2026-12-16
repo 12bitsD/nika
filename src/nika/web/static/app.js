@@ -56,6 +56,7 @@ import {
   THEMES,
   applyThemeName,
   readText,
+  threadApiUrl,
   writeText,
 } from './store.js';
 import { ThreadActions } from './thread_actions.js';
@@ -513,6 +514,7 @@ class NikaApp {
     this.connState = stepConnection(this.connState, {
       type: 'sse',
       status: text,
+      now: Date.now(),
     });
     if (this.connState.status === 'live') {
       if (this.connTimer !== null) {
@@ -523,16 +525,33 @@ class NikaApp {
       this.connTimer === null &&
       this.connState.durationBucket !== 'long'
     ) {
-      // Measure total outage duration across retries; do NOT reset the 2s
-      // threshold on every EventSource reconnect heartbeat.
-      this.connTimer = setTimeout(() => {
-        this.connTimer = null;
-        this.connState = stepConnection(this.connState, { type: 'tick_2s' });
-        this.syncConnectionChrome();
-      }, 2000);
-      this.connTimer?.unref?.();
+      this.scheduleDisconnectTick();
     }
     this.syncConnectionChrome();
+  }
+
+  scheduleDisconnectTick() {
+    if (this.connTimer !== null) {
+      clearTimeout(this.connTimer);
+    }
+    const t0 = Number(this.connState.disconnectedAt) || Date.now();
+    const wait = Math.max(0, 2000 - (Date.now() - t0)) + 20;
+    this.connTimer = setTimeout(() => {
+      this.connTimer = null;
+      if (this.connState.status === 'live' || this.connState.durationBucket === 'long') {
+        return;
+      }
+      this.connState = stepConnection(this.connState, {
+        type: 'tick',
+        now: Date.now(),
+      });
+      if (this.connState.durationBucket !== 'long') {
+        this.scheduleDisconnectTick();
+        return;
+      }
+      this.syncConnectionChrome();
+    }, wait);
+    this.connTimer?.unref?.();
   }
 
   syncConnectionChrome() {
@@ -563,53 +582,110 @@ class NikaApp {
     }
   }
 
+  showRouteNotice(text, threadKey = '') {
+    const notice = byId(this.doc, 'routeNotice');
+    if (!notice) return;
+    if (text) {
+      this._routeNoticeThread = threadKey || this.nav?.curThread || '';
+      if (notice.textContent !== text) notice.textContent = text;
+      notice.classList.remove('hidden');
+    } else {
+      notice.classList.add('hidden');
+    }
+  }
+
   resolveInitialRoute() {
     const search = this.win.location?.search || '';
     const hash = this.win.location?.hash || '';
     const lastThread = readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD;
-    let queryThread = '';
-    try {
-      queryThread = new URLSearchParams(search).get('thread') || '';
-    } catch {
-      queryThread = '';
-    }
     const loc = resolveThreadLocation({ hash, search, lastThread });
-    this.pendingQueryThread = hash ? '' : queryThread;
+    this.pendingRouteRequest = loc.explicit ? { hash, search, lastThread } : null;
     this.routeFallbackThread = lastThread;
     this.nav.curThread = loc.openThread;
   }
 
-  finalizeQueryRoute() {
-    const queryThread = this.pendingQueryThread;
-    this.pendingQueryThread = '';
-    if (!queryThread) {
+  async probeThreadExists(tk) {
+    try {
+      const r = await this.api(threadApiUrl(tk, '/history?agents_only=1'));
+      if (!r || !r.ok) return true;
+      const data = await r.json();
+      return data.thread_exists !== false;
+    } catch {
+      return true;
+    }
+  }
+
+  async finalizeQueryRoute() {
+    const pending = this.pendingRouteRequest;
+    this.pendingRouteRequest = null;
+    if (!pending) {
       return;
     }
-    if (this.model.byKey.has(queryThread)) {
-      this.win.history?.replaceState?.(
-        null,
-        '',
-        '#' + encodeURIComponent(queryThread),
-      );
+    const knownThreads = [...this.model.byKey.keys()];
+    const loc = resolveThreadLocation({
+      hash: pending.hash,
+      search: pending.search,
+      lastThread: pending.lastThread,
+      knownThreads,
+    });
+    if (!loc.explicit) {
       return;
     }
-    const fallback = this.routeFallbackThread || DEFAULT_THREAD;
-    this._routeNoticeThread = fallback;
-    if (this.nav.curThread === queryThread) {
-      if (fallback !== queryThread) {
-        this.nav.navigate(fallback);
-      } else {
+    if (!loc.found && loc.requestedKey && (await this.probeThreadExists(loc.requestedKey))) {
+      // Live/headless card not yet listed in the sidebar: open it normally.
+      if (pending.search) {
+        this.win.history?.replaceState?.(null, '', '#' + encodeURIComponent(loc.requestedKey));
+      }
+      void this.nav.refresh();
+      return;
+    }
+    if (loc.found) {
+      if (pending.search || decodeURIComponent((this.win.location?.hash || '').slice(1)) !== loc.openThread) {
         this.win.history?.replaceState?.(
           null,
           '',
-          '#' + encodeURIComponent(fallback),
+          '#' + encodeURIComponent(loc.openThread),
         );
       }
+      return;
     }
-    const notice = byId(this.doc, 'routeNotice');
-    if (notice) {
-      notice.textContent = '未找到指定会话，已回到最近会话';
-      notice.classList.remove('hidden');
+    const fallback = loc.openThread || this.routeFallbackThread || DEFAULT_THREAD;
+    this._routeNoticeThread = fallback;
+    if (this.nav.curThread !== fallback) {
+      this.nav.navigate(fallback);
+    }
+    this.win.history?.replaceState?.(
+      null,
+      '',
+      '#' + encodeURIComponent(fallback),
+    );
+    this.showRouteNotice(loc.notice, fallback);
+  }
+
+  async handleHashRoute(tk, routeInfo = {}) {
+    if (routeInfo.found === false) {
+      let requested = '';
+      try {
+        requested = decodeURIComponent((this.win.location?.hash || '').slice(1));
+      } catch {
+        requested = (this.win.location?.hash || '').slice(1);
+      }
+      if (requested && (await this.probeThreadExists(requested))) {
+        this.showRouteNotice('');
+        if (requested !== this.nav.curThread) {
+          this.nav.open(requested);
+        }
+        return;
+      }
+      if (routeInfo.notice) {
+        this.showRouteNotice(routeInfo.notice, tk);
+      }
+      this.win.history?.replaceState?.(null, '', '#' + encodeURIComponent(tk));
+    } else if (tk !== this._routeNoticeThread) {
+      this.showRouteNotice('');
+    }
+    if (tk !== this.nav.curThread) {
+      this.nav.open(tk);
     }
   }
 
@@ -982,10 +1058,10 @@ class NikaApp {
       onOpenFind: () => this.openFindFromShortcut(),
       onEscape: () => this.handleEscape(),
       onDecide: (d) => this.actions.decide(d),
-      onHashThread: (tk) => {
-        if (tk !== this.nav.curThread) {
-          this.nav.open(tk);
-        }
+      getKnownThreads: () => [...this.model.byKey.keys()],
+      getLastThread: () => this.routeFallbackThread || readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD,
+      onHashThread: (tk, routeInfo = {}) => {
+        void this.handleHashRoute(tk, routeInfo);
       },
     });
     byId(this.doc, 'promptNavBtn')?.addEventListener('click', () => {

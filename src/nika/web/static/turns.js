@@ -460,10 +460,14 @@ export class FeedView {
   async fetchDispatchBoard() {
     const tk = this.hooks.currentThread ? this.hooks.currentThread() : '';
     if (!tk || typeof this.hooks.api !== 'function') return null;
+    const board = this.board;
     const r = await this.hooks.api(
       '/api/threads/' + encodeURIComponent(tk) + '/dispatch-board',
     );
     if (!r?.ok) return null;
+    if (board !== this.board || (this.hooks.currentThread && this.hooks.currentThread() !== tk)) {
+      return null;
+    }
     return r.json();
   }
 
@@ -1980,7 +1984,9 @@ export class FeedView {
         ? 'blocked'
         : reason === 'need_decision'
           ? 'need_decision'
-          : 'done';
+          : reason === 'failed'
+            ? 'failed'
+            : 'done';
       view.updateDispatch({
         status,
         summary: view.dispatchCard.state.summary || ev.payload?.text || '',

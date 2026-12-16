@@ -2,6 +2,7 @@ import { postControl } from './controls.js';
 import {
   createTouchPickerState,
   describeAgentTab,
+  pickAgentTabStatus,
   stepTouchPicker,
 } from './orchestration_state.js';
 import { HIDDEN_AGENTS, transitionAgentFocus } from './session_state.js';
@@ -63,6 +64,33 @@ export class AgentBar {
     this.moreBtn = null;
     this.pickerSheet = null;
     this.pickerState = createTouchPickerState();
+    this.waitingTasks = new Map();
+  }
+
+  noteWaiting(spec, tid) {
+    if (!spec || !tid) return;
+    let set = this.waitingTasks.get(spec);
+    if (!set) {
+      set = new Set();
+      this.waitingTasks.set(spec, set);
+    }
+    set.add(tid);
+  }
+
+  clearWaiting(spec, tid = '') {
+    if (!spec) return;
+    if (!tid) {
+      this.waitingTasks.delete(spec);
+      return;
+    }
+    const set = this.waitingTasks.get(spec);
+    if (!set) return;
+    set.delete(tid);
+    if (!set.size) this.waitingTasks.delete(spec);
+  }
+
+  hasWaiting(spec) {
+    return Boolean(this.waitingTasks.get(spec)?.size);
   }
 
   reset(threadKey) {
@@ -79,6 +107,7 @@ export class AgentBar {
     this.lifecycleSeq = 0;
     this.agentsReqSeq += 1;
     this.buttons.clear();
+    this.waitingTasks.clear();
     this.closePicker();
     this.render();
     this.hooks.onFocus(this.focus);
@@ -168,9 +197,19 @@ export class AgentBar {
       }
     }
     this.settledTaskBySpec = new Map();
+    this.waitingTasks.clear();
+    const statusBySpec = new Map();
     for (const a of data.agents || []) {
       if (HIDDEN_AGENTS.has(a.specialist)) {
         continue;
+      }
+      const st = a.status || 'idle';
+      statusBySpec.set(
+        a.specialist,
+        pickAgentTabStatus(statusBySpec.get(a.specialist) || 'idle', st),
+      );
+      if ((st === 'need_decision' || st === 'waiting') && a.task_id) {
+        this.noteWaiting(a.specialist, a.task_id);
       }
       if (a.task_id && TERMINAL_RUN_STATUSES.has(a.status)) {
         this.settledTaskBySpec.set(a.specialist, a.task_id);
@@ -179,11 +218,13 @@ export class AgentBar {
           specialist: a.specialist,
         });
       }
-      this.agents.set(a.specialist, a.status || 'idle');
       this.presence.set(a.specialist, presenceOf(a));
       if (a.session_id) {
         this.sessions.set(a.specialist, a.session_id);
       }
+    }
+    for (const [spec, st] of statusBySpec) {
+      this.agents.set(spec, st);
     }
     this.agents.set(this.focus, this.agents.get(this.focus) || 'idle');
     this.render();
@@ -332,7 +373,16 @@ export class AgentBar {
       this.applySync(ev.payload || {}, ev);
     } else if (ev.specialist) {
       const known = this.agents.has(ev.specialist);
-      const status = this.statusForEvent(ev);
+      let status = this.statusForEvent(ev);
+      const tid = ev.task_id || ev.payload?.task_id || '';
+      if (ev.kind === 'need_decision') {
+        this.noteWaiting(ev.specialist, tid);
+      } else if (SETTLED_KINDS.has(ev.kind)) {
+        this.clearWaiting(ev.specialist, tid);
+      }
+      if (status === 'done' && this.hasWaiting(ev.specialist)) {
+        status = 'waiting';
+      }
       const keepWaiting = this.agents.get(ev.specialist) === 'waiting'
         && (ev.kind === 'step' || ev.kind === 'text_delta');
       if (
@@ -383,7 +433,10 @@ export class AgentBar {
     }
     for (const t of tasks) {
       const spec = String(t?.specialist || '');
-      if (t?.task_id && TERMINAL_RUN_STATUSES.has(t.status)) {
+      if (t?.task_id && (t.status === 'need_decision' || t.report_status === 'need_decision')) {
+        this.noteWaiting(spec, t.task_id);
+      } else if (t?.task_id && TERMINAL_RUN_STATUSES.has(t.status)) {
+        this.clearWaiting(spec, t.task_id);
         this.settledTaskBySpec?.set(spec, t.task_id);
         threadStore.latchRun(this.threadKey, t.task_id, {
           status: t.status,
@@ -454,6 +507,11 @@ export class AgentBar {
     for (const [spec, presence] of bySpec) {
       this.presence.set(spec, presence);
     }
+    for (const spec of this.waitingTasks.keys()) {
+      if (this.hasWaiting(spec) && this.agents.has(spec)) {
+        this.agents.set(spec, 'waiting');
+      }
+    }
     for (const [spec, status] of this.agents) {
       if (spec === 'main' || bySpec.has(spec)) {
         continue;
@@ -465,12 +523,17 @@ export class AgentBar {
   }
 
   applyAgentsSnapshot(list, seq = 0) {
+    const statusBySpec = new Map();
     for (const a of list) {
       const spec = String(a?.specialist || '');
       if (!spec || HIDDEN_AGENTS.has(spec)) {
         continue;
       }
+      if (a.task_id && (a.status === 'need_decision' || a.status === 'waiting')) {
+        this.noteWaiting(spec, a.task_id);
+      }
       if (a.task_id && TERMINAL_RUN_STATUSES.has(a.status)) {
+        this.clearWaiting(spec, a.task_id);
         this.settledTaskBySpec?.set(spec, a.task_id);
         threadStore.latchRun(this.threadKey, a.task_id, {
           status: a.status,
@@ -494,10 +557,18 @@ export class AgentBar {
       ) {
         status = this.agents.get(spec) || 'done';
       }
-      this.agents.set(spec, status);
+      statusBySpec.set(spec, pickAgentTabStatus(statusBySpec.get(spec) || 'idle', status));
       this.presence.set(spec, presenceOf(a));
       if (a.session_id) {
         this.sessions.set(spec, a.session_id);
+      }
+    }
+    for (const [spec, st] of statusBySpec) {
+      this.agents.set(spec, st);
+    }
+    for (const spec of this.waitingTasks.keys()) {
+      if (this.hasWaiting(spec) && this.agents.has(spec)) {
+        this.agents.set(spec, 'waiting');
       }
     }
   }
@@ -537,13 +608,17 @@ export class AgentBar {
       return;
     }
     const spec = ev.specialist || payload.specialist || '';
+    const syncTid = ev.task_id || payload.task_id || '';
     if (spec && !HIDDEN_AGENTS.has(spec)) {
       if (payload.state === 'running' || isResumePayload(payload)) {
+        this.clearWaiting(spec, syncTid || payload.approval_id || '');
         if (this.allowsLiveStatus(spec, ev)) {
           this.agents.set(spec, 'running');
           const prev = this.presence.get(spec) || {};
           this.presence.set(spec, { ...prev, busyElsewhere: false });
         }
+      } else if (payload.state === 'decided') {
+        this.clearWaiting(spec, syncTid || payload.approval_id || '');
       } else if (
         payload.state === 'queued' &&
         this.agents.get(spec) !== 'running' &&
@@ -560,7 +635,15 @@ export class AgentBar {
           ? 'interrupted'
           : 'done';
       const settle = (k) => {
+        if (payload.state === 'stopped') {
+          this.clearWaiting(k);
+        } else if (syncTid) {
+          this.clearWaiting(k, syncTid);
+        }
         const cur = this.agents.get(k);
+        if (cur === 'waiting' && this.hasWaiting(k)) {
+          return;
+        }
         if (cur === 'running' || cur === 'queued' || cur === 'waiting') {
           this.agents.set(k, closedStatus);
         }

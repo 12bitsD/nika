@@ -27,17 +27,21 @@ export function resolveThreadLocation(
     }
   }
   const fallback = String(lastThread || '').trim() || 'web:default';
-  if (queryKey && !hashKey && Array.isArray(knownThreads) && !knownThreads.includes(queryKey)) {
-    return {
-      requestedKey: queryKey,
-      openThread: fallback,
-      notice: opts.silentMissingThread ? '' : '未找到指定会话，已回到最近会话',
-      found: false,
-      explicit: true,
-    };
-  }
   const explicitKey = hashKey || queryKey;
   if (explicitKey) {
+    const known =
+      !opts.skipKnownThreadCheck && Array.isArray(knownThreads)
+        ? knownThreads
+        : null;
+    if (known && !known.includes(explicitKey)) {
+      return {
+        requestedKey: explicitKey,
+        openThread: fallback,
+        notice: opts.silentMissingThread ? '' : '未找到指定会话，已回到最近会话',
+        found: false,
+        explicit: true,
+      };
+    }
     return {
       requestedKey: explicitKey,
       openThread: explicitKey,
@@ -78,6 +82,7 @@ export function formatHealthTooltip(data) {
 export function createConnectionState() {
   return {
     status: 'connecting',
+    disconnectedAt: 0,
     durationBucket: 'short',
     openThread: 'web:default',
     lastThread: 'web:default',
@@ -89,6 +94,12 @@ export function createConnectionState() {
   };
 }
 
+function isLongOffline(disconnectedAt, now) {
+  const t0 = Number(disconnectedAt) || 0;
+  const t1 = Number(now) || 0;
+  return t0 > 0 && t1 >= t0 && t1 - t0 >= 2000;
+}
+
 export function stepConnection(state, event, opts = {}) {
   if (!event || typeof event !== 'object') {
     return state;
@@ -96,16 +107,31 @@ export function stepConnection(state, event, opts = {}) {
   switch (event.type) {
     case 'sse': {
       const status = normalizeConnStatus(event.status);
-      return {
-        ...state,
-        status,
-        durationBucket: status === 'live' ? 'short' : state.durationBucket,
-      };
+      if (status === 'live') {
+        return { ...state, status, disconnectedAt: 0, durationBucket: 'short' };
+      }
+      const wasLive = state.status === 'live';
+      const disconnectedAt =
+        wasLive || !state.disconnectedAt
+          ? Number(event.now) || state.disconnectedAt || 0
+          : state.disconnectedAt;
+      const durationBucket = opts.instantOfflineBanner
+        ? 'long'
+        : isLongOffline(disconnectedAt, event.now)
+          ? 'long'
+          : state.durationBucket;
+      return { ...state, status, disconnectedAt, durationBucket };
     }
-    case 'tick_2s':
-      return state.status !== 'live' && state.durationBucket !== 'long'
-        ? { ...state, durationBucket: 'long' }
-        : state;
+    case 'tick':
+    case 'tick_2s': {
+      if (state.status === 'live' || state.durationBucket === 'long') {
+        return state;
+      }
+      const long = event.now
+        ? isLongOffline(state.disconnectedAt, event.now)
+        : !state.disconnectedAt;
+      return long ? { ...state, durationBucket: 'long' } : state;
+    }
     case 'boot': {
       const lastThread = String(event.lastThread || state.lastThread || 'web:default');
       const loc = resolveThreadLocation(
