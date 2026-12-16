@@ -1154,6 +1154,7 @@ export class ThreadNavigator {
               feed.historyMeta.lastReadSeq = Number(data.last_read_seq) || 0;
             }
             feed?.hooks?.onHistoryRendered?.(false);
+            feed?.finishCacheCatchUp?.();
             return;
           }
           if (feed?.domReady && liveSeq < serverLatest) {
