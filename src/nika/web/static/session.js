@@ -1,7 +1,9 @@
+import { mergeSyncIntoSnapshot, sessionCache, snapshotFromHistory } from './session_cache.js';
 import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_RECONNECT_MS = 30000;
 const MAX_HISTORY_RETRIES = 5;
 
 function makeContext(session, threadKey, handlers) {
@@ -13,17 +15,22 @@ function makeContext(session, threadKey, handlers) {
 }
 
 export class ThreadSession {
-  constructor({ fetchImpl, eventSourceFactory }) {
+  constructor({ fetchImpl, eventSourceFactory, cache = sessionCache }) {
     this.fetchImpl = fetchImpl;
     this.eventSourceFactory = eventSourceFactory;
+    this.cache = cache;
     this.generation = 0;
     this.threadKey = '';
+    this.epoch = '';
     this.lastSeq = 0;
     this.abortController = null;
     this.source = null;
     this.reconnectTimer = null;
     this.retryFailures = 0;
+    this.sseFailures = 0;
     this._loadingCtx = null;
+    this._syncSnapshot = null;
+    this._retryKind = 'cold';
   }
 
   isCurrent(ctx) {
@@ -48,6 +55,8 @@ export class ThreadSession {
     }
     this.generation += 1;
     this.threadKey = '';
+    this.epoch = '';
+    this._syncSnapshot = null;
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -68,6 +77,7 @@ export class ThreadSession {
     this.threadKey = threadKey;
     this.lastSeq = 0;
     this.retryFailures = 0;
+    this.sseFailures = 0;
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -76,11 +86,15 @@ export class ThreadSession {
     this.lastSeq = Math.max(this.lastSeq, Number(seq) || 0);
   }
 
+  _saveSnapshot(tk, snap) {
+    if (!snap) return;
+    this.cache?.putMemory(tk, snap);
+    void this.cache?.put(tk, snap);
+  }
+
   scheduleHistoryRetry(ctx, message, isRetry) {
-    // Keep the initial loading indicator steady across bounded retry backoff;
-    // terminal failure or close() ends it and leaves the error notice visible.
     this.retryFailures += 1;
-    if (this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES) {
+    if (this._retryKind === 'cold' && this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES) {
       this._endLoading(ctx);
       ctx.handlers.onConnState('连接失败');
       ctx.handlers.onError(message + '（已停止自动重试，可重新打开会话重试）');
@@ -94,10 +108,14 @@ export class ThreadSession {
       clearTimeout(this.reconnectTimer);
     }
     const backoff = Math.min(this.retryFailures - 1, 3);
-    const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
+    const delay = RECONNECT_MS * 2 ** backoff;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.isCurrent(ctx)) {
+        return;
+      }
+      if (this._retryKind === 'sync' && this._syncSnapshot) {
+        void this.syncHistory(ctx, this._syncSnapshot, true);
         return;
       }
       if (this.lastSeq > 0) {
@@ -105,23 +123,108 @@ export class ThreadSession {
         this.connect(ctx);
         return;
       }
-      // Internal history retry: reuse ctx so retryFailures and backoff keep
-      // advancing instead of being reset by open()/begin().
       void this.openHistory(ctx, true);
     }, delay);
   }
 
-  open(threadKey, handlers) {
+  async open(threadKey, handlers) {
     const next = makeContext(this, threadKey, handlers);
+    const cached = this.cache?.getMemory(threadKey) || null;
+    if (cached && cached.epoch && cached.latestSeq > 0) {
+      this._loadingCtx = next;
+      this.epoch = cached.epoch;
+      this.noteSeq(cached.latestSeq);
+      this._syncSnapshot = cached;
+      this._retryKind = 'sync';
+      handlers.onSnapshot?.(cached);
+      this._endLoading(next);
+      this.connect(next);
+      return this.syncHistory(next, cached, false);
+    }
     const continuing = Boolean(this._loadingCtx);
     this._loadingCtx = next;
     if (!continuing) {
       handlers.onLoadingChange?.(true);
     }
+    // Warm IndexedDB snapshot (if any) avoids a cold full /history fetch; a
+    // miss falls straight through to cold history without waiting on SSE seq=0.
+    const persisted = this.cache?.idbFactory
+      ? await this.cache.get(threadKey)
+      : null;
+    if (!this.isCurrent(next)) {
+      return;
+    }
+    if (persisted && persisted.epoch && persisted.latestSeq > 0) {
+      this.epoch = persisted.epoch;
+      this.noteSeq(persisted.latestSeq);
+      this._syncSnapshot = persisted;
+      this._retryKind = 'sync';
+      handlers.onSnapshot?.(persisted);
+      this._endLoading(next);
+      this.connect(next);
+      return this.syncHistory(next, persisted, false);
+    }
     return this.openHistory(next, false);
   }
 
+  async syncHistory(ctx, prevSnap, isRetry) {
+    ctx.handlers.onConnState('connecting…');
+    const signal = this.abortController.signal;
+    const baseSeq = Number(prevSnap.latestSeq) || 0;
+    const query = '/history/sync?epoch=' + encodeURIComponent(prevSnap.epoch || '')
+      + '&since_seq=' + String(baseSeq);
+    try {
+      const resp = await this.fetchImpl(threadApiUrl(ctx.threadKey, query), { signal });
+      if (!this.isCurrent(ctx)) return;
+      if (!resp.ok) {
+        this._retryKind = 'sync';
+        this.scheduleHistoryRetry(ctx, '增量同步失败: ' + String(resp.status), isRetry);
+        return;
+      }
+      const data = await resp.json();
+      if (!this.isCurrent(ctx)) return;
+      this.retryFailures = 0;
+      if (data?.epoch_mismatch || data?.reset) {
+        // Server returns the full tail snapshot in the same response: apply it
+        // once and reconnect SSE at the new epoch watermark (no refetch loop).
+        this.epoch = String(data.epoch || '');
+        this.lastSeq = Number(data.latest_seq) || 0;
+        this._retryKind = 'cold';
+        const snap = snapshotFromHistory(ctx.threadKey, data, 0);
+        this._syncSnapshot = snap;
+        if (this.source) {
+          const old = this.source;
+          this.source = null;
+          old.close();
+        }
+        ctx.handlers.onHistory?.(data);
+        this._endLoading(ctx);
+        this.connect(ctx);
+        this._saveSnapshot(ctx.threadKey, snap);
+        ctx.handlers.onCacheSave?.(snap);
+        return;
+      }
+      this.noteSeq(data?.latest_seq || baseSeq);
+      const appliedFloor = this.lastSeq;
+      const snap = mergeSyncIntoSnapshot(prevSnap, data, prevSnap.scrollTop);
+      snap.threadKey = ctx.threadKey;
+      this._syncSnapshot = snap;
+      if (data?.unchanged) {
+        ctx.handlers.onSyncUnchanged?.(data);
+      } else {
+        ctx.handlers.onSyncDelta?.(data, { baseSeq, appliedFloor });
+      }
+      this._saveSnapshot(ctx.threadKey, snap);
+      ctx.handlers.onCacheSave?.(snap);
+    } catch (err) {
+      if (err?.name === 'AbortError' || !this.isCurrent(ctx)) return;
+      this._retryKind = 'sync';
+      this.scheduleHistoryRetry(ctx, '增量同步失败，后台重试中', isRetry);
+    }
+  }
+
   async openHistory(ctx, isRetry) {
+    this._retryKind = 'cold';
     ctx.handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     try {
@@ -141,13 +244,23 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
+      this.epoch = String(data?.epoch || '');
+      this.noteSeq(data.latest_seq || 0);
+      for (const ev of data.events || []) {
+        this.noteSeq(ev.seq);
+      }
+      // Open SSE as soon as the watermark is known, before synchronous DOM
+      // rendering blocks the main thread; seq watermark deduplicates overlap.
+      this.retryFailures = 0;
+      this.connect(ctx);
       ctx.handlers.onHistory(data);
       this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
         return;
       }
-      this.retryFailures = 0;
-      this.connect(ctx);
+      const snap = snapshotFromHistory(ctx.threadKey, data, 0);
+      this._syncSnapshot = snap;
+      this._saveSnapshot(ctx.threadKey, snap);
     } catch (err) {
       const aborted = err?.name === 'AbortError';
       if (aborted || !this.isCurrent(ctx)) {
@@ -159,11 +272,18 @@ export class ThreadSession {
   }
 
   connect(ctx) {
-    const path = '/events?after_seq=' + this.lastSeq;
+    if (this.source) {
+      return;
+    }
+    let path = '/events?after_seq=' + this.lastSeq;
+    if (this.epoch) {
+      path += '&epoch=' + encodeURIComponent(this.epoch);
+    }
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
+        this.sseFailures = 0;
         this.retryFailures = 0;
         ctx.handlers.onConnState('live');
       }
@@ -185,6 +305,7 @@ export class ThreadSession {
       source.close();
       if (wasCurrent) {
         this.source = null;
+        this.sseFailures += 1;
         ctx.handlers.onConnState('retry…');
       }
       if (!wasCurrent || !this.isCurrent(ctx)) {
@@ -198,11 +319,17 @@ export class ThreadSession {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
+    this.sseFailures = Math.max(1, this.sseFailures);
+    const delay = Math.min(
+      MAX_RECONNECT_MS,
+      RECONNECT_MS * 2 ** Math.min(this.sseFailures - 1, 5),
+    );
+    this.sseFailures += 1;
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.isCurrent(ctx) && !this.source) {
         this.connect(ctx);
       }
-    }, RECONNECT_MS);
+    }, delay);
   }
 }

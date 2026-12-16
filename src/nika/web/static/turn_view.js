@@ -125,6 +125,8 @@ export class TurnView {
     this.finalized = false;
     this.settledAt = '';
     this.streaming = false;
+    this.deferRender = false;
+    this._pendingBodyRender = null;
     this.longMeasured = false;
     this._frameIntersecting = null;
     this.onFork = null;
@@ -406,6 +408,7 @@ export class TurnView {
     if (
       !manual &&
       !measured &&
+      !this._skipSyncMeasure &&
       isLong &&
       this.root?.isConnected &&
       !this.root.classList.contains('hidden') &&
@@ -474,7 +477,13 @@ export class TurnView {
     return this._rawText ? `${prior}\n\n---\n\n${this._rawText}` : prior;
   }
 
-  renderBody({ streaming = false, selection = null, measured = false } = {}) {
+  renderBody(opts = {}) {
+    if (this.deferRender) {
+      this._pendingBodyRender = opts;
+      return;
+    }
+    this._pendingBodyRender = null;
+    const { streaming = false, selection = null, measured = false } = opts;
     this.ensureBody();
     if (this.streaming !== streaming) {
       this.streaming = streaming;
@@ -839,6 +848,16 @@ export class TurnView {
     } finally {
       this._frameIntersecting = null;
     }
+  }
+
+  flushDeferredBody() {
+    if (!this.deferRender && !this._pendingBodyRender) {
+      return;
+    }
+    const opts = this._pendingBodyRender || {};
+    this.deferRender = false;
+    this._pendingBodyRender = null;
+    this.renderBody(opts);
   }
 
   finalizeStreaming() {
