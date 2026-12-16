@@ -61,6 +61,7 @@ export class ThreadSession {
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
+    ctx.handlers.onLoadingChange?.(false);
     ctx.handlers.onConnState('retry…');
     if (!isRetry) {
       ctx.handlers.onError(message);
@@ -87,6 +88,7 @@ export class ThreadSession {
 
   open(threadKey, handlers, isRetry = false) {
     const next = makeContext(this, threadKey, handlers);
+    handlers.onLoadingChange?.(true);
     return this.openHistory(next, isRetry);
   }
 
@@ -111,6 +113,7 @@ export class ThreadSession {
         return;
       }
       ctx.handlers.onHistory(data);
+      ctx.handlers.onLoadingChange?.(false);
       if (!this.isCurrent(ctx)) {
         return;
       }
