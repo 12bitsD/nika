@@ -272,9 +272,6 @@ catchup_max_age_hours = 24
 catalog_budget_chars = 16000        # 总目录字符预算；<=0 表示不限总预算（仍做单条清洗与软截断）
 catalog_entry_chars = 160           # 每条技能描述软上限（字符），超预算时按 140/80/40/16/1 逐级压缩
 
-[skill_routing]
-enabled = false                     # 实验性前置场景路由，默认关闭（对照实验召回低于全量精简目录）
-
 [wiki.personal]
 root_path = "~/Desktop/0h"
 scope = "个人非工作项目、技术探索与项目炼化"
