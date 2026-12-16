@@ -10,6 +10,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -1027,7 +1028,10 @@ class RoutingModelProvider:
     def chatgpt_login_manager(self) -> ChatGPTLoginManager:
         """Return the shared ChatGPT OAuth login state machine."""
         if self._graph.login_manager is None:
-            self._graph.login_manager = ChatGPTLoginManager(self.auth_store)
+            self._graph.login_manager = ChatGPTLoginManager(
+                self.auth_store,
+                on_authenticated=self.ensure_chatgpt_provider,
+            )
         return self._graph.login_manager
 
     @property
@@ -1234,6 +1238,7 @@ class RoutingModelProvider:
 
     def list_providers(self) -> list[dict[str, Any]]:
         """Secret-safe provider inventory for the settings UI."""
+        self._register_chatgpt_provider_if_connected()
         overlay_names = self._overlay_provider_names()
         out: list[dict[str, Any]] = []
         for p in self._graph.providers.values():
@@ -1292,16 +1297,29 @@ class RoutingModelProvider:
         self,
         name: str,
         *,
-        protocol: str = "openai",
+        protocol: str = "",
         base_url: str = "",
         api_key: str | None = None,
         api_key_env: str | None = None,
         auth: str = "",
-        timeout_seconds: float = 90.0,
+        timeout_seconds: float | None = None,
         parameters: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Add or update a provider overlay + optional secret, hot-applied."""
-        existing = self._graph.providers.get(name.strip())
+        clean_name = name.strip()
+        existing = self._graph.providers.get(clean_name)
+        if not protocol:
+            protocol = existing.protocol if existing is not None else "openai"
+        if not base_url and existing is not None:
+            base_url = existing.base_url
+        if timeout_seconds is None:
+            timeout_seconds = (
+                existing.timeout_seconds if existing is not None else 90.0
+            )
+        if parameters is None:
+            parameters = (
+                dict(existing.parameters) if existing is not None else {}
+            )
         env_key = (
             (api_key_env or "").strip()
             or (existing.api_key_env if existing is not None else "")
@@ -1309,8 +1327,17 @@ class RoutingModelProvider:
         clean_auth = auth.strip().lower()
         if clean_auth != "chatgpt":
             if not env_key:
-                slug = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_").upper()
-                env_key = f"NIKA_PROVIDER_{slug or 'CUSTOM'}_API_KEY"
+                slug = (
+                    re.sub(r"[^A-Za-z0-9]+", "_", clean_name)
+                    .strip("_")
+                    .upper()
+                )
+                digest = hashlib.sha256(clean_name.encode("utf-8")).hexdigest()[
+                    :8
+                ]
+                env_key = (
+                    f"NIKA_PROVIDER_{slug or 'CUSTOM'}_{digest}_API_KEY"
+                )
             if api_key is not None and api_key.strip():
                 upsert_secret_env(self.secrets_path, env_key, api_key)
                 self._graph.env = {
@@ -1321,16 +1348,16 @@ class RoutingModelProvider:
             protocol = "openai-responses"
             base_url = base_url or OPENAI_API_BASE_URL
             env_key = ""
-            parameters = {"store": False, **(parameters or {})}
+            parameters = {"store": False, **parameters}
         clean = validate_catalog_provider(
             CatalogProviderEntry(
-                name=name,
+                name=clean_name,
                 protocol=protocol,
                 base_url=base_url,
                 api_key_env=env_key,
                 auth=clean_auth,
                 timeout_seconds=timeout_seconds,
-                parameters=parameters or {},
+                parameters=parameters,
             )
         )
         if self._graph.catalog_store is not None:
@@ -1371,18 +1398,68 @@ class RoutingModelProvider:
             self._graph.catalog_store.remove_provider(cleaned)
         self._graph.providers.pop(cleaned, None)
 
+    def _chatgpt_oauth_provider_name(self) -> str:
+        for p in self._graph.providers.values():
+            if _is_chatgpt_provider(p):
+                return p.name
+        candidate = "chatgpt"
+        suffix = 0
+        while candidate in self._graph.providers:
+            suffix += 1
+            candidate = (
+                "chatgpt-oauth" if suffix == 1 else f"chatgpt-oauth-{suffix}"
+            )
+        return candidate
+
+    def _register_chatgpt_provider_if_connected(self) -> str:
+        """Idempotently ensure an OAuth provider exists once credentials exist."""
+        for p in self._graph.providers.values():
+            if _is_chatgpt_provider(p):
+                return p.name
+        if not self.auth_store.has_credentials():
+            return ""
+        name = self._chatgpt_oauth_provider_name()
+        entry = CatalogProviderEntry(
+            name=name,
+            protocol="openai-responses",
+            base_url=OPENAI_API_BASE_URL,
+            api_key_env="",
+            auth="chatgpt",
+            timeout_seconds=120.0,
+            parameters={"store": False},
+        )
+        if self._graph.catalog_store is not None:
+            self._graph.catalog_store.upsert_provider(entry)
+        p_entry = ProviderEntry(
+            name=name,
+            protocol="openai-responses",
+            base_url=OPENAI_API_BASE_URL,
+            api_key_env="",
+            timeout_seconds=120.0,
+            parameters={"store": False},
+            auth="chatgpt",
+        )
+        self._graph.providers[name] = p_entry
+        token = _provider_key_or_token(p_entry, self._graph)
+        for alias, m_entry in self._models.items():
+            if m_entry.provider == name and alias not in self._backends and token:
+                self._backends[alias] = _build_backend(
+                    p_entry,
+                    m_entry,
+                    token,
+                    self._graph.factory,
+                    auth_store=self.auth_store,
+                )
+        return name
+
     async def ensure_chatgpt_provider(self) -> None:
-        """Register the managed 'chatgpt' provider after OAuth sign-in."""
-        existing = self._graph.providers.get("chatgpt")
-        if (
-            existing is not None
-            and _is_chatgpt_provider(existing)
-            and _canonical_protocol(existing.protocol) == "openai-responses"
-        ):
-            await self._rebuild_provider_backends("chatgpt")
+        """Register the ChatGPT OAuth provider without clobbering API keys."""
+        existing_name = self._register_chatgpt_provider_if_connected()
+        if existing_name:
+            await self._rebuild_provider_backends(existing_name)
             return
         await self.upsert_provider(
-            "chatgpt",
+            self._chatgpt_oauth_provider_name(),
             protocol="openai-responses",
             base_url=OPENAI_API_BASE_URL,
             auth="chatgpt",
@@ -1573,16 +1650,23 @@ class RoutingModelProvider:
 
     def routes_info(self, roles: Sequence[str]) -> list[dict[str, Any]]:
         """Describe per-specialist model overrides and effective aliases."""
+        routes = (
+            self._route_store.all() if self._route_store is not None else {}
+        )
+        default_alias = self._graph.default_alias
+        base_default = self._graph.base_default
         out: list[dict[str, Any]] = []
         for role in roles:
             configured = self.configured_alias(role)
-            view = self.for_specialist(role, configured)
-            override = (
-                self._route_store.get(role)
-                if self._route_store is not None
-                else ""
-            )
-            effective = view.current_alias()
+            override = routes.get(role, "")
+            if override in self._backends:
+                effective = override
+            elif configured != base_default:
+                effective = configured
+            elif default_alias in self._backends:
+                effective = default_alias
+            else:
+                effective = configured
             entry = self._models.get(effective)
             out.append(
                 {
@@ -2716,6 +2800,12 @@ class VisionModelProvider:
                     cancel=cancel,
                     emit=emit,
                 )
+            def _json_fallback(raw: Any) -> ModelResponse:
+                parsed = _parse_responses_vision(raw)
+                if emit is not None and parsed.content:
+                    emit({"channel": "content", "delta": parsed.content})
+                return parsed
+
             return await stream_responses_body(
                 client,
                 url,
@@ -2723,7 +2813,7 @@ class VisionModelProvider:
                 headers,
                 cancel=cancel,
                 emit=emit,
-                allow_json_fallback=True,
+                json_fallback=_json_fallback,
             )
         finally:
             if owned:

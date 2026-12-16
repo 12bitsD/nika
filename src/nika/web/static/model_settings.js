@@ -82,7 +82,7 @@ const SPECIALIST_LABELS = {
   coder: '编码 (coder)',
   eval: '评审 (eval)',
   doc_research: '调研 (doc_research)',
-  top_talent: '写作 (top_talent)',
+  top_talent: '研究 (top_talent)',
   dreaming: '记忆整理 (dreaming)',
 };
 
@@ -526,17 +526,38 @@ export class ModelSettingsController {
     const routesData = routesRes && routesRes.ok ? await routesRes.json().catch(() => null) : null;
     this.routes = Array.isArray(routesData?.routes) ? routesData.routes : [];
 
+    this.applyCatalog(data);
     this.renderChatgpt();
     this.renderProviders();
+    this.renderConnChips();
+    if (!this.renderDreamingFromRoute()) {
+      await this.refreshDreamingModel();
+    }
+  }
+
+  applyCatalog(data) {
+    if (!data || !Array.isArray(data.models)) return;
+    this.data = data;
+    const defAlias = data.default || '';
+    this.routes = (this.routes || []).map((r) => {
+      if (r.alias) return r;
+      const effective = defAlias || r.configured_alias || '';
+      const entry = (data.models || []).find((m) => m.alias === effective);
+      return {
+        ...r,
+        effective_alias: effective,
+        model_id: entry ? entry.model_id : '',
+      };
+    });
     this.renderConnChips();
     this.renderList();
     this.renderRemoteList();
     this.renderDefaultSelect();
     this.renderRoutes();
+    this.renderDreamingFromRoute();
     const providers = (data.providers || []).map((p) => p.name);
     const provCur = this.els.provider.value || providers[0] || '';
     this.fillSelect(this.els.provider, providers, provCur);
-    await this.refreshDreamingModel();
   }
 
   // ---------- Section 1: ChatGPT & API connections ----------
@@ -908,19 +929,27 @@ export class ModelSettingsController {
 
   // ---------- Section 2: Model picker & list ----------
 
+  chatgptProviderName() {
+    const oauth = this.providerList.find((p) => p.auth_mode === 'chatgpt');
+    if (oauth) return oauth.name;
+    const fromCatalog = (this.data.providers || []).find((p) => p.auth === 'chatgpt');
+    return fromCatalog ? fromCatalog.name : 'chatgpt';
+  }
+
   availableConnections() {
     const out = [];
-    if (this.chatgpt.connected || this.providerList.some((p) => p.name === 'chatgpt' || p.auth_mode === 'chatgpt')) {
-      out.push({ id: 'chatgpt', label: 'ChatGPT 订阅' });
+    const oauthName = this.chatgptProviderName();
+    if (this.chatgpt.connected || this.providerList.some((p) => p.auth_mode === 'chatgpt')) {
+      out.push({ id: oauthName, label: 'ChatGPT 订阅' });
     }
     const seen = new Set(out.map((c) => c.id));
     for (const p of this.providerList) {
-      if (p.auth_mode === 'chatgpt' || p.name === 'chatgpt' || seen.has(p.name)) continue;
+      if (p.auth_mode === 'chatgpt' || seen.has(p.name)) continue;
       seen.add(p.name);
       out.push({ id: p.name, label: p.name });
     }
     for (const p of this.data.providers || []) {
-      if (!seen.has(p.name)) {
+      if (p.auth !== 'chatgpt' && !seen.has(p.name)) {
         seen.add(p.name);
         out.unshift({ id: p.name, label: p.name });
       }
@@ -949,8 +978,9 @@ export class ModelSettingsController {
 
   async openModelPicker(provider = '') {
     const conns = this.availableConnections();
-    const preferred = provider || this.pickerProvider ||
-      (this.chatgpt.connected ? 'chatgpt' : (conns[0]?.id || ''));
+    const requested = provider === 'chatgpt' ? this.chatgptProviderName() : provider;
+    const preferred = requested || this.pickerProvider ||
+      (this.chatgpt.connected ? this.chatgptProviderName() : (conns[0]?.id || ''));
     this.els.pickerPanel.classList.remove('hidden');
     if (this.els.advancedDetails) this.els.advancedDetails.open = false;
     this.els.remoteFilter.value = '';
@@ -1013,10 +1043,7 @@ export class ModelSettingsController {
   configuredModelMap() {
     const map = new Map();
     (this.data.models || []).forEach((m) => {
-      map.set(m.model_id, m.alias);
-      if (m.provider === this.pickerProvider) {
-        map.set(m.provider + '::' + m.model_id, m.alias);
-      }
+      map.set(m.provider + '::' + m.model_id, m.alias);
     });
     return map;
   }
@@ -1032,6 +1059,7 @@ export class ModelSettingsController {
     }
     section.classList.remove('hidden');
     const configured = this.configuredModelMap();
+    const activeProvider = this.pickerProvider || this.els.provider.value || '';
     const filtered = filterModelDetails(this.remoteDetails, this.els.remoteFilter?.value);
     if (!filtered.length) {
       const empty = this.doc.createElement('div');
@@ -1041,7 +1069,7 @@ export class ModelSettingsController {
       return;
     }
     filtered.forEach((d) => {
-      list.appendChild(this.buildRemoteRow(d, configured.get(this.pickerProvider + '::' + d.id) || configured.get(d.id) || ''));
+      list.appendChild(this.buildRemoteRow(d, configured.get(activeProvider + '::' + d.id) || ''));
     });
   }
 
@@ -1096,9 +1124,10 @@ export class ModelSettingsController {
 
   async quickAddRemote(detail) {
     const alias = suggestAlias(detail.id, this.existingAliases());
-    const provider = this.pickerProvider || this.els.provider.value || 'chatgpt';
+    const provider = this.pickerProvider || this.els.provider.value || this.chatgptProviderName();
+    const isChatgpt = provider === this.chatgptProviderName();
     const contextWindow = Number(detail.context_window) ||
-      (provider === 'chatgpt' ? CHATGPT_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW);
+      (isChatgpt ? CHATGPT_CONTEXT_WINDOW : DEFAULT_CONTEXT_WINDOW);
     const r = await this.hooks.api('/api/models/' + encodeURIComponent(alias), {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
@@ -1117,7 +1146,7 @@ export class ModelSettingsController {
     }
     this.hooks.notify?.('已添加模型 ' + alias + ' (' + detail.id + ')');
     this.hooks.onChanged?.(alias);
-    await this.refresh();
+    this.applyCatalog(data);
     this.setStatus('已添加 ' + alias + '，可继续挑选或点击「测试」验证连通性');
   }
 
@@ -1337,7 +1366,7 @@ export class ModelSettingsController {
     this._aliasTouched = false;
     this.hooks.notify?.('已保存模型 ' + alias + ' (' + modelId + ')');
     this.hooks.onChanged?.(alias);
-    await this.refresh();
+    this.applyCatalog(data);
   }
 
   async setDefault(alias) {
@@ -1353,7 +1382,7 @@ export class ModelSettingsController {
     }
     this.hooks.notify?.('默认模型 → ' + alias);
     this.hooks.onChanged?.(alias);
-    await this.refresh();
+    this.applyCatalog(data);
   }
 
   async remove(alias) {
@@ -1368,7 +1397,7 @@ export class ModelSettingsController {
     }
     this.hooks.notify?.('已删除模型 ' + alias);
     this.hooks.onChanged?.('');
-    await this.refresh();
+    this.applyCatalog(data);
   }
 
   // ---------- Section 3: Routing & Dreaming ----------
@@ -1444,10 +1473,47 @@ export class ModelSettingsController {
     if (Array.isArray(data.routes)) {
       this.routes = data.routes;
       this.renderRoutes();
+      this.renderDreamingFromRoute();
     }
     this.hooks.notify?.('已更新 ' + specialist + ' 模型 → ' + (alias || '跟随默认'));
     this.hooks.onChanged?.(alias);
     this.setStatus('已保存 ' + specialistLabel(specialist) + ' 的模型分工');
+  }
+
+  renderDreamingFromRoute() {
+    const sel = this.els.dreamingSelect;
+    const route = (this.routes || []).find((r) => r.specialist === 'dreaming');
+    if (!sel || !route) return false;
+    const defaultAlias = String(this.data.default || 'default');
+    const configured = String(route.configured_alias || 'default');
+    const effective = String(route.effective_alias || defaultAlias);
+    const modelId = String(route.model_id || '');
+    const options = [
+      { value: 'default', label: '跟随默认模型 (' + defaultAlias + ')' },
+    ];
+    (this.data.models || []).forEach((item) => {
+      if (!item || !item.alias || item.alias === 'default') return;
+      options.push({
+        value: item.alias,
+        label: item.alias + (item.model_id ? ' · ' + item.model_id : ''),
+      });
+    });
+    if (configured !== 'default' && !options.some((o) => o.value === configured)) {
+      options.push({ value: configured, label: configured });
+    }
+    sel.textContent = '';
+    options.forEach((opt) => {
+      const el = this.doc.createElement('option');
+      el.value = opt.value;
+      el.textContent = opt.label;
+      sel.appendChild(el);
+    });
+    sel.value = configured;
+    if (this.els.dreamingCurrent) {
+      const suffix = modelId && modelId !== effective ? ' (' + modelId + ')' : '';
+      this.els.dreamingCurrent.textContent = '当前生效：' + effective + suffix;
+    }
+    return true;
   }
 
   async refreshDreamingModel() {
@@ -1501,6 +1567,12 @@ export class ModelSettingsController {
 
   async saveDreamingModel() {
     const alias = String(this.els.dreamingSelect?.value || '').trim() || 'default';
+    if ((this.routes || []).some((r) => r.specialist === 'dreaming')) {
+      this.els.dreamingSaveBtn?.classList.add('hidden');
+      this.hooks.notify?.('已保存记忆整理模型');
+      await this.setSpecialistRoute('dreaming', alias === 'default' ? '' : alias);
+      return;
+    }
     try {
       const r = await this.hooks.api('/api/models/dreaming', {
         method: 'POST',
