@@ -2392,6 +2392,8 @@ def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
         "};\n"
         "const ctl = new ModelSettingsController(fakeDoc, {}, { api });\n"
         "await ctl.open();\n"
+        "await ctl.openModelPicker('p');\n"
+        "ctl.els.advancedDetails.open = true;\n"
         "await ctl.loadRemote();\n"
         "const suggest = ctl.els.suggest;\n"
         "const openAfterLoad = !suggest.classList.contains('hidden');\n"
@@ -2489,7 +2491,7 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     assert out["rowCount"] == 2
     assert "30" not in out["btnLabel"] and "2" in out["btnLabel"]
     assert out["stillVisibleAfterSave"] is True
-    assert re.search(r"kimi-k3.*已配置", out["listTextAfterSave"])
+    assert re.search(r"kimi-k3.*已添加", out["listTextAfterSave"])
 
 
 def test_web_im_settings_scoped_panel_moved_out_of_global_modal() -> None:

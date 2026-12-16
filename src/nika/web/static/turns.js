@@ -24,7 +24,12 @@ import {
   OPEN_TASK_STATUS_SET,
   TERMINAL_TASK_STATUS_SET,
 } from './task_status.js';
-import { TurnView } from './turn_view.js';
+import {
+  resolveSteerSource,
+  resolveTurnSource,
+  TurnView,
+  USER_INPUT_SOURCE,
+} from './turn_view.js';
 import {
   isResumePayload,
   terminalEventStatus,
@@ -123,6 +128,9 @@ export class FeedView {
     this.scrollCache = new Map();
     this.viewKey = '';
     this.domReady = false;
+    this._loadToken = 0;
+    this._loadTimer = null;
+    this.loadingEl = null;
     this.scroller = new SmartScrollController(doc, feedEl);
     feedEl.addEventListener?.(
       'load',
@@ -171,7 +179,9 @@ export class FeedView {
       },
     );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
-    bindInternalAnchors(feedEl, doc);
+    bindInternalAnchors(feedEl, doc, () => {
+      this.scroller.unpin?.();
+    });
     this.handlers = {
       task_started: (ev) => this.onTaskStarted(ev),
       step: (ev) => this.onStep(ev),
@@ -273,8 +283,58 @@ export class FeedView {
     ) {
       return;
     } else {
-      this.scroller.scrollToBottom();
+      this.scroller.scrollToBottom({ settle: true });
     }
+  }
+
+  setHistoryLoading(active) {
+    const token = ++this._loadToken;
+    const win = this.doc.defaultView || globalThis;
+    const clearTimer = win.clearTimeout || globalThis.clearTimeout;
+    if (this._loadTimer !== null) {
+      clearTimer(this._loadTimer);
+      this._loadTimer = null;
+    }
+    const clearIndicator = () => {
+      this.loadingEl?.remove();
+      this.loadingEl = null;
+      this.feedEl.classList?.remove('is-history-loading');
+      this.feedEl.removeAttribute?.('aria-busy');
+    };
+    if (!active) {
+      clearIndicator();
+      return;
+    }
+    // Background reloads with turns on screen or an already-active initial
+    // load (e.g. retry backoff) keep their current state without re-flashing.
+    if (this.turns.size > 0 || this.loadingEl) {
+      return;
+    }
+    const setTimer = win.setTimeout || globalThis.setTimeout;
+    this._loadTimer = setTimer(() => {
+      this._loadTimer = null;
+      if (token !== this._loadToken || this.turns.size > 0 || !this.inner) {
+        return;
+      }
+      clearIndicator();
+      this.feedEl.classList?.add('is-history-loading');
+      this.feedEl.setAttribute?.('aria-busy', 'true');
+      announceStatus(this.doc, '正在加载会话…');
+      const el = this.doc.createElement('div');
+      el.className = 'feed-loading';
+      el.setAttribute?.('aria-hidden', 'true');
+      const dots = this.doc.createElement('span');
+      dots.className = 'feed-loading-dots';
+      for (let i = 0; i < 3; i += 1) {
+        dots.appendChild(this.doc.createElement('i'));
+      }
+      const label = this.doc.createElement('span');
+      label.textContent = '正在加载会话…';
+      el.append(dots, label);
+      this.inner.appendChild(el);
+      this.loadingEl = el;
+    }, 180);
+    this._loadTimer?.unref?.();
   }
 
   handleImageLoad(img, prevH = 0) {
@@ -314,6 +374,7 @@ export class FeedView {
 
   reset() {
     this.domReady = false;
+    this.setHistoryLoading(false);
     this.historyMeta = {};
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
@@ -356,6 +417,7 @@ export class FeedView {
     this.inner.appendChild(this.bootBanner);
     this.feedEl.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
+    this.scroller.observeContent?.();
   }
 
   consumeResumeLatch(view) {
@@ -393,6 +455,7 @@ export class FeedView {
   locateTurn(taskId) {
     const view = this.turns.get(taskId);
     if (!view?.dispatchCard) return;
+    this.scroller.unpin?.();
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
     void view.dispatchCard.root.offsetWidth;
@@ -653,8 +716,10 @@ export class FeedView {
       this.syncRegenGate();
     }
     this.board?.setAgent(activeAgent);
-    this.hooks.onPromptIndex?.();
     if (!this.replaying) {
+      if (!this._finishingHistory) {
+        this.hooks.onPromptIndex?.();
+      }
       this.hooks.onFilterChanged?.();
     }
   }
@@ -861,7 +926,14 @@ export class FeedView {
     this.frames.flushNow({ follow: false });
     this.activeSig = '';
     this.approvalId = '';
-    this.applyFilter();
+    // Defer the prompt-index notification to the end of finishHistory (after
+    // restoreViewScroll) so a full replay rebuilds the rail DOM exactly once.
+    this._finishingHistory = true;
+    try {
+      this.applyFilter();
+    } finally {
+      this._finishingHistory = false;
+    }
     this.syncRunning();
     this.hooks.onHistoryRendered?.(Boolean(preserveScroll));
     if (!preserveScroll) {
@@ -921,6 +993,7 @@ export class FeedView {
       if (Number(turn.last_seq) > 0) {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
+      existing.setSourceMeta(turn);
       return existing;
     }
     const prompt = String(turn.prompt || '');
@@ -938,6 +1011,10 @@ export class FeedView {
       turn.session_id,
       turn,
     );
+    view.setSourceMeta(turn);
+    if (prompt) {
+      view.promptText = prompt;
+    }
     view.createdAt = turn.created_at || '';
     if (Number(turn.first_seq) > 0) {
       view.firstSeq = Math.min(view.firstSeq, Number(turn.first_seq));
@@ -992,6 +1069,7 @@ export class FeedView {
     } else if (prompt) {
       view.addUserLine(prompt, {
         origin: this.originForKind(turn.kind, turn),
+        source: resolveTurnSource(turn),
       });
     }
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
@@ -1000,19 +1078,23 @@ export class FeedView {
     return view;
   }
 
-  originForKind(kind, meta = {}) {
-    const by = meta.sender_specialist || 'main';
-    if (kind === 'consult' || meta.sender === 'consult') {
+  originForKind(_kind, meta = {}) {
+    const { kind, sender, senderSpecialist } = resolveTurnSource(meta);
+    const by = senderSpecialist || 'main';
+    if (sender === 'consult') {
       return `来自 ${by} · 盲审`;
     }
-    if (meta.sender === 'handoff') {
+    if (sender === 'handoff') {
       return `转交自 ${by}`;
     }
-    if (meta.sender === 'peer_reply') {
+    if (sender === 'peer_reply') {
       return `来自 ${by} · 异步回包`;
     }
-    if (kind === 'dispatch' || meta.sender === 'agent') {
+    if (kind === 'dispatch' || sender === 'agent') {
       return `来自 ${by}`;
+    }
+    if (sender === 'wish') {
+      return `来自 ${by} · 许愿`;
     }
     return '';
   }
@@ -1023,12 +1105,19 @@ export class FeedView {
     }
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    view.setSourceMeta(p);
+    if (p.prompt) {
+      view.promptText = String(p.prompt);
+    }
     if (this.historicalOnly) {
       if (!view.isHistorical) {
         return;
       }
       if (p.prompt) {
-        view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
+        view.addUserLine(p.prompt, {
+          origin: this.originForKind(p.kind, p),
+          source: resolveTurnSource(p),
+        });
       }
       return;
     }
@@ -1075,7 +1164,10 @@ export class FeedView {
       );
       this.board?.upsertFromCard(view.dispatchCard);
     } else if (p.prompt) {
-      view.addUserLine(p.prompt, { origin: this.originForKind(p.kind, p) });
+      view.addUserLine(p.prompt, {
+        origin: this.originForKind(p.kind, p),
+        source: resolveTurnSource(p),
+      });
     }
     if (p.status === 'queued' || p.status === 'running') {
       this.advancePhase(ev.task_id, p.status, {
@@ -1166,7 +1258,7 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, view.spec);
     }
-    if (!view.addUserLine(text, { isSteer })) {
+    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
       return;
     }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
@@ -1851,17 +1943,20 @@ export class FeedView {
     }
   }
 
-  onSteerEcho(id, specialist, sessionId, text) {
+  onSteerEcho(id, specialist, sessionId, text, meta = {}) {
     const view = this.ensureTurn(id, specialist, sessionId);
     this.consumeTaskResumeActivity(id);
     const added = view.addUserLine(text, {
       isSteer: true,
       isEcho: true,
       skipBalance: this.replaying,
+      source: resolveSteerSource(meta),
     });
     if (added) {
       this.hooks.onUserPrompt(text);
-      this.hooks.onPromptIndex?.();
+      if (!this.replaying) {
+        this.hooks.onPromptIndex?.();
+      }
     }
   }
 
@@ -2027,7 +2122,7 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, ev.specialist);
     }
-    this.onSteerEcho(id, ev.specialist, sessionId, p.text);
+    this.onSteerEcho(id, ev.specialist, sessionId, p.text, p);
     return true;
   }
 
