@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-PLAN_BLOCKED_TOOLS = frozenset({"write", "edit", "git_host_push"})
+PLAN_BLOCKED_TOOLS = frozenset({"write", "edit", "git_host_push", "state_check"})
 
 PLAN_ALLOWED_ORCHESTRATION = frozenset(
     {"submit_plan", "report_task", "consult_peer", "dispatch_task", "message_peer"}

@@ -11,7 +11,6 @@ Spec / Ownership:
 from __future__ import annotations
 
 import json
-import os
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
@@ -37,10 +36,11 @@ from nika.contracts import SessionIdentity, SpecialistId, TaskKind, TaskStatus
 from nika.core.tool_actions import ActionSchema, ActionSpec
 from nika.core.tools import NikaToolRuntime
 from nika.formal.receipt import (
-    find_formal_receipt_line,
     format_receipt_line,
     load_receipt,
+    resolve_receipts_dir,
 )
+from nika.formal.tool import default_receipts_dir
 from nika.storage.db import NikaLedger, TaskRecord
 
 from .message_context import (
@@ -234,9 +234,9 @@ def format_execution_receipt(
     return f"{base}\n{formal_line}" if formal_line else base
 
 
-def _latest_state_check_receipt_path(events: Sequence[Event]) -> Path | None:
-    """Recover the receipt path emitted by the latest `state_check` tool result."""
-    latest: Path | None = None
+def _latest_state_check_payload(events: Sequence[Event]) -> Mapping[str, Any] | None:
+    """Recover the latest `state_check` tool result from THIS turn's events."""
+    latest: Mapping[str, Any] | None = None
     for tr in _select_turn_traces(events, None):
         if tr.name != "state_check" or tr.is_error or not tr.result:
             continue
@@ -244,9 +244,8 @@ def _latest_state_check_receipt_path(events: Sequence[Event]) -> Path | None:
             payload = json.loads(str(tr.result))
         except ValueError:
             continue
-        raw = payload.get("receipt_path") if isinstance(payload, Mapping) else None
-        if isinstance(raw, str) and raw.strip():
-            latest = Path(raw)
+        if isinstance(payload, Mapping) and payload.get("receipt_path"):
+            latest = payload
     return latest
 
 
@@ -255,23 +254,31 @@ def _formal_line_for_task(
     events: Sequence[Event],
     receipt_dirs: Sequence[Path],
 ) -> str:
-    search_dirs = list(receipt_dirs)
-    env_dir = os.environ.get("NIKA_FORMAL_OUT_DIR", "").strip()
-    if env_dir:
-        search_dirs.append(Path(env_dir))
-    search_dirs.append(Path.cwd())
-    line = find_formal_receipt_line(task_id, search_dirs)
-    if line:
-        return line
-    emitted = _latest_state_check_receipt_path(events)
-    if emitted is not None and emitted.is_file():
-        try:
-            receipt = load_receipt(emitted)
-        except (OSError, ValueError):
-            return f"formal: unreadable receipt ({emitted.name}) | FAIL"
-        if receipt is not None:
-            return format_receipt_line(receipt)
-    return ""
+    """Surface only receipts backed by this turn's state_check result."""
+    payload = _latest_state_check_payload(events)
+    if payload is None:
+        return ""
+    if str(payload.get("task_id") or "") != task_id:
+        return "formal: receipt task_id mismatch | FAIL"
+    allowed_dirs = (
+        tuple(resolve_receipts_dir(d) for d in receipt_dirs)
+        if receipt_dirs
+        else (default_receipts_dir(),)
+    )
+    emitted = Path(str(payload["receipt_path"])).resolve()
+    if emitted.name != f"{task_id}.json" or emitted.parent not in allowed_dirs:
+        return "formal: untrusted receipt path | FAIL"
+    if not emitted.is_file():
+        return "formal: missing receipt file | FAIL"
+    try:
+        receipt = load_receipt(emitted)
+    except (OSError, ValueError):
+        return f"formal: unreadable receipt ({emitted.name}) | FAIL"
+    if receipt is None:
+        return "formal: missing receipt file | FAIL"
+    if receipt.task_id != task_id or receipt.ok != bool(payload.get("ok")):
+        return "formal: receipt/tool-result mismatch | FAIL"
+    return format_receipt_line(receipt)
 
 
 async def _load_surface_safe(store: EventStore, session_id: str) -> list[Event]:
