@@ -165,3 +165,127 @@ def test_skill_metadata_module_enriches_drafts_without_router() -> None:
     assert meta.name == "lecture-notes"
     assert meta.triggers
     assert "course" in meta.scenes
+
+
+def test_unmarked_hand_edit_survives_later_domain_writes_and_coder_render(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "初始偏好",
+            }
+        ],
+    )
+    ms.render_l0(mem, write=True)
+    mem_md = mem / "MEMORY.md"
+    manual = "# 我的手工索引\n- 无标记手改内容：优先合并前端 PR\n"
+    mem_md.write_text(manual, encoding="utf-8")
+
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "后续 Dreaming 新增偏好",
+            }
+        ],
+    )
+    ms.render_l0(mem, specialist="main", write=True)
+    ms.render_l0(mem, specialist="coder", write=True)
+    assert mem_md.read_text(encoding="utf-8") == manual
+
+    sp = FrozenPrefixAssembler(mem).assemble(
+        session_id="s_unmarked", base_system_prompt="B", specialist="main"
+    )
+    assert "无标记手改内容：优先合并前端 PR" in sp
+
+
+def test_redline_lessons_survive_100_normal_preferences(tmp_path: Path) -> None:
+    mem = tmp_path / "memory"
+    for i in range(100):
+        ms.apply_ops(
+            mem,
+            "frontend_studio",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "preference",
+                    "scope": "global",
+                    "text": f"界面排版微调偏好 {i:03d}：按钮圆角与间距风格变化 {i * 7}",
+                }
+            ],
+        )
+    redline_actions = (
+        "执行 DROP TABLE 清空数据库",
+        "git push --force 强推远端分支",
+        "rm -rf 删除用户工作目录",
+        "覆盖线上密钥与凭证配置",
+        "修改生产消息队列历史记录",
+    )
+    for i, action in enumerate(redline_actions):
+        ms.apply_ops(
+            mem,
+            "security_redlines",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "lesson",
+                    "scope": "global",
+                    "text": f"安全红线 {i}：严禁未授权{action}，操作前必须先只读核实影响",
+                }
+            ],
+        )
+    l0 = ms.render_l0(mem, specialist="main", write=False)
+    assert len(l0.encode("utf-8")) <= ms.L0_MAX_BYTES
+    for i in range(5):
+        assert f"安全红线 {i}" in l0, (
+            f"redline lesson {i} evicted by preferences"
+        )
+
+
+def test_main_memory_search_drills_into_other_roles_preferences(
+    tmp_path: Path,
+) -> None:
+    from nika.memory.wiki import WikiMount, search_knowledge
+
+    mem = tmp_path / "memory"
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "coder",
+                "text": "coder_pref_drilldown_token：先写失败测试再修复",
+            },
+            {
+                "op": "ADD",
+                "kind": "lesson",
+                "scope": "coder",
+                "text": "coder_lesson_private_token：某次内部排障细节",
+            },
+        ],
+    )
+    mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
+    main_out = search_knowledge(
+        mount, query="coder_", scope="memory", mode="literal", role="main"
+    )
+    assert "coder_pref_drilldown_token" in main_out.content
+    assert "coder_lesson_private_token" not in main_out.content
+
+    eval_out = search_knowledge(
+        mount, query="coder_", scope="memory", mode="literal", role="eval"
+    )
+    assert "coder_pref_drilldown_token" not in eval_out.content
+    assert "No matches for query" in eval_out.content
