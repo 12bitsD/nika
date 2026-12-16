@@ -1,18 +1,21 @@
-"""Out-of-band tool-result provenance and optimal O(N) pairing transducer.
+"""Tool-result provenance index and optimal O(N) pairing transducer F*.
 
-Why provenance: two reachable event logs can project the exact same Message
-sequence while differing in which assistant operation produced a reused
-call_id's result (e.g. Loop.recover() appending a prior turn's result at the
-log tail). Assistant ToolCalls already carry operation_id; this module maps
-tool messages to their true owner operation_id from the session event stream
-with zero extra SQL (fed by load_surface/append on the existing hot path).
+Two reachable event logs can project the exact same Message sequence while
+differing in which assistant operation produced a reused call_id's result
+(e.g. Loop.recover() appending a prior turn's result at the log tail). This
+module keeps a per-session index fed by load_surface/append (zero extra SQL)
+and pairs tool messages to assistant slots through one shared slot model and
+emitter, with a storeless fallback using the exact same slot structure.
 """
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+import hashlib
+import re
+from collections import OrderedDict, deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple, cast
 
 from nextloop import (
     Event,
@@ -24,88 +27,280 @@ from nextloop import (
     ToolCall,
 )
 from nextloop.adapters.base import EventStoreWrapper
+from nextloop.adapters.capabilities import HistoryCheck
+from nextloop.events.summary import SessionAttach, SessionSummary
 
 INTERRUPTED_TOOL_RESULT = (
     "[interrupted: tool result was not recorded before process restart]"
 )
 _ROLE_ASSISTANT = "assistant"
 _ROLE_TOOL = "tool"
+_RESULT_HEADER_PREFIXES = (
+    "[Folded tool result:",
+    "[Tool result page:",
+    "[Tool result preview:",
+)
+_HEADER_EVENT_ID_RE = re.compile(
+    r"^\[(?:Folded tool result|Tool result page|Tool result preview):"
+    r" event_id=([^\s\]]+)"
+)
+_Fingerprint = tuple[int, bytes, str]
 
 
-@dataclass(frozen=True)
-class _ToolResultProv:
+@dataclass(slots=True)
+class _Slot:
+    """One assistant tool_call and the single tool message bound to it."""
+
+    key: str
+    call_id: str
+    raw_call_id: str
+    name: str
+    msg_idx: int
+    result_idx: int | None = None
+
+
+class _ResultEntry(NamedTuple):
+    seq: int
     event_id: str
     owner_key: str
     call_id: str
-    raw_content: str
+    name: str | None
+    size: int
+    digest: bytes
+    head: str
 
 
-def _call_key(msg_idx: int, call: ToolCall) -> str:
-    return call.operation_id or f"coord:{msg_idx}:1:{call.call_id}"
+class _CallStep(NamedTuple):
+    seq: int
+    origin: tuple[int, int]
+    calls: tuple[tuple[str, str], ...]  # (call_id, operation_id) per call_idx
 
 
-def _event_owner_key(event: Event) -> str:
-    op = event.payload.get("operation_id")
-    if op:
-        return str(op)
-    turn = int(event.payload.get("origin_turn", event.turn))
-    step = int(event.payload.get("origin_step", event.step))
-    return f"coord:{turn}:{step}:{event.payload.get('call_id', '')}"
+def _content_fp(content: str) -> _Fingerprint:
+    raw = content.encode("utf-8", errors="replace")
+    return (len(raw), hashlib.sha256(raw).digest(), content[:96])
+
+
+def _header_event_id(content: str) -> str:
+    if not content.startswith(_RESULT_HEADER_PREFIXES):
+        return ""
+    match = _HEADER_EVENT_ID_RE.match(content.split("\n", 1)[0])
+    return match.group(1) if match else ""
+
+
+def _matches_event(m: Message, p: _ResultEntry) -> bool:
+    cid = m.tool_call_id or ""
+    if cid and p.call_id and cid != p.call_id:
+        return False
+    content = m.content or ""
+    if _content_fp(content) == (p.size, p.digest, p.head):
+        return (m.name or None) == p.name
+    return bool(p.event_id) and _header_event_id(content) == p.event_id
 
 
 class _SessionToolIndex:
-    def __init__(self) -> None:
-        self.results: list[_ToolResultProv] = []
+    """Ordered tool-result provenance for one session's current surface."""
 
-    def feed(self, events: Sequence[Event]) -> None:
-        for e in events:
-            if e.surface_op == SurfaceOp.EPOCH:
-                self.results.clear()
-            elif (
-                e.event_type == EventType.TOOL_RESULT
-                and e.surface_op == SurfaceOp.APPEND
-            ):
-                msg = e.payload.get("message") or {}
-                self.results.append(
-                    _ToolResultProv(
-                        event_id=e.event_id,
-                        owner_key=_event_owner_key(e),
-                        call_id=str(e.payload.get("call_id") or ""),
-                        raw_content=str(msg.get("content") or ""),
+    def __init__(self) -> None:
+        self.results: list[_ResultEntry] = []
+        self._steps: list[_CallStep] = []
+        self._step_pos: dict[tuple[int, int], int] = {}
+
+    def _reindex_steps(self) -> None:
+        self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
+
+    def _drop_step(self, origin: tuple[int, int]) -> None:
+        pos = self._step_pos.pop(origin, None)
+        if pos is not None:
+            self._steps.pop(pos)
+            self._reindex_steps()
+
+    def _apply_epoch(self, seq: int, payload: Mapping[str, object]) -> None:
+        retained = payload.get("retained_from_seq")
+        cut = (
+            retained
+            if isinstance(retained, int)
+            and not isinstance(retained, bool)
+            and retained >= 0
+            else seq + 1
+        )
+        self.results = [r for r in self.results if r.seq >= cut]
+        self._steps = [s for s in self._steps if s.seq >= cut]
+        self._reindex_steps()
+
+    def _owner_key(self, e: Event | NewEvent) -> str:
+        op = str(e.payload.get("operation_id") or "")
+        if op:
+            return f"op:{op}"
+        turn = int(e.payload.get("origin_turn", e.turn))
+        step = int(e.payload.get("origin_step", e.step))
+        cid = str(e.payload.get("call_id") or "")
+        pos = self._step_pos.get((turn, step))
+        if pos is not None:
+            for k, (step_cid, step_op) in enumerate(self._steps[pos].calls):
+                if step_cid == cid:
+                    return f"op:{step_op}" if step_op else f"coord:{pos}:{k}"
+        return f"coord:{turn}:{step}:{cid}"
+
+    def _record_assistant(
+        self, seq: int, e: Event | NewEvent, msg: Mapping[str, object]
+    ) -> None:
+        calls = msg.get("tool_calls")
+        if not calls or not isinstance(calls, Sequence):
+            return
+        origin = (e.turn, e.step)
+        self._drop_step(origin)
+        self._step_pos[origin] = len(self._steps)
+        self._steps.append(
+            _CallStep(
+                seq,
+                origin,
+                tuple(
+                    (
+                        str(c.get("call_id") or ""),
+                        str(c.get("operation_id") or ""),
                     )
-                )
+                    for c in calls
+                    if isinstance(c, Mapping)
+                ),
+            )
+        )
+
+    def _record_result(
+        self, seq: int, e: Event | NewEvent, msg: Mapping[str, object]
+    ) -> None:
+        size, digest, head = _content_fp(str(msg.get("content") or ""))
+        raw_name = msg.get("name")
+        cid = e.payload.get("call_id") or msg.get("tool_call_id") or ""
+        self.results.append(
+            _ResultEntry(
+                seq,
+                e.event_id,
+                self._owner_key(e),
+                str(cid),
+                str(raw_name) if raw_name else None,
+                size,
+                digest,
+                head,
+            )
+        )
+
+    def _feed_surface(self, seq: int, e: Event | NewEvent) -> None:
+        msg = e.payload.get("message")
+        if not isinstance(msg, Mapping):
+            return
+        role = msg.get("role")
+        if e.event_type == EventType.ASSISTANT_MESSAGE:
+            if role == _ROLE_ASSISTANT:
+                self._record_assistant(seq, e, msg)
+        elif (
+            e.event_type
+            in (EventType.TOOL_RESULT, EventType.RECONCILIATION_RESULT)
+            and role == _ROLE_TOOL
+        ):
+            self._record_result(seq, e, msg)
+
+    def feed(
+        self, events: Sequence[Event | NewEvent], *, base_seq: int = 0
+    ) -> None:
+        for offset, e in enumerate(events):
+            seq = getattr(e, "seq", base_seq + offset + 1)
+            if e.surface_op == SurfaceOp.EPOCH:
+                self._apply_epoch(seq, e.payload)
+            elif e.event_type == EventType.TOOL_BATCH_REJECTED:
+                self._drop_step((e.turn, e.step))
+            elif e.surface_op == SurfaceOp.APPEND:
+                self._feed_surface(seq, e)
+
+    def resolve(self, messages: Sequence[Message]) -> dict[int, str] | None:
+        """Map tool-message indices to owner keys, or None if sliced."""
+        entries = self.results
+        if not entries and any(m.role == _ROLE_TOOL for m in messages):
+            return None
+        owners: dict[int, str] = {}
+        j = 0
+        for i, m in enumerate(messages):
+            if m.role == _ROLE_TOOL and j < len(entries):
+                if _matches_event(m, entries[j]):
+                    owners[i] = entries[j].owner_key
+                    j += 1
+        return owners if j == len(entries) else None
+
+
+@dataclass(slots=True)
+class _LoadGuard:
+    pending: list[Event] = field(default_factory=list)
+    deleted: bool = False
 
 
 class ToolProvenanceRegistry:
-    """Bounded LRU registry of current-epoch tool-result provenance."""
+    """Bounded LRU cache of per-session tool provenance."""
 
     def __init__(self, max_sessions: int = 256) -> None:
-        self._by_session: OrderedDict[str, _SessionToolIndex] = OrderedDict()
         self._max = max_sessions
+        self._by_session: OrderedDict[str, _SessionToolIndex] = OrderedDict()
+        self._loads: dict[str, list[_LoadGuard]] = {}
 
-    def reset(self, sid: str) -> _SessionToolIndex:
+    def get(self, session_id: str | None) -> _SessionToolIndex | None:
+        if not session_id:
+            return None
+        idx = self._by_session.get(session_id)
+        if idx is not None:
+            self._by_session.move_to_end(session_id)
+        return idx
+
+    def reset(self, session_id: str) -> _SessionToolIndex:
         idx = _SessionToolIndex()
-        self._by_session[sid] = idx
-        self._by_session.move_to_end(sid)
+        self._by_session[session_id] = idx
+        self._by_session.move_to_end(session_id)
         while len(self._by_session) > self._max:
             self._by_session.popitem(last=False)
         return idx
 
-    def get(self, sid: str) -> _SessionToolIndex | None:
-        idx = self._by_session.get(sid)
-        if idx is not None:
-            self._by_session.move_to_end(sid)
-        return idx
+    def evict(self, session_id: str) -> None:
+        self._by_session.pop(session_id, None)
 
-    def evict(self, sid: str) -> None:
-        self._by_session.pop(sid, None)
+    def begin_load(self, session_id: str) -> _LoadGuard:
+        guard = _LoadGuard()
+        self._loads.setdefault(session_id, []).append(guard)
+        return guard
+
+    def end_load(self, session_id: str, guard: _LoadGuard) -> None:
+        guards = self._loads.get(session_id)
+        if guards is not None:
+            guards.remove(guard)
+            if not guards:
+                del self._loads[session_id]
+
+    def apply_load(
+        self, session_id: str, guard: _LoadGuard, events: Sequence[Event]
+    ) -> None:
+        if guard.deleted:
+            return
+        idx = self.reset(session_id)
+        idx.feed(events)
+        last_seq = events[-1].seq if events else 0
+        if guard.pending:
+            idx.feed([e for e in guard.pending if e.seq > last_seq])
+
+    def record_commit(self, session_id: str, events: Sequence[Event]) -> None:
+        for guard in self._loads.get(session_id, ()):
+            guard.pending.extend(events)
+        idx = self._by_session.get(session_id)
+        if idx is not None:
+            idx.feed(events)
+
+    def record_delete(self, session_id: str) -> None:
+        for guard in self._loads.pop(session_id, ()):
+            guard.deleted = True
+        self.evict(session_id)
 
 
 TOOL_PROVENANCE = ToolProvenanceRegistry()
 
 
 class ProvenanceEventStore(EventStoreWrapper):
-    """EventStore wrapper maintaining tool provenance with zero extra SQL."""
+    """EventStore decorator that keeps TOOL_PROVENANCE synchronized."""
 
     def __init__(
         self,
@@ -114,6 +309,65 @@ class ProvenanceEventStore(EventStoreWrapper):
     ) -> None:
         super().__init__(store)
         self._prov = registry if registry is not None else TOOL_PROVENANCE
+
+    async def load_surface(self, session_id: str) -> Sequence[Event]:
+        guard = self._prov.begin_load(session_id)
+        try:
+            events = await super().load_surface(session_id)
+        finally:
+            self._prov.end_load(session_id, guard)
+        self._prov.apply_load(session_id, guard, events)
+        return events
+
+    async def load_session_state(
+        self, session_id: str
+    ) -> tuple[SessionSummary, tuple[Event, ...]] | None:
+        loader = getattr(self._store, "load_session_state", None)
+        if not callable(loader):
+            return None
+        guard = self._prov.begin_load(session_id)
+        try:
+            state = await loader(session_id)
+        finally:
+            self._prov.end_load(session_id, guard)
+        if state is not None:
+            self._prov.apply_load(session_id, guard, state[1])
+        return cast("tuple[SessionSummary, tuple[Event, ...]] | None", state)
+
+    async def load_turn_range(
+        self, session_id: str, from_turn: int, to_turn: int | None
+    ) -> Sequence[Event]:
+        loader = getattr(self._store, "load_turn_range", None)
+        if callable(loader):
+            return cast(
+                "Sequence[Event]", await loader(session_id, from_turn, to_turn)
+            )
+        return tuple(
+            e
+            for e in await self.load_recovery(session_id)
+            if e.turn >= from_turn and (to_turn is None or e.turn <= to_turn)
+        )
+
+    async def attach_session_writer(
+        self, session_id: str, *, input_id: str, content: str
+    ) -> SessionAttach | None:
+        attach = getattr(self._store, "attach_session_writer", None)
+        if not callable(attach):
+            return None
+        attached: SessionAttach | None = await attach(
+            session_id, input_id=input_id, content=content
+        )
+        # The underlying attach commits surface + initial events atomically;
+        # no await between here and seeding keeps the index in sync.
+        if (
+            attached is not None
+            and attached.replayed is None
+            and not attached.approval_pending
+        ):
+            self._prov.apply_load(session_id, _LoadGuard(), attached.surface)
+            if attached.initial_committed:
+                self._prov.record_commit(session_id, attached.initial_committed)
+        return attached
 
     async def append(
         self,
@@ -125,367 +379,292 @@ class ProvenanceEventStore(EventStoreWrapper):
         committed = await super().append(
             session_id, writer_epoch, expected_seq, events
         )
-        idx = self._prov.get(session_id)
-        if idx is not None:
-            idx.feed(committed)
+        if committed:
+            self._prov.record_commit(session_id, committed)
         return committed
-
-    async def load_surface(self, session_id: str) -> Sequence[Event]:
-        events = await super().load_surface(session_id)
-        self._prov.reset(session_id).feed(events)
-        return events
 
     async def attach_writer_checked(
         self,
         session_id: str,
-        check: Callable[[Sequence[Event]], None],
+        check: HistoryCheck,
         *,
         force: bool = False,
         initial_events: Sequence[NewEvent] = (),
     ) -> tuple[int, int, int, Sequence[Event]]:
-        result = await super().attach_writer_checked(
+        (
+            epoch,
+            last_seq,
+            last_turn,
+            history,
+        ) = await super().attach_writer_checked(
             session_id, check, force=force, initial_events=initial_events
         )
-        # Manual compaction commits SurfaceOp.EPOCH via initial_events;
-        # evict so the next load_surface rebuilds the post-epoch index.
         if initial_events:
-            self._prov.evict(session_id)
-        return result
+            if any(e.surface_op == SurfaceOp.EPOCH for e in initial_events):
+                self._prov.evict(session_id)
+            else:
+                idx = self._prov.get(session_id)
+                if idx is not None:
+                    idx.feed(
+                        initial_events,
+                        base_seq=history[-1].seq if history else 0,
+                    )
+        return epoch, last_seq, last_turn, history
 
     async def delete_session(self, session_id: str) -> None:
-        self._prov.evict(session_id)
+        self._prov.record_delete(session_id)
         await super().delete_session(session_id)
 
 
-def _matches_event(m: Message, p: _ToolResultProv) -> bool:
-    # Folded/paged/preview stubs embed event_id=... on line 1; unfolded
-    # results match exact raw content + call_id in commit order.
-    if p.event_id and p.event_id in m.content[:96]:
-        return True
-    return m.content == p.raw_content and (m.tool_call_id or "") == p.call_id
+class _Pairing:
+    """Shared slot model + emitter for both indexed and storeless pairing."""
 
+    def __init__(self, messages: tuple[Message, ...]) -> None:
+        self.messages = messages
+        self.asst_keys: dict[int, list[str]] = {}
+        self.slots: dict[str, _Slot] = {}
+        self.fifo_named: dict[tuple[str, str], deque[str]] = {}
+        self.fifo_any: dict[str, deque[str]] = {}
+        self.bound: set[int] = set()
+        self.total_tools = 0
+        asst_ord = 0
+        for i, m in enumerate(messages):
+            if m.role == _ROLE_TOOL:
+                self.total_tools += 1
+            elif m.role == _ROLE_ASSISTANT and m.tool_calls:
+                self._add_assistant(i, m.tool_calls, asst_ord)
+                asst_ord += 1
 
-def _resolve_tool_owners(
-    sid: str, messages: tuple[Message, ...], registry: ToolProvenanceRegistry
-) -> dict[int, str | None] | None:
-    idx = registry.get(sid)
-    if idx is None:
-        return None
-    entries = idx.results
-    if not entries and any(m.role == _ROLE_TOOL for m in messages):
-        return None
-    owners: dict[int, str | None] = {}
-    j = 0
-    for i, m in enumerate(messages):
-        if m.role != _ROLE_TOOL:
-            continue
-        if j < len(entries) and _matches_event(m, entries[j]):
-            owners[i] = entries[j].owner_key
-            j += 1
-        else:
-            owners[i] = None
-    # Sliced sub-projection (e.g. compaction summary request): use fallback.
-    return owners if j == len(entries) else None
-
-
-def _pop_named(name: str, slots: list[tuple[str, str]]) -> str | None:
-    for pos, (_op, cname) in enumerate(slots):
-        if cname == name:
-            return slots.pop(pos)[0]
-    return None
-
-
-def _take_local_slot(tool: Message, slots: list[tuple[str, str]]) -> str | None:
-    cid = tool.tool_call_id or ""
-    suffix = f":1:{cid}"
-    cands = [s for s in slots if s[0].endswith(suffix)]
-    if not cands:
-        return None
-    op = _pop_named(tool.name, cands) if tool.name else cands[0][0]
-    if op is not None:
-        slots.remove(next(s for s in slots if s[0] == op))
-    return op
-
-
-def _bind_local_blocks(
-    messages: tuple[Message, ...],
-) -> tuple[dict[int, str | None], dict[int, list[tuple[str, str]]]]:
-    owners: dict[int, str | None] = {}
-    leftover: dict[int, list[tuple[str, str]]] = {}
-    i = 0
-    while i < len(messages):
-        m = messages[i]
-        if m.role != _ROLE_ASSISTANT or not m.tool_calls:
-            i += 1
-            continue
-        slots = [(_call_key(i, c), c.name) for c in m.tool_calls if c.call_id]
-        j = i + 1
-        while j < len(messages) and messages[j].role == _ROLE_TOOL:
-            op = _take_local_slot(messages[j], slots)
-            if op is not None:
-                owners[j] = op
-            j += 1
-        leftover[i] = slots
-        i = j
-    return owners, leftover
-
-
-def _take_late_slot(
-    tool: Message, unfilled: dict[str, list[tuple[str, str]]]
-) -> str | None:
-    cid = tool.tool_call_id or ""
-    slots = unfilled.get(cid)
-    if not cid or not slots:
-        return None
-    if tool.name:
-        return _pop_named(tool.name, slots)
-    return slots.pop(0)[0]
-
-
-def _local_owners(messages: tuple[Message, ...]) -> dict[int, str | None]:
-    """Store-less fallback: local blocks first, then FIFO same-name late tools."""
-    owners, leftover = _bind_local_blocks(messages)
-    unfilled: dict[str, list[tuple[str, str]]] = {}
-    for i, m in enumerate(messages):
-        if m.role == _ROLE_ASSISTANT and m.tool_calls:
-            for op, cname in leftover.get(i, ()):
-                cid = op.rsplit(":1:", 1)[-1]
-                unfilled.setdefault(cid, []).append((op, cname))
-        elif m.role == _ROLE_TOOL and i not in owners:
-            owners[i] = _take_late_slot(m, unfilled)
-    return owners
-
-
-def _placeholder(call: ToolCall) -> Message:
-    return Message(
-        role=_ROLE_TOOL,
-        content=INTERRUPTED_TOOL_RESULT,
-        tool_call_id=call.call_id,
-        name=call.name,
-    )
-
-
-def _inherit_placeholders(
-    messages: tuple[Message, ...],
-    owners: dict[int, str | None],
-    canonical: dict[str, int],
-) -> dict[int, str]:
-    """Bind synthesized placeholders to adjacent unfilled calls (idempotence)."""
-    placeholders: dict[int, str] = {}
-    taken = set(canonical)
-    for i, m in enumerate(messages):
-        if m.role != _ROLE_ASSISTANT or not m.tool_calls:
-            continue
-        by_cid = {c.call_id: _call_key(i, c) for c in m.tool_calls if c.call_id}
-        j = i + 1
-        while j < len(messages) and messages[j].role == _ROLE_TOOL:
-            op = owners.get(j)
-            cand = by_cid.get(messages[j].tool_call_id or "")
-            if op is None and cand is not None and cand not in taken:
-                owners[j] = cand
-                placeholders[j] = cand
-                taken.add(cand)
-            j += 1
-    return placeholders
-
-
-@dataclass(frozen=True)
-class _PairingView:
-    messages: tuple[Message, ...]
-    owners: dict[int, str | None]
-    canonical: dict[str, int]
-    placeholders: dict[int, str]
-
-
-def _slot_matches(
-    t: Message, j: int, *, op: str, id_by_op: dict[str, str], view: _PairingView
-) -> bool:
-    anchored = view.canonical.get(op) == j or view.placeholders.get(j) == op
-    return (
-        t.role == _ROLE_TOOL
-        and anchored
-        and t.tool_call_id == id_by_op.get(op)
-    )
-
-
-def _block_intact(view: _PairingView, i: int) -> bool:
-    m = view.messages[i]
-    k = len(m.tool_calls)
-    n = len(view.messages)
-    if not all(c.call_id for c in m.tool_calls) or i + k >= n:
-        return False
-    if i + k + 1 < n and view.messages[i + k + 1].role == _ROLE_TOOL:
-        return False
-    id_by_op = {_call_key(i, c): c.call_id for c in m.tool_calls}
-    return all(
-        _slot_matches(
-            view.messages[j],
-            j,
-            op=view.owners.get(j) or "",
-            id_by_op=id_by_op,
-            view=view,
-        )
-        for j in range(i + 1, i + k + 1)
-    )
-
-
-def _is_intact(view: _PairingView, total_calls: int) -> bool:
-    if len(view.owners) != total_calls:
-        return False
-    if len(view.canonical) + len(view.placeholders) != total_calls:
-        return False
-    return all(
-        _block_intact(view, i)
-        for i, m in enumerate(view.messages)
-        if m.role == _ROLE_ASSISTANT and m.tool_calls
-    )
-
-
-def _synthetic_call_id(
-    *, msg_idx: int, call_idx: int, call: ToolCall
-) -> str:
-    if call.operation_id:
-        return f"call_{call.operation_id}"
-    return f"call_{msg_idx}_{call_idx}"
-
-
-def _normalize_calls(
-    msg_idx: int, calls: tuple[ToolCall, ...]
-) -> tuple[ToolCall, ...]:
-    if all(c.call_id for c in calls):
-        return calls
-    return tuple(
-        c
-        if c.call_id
-        else replace(
-            c,
-            call_id=_synthetic_call_id(msg_idx=msg_idx, call_idx=k, call=c),
-        )
-        for k, c in enumerate(calls)
-    )
-
-
-@dataclass
-class _Emitter:
-    messages: tuple[Message, ...]
-    owners: dict[int, str | None]
-    canonical: dict[str, int]
-    consumed: set[int]
-    out: list[Message]
-
-    def _emit_owned(self, t_idx: int, cid: str) -> None:
-        t = self.messages[t_idx]
-        self.out.append(
-            t if t.tool_call_id == cid else replace(t, tool_call_id=cid)
-        )
-        self.consumed.add(t_idx)
-
-    def _emit_anchors(
-        self, i: int, cid_by_op: dict[str, str], emitted: set[str]
+    def _add_assistant(
+        self, i: int, calls: tuple[ToolCall, ...], asst_ord: int
     ) -> None:
+        keys: list[str] = []
+        for k, c in enumerate(calls):
+            op = c.operation_id or ""
+            key = f"op:{op}" if op else f"coord:{asst_ord}:{k}"
+            if key in self.slots:
+                key = f"{key}#{i}:{k}"
+            raw_cid = c.call_id or ""
+            name = c.name
+            cid = raw_cid or f"call_{op or f'{asst_ord}_{k}'}"
+            self.slots[key] = _Slot(key, cid, raw_cid, name, i)
+            keys.append(key)
+            self.fifo_any.setdefault(cid, deque()).append(key)
+            self.fifo_named.setdefault((cid, name), deque()).append(key)
+        self.asst_keys[i] = keys
+
+    def _pop_unfilled(self, queue: deque[str], before_idx: int) -> str | None:
+        while queue:
+            key = queue[0]
+            slot = self.slots[key]
+            if slot.result_idx is not None:
+                queue.popleft()
+                continue
+            return key if slot.msg_idx < before_idx else None
+        return None
+
+    def _match_adjacent(self, m: Message, keys: list[str]) -> _Slot | None:
+        cid = m.tool_call_id or ""
+        fallback: _Slot | None = None
+        for key in keys:
+            cand = self.slots[key]
+            if cand.result_idx is not None:
+                continue
+            if cid != cand.call_id and cid != cand.raw_call_id:
+                continue
+            if not m.name or cand.name == m.name:
+                return cand
+            if fallback is None:
+                fallback = cand
+        return fallback if not cid else None
+
+    def _bind_adjacent(self, m: Message, j: int, keys: list[str]) -> bool:
+        slot = self._match_adjacent(m, keys)
+        if slot is None:
+            return False
+        slot.result_idx = j
+        self.bound.add(j)
+        return True
+
+    def _bind_late(self, m: Message, j: int) -> None:
+        cid = m.tool_call_id or ""
+        queue = (
+            self.fifo_named.get((cid, m.name), deque())
+            if m.name
+            else self.fifo_any.get(cid, deque())
+        )
+        key = self._pop_unfilled(queue, j)
+        if key is not None:
+            self.slots[key].result_idx = j
+            self.bound.add(j)
+
+    def _bind_indexed(self, provenance: dict[int, str]) -> None:
+        for j, key in provenance.items():
+            slot = self.slots.get(key)
+            if slot is not None and slot.result_idx is None:
+                slot.result_idx = j
+                self.bound.add(j)
+        # Store-matched orphans (compacted owner) and duplicates are proven
+        # non-local; only store-unmatched messages (synthesized placeholders
+        # or extra/storeless real results) bind locally.
+        adj_keys: list[str] | None = None
+        for j, m in enumerate(self.messages):
+            if m.role != _ROLE_TOOL:
+                adj_keys = self.asst_keys.get(j)
+            elif j not in provenance:
+                self._bind_unindexed(m, j, adj_keys)
+
+    def _bind_unindexed(
+        self, m: Message, j: int, adj_keys: list[str] | None
+    ) -> None:
+        if adj_keys is not None and self._bind_adjacent(m, j, adj_keys):
+            return
+        if (m.content or "") != INTERRUPTED_TOOL_RESULT:
+            self._bind_late(m, j)
+
+    def _bind_local(self) -> None:
+        adj_keys: list[str] | None = None
+        for j, m in enumerate(self.messages):
+            if m.role == _ROLE_TOOL:
+                if adj_keys is not None:
+                    self._bind_adjacent(m, j, adj_keys)
+            else:
+                adj_keys = self.asst_keys.get(j)
+        for j, m in enumerate(self.messages):
+            if m.role == _ROLE_TOOL and j not in self.bound:
+                self._bind_late(m, j)
+
+    def bind(self, provenance: dict[int, str] | None) -> None:
+        if provenance is None:
+            self._bind_local()
+        else:
+            self._bind_indexed(provenance)
+
+    def _adjacent_end(self, i: int) -> int:
         j = i + 1
         while j < len(self.messages) and self.messages[j].role == _ROLE_TOOL:
-            op = self.owners.get(j) or ""
-            if (
-                op in cid_by_op
-                and op not in emitted
-                and self.canonical.get(op) == j
-            ):
-                self._emit_owned(j, cid_by_op[op])
-                emitted.add(op)
             j += 1
+        return j
 
-    def _emit_remaining(
-        self,
-        i: int,
-        norm_calls: tuple[ToolCall, ...],
-        cid_by_op: dict[str, str],
-        emitted: set[str],
-    ) -> None:
-        orig = self.messages[i].tool_calls
-        for oc, nc in zip(orig, norm_calls, strict=True):
-            op = _call_key(i, oc)
-            if op in emitted:
-                continue
-            r_idx = self.canonical.get(op)
-            if r_idx is not None and r_idx not in self.consumed:
-                self._emit_owned(r_idx, cid_by_op[op])
-            else:
-                self.out.append(_placeholder(nc))
-            emitted.add(op)
-
-    def emit_assistant(self, i: int) -> None:
-        """Rule R3: emit assistant, local anchor results, then remaining slots."""
-        m = self.messages[i]
-        norm_calls = _normalize_calls(i, m.tool_calls)
-        same_ids = norm_calls == m.tool_calls
-        self.out.append(
-            m if same_ids else replace(m, tool_calls=norm_calls)
+    def _block_intact(self, i: int, keys: list[str], end: int) -> bool:
+        msgs = self.messages
+        return end - i - 1 == len(keys) and all(
+            bool(cid := msgs[i].tool_calls[k].call_id)
+            and (r_idx := self.slots[key].result_idx) is not None
+            and i < r_idx < end
+            and msgs[r_idx].tool_call_id == cid
+            for k, key in enumerate(keys)
         )
-        cid_by_op = {
-            _call_key(i, oc): nc.call_id
-            for oc, nc in zip(m.tool_calls, norm_calls, strict=True)
+
+    def is_intact(self) -> bool:
+        return self.total_tools == len(self.slots) and all(
+            self._block_intact(i, keys, self._adjacent_end(i))
+            for i, keys in self.asst_keys.items()
+        )
+
+    def _emit_anchors(self, i: int, keys: list[str], out: _Out) -> set[str]:
+        end = self._adjacent_end(i)
+        anchors = {
+            r_idx: self.slots[key]
+            for key in keys
+            if (r_idx := self.slots[key].result_idx) is not None
+            and i < r_idx < end
         }
         emitted: set[str] = set()
-        self._emit_anchors(i, cid_by_op, emitted)
-        self._emit_remaining(i, norm_calls, cid_by_op, emitted)
+        for t_idx in range(i + 1, end):
+            anchor = anchors.get(t_idx)
+            if anchor is not None:
+                out.push_tool(self.messages, t_idx, anchor.call_id)
+                emitted.add(anchor.key)
+        return emitted
+
+    def _emit_assistant(self, i: int, out: _Out) -> None:
+        m = self.messages[i]
+        keys = self.asst_keys[i]
+        norm_calls = tuple(
+            c
+            if c.call_id == self.slots[key].call_id
+            else replace(c, call_id=self.slots[key].call_id)
+            for c, key in zip(m.tool_calls, keys, strict=True)
+        )
+        norm_m = (
+            m
+            if norm_calls == m.tool_calls
+            else replace(m, tool_calls=norm_calls)
+        )
+        out.push(norm_m, i, m)
+        emitted = self._emit_anchors(i, keys, out)
+        for key, nc in zip(keys, norm_calls, strict=True):
+            if key in emitted:
+                continue
+            r_idx = self.slots[key].result_idx
+            if r_idx is not None:
+                out.push_tool(self.messages, r_idx, self.slots[key].call_id)
+            else:
+                out.push_placeholder(nc)
+
+    def emit(self) -> tuple[Message, ...]:
+        out = _Out()
+        for i, m in enumerate(self.messages):
+            if m.role != _ROLE_TOOL:
+                if i in self.asst_keys:
+                    self._emit_assistant(i, out)
+                else:
+                    out.push(m, i, m)
+        return out.finish(self.messages)
 
 
-def _call_operation_keys(messages: tuple[Message, ...]) -> set[str]:
-    return {
-        _call_key(i, c)
-        for i, m in enumerate(messages)
-        if m.role == _ROLE_ASSISTANT
-        for c in m.tool_calls
-    }
+@dataclass(slots=True)
+class _Out:
+    items: list[Message] = field(default_factory=list)
+    same: bool = True
 
+    def push(self, m: Message, orig_idx: int, orig: Message) -> None:
+        if len(self.items) != orig_idx or m is not orig:
+            self.same = False
+        self.items.append(m)
 
-def _has_tool_activity(messages: tuple[Message, ...]) -> bool:
-    return any(
-        m.role == _ROLE_TOOL
-        or (m.role == _ROLE_ASSISTANT and bool(m.tool_calls))
-        for m in messages
-    )
+    def push_tool(
+        self, msgs: tuple[Message, ...], t_idx: int, cid: str
+    ) -> None:
+        tm = msgs[t_idx]
+        if tm.tool_call_id != cid:
+            tm = replace(tm, tool_call_id=cid)
+        if len(self.items) != t_idx or tm is not msgs[t_idx]:
+            self.same = False
+        self.items.append(tm)
 
+    def push_placeholder(self, call: ToolCall) -> None:
+        self.same = False
+        self.items.append(
+            Message(
+                role=_ROLE_TOOL,
+                content=INTERRUPTED_TOOL_RESULT,
+                tool_call_id=call.call_id,
+                name=call.name,
+            )
+        )
 
-def _emit_transcript(view: _PairingView) -> list[Message]:
-    emitter = _Emitter(view.messages, view.owners, view.canonical, set(), [])
-    for i, m in enumerate(view.messages):
-        if m.role == _ROLE_TOOL:
-            continue
-        if m.role == _ROLE_ASSISTANT and m.tool_calls:
-            emitter.emit_assistant(i)
-        else:
-            emitter.out.append(m)
-    return emitter.out
+    def finish(self, msgs: tuple[Message, ...]) -> tuple[Message, ...]:
+        if self.same and len(self.items) == len(msgs):
+            return msgs
+        return tuple(self.items)
 
 
 def pair_with_provenance(
-    sid: str,
+    session_id: str | None,
     messages: tuple[Message, ...],
     *,
     registry: ToolProvenanceRegistry | None = None,
 ) -> tuple[Message, ...]:
-    """Optimal O(N) provenance transducer F* (I1-I6); local fallback if unindexed."""
-    if not _has_tool_activity(messages):
-        return messages
-    reg = registry if registry is not None else TOOL_PROVENANCE
-    owners = _resolve_tool_owners(sid, messages, reg)
-    if owners is None:
-        owners = _local_owners(messages)
-
-    call_ops = _call_operation_keys(messages)
-    canonical = {
-        op: i for i, op in owners.items() if op is not None and op in call_ops
-    }
-    placeholders = _inherit_placeholders(messages, owners, canonical)
-    view = _PairingView(messages, owners, canonical, placeholders)
-    if _is_intact(view, len(call_ops)):
-        return messages
-
-    out = tuple(_emit_transcript(view))
-    if len(out) == len(messages) and all(
-        a is b for a, b in zip(out, messages, strict=True)
-    ):
-        return messages
-    return out
+    """Pair assistant tool_calls with owned results (F*); identity if healthy."""
+    if not any(m.tool_calls for m in messages):
+        if not any(m.role == _ROLE_TOOL for m in messages):
+            return messages
+        return tuple(m for m in messages if m.role != _ROLE_TOOL)
+    prov = registry if registry is not None else TOOL_PROVENANCE
+    idx = prov.get(session_id)
+    provenance = idx.resolve(messages) if idx is not None else None
+    pairing = _Pairing(messages)
+    pairing.bind(provenance)
+    return messages if pairing.is_intact() else pairing.emit()

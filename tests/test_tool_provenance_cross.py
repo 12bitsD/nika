@@ -1,0 +1,1061 @@
+"""Cross-path regression tests for provenance pairing (review round 1).
+
+Covers storeless fallback with operation_id, missing operation_id with system
+prefix, non-intact placeholder inheritance, mid-turn EPOCH compaction,
+load_surface/append concurrency, attach_writer_checked incremental feed,
+event_id header matching, store wiring, memory footprint, and vision pairing.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from nextloop import (
+    AgentLoop,
+    CandidateRequest,
+    EventStore,
+    EventType,
+    FinishReason,
+    InMemoryEventStore,
+    LoopConfig,
+    Message,
+    ModelResponse,
+    NewEvent,
+    SQLiteEventStore,
+    SurfaceOp,
+    ToolCall,
+    ToolExecutionMode,
+    ToolRegistry,
+    ToolSpec,
+    TurnContext,
+    TurnStatus,
+)
+from nextloop.adapters.base import EventStoreWrapper
+from nextloop.events.project import ProjectionState, compaction_events
+
+from nika.core.tool_provenance import (
+    INTERRUPTED_TOOL_RESULT,
+    ProvenanceEventStore,
+    ToolProvenanceRegistry,
+    pair_with_provenance,
+)
+from nika.models import models as models_mod
+from tests.support import build_ledger_store
+from tests.test_tool_pairing_order import (
+    _validate_all_protocols,
+    _validate_chat_strict,
+)
+
+
+def _assistant(
+    *calls: tuple[str, str, str | None], content: str = ""
+) -> Message:
+    return Message(
+        role="assistant",
+        content=content,
+        tool_calls=tuple(
+            ToolCall(cid, name, "{}", operation_id=op)
+            for cid, name, op in calls
+        ),
+    )
+
+
+def _tool(cid: str, name: str, content: str) -> Message:
+    return Message(role="tool", tool_call_id=cid, name=name, content=content)
+
+
+def _seed_events(
+    turns: list[tuple[int, list[tuple[str, str, str | None, str | None]]]],
+) -> list[NewEvent]:
+    """Each call tuple: (call_id, name, operation_id, result_content|None)."""
+    evs: list[NewEvent] = []
+    for turn, calls in turns:
+        evs.extend(
+            [
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    turn,
+                    0,
+                    payload={"input_id": f"in_{turn}", "content": f"q{turn}"},
+                ),
+                NewEvent(EventType.TURN_START, turn, 0, payload={}),
+                NewEvent(EventType.STEP_START, turn, 1, payload={}),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    turn,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "input_id": f"in_{turn}",
+                        "message": {"role": "user", "content": f"q{turn}"},
+                    },
+                ),
+                NewEvent(EventType.STEP_START, turn, 2, payload={}),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    turn,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "call_id": cid,
+                                    "name": name,
+                                    "arguments": "{}",
+                                    **({"operation_id": op} if op else {}),
+                                }
+                                for cid, name, op, _ in calls
+                            ],
+                        },
+                    },
+                ),
+            ]
+        )
+        for cid, name, op, out in calls:
+            if out is None:
+                continue
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    turn,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": cid,
+                        **({"operation_id": op} if op else {}),
+                        "origin_turn": turn,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": out,
+                            "name": name,
+                            "tool_call_id": cid,
+                        },
+                        "outcome": {"kind": "completed", "content": out},
+                    },
+                )
+            )
+        evs.append(
+            NewEvent(
+                EventType.TURN_END, turn, 2, payload={"status": "completed"}
+            )
+        )
+    return evs
+
+
+def _project(
+    sid: str, surface: Any, turn: int, step: int = 1
+) -> tuple[Message, ...]:
+    proj = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="system prompt here"),
+        tools=(),
+        turn=turn,
+    )
+    proj.seed(surface)
+    return proj.project(turn=turn, step=step).request.messages
+
+
+# 1. Storeless fallback with operation_id (P0)
+def test_storeless_late_results_with_operation_id_preserved() -> None:
+    reg = ToolProvenanceRegistry()
+    msgs = (
+        Message(role="system", content="sys"),
+        Message(role="user", content="q1"),
+        _assistant(("A", "read", "op_1_A"), ("B", "bash", "op_1_B")),
+        Message(role="user", content="steer"),
+        _tool("B", "bash", "real B output"),
+        _tool("A", "read", "real A output"),
+    )
+    out = pair_with_provenance("unindexed", msgs, registry=reg)
+    _validate_all_protocols(out)
+    contents = [m.content for m in out if m.role == "tool"]
+    assert "real A output" in contents
+    assert "real B output" in contents
+    assert INTERRUPTED_TOOL_RESULT not in contents
+    assert pair_with_provenance("unindexed", out, registry=reg) is out
+
+
+# 2. Indexed events lacking operation_id + system prefix (P1)
+async def test_indexed_without_operation_id_with_system_prefix(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_no_op"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "noop.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (1, [("c1", "read", None, "alpha result")]),
+                (2, [("c2", "read", None, None), ("c3", "bash", None, None)]),
+            ]
+        )
+        # Late result for turn-2's c2 committed in turn 3 after a user steer.
+        evs.append(
+            NewEvent(
+                EventType.TOOL_RESULT,
+                3,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "c2",
+                    "origin_turn": 2,
+                    "origin_step": 2,
+                    "message": {
+                        "role": "tool",
+                        "content": "late beta result",
+                        "name": "read",
+                        "tool_call_id": "c2",
+                    },
+                    "outcome": {
+                        "kind": "completed",
+                        "content": "late beta result",
+                    },
+                },
+            )
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        raw = _project(sid, await store.load_surface(sid), turn=4)
+        out = pair_with_provenance(sid, raw, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.role == "assistant" and m.tool_calls]
+        first_block = out[out.index(assistants[0]) + 1]
+        second_block = [
+            m.content
+            for m in out[
+                out.index(assistants[1]) + 1 : out.index(assistants[1]) + 3
+            ]
+        ]
+        assert first_block.content == "alpha result"
+        assert set(second_block) == {
+            "late beta result",
+            INTERRUPTED_TOOL_RESULT,
+        }
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_e2e_mock_provider_without_operation_id_and_system_prefix(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_mock_no_op"
+    raw_sqlite = SQLiteEventStore(str(tmp_path / "mock.db"))
+    store: EventStore = ProvenanceEventStore(raw_sqlite, reg)
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            "read",
+            "read",
+            {"type": "object", "properties": {}},
+            mode=ToolExecutionMode.PARALLEL,
+        ),
+        lambda arguments, ctx: f"contents for {arguments.get('path', '')}",
+    )
+    captured: list[tuple[Message, ...]] = []
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            self.n += 1
+            captured.append(
+                pair_with_provenance(
+                    request.session_id, request.messages, registry=reg
+                )
+            )
+            if self.n == 1:
+                return ModelResponse(
+                    tool_calls=(ToolCall("call_a", "read", '{"path":"a.py"}'),),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            if self.n == 2:
+                return ModelResponse(
+                    tool_calls=(ToolCall("call_b", "read", '{"path":"b.py"}'),),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                content="done", finish_reason=FinishReason.STOP
+            )
+
+    class _Delivery:
+        async def deliver(self, message: Any) -> None:
+            del message
+
+    try:
+        # Legacy turn 1 stored without operation_id on calls/results.
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events(
+                [
+                    (
+                        1,
+                        [
+                            ("legacy_a", "read", None, "legacy a body"),
+                            ("legacy_b", "read", None, None),
+                        ],
+                    )
+                ]
+            ),
+        )
+        outcome = await AgentLoop().run(
+            TurnContext(
+                session_id=sid,
+                input_id="in_2",
+                initial_input="read both files",
+                config=LoopConfig(system_prompt="You are a helpful assistant."),
+                store=store,
+                provider=_Provider(),
+                tools=tools,
+                delivery=_Delivery(),
+            )
+        )
+        assert outcome.status == TurnStatus.SUCCEEDED
+        final_req = captured[-1]
+        _validate_all_protocols(final_req)
+        tool_texts = [m.content for m in final_req if m.role == "tool"]
+        assert "legacy a body" in tool_texts
+        assert "contents for a.py" in tool_texts
+        assert "contents for b.py" in tool_texts
+        assert pair_with_provenance(sid, final_req, registry=reg) is final_req
+    finally:
+        raw_sqlite.close()
+
+
+async def test_compacted_turn_late_result_never_steals_retained_slot(
+    tmp_path: Path,
+) -> None:
+    """T2_cut2 ('late', 'lost'): compacted turn-1's late orphan must not bind
+    to turn-2's unanswered call even when call_id and name match."""
+    reg = ToolProvenanceRegistry()
+    sid = "s_cut_late"
+    raw = SQLiteEventStore(str(tmp_path / "cut_late.db"))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        evs = [
+            NewEvent(
+                EventType.COMPACTION,
+                1,
+                1,
+                surface_op=SurfaceOp.EPOCH,
+                payload={"summary": "turn 1 compacted"},
+            ),
+            NewEvent(
+                EventType.USER_MESSAGE,
+                2,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": "in_2",
+                    "message": {"role": "user", "content": "q2"},
+                },
+            ),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                2,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_2_0",
+                            }
+                        ],
+                    },
+                },
+            ),
+            NewEvent(
+                EventType.TOOL_RESULT,
+                2,
+                3,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1_0",
+                    "message": {
+                        "role": "tool",
+                        "content": "late output from compacted turn 1",
+                        "name": "read",
+                        "tool_call_id": "call_0",
+                    },
+                    "outcome": {"kind": "skipped", "reason": "late"},
+                },
+            ),
+        ]
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        contents = [m.content for m in out if m.role == "tool"]
+        assert contents == [INTERRUPTED_TOOL_RESULT]
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+# 3. Unowned adjacent real result in non-intact indexed transcript (P1)
+async def test_unowned_real_result_in_non_intact_transcript_not_erased(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_inherit"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "inherit.db")), reg
+    )
+    try:
+        evs = _seed_events([(2, [("c2", "read", "op_2", "stored r2")])])
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        await store.load_surface(sid)
+        # Turn 1 was compacted out of the store surface; its late real result
+        # arrives via extra_messages alongside a partial turn-1 assistant.
+        msgs = (
+            Message(role="system", content="sys"),
+            _assistant(("c1a", "read", "op_1a"), ("c1b", "read", "op_1b")),
+            _tool("c1a", "read", "real unindexed r1a"),
+            _assistant(("c2", "read", "op_2")),
+            _tool("c2", "read", "stored r2"),
+        )
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        contents = [m.content for m in out if m.role == "tool"]
+        assert "real unindexed r1a" in contents
+        assert "stored r2" in contents
+    finally:
+        await store.close()
+
+
+# 4. Mid-turn EPOCH compaction followed by more tool calls (High)
+async def test_mid_turn_epoch_compaction_retains_real_results(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_mid_epoch"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "epoch.db")), reg
+    )
+    try:
+        t1 = _seed_events([(1, [("c1", "read", "op_1", "old turn result")])])
+        t2_head = _seed_events(
+            [(2, [("c2", "read", "op_2", "retained turn2 result")])]
+        )[:-1]
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        c1 = await store.append(sid, ep, sq + 1, t1)
+        c2 = await store.append(sid, ep, c1[-1].seq + 1, t2_head)
+        surface = list(await store.load_surface(sid))
+        retain_from = next(
+            e.seq
+            for e in surface
+            if e.turn == 2 and e.event_type == EventType.USER_MESSAGE
+        )
+        # Mid-turn compaction commits EPOCH + retained tail; driver does NOT
+        # call load_surface again before executing the next tool in this turn.
+        comp = compaction_events(
+            "summary of turn 1",
+            surface,
+            turn=2,
+            step=3,
+            retained_from_seq=retain_from,
+        )
+        c3 = await store.append(sid, ep, c2[-1].seq + 1, comp)
+        retained_tail = [
+            e
+            for e in surface
+            if e.seq >= retain_from and e.surface_op != SurfaceOp.EPOCH
+        ]
+        # Mirrors SessionExecution.append: EPOCH first, then retained tail.
+        surface = [c3[0], *retained_tail, *c3[1:]]
+        # Next tool step in the SAME turn 2.
+        step4 = [
+            NewEvent(EventType.STEP_START, 2, 4, payload={}),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                2,
+                4,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "c3",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_3",
+                            },
+                            {
+                                "call_id": "c3b",
+                                "name": "bash",
+                                "arguments": "{}",
+                                "operation_id": "op_3b",
+                            },
+                        ],
+                    },
+                },
+            ),
+            NewEvent(
+                EventType.TOOL_RESULT,
+                2,
+                4,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "c3",
+                    "operation_id": "op_3",
+                    "message": {
+                        "role": "tool",
+                        "content": "post-compaction result",
+                        "name": "read",
+                        "tool_call_id": "c3",
+                    },
+                    "outcome": {
+                        "kind": "completed",
+                        "content": "post-compaction result",
+                    },
+                },
+            ),
+        ]
+        c4 = await store.append(sid, ep, c3[-1].seq + 1, step4)
+        surface.extend(c4)
+        msgs = _project(sid, surface, turn=2, step=5)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        contents = [m.content for m in out if m.role == "tool"]
+        # Step 4 has c3 answered and c3b missing (non-intact): both the
+        # pre-EPOCH retained result and the post-EPOCH result survive.
+        assert contents == [
+            "retained turn2 result",
+            "post-compaction result",
+            INTERRUPTED_TOOL_RESULT,
+        ]
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_e2e_loop_compaction_mid_turn_then_more_tools() -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_e2e_compact"
+    store: EventStore = ProvenanceEventStore(InMemoryEventStore(), reg)
+    tools = ToolRegistry()
+    tools.register(
+        ToolSpec(
+            "read_big",
+            "read big",
+            {"type": "object", "properties": {"path": {"type": "string"}}},
+            mode=ToolExecutionMode.PARALLEL,
+        ),
+        lambda arguments, ctx: (
+            f"DATA:{arguments.get('path', '')}:" + "x" * 6000
+        ),
+    )
+    cfg = LoopConfig(
+        system_prompt="sys",
+        context_window=8000,
+        output_reserve=200,
+        compaction_soft_ratio=0.3,
+        compaction_soft_min_tokens=400,
+        compaction_keep_recent_turns=2,
+        compaction_keep_recent_steps=1,
+        compaction_graceful_fallback=True,
+        compaction_prompt="Summarize concisely.",
+        tool_result_bytes=100_000,
+    )
+    compacted_turns: list[int] = []
+    post_epoch_data_counts: list[int] = []
+
+    class _Provider:
+        def __init__(self) -> None:
+            self.steps = 0
+            self.compacted = False
+
+        def _record_step(self, request: CandidateRequest) -> None:
+            paired = pair_with_provenance(
+                request.session_id, request.messages, registry=reg
+            )
+            _validate_all_protocols(paired)
+            if self.compacted and request.turn == 2:
+                post_epoch_data_counts.append(
+                    sum(
+                        1
+                        for m in paired
+                        if m.role == "tool"
+                        and (m.content or "").startswith("DATA:")
+                    )
+                )
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            last = request.messages[-1].content or ""
+            if "Summarize concisely." in last:
+                self.compacted = True
+                compacted_turns.append(request.turn)
+                return ModelResponse(content="短摘要：早期输出已折叠。")
+            self._record_step(request)
+            self.steps += 1
+            want_tools = (request.turn == 1 and self.steps <= 2) or (
+                request.turn == 2 and self.steps <= 6
+            )
+            if want_tools:
+                return ModelResponse(
+                    tool_calls=(
+                        ToolCall(f"c{self.steps}", "read_big", '{"path":"f"}'),
+                    ),
+                    finish_reason=FinishReason.TOOL_CALLS,
+                )
+            return ModelResponse(
+                content="done", finish_reason=FinishReason.STOP
+            )
+
+    class _Delivery:
+        async def deliver(self, message: Any) -> None:
+            del message
+
+    provider = _Provider()
+    for turn in (1, 2):
+        outcome = await AgentLoop().run(
+            TurnContext(
+                session_id=sid,
+                input_id=f"in_{turn}",
+                initial_input=f"turn {turn} " + "y" * 1500,
+                config=cfg,
+                store=store,
+                provider=provider,
+                tools=tools,
+                delivery=_Delivery(),
+            )
+        )
+        assert outcome.status == TurnStatus.SUCCEEDED
+    surface = await store.load_surface(sid)
+    assert surface[0].surface_op == SurfaceOp.EPOCH
+    assert "retained_from_seq" in surface[0].payload
+    assert 2 in compacted_turns
+    # Steps in turn 2 after mid-turn partial compaction still see the retained
+    # step's DATA: tool result plus the newly executed step's DATA: result.
+    assert post_epoch_data_counts
+    assert max(post_epoch_data_counts) >= 2
+
+
+# 5. load_surface race + attach_writer_checked (Medium)
+async def test_load_surface_concurrent_append_keeps_committed_results(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_race"
+    raw = SQLiteEventStore(str(tmp_path / "race.db"))
+    snapshot_taken = asyncio.Event()
+    release = asyncio.Event()
+
+    class _SlowSurfaceStore(EventStoreWrapper):
+        async def load_surface(self, session_id: str) -> Any:
+            events = await super().load_surface(session_id)
+            snapshot_taken.set()
+            await release.wait()
+            return events
+
+    store = ProvenanceEventStore(_SlowSurfaceStore(raw), reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        c1 = await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events([(1, [("c1", "read", "op_1", "r1")])]),
+        )
+        load_task = asyncio.create_task(store.load_surface(sid))
+        await asyncio.wait_for(snapshot_taken.wait(), timeout=5.0)
+        c2 = await store.append(
+            sid,
+            ep,
+            c1[-1].seq + 1,
+            _seed_events(
+                [
+                    (
+                        2,
+                        [
+                            ("c2", "read", "op_2", "r2 concurrent"),
+                            ("c2b", "read", "op_2b", None),
+                        ],
+                    )
+                ]
+            ),
+        )
+        release.set()
+        snap = list(await asyncio.wait_for(load_task, timeout=5.0))
+        full_surface = [*snap, *c2]
+        idx = reg.get(sid)
+        assert idx is not None and len(idx.results) == 2
+        msgs = _project(sid, full_surface, turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        contents = [m.content for m in out if m.role == "tool"]
+        assert "r1" in contents
+        assert "r2 concurrent" in contents
+    finally:
+        await store.close()
+
+
+async def test_attach_writer_checked_feeds_incrementally_and_evicts_on_epoch(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_attach"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "attach.db")), reg
+    )
+    try:
+        await store.attach_writer(sid, force=True)
+        surf = await store.load_surface(sid)
+        assert surf == ()
+        init = _seed_events([(1, [("c1", "read", None, "attached r1")])])[:6]
+        await store.attach_writer_checked(
+            sid, lambda h: None, initial_events=init
+        )
+        assert reg.get(sid) is not None
+        ep, sq, _ = await store.attach_writer(sid)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            [
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "c1",
+                        "origin_turn": 1,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": "attached r1",
+                            "name": "read",
+                            "tool_call_id": "c1",
+                        },
+                        "outcome": {
+                            "kind": "completed",
+                            "content": "attached r1",
+                        },
+                    },
+                )
+            ],
+        )
+        msgs = _project(sid, await store.load_surface(sid), turn=2)
+        await store.attach_writer_checked(
+            sid,
+            lambda h: None,
+            initial_events=[
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    2,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "input_id": "in_2",
+                        "message": {"role": "user", "content": "q2"},
+                    },
+                )
+            ],
+        )
+        assert reg.get(sid) is not None
+        assert pair_with_provenance(sid, msgs, registry=reg) is msgs
+        await store.attach_writer_checked(
+            sid,
+            lambda h: None,
+            initial_events=[
+                NewEvent(
+                    EventType.COMPACTION,
+                    2,
+                    2,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={"summary": "folded"},
+                )
+            ],
+        )
+        assert reg.get(sid) is None
+    finally:
+        await store.close()
+
+
+async def test_attach_session_writer_fast_path_and_approval_pending_guard(
+    tmp_path: Path,
+) -> None:
+    from nextloop.events.summary import SessionSummary
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_fast_attach"
+    raw = SQLiteEventStore(str(tmp_path / "fast.db"))
+
+    class _ApprovalPendingStore(EventStoreWrapper):
+        async def attach_session_writer(
+            self, session_id: str, *, input_id: str, content: str
+        ) -> Any:
+            from nextloop.events.summary import SessionAttach
+
+            del session_id, input_id, content
+            return SessionAttach(replayed=None, approval_pending=True)
+
+    store = ProvenanceEventStore(raw, reg)
+    guarded = ProvenanceEventStore(_ApprovalPendingStore(raw), reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid, ep, sq + 1, _seed_events([(1, [("c1", "read", "op_1", "r1")])])
+        )
+        attached = await store.attach_session_writer(
+            sid, input_id="in_2", content="q2"
+        )
+        assert attached is not None and not attached.approval_pending
+        idx = reg.get(sid)
+        assert idx is not None and len(idx.results) == 1
+        assert SessionSummary is not None
+        # Approval-pending attach carries an empty surface stub; it must not
+        # wipe the existing provenance index.
+        pending = await guarded.attach_session_writer(
+            sid, input_id="in_3", content="q3"
+        )
+        assert pending is not None and pending.approval_pending
+        idx_after = reg.get(sid)
+        assert idx_after is not None and len(idx_after.results) == 1
+    finally:
+        await store.close()
+
+
+# 6. event_id quoted in body must not steal ownership + store wiring (P2)
+async def test_event_id_in_later_tool_body_does_not_hijack_ownership(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_evt_hijack"
+    raw = SQLiteEventStore(str(tmp_path / "hijack.db"))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        evs = _seed_events(
+            [
+                (1, [("c1", "read", "op_1", "first file body")]),
+                (
+                    2,
+                    [
+                        (
+                            "c2",
+                            "read_tool_result",
+                            "op_2",
+                            '[call read_tool_result(event_id="EVT1", '
+                            "offset=0)]\npage body",
+                        )
+                    ],
+                ),
+            ]
+        )
+        evs = [
+            NewEvent(
+                e.event_type,
+                e.turn,
+                e.step,
+                surface_op=e.surface_op,
+                payload=e.payload,
+                event_id="EVT1"
+                if e.event_type == EventType.TOOL_RESULT and e.turn == 1
+                else e.event_id,
+            )
+            for e in evs
+        ]
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        projected = list(_project(sid, await store.load_surface(sid), turn=3))
+        # Suppose turn 1's tool message is absent (e.g. filtered by caller);
+        # turn 2's output quotes EVT1 on line 1 but belongs to op_2 / c2.
+        filtered = tuple(
+            m
+            for m in projected
+            if not (m.role == "tool" and m.tool_call_id == "c1")
+        )
+        out = pair_with_provenance(sid, filtered, registry=reg)
+        assistants = [m for m in out if m.role == "assistant" and m.tool_calls]
+        after_t2 = out[out.index(assistants[1]) + 1]
+        assert after_t2.tool_call_id == "c2"
+        assert "page body" in after_t2.content
+    finally:
+        await store.close()
+
+
+def test_build_ledger_store_wraps_provenance(tmp_path: Path) -> None:
+    storage = build_ledger_store(tmp_path / "wired.db")
+    assert isinstance(storage.store, ProvenanceEventStore)
+
+
+# 7. Memory footprint + Vision single-pass pairing
+async def test_index_stores_digest_instead_of_raw_content(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_mem"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "mem.db")), reg
+    )
+    big = "Z" * 200_000
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid, ep, sq + 1, _seed_events([(1, [("c1", "read", "op_1", big)])])
+        )
+        msgs = _project(sid, await store.load_surface(sid), turn=2)
+        idx = reg.get(sid)
+        assert idx is not None
+        entry = idx.results[0]
+        assert not hasattr(entry, "raw_content")
+        raw_bytes = big.encode()
+        assert entry.size == len(raw_bytes)
+        assert entry.digest == hashlib.sha256(raw_bytes).digest()
+        assert pair_with_provenance(sid, msgs, registry=reg) is msgs
+        # Folded stub still matches via header event_id.
+        surf = await store.load_surface(sid)
+        evt_id = next(
+            e.event_id for e in surf if e.event_type == EventType.TOOL_RESULT
+        )
+        folded = _tool(
+            "c1",
+            "read",
+            f"[Folded tool result: event_id={evt_id} tool=read "
+            f"total_bytes={len(raw_bytes)}]\nZZZ",
+        )
+        folded_msgs = (msgs[0], msgs[1], msgs[2], folded)
+        assert (
+            pair_with_provenance(sid, folded_msgs, registry=reg) is folded_msgs
+        )
+    finally:
+        await store.close()
+
+
+async def test_vision_run_skips_pairing_without_images_and_pairs_before_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    orig = models_mod._with_paired_tool_responses
+
+    def _spy(request: CandidateRequest, *, purpose: str = "request") -> Any:
+        calls.append(purpose)
+        return orig(request, purpose=purpose)
+
+    monkeypatch.setattr(models_mod, "_with_paired_tool_responses", _spy)
+
+    class _Inner:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return ModelResponse(
+                content="plain", finish_reason=FinishReason.STOP
+            )
+
+    img = tmp_path / "p.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    prompt = (
+        f"look\n[Attachments]\n- image:att_1 (p.png, image/png, path={img})"
+    )
+    wire: list[list[dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        _validate_chat_strict(body["messages"])
+        wire.append(body["messages"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "ok"}, "finish_reason": "stop"}
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler)
+    ) as client:
+        vis = models_mod.VisionModelProvider(
+            _Inner(),
+            vision=True,
+            protocol="openai",
+            base_url="https://api.test/v1",
+            api_key="k",
+            model_id="gpt-v",
+            http=client,
+        )
+        no_img_req = CandidateRequest(
+            session_id="s_vis_noimg",
+            turn=1,
+            step=1,
+            messages=(
+                Message(role="user", content="hi"),
+                _assistant(("c1", "read", "op_1")),
+                _tool("c1", "read", "r1"),
+            ),
+            tools=(),
+        )
+        resp = await vis.complete(no_img_req, attempt=1, cancel=asyncio.Event())
+        assert resp.content == "plain"
+        assert calls == []
+
+        img_req = CandidateRequest(
+            session_id="s_vis_img",
+            turn=2,
+            step=1,
+            messages=(
+                Message(role="system", content="sys"),
+                Message(role="user", content="earlier"),
+                _assistant(("c1", "read", "op_1")),
+                Message(role="user", content=prompt),
+            ),
+            tools=(),
+        )
+        resp2 = await vis.complete(img_req, attempt=1, cancel=asyncio.Event())
+        assert resp2.content == "ok"
+        assert calls == ["vision request"]
+        sent = wire[0]
+        assert isinstance(sent[-1]["content"], list)
+        assert sent[-1]["role"] == "user"
+        assert sent[3]["role"] == "tool"

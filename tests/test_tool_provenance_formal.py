@@ -645,11 +645,10 @@ async def test_zero_extra_sql_queries_with_provenance_wrapper(
 ) -> None:
     """Trace every SQLite statement: wrapped store executes ZERO extra SQL."""
 
-    async def _run_session(
-        wrap_store: Any, db_name: str
-    ) -> list[str]:
+    async def _run_session(wrap_store: Any, db_name: str) -> list[str]:
         storage = build_ledger_store(tmp_path / db_name)
-        raw_sqlite = storage.store
+        raw_sqlite = storage.raw_store
+        assert raw_sqlite is not None
         statements: list[str] = []
         raw_sqlite._connection.set_trace_callback(
             lambda sql: statements.append(" ".join(sql.split()))
@@ -766,9 +765,7 @@ async def test_zero_extra_sql_queries_with_provenance_wrapper(
     assert len(wrapped_sql) <= len(plain_sql), counts
 
     # Deterministic hot-path trace: identical SQL statements, zero extras.
-    async def _store_ops_trace(
-        wrap_store: Any, name: str
-    ) -> list[str]:
+    async def _store_ops_trace(wrap_store: Any, name: str) -> list[str]:
         raw = SQLiteEventStore(str(tmp_path / name))
         st: Any = wrap_store(raw)
         trace: list[str] = []
@@ -779,7 +776,8 @@ async def test_zero_extra_sql_queries_with_provenance_wrapper(
             evs, _ = _build_case(
                 [
                     ([("call_0", "read", "")], ("late",), []),
-                    ([("call_0", "read", "")], ("sync",), ["ok"])],
+                    ([("call_0", "read", "")], ("sync",), ["ok"]),
+                ],
             )
             trace.clear()
             ep, sq, _ = await st.attach_writer("s_hot", force=True)
@@ -937,6 +935,56 @@ def _random_specs(count: int = 200) -> list[list[_TurnSpec]]:
             turns.append((calls, fates, texts))
         out.append(turns)
     return out
+
+
+def _check_retained_turn_blocks(
+    out: tuple[Message, ...], truth: dict[str, tuple[int, str]]
+) -> None:
+    t2_assistants = [
+        m
+        for m in out
+        if m.role == "assistant"
+        and any(str(c.operation_id).startswith("op_2_") for c in m.tool_calls)
+    ]
+    for am in t2_assistants:
+        a_pos = out.index(am)
+        block = {
+            t.tool_call_id: t
+            for t in out[a_pos + 1 : a_pos + 1 + len(am.tool_calls)]
+        }
+        for call in am.tool_calls:
+            emitted = block[call.call_id]
+            expected = truth[call.operation_id or ""][1]
+            if expected == "__MISSING__":
+                assert emitted.content == INTERRUPTED_TOOL_RESULT
+            elif expected != "__HANGING__":
+                assert emitted.content == expected
+            else:
+                assert emitted.content != INTERRUPTED_TOOL_RESULT
+                assert emitted.tool_call_id == call.call_id
+
+
+async def test_epoch_cut_orphan_late_results_differential(
+    tmp_path: Path,
+) -> None:
+    """Post-EPOCH surfaces retaining turn-2 calls alongside turn-1 late orphans."""
+    reg = ToolProvenanceRegistry()
+    specs_list = [
+        spec
+        for k1, k2 in ((1, 1), (1, 2), (2, 1))
+        for spec in _two_turn_fate_pair(k1, k2, "reuse")
+    ]
+    for idx, spec in enumerate(specs_list):
+        sid = f"sess_epoch_diff_{idx}"
+        raw, truth = await _run_logged(
+            tmp_path / "epoch_diff.db", sid, spec, reg, epoch_cut=True
+        )
+        out = pair_with_provenance(sid, raw, registry=reg)
+        _validate_all_protocols(out)
+        assert pair_with_provenance(sid, out, registry=reg) is out
+        _check_retained_turn_blocks(out, truth)
+        reg.evict(sid)
+    assert len(specs_list) >= 30
 
 
 async def test_bounded_and_random_differential_against_exact_dp(
