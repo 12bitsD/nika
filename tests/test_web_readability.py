@@ -757,7 +757,7 @@ def test_prompt_nav_keeps_explicit_jump_anchor_at_short_tail_until_scroll() -> N
         "const anchorAfterManualScroll = nav.items[nav.activeIdx]?.view.key;\n"
         "const peerClearedAfterScroll = nav.activePeerIdx;\n"
         "// 4. Bottom fallback when no entry has crossed the 96px line at all.\n"
-        "const topsShort = { u1: 200, p1: 280, u2: 360, u3: 440, p2: 520 };\n"
+        "const topsShort = { u1: 200, p1: 280, u2: 360, u3: 440, p2: 520, p3: 560, p4: 600 };\n"
         "Object.assign(tops, topsShort);\n"
         "applyRects();\n"
         "root.scrollTop = 5000;\n"
@@ -777,4 +777,4 @@ def test_prompt_nav_keeps_explicit_jump_anchor_at_short_tail_until_scroll() -> N
     assert out["userAnchorAtU3"] == "u3"
     assert out["anchorAfterManualScroll"] == "u1"
     assert out["peerClearedAfterScroll"] == -1
-    assert out["bottomFallbackPeer"] == "p2"
+    assert out["bottomFallbackPeer"] == "p4"
