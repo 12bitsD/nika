@@ -43,7 +43,6 @@ from .contracts import (
     TaskKind,
     TaskStatus,
 )
-from .db import _row_to_output, _row_to_thread
 from .dispatch_view import (
     _AGENT_QUEUE_LIMIT,
     _BOARD_QUEUE_LIMIT,
@@ -54,16 +53,18 @@ from .dispatch_view import (
     recover_dispatch_brief,
 )
 from .error_view import redact_display_text
-from .events import _clip
+from .events import _SSE_REPLAY_PAGE_SIZE, _clip
 from .fork_ops import (
     _ATT_ID_RE,
     _MAX_IDEMPOTENCY_KEY_CHARS,
+    check_regenerate_binding,
+    fork_thread,
+)
+from .history_boundary import (
     ForkBoundaryError,
     ForkBusyError,
     ForkNotFoundError,
     ForkValidationError,
-    check_regenerate_binding,
-    fork_thread,
 )
 from .history_view import (
     HISTORY_TURN_WINDOW,
@@ -79,7 +80,6 @@ from .http_errors import (
 )
 from .http_model_api import _resolve_model_router
 from .http_sse import (
-    _SSE_REPLAY_PAGE_SIZE,
     _event_wire_dict,
     _global_sse_event_stream,
     _parse_after_seq,
@@ -87,6 +87,8 @@ from .http_sse import (
 )
 from .ledger_records import (
     ThreadActivity,
+    _row_to_output,
+    _row_to_thread,
     auto_title_from_prompt,
     display_thread_title,
     task_prompt_preview,
@@ -94,6 +96,7 @@ from .ledger_records import (
 from .message_context import sender_kind
 from .packs import is_hidden_specialist
 from .search_index import MAX_QUERY_CHARS, SEARCH_KINDS, clean_query
+from .timing import observe
 from .webhook_ingress import (
     _parse_ascii_uint,
     _parse_json_object,
@@ -995,6 +998,10 @@ class ClientThreadApi:
         return await ledger.read_snapshot_locked(_read)
 
     async def get_history(self, request: Request) -> Response:
+        with observe("history.api"):
+            return await self._get_history(request)
+
+    async def _get_history(self, request: Request) -> Response:
         deps = self._deps
         deny = _require_web_auth(deps, request)
         if deny is not None:

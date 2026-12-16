@@ -1307,7 +1307,7 @@ async def test_real_world_400_formats_clamp_once_and_cache(
             context_window=200_000 if protocol == "anthropic" else 970_000,
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1362,7 +1362,7 @@ async def test_double_guessed_400_records_tighter_cap_without_loop() -> None:
             alias="m", provider="oai", model_id="m", context_window=200_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1453,7 +1453,7 @@ async def test_context_prompt_and_temporary_400s_never_poison_cache() -> None:
             alias="m", provider="oai", model_id="m", context_window=128_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1521,7 +1521,7 @@ async def test_double_context_400_retry_never_poisons_output_limit_cache() -> No
             alias="m", provider="oai", model_id="m", context_window=128_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1580,7 +1580,7 @@ async def test_sse_error_frame_without_400_status_triggers_clamp() -> None:
             alias="m", provider="oai", model_id="m", context_window=200_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1640,7 +1640,7 @@ async def test_anthropic_never_drops_or_renames_max_tokens() -> None:
             context_window=200_000,
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"c": model},
             backends={"c": backend},

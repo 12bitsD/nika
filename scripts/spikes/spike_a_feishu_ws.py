@@ -48,7 +48,7 @@ def _run_lark_cli(args: list[str], timeout: float = 10.0) -> dict[str, Any]:
 
 def _probe_lark_oapi_ws(app_id: str, app_secret: str) -> dict[str, Any]:
     try:
-        import lark_oapi as lark  # type: ignore[import-untyped]
+        import lark_oapi as lark
     except ImportError as exc:
         return {"available": False, "error": str(exc)}
 
@@ -88,7 +88,7 @@ def _probe_lark_oapi_ws(app_id: str, app_secret: str) -> dict[str, Any]:
                 asyncio.set_event_loop(ws_loop)
                 # lark_oapi.ws.client binds module-level loop at import time;
                 # patch its loop ref to verify clean thread-isolated startup.
-                import lark_oapi.ws.client as ws_mod  # type: ignore[import-untyped]
+                import lark_oapi.ws.client as ws_mod
 
                 ws_mod.loop = ws_loop
                 ws_loop.run_until_complete(ws_client._connect())

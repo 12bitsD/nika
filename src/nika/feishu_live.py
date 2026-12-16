@@ -762,8 +762,8 @@ class FeishuWsBridge:
         self._thread = _join_bridge_thread(self._thread, "Feishu WS worker")
 
     def _thread_main(self, main_loop: asyncio.AbstractEventLoop) -> None:
-        import lark_oapi as lark  # type: ignore[import-untyped]
-        import lark_oapi.ws.client as ws_mod  # type: ignore[import-untyped]
+        import lark_oapi as lark
+        import lark_oapi.ws.client as ws_mod
 
         def _dispatch(
             coro_fn: Callable[[Mapping[str, Any]], Awaitable[None]], raw: Any

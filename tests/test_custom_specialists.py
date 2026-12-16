@@ -10,7 +10,6 @@ from typing import Any
 
 import pytest
 from nextloop import CandidateRequest, FinishReason, ModelResponse, ToolContext
-from support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 from nika.config import load_nika_config
 from nika.contracts import (
@@ -24,6 +23,7 @@ from nika.packs import SpecialistPack, load_specialist_packs
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 _FRONTEND_TOML = """schema = "nika.specialist/v1"
 name = "frontend"
@@ -185,6 +185,7 @@ async def test_dynamic_peer_enums_and_custom_specialist_dispatch(
             {"specialist": "frontend", "message": "build a button"},
         )
         assert not ok.is_error, ok.content
+        await asyncio.wait_for(sched.drain(), timeout=10)
         assert any(
             "custom UI specialist" in sp for sp in provider.system_prompts
         )

@@ -6,12 +6,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import StaticModelProvider, build_ledger_store, make_scheduler_deps
 
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.watch_expr import evaluate
 from nika.watches import WatchRunner, _event_matches, collect_watch_facts
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 
 def _ci_http(
@@ -373,7 +377,7 @@ async def test_watch_checks_aggregates_latest_runs_not_last_item(
         await sched.drain()
         fresh = await storage.ledger.get_watch(w.watch_id)
         assert fresh is not None and fresh.cursor.get("conclusion") == "failure"
-        task = await storage.ledger.get_task(fresh.lease_task_id)
+        task = await storage.ledger.get_task(fresh.lease_task_id)  # type: ignore[arg-type]
         await runner._settle_watch(fresh, task, datetime.now(UTC))
         after_fail = await storage.ledger.get_watch(w.watch_id)
         assert after_fail is not None and after_fail.state != "done"

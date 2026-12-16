@@ -29,12 +29,6 @@ from nextloop import (
 )
 from nextloop.events.approval import pending_approval
 from nextloop.events.repair import pending_final_messages
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-)
 
 from nika.contracts import (
     ApprovalScope,
@@ -66,6 +60,12 @@ from nika.progress import approval_brief_from_snapshot
 from nika.scheduler import NikaScheduler
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+)
 
 RT_CARD = ReplyTarget(ReplyKind.FEISHU_CARD, "oc_p2_s3")
 
@@ -292,7 +292,7 @@ def _child_approval_window(home_str: str, mode: str) -> None:
             return res
 
         if after_final:
-            TaskDeliveryOwner.deliver = _kill_before_deliver
+            TaskDeliveryOwner.deliver = _kill_before_deliver  # type: ignore[method-assign]
         else:
             storage.store.append = _kill_after_tool
         sched = NikaScheduler(deps)
@@ -438,7 +438,7 @@ def _child_pending_final(home_str: str, mode: str) -> None:
             del self, message
             _sigkill()
 
-        TaskDeliveryOwner.deliver = _kill_before
+        TaskDeliveryOwner.deliver = _kill_before  # type: ignore[method-assign]
         spec = SpecialistId.CODER if mode == "nd" else SpecialistId.MAIN
         responses: list[ModelResponse] = []
         if mode == "nd":
@@ -498,7 +498,7 @@ def _child_ghost_turn1(home_str: str, mode: str) -> None:
             await orig_deliver(self, message)
             _sigkill()
 
-        TaskDeliveryOwner.deliver = _kill_after_deliver
+        TaskDeliveryOwner.deliver = _kill_after_deliver  # type: ignore[method-assign]
         spec = SpecialistId.CODER if mode == "nd" else SpecialistId.MAIN
         responses: list[ModelResponse] = []
         if mode == "nd":
@@ -556,7 +556,7 @@ def _child_ghost_turn2(home_str: str, mode: str) -> None:
             del self, message
             _sigkill()
 
-        TaskDeliveryOwner.deliver = _kill_before
+        TaskDeliveryOwner.deliver = _kill_before  # type: ignore[method-assign]
         storage, deps = _make_deps(
             home,
             StaticModelProvider("SECOND_TURN_REPLY"),
@@ -569,7 +569,7 @@ def _child_ghost_turn2(home_str: str, mode: str) -> None:
                 ControlAction(
                     event_id=f"approve_ghost_{mode}",
                     thread_key=tk,
-                    action="decide",
+                    action="decide",  # type: ignore[arg-type]
                     decision="approve",
                     source="feishu_card",
                 )
@@ -950,7 +950,7 @@ async def test_submit_plan_emits_web_need_decision_once(
             runtime,
             ledger,
             {"goal": "Deploy", "steps": ["run tests", "deploy"]},
-            SimpleNamespace(session_id=task.session_id),
+            SimpleNamespace(session_id=task.session_id),  # type: ignore[arg-type]
         )
         assert isinstance(res, Completed)
         assert not res.is_error
@@ -1660,7 +1660,7 @@ async def test_native_approval_bridging_modes(
                 ControlAction(
                     event_id="ev_nat_app",
                     thread_key=tk,
-                    action="decide",
+                    action="decide",  # type: ignore[arg-type]
                     decision="approve",
                     source="feishu_card",
                 )
@@ -1679,7 +1679,7 @@ async def test_native_approval_bridging_modes(
                 ControlAction(
                     event_id="ev_nat_rej",
                     thread_key=tk,
-                    action="decide",
+                    action="decide",  # type: ignore[arg-type]
                     decision="reject",
                     source="feishu_card",
                 )
@@ -1957,7 +1957,7 @@ async def test_multichunk_transient_error_persists_all_intents_and_recovers(
         bridge = None
         if with_bridge:
             card = LiveStatusCardSession(
-                transport=tx,
+                transport=tx,  # type: ignore[arg-type]
                 channel_id="oc_p2_s3",
                 thread_key=task.thread_key,
                 card_id="card_live_mc",
@@ -2091,7 +2091,7 @@ async def test_recovered_native_approval_reject_cancels_without_model_call(
                 ControlAction(
                     event_id="ev_rej_r1_ctl",
                     thread_key=task.thread_key,
-                    action="decide",
+                    action="decide",  # type: ignore[arg-type]
                     decision="reject",
                     source="feishu_card",
                     approval_id=task.task_id,
@@ -2279,7 +2279,7 @@ async def test_decided_or_interrupted_approval_never_sends_ghost_card(
                     ControlAction(
                         event_id="ev_ghost_ctl",
                         thread_key=task.thread_key,
-                        action="decide",
+                        action="decide",  # type: ignore[arg-type]
                         decision="approve",
                         source="web",
                         approval_id=task.task_id,
@@ -2617,7 +2617,7 @@ async def test_reject_native_approval_does_not_leak_loop_store(
                 ControlAction(
                     event_id="ev_leak_ctl",
                     thread_key=task.thread_key,
-                    action="decide",
+                    action="decide",  # type: ignore[arg-type]
                     decision="reject",
                     source="feishu_card",
                     approval_id=task.task_id,
@@ -2751,7 +2751,7 @@ async def test_async_reply_claim_serializes_steer_vs_wake(
             return False
 
         try:
-            sched._loop.steer = _fake_steer  # type: ignore[method-assign]
+            sched._loop.steer = _fake_steer  # type: ignore[method-assign, method-assign, assignment]
             orig_claim = ledger.claim_async_reply_delivery
 
             async def _concurrent_wake_wins(task_id: str) -> bool:
@@ -2894,7 +2894,7 @@ async def test_async_reply_claim_survives_kill_and_cancel(
             raise asyncio.CancelledError()
 
         try:
-            sched2._loop.steer = _cancel_steer  # type: ignore[method-assign]
+            sched2._loop.steer = _cancel_steer  # type: ignore[method-assign, method-assign, assignment]
             with pytest.raises(asyncio.CancelledError):
                 await sched2._deliver_async_reply(parent2, child2, "body")
             fresh = await ledger2.get_task(child2.task_id)
@@ -2905,7 +2905,7 @@ async def test_async_reply_claim_survives_kill_and_cancel(
             ) -> bool:
                 return False
 
-            sched2._loop.steer = _closed_steer  # type: ignore[method-assign]
+            sched2._loop.steer = _closed_steer  # type: ignore[method-assign, method-assign, assignment]
             await sched2._deliver_async_reply(parent2, child2, "body")
             wake2 = await ledger2.get_child_by_call_id(
                 child2.task_id, f"peer_reply_{child2.task_id}"
@@ -3121,7 +3121,7 @@ async def test_async_reply_steer_committed_before_kill_does_not_wake_again(
             raise RuntimeError("simulated crash after steer commit")
 
         try:
-            sched._loop.steer = _commit_then_kill  # type: ignore[method-assign]
+            sched._loop.steer = _commit_then_kill  # type: ignore[method-assign, method-assign, assignment]
             with pytest.raises(RuntimeError, match="simulated crash"):
                 await sched._deliver_async_reply(parent, child, "reply")
             # Main turn finishes after consuming the steered input.
@@ -3186,7 +3186,7 @@ async def test_async_reply_stale_claim_expires_and_post_steer_error_cleans_up(
             return True
 
         try:
-            sched._loop.steer = _closed_steer  # type: ignore[method-assign]
+            sched._loop.steer = _closed_steer  # type: ignore[method-assign, method-assign, assignment]
             # Pre-existing stale claim from a prior DB failure must not wedge.
             stale_ts = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
             ledger._conn.execute(
@@ -3203,7 +3203,7 @@ async def test_async_reply_stale_claim_expires_and_post_steer_error_cleans_up(
             # If mark_async_reply_delivered raises after steer succeeded,
             # claim must still be released so no permanent lock remains.
             _, child2 = await _make_async_pair(storage, "st2")
-            sched._loop.steer = _accepted_steer  # type: ignore[method-assign]
+            sched._loop.steer = _accepted_steer  # type: ignore[method-assign, method-assign, assignment]
 
             async def _fail_mark(task_id: str) -> bool:
                 raise sqlite3.OperationalError("db busy")
@@ -3320,7 +3320,7 @@ async def test_pocket_callback_outbox_retry_settles_blocked_task(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: deferred Pocket retry must close BLOCKED -> DONE."""
-    from nika.delivery import PocketCallbackNotice
+    from nika.pocket import PocketCallbackNotice
 
     storage = build_ledger_store(tmp_path / "pocket_retry.db")
     fail_first = True
@@ -3377,7 +3377,7 @@ async def test_outbox_atomic_claim_prevents_concurrent_double_send(
     tmp_path: Path,
 ) -> None:
     """PR #99 R1 P1: claim_outbox_intent serializes online vs drain sends."""
-    from nika.delivery import PocketCallbackNotice
+    from nika.pocket import PocketCallbackNotice
 
     storage = build_ledger_store(tmp_path / "claim_race.db")
     sends: list[str] = []
@@ -3723,9 +3723,8 @@ async def test_outbound_feishu_media_outbox_skips_already_sent_on_redeliver(
 async def test_stale_outbox_claim_token_cannot_clobber_new_holder(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import ReplyKind, ReplyTarget
+    from tests.support import build_ledger_store
 
     storage = build_ledger_store(tmp_path / "fence.db")
     ledger = storage.ledger

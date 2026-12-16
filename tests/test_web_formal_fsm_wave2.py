@@ -443,7 +443,7 @@ def test_turns_resume_parent_rejects_cron_and_terminal_no_regress() -> None:
 
 
 def test_shell_ime_drop_overlay_fresh_skills_and_plan_queue() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ ComposerController }} from '{STATIC}composer.js';\n"

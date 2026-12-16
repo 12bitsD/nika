@@ -11,11 +11,6 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import FinishReason, LoopConfig, ModelResponse, ToolCall
-from support import (
-    ScriptedModelProvider,
-    build_ledger_store,
-    make_scheduler_deps,
-)
 
 from nika.contracts import SpecialistId
 from nika.feishu import FeishuAdapter, RecordedFeishuTransport
@@ -25,11 +20,16 @@ from nika.packs import SpecialistPack
 from nika.rewind_ops import list_checkpoints, rewind
 from nika.scheduler import NikaScheduler
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
+    ScriptedModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 
 def _tool_turn(call_id: str, name: str, args: dict[str, Any]) -> ModelResponse:
     return ModelResponse(
-        tool_calls=[
+        tool_calls=[  # type: ignore[arg-type]
             ToolCall(
                 call_id=call_id,
                 name=name,

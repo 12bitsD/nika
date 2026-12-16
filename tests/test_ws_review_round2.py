@@ -12,8 +12,9 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 _STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
@@ -201,11 +202,11 @@ async def _live_chrome(tmp_path: Path):
     import httpx
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient
 
     from nika.auth import SingleUserAuth
     from nika.db import NikaLedger
     from nika.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
 
     site = tmp_path / "site"
     (site / "docs").mkdir(parents=True)

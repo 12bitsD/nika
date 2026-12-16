@@ -32,17 +32,6 @@ from nextloop import (
     ToolExecutionMode,
     UncertainSettled,
 )
-from support import (
-    REPO_ROOT,
-    InMemoryFeishuDocStore,
-    LocalPocketContractServer,
-    ScriptedModelProvider,
-    assert_process_died,
-    build_ledger_store,
-    init_git_repo,
-    load_integration_packs,
-    register_integration_tools,
-)
 
 from nika import wiki as wiki_module
 from nika.config import (
@@ -64,6 +53,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
     _assemble_serve_tool_runtime,
     _load_serve_packs,
     _register_configured_pocket_tools,
@@ -99,6 +89,17 @@ from nika.tools import NikaToolRuntime
 from nika.wiki import WikiMount, format_read_slice, register_wiki_tools
 from nika.wiki_registry import WikiRegistry
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
+    REPO_ROOT,
+    InMemoryFeishuDocStore,
+    LocalPocketContractServer,
+    ScriptedModelProvider,
+    assert_process_died,
+    build_ledger_store,
+    init_git_repo,
+    load_integration_packs,
+    register_integration_tools,
+)
 
 
 class _SlowProvider:
@@ -267,19 +268,7 @@ async def test_dual_wiki_search_guard_and_pack_load(tmp_path: Path) -> None:
     )
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            *(s.name for s in runtime.catalog()),
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "pocket",
-            "feishu_doc",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     assert SpecialistId.MAIN in packs
     search_out = await runtime.invoke_direct(
@@ -606,6 +595,11 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
         "requires_tools: [wiki]\n"
         "---\nbody\n"
     )
+    (extra_skills / "shard_merge").mkdir(parents=True)
+    (extra_skills / "shard_merge" / "SKILL.md").write_text(
+        "---\nname: shard_merge\ndescription: sm\n"
+        "requires_tools: [shard_merge]\n---\nbody\n"
+    )
     (extra_skills / "secret_other").mkdir(parents=True)
     (extra_skills / "secret_other" / "SKILL.md").write_text(
         "---\nname: secret_other\ndescription: s\n---\nbody\n"
@@ -624,13 +618,19 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
             "pocket",
             "feishu_doc",
             "session_ctl",
+            "shard_merge",
             *ORCHESTRATION_TOOLS,
         ),
         shared_skills_dir=extra_skills,
     )
     reg = packs[SpecialistId.MAIN].skill_registry
     assert reg is not None
-    assert [s.name for s in reg.list()] == ["feishu_doc", "team_ops", "wiki"]
+    assert [s.name for s in reg.list()] == [
+        "feishu_doc",
+        "shard_merge",
+        "team_ops",
+        "wiki",
+    ]
 
 
 async def test_resume_decision_runs_fresh_turn_not_replay(
@@ -1073,7 +1073,7 @@ async def test_workspace_bash_strips_secrets_and_kills_process_group(
     ws.mkdir()
     runtime = NikaToolRuntime()
     fake_env = {
-        "PATH": "/usr/bin:/bin",
+        "PATH": os.environ.get("PATH", os.defpath),
         "SAFE_KEY": "ok_visible",
         "NIKA_API_KEY": "secret_1",
         "FEISHU_APP_SECRET": "secret_2",

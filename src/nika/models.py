@@ -176,11 +176,11 @@ def _is_reasoning_param_400(exc: ProviderError) -> bool:
     return any(hint in lowered for hint in _REASONING_400_HINTS)
 
 
-_CHAT_ROUTE_TOKEN = r"route[\s:'\"]*chat_completions\b"
+_CHAT_ROUTE_PATTERN = r"route[\s:'\"]*chat_completions\b"
 _CHAT_ROUTE_UNSUPPORTED_RE = re.compile(
-    rf"(?:not\s+support(?:\s+the)?\s+{_CHAT_ROUTE_TOKEN}"
-    rf"|unsupported\s+{_CHAT_ROUTE_TOKEN}"
-    rf"|{_CHAT_ROUTE_TOKEN}['\"]?\s*(?::\s*|\s+is\s+|\s+)"
+    rf"(?:not\s+support(?:\s+the)?\s+{_CHAT_ROUTE_PATTERN}"
+    rf"|unsupported\s+{_CHAT_ROUTE_PATTERN}"
+    rf"|{_CHAT_ROUTE_PATTERN}['\"]?\s*(?::\s*|\s+is\s+|\s+)"
     rf"(?:not\s+supported|unsupported)\b"
     rf"|chat_completions['\"]?\s+route\s+(?:is\s+)?"
     rf"(?:not\s+supported|unsupported)\b)",

@@ -18,7 +18,7 @@ from .file_snapshot import (
     load_blobs,
     read_file_bytes,
 )
-from .fork_ops import DbTarget, connect_db, row_to_event
+from .history_boundary import DbTarget, connect_db, row_to_event
 
 _KEEP_BACKUPS_PER_THREAD = 20
 

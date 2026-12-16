@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_stream_resolves_reference_links_before_and_after_frontier() -> None:

@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
-from nextloop import ToolCall
+from nextloop import Completed, ToolCall
 
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
@@ -190,6 +190,7 @@ async def test_shard_merge_registered_through_real_runtime_entry(
         step=1,
         cancel=asyncio.Event(),
     )
+    assert isinstance(res, Completed)
     assert res.is_error is False
     assert json.loads(str(res.content))["unique_items"] == 3
     assert SHARD_MERGE_SPEC.name == "shard_merge"

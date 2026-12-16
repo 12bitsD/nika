@@ -40,16 +40,6 @@ from nextloop import (
     TurnOutcome,
     TurnStatus,
 )
-from support import (
-    LocalPocketContractServer,
-    build_ledger_store,
-    load_integration_packs,
-    pocket_http_client,
-    register_integration_tools,
-)
-from support import SchedulerStack as _round10b_Stack
-from support import integration_stack as _stage4_stack
-from support import scheduler_stack as _round10b_stack
 
 from nika.attachments import AttachmentStore
 from nika.config import WikiRepoConfig
@@ -90,6 +80,16 @@ from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
 from nika.trace_tools import purge_eligible_threads
 from nika.wiki_registry import WikiRegistry
+from tests.support import (
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+)
+from tests.support import SchedulerStack as _round10b_Stack
+from tests.support import integration_stack as _stage4_stack
+from tests.support import scheduler_stack as _round10b_stack
 
 
 @dataclass
@@ -696,8 +696,9 @@ async def test_final_card_failure_defers_and_delivery_remains_recoverable(
         await st.ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
         if live_card_id is not None:
             await st.ledger.set_live_card_id(task.task_id, live_card_id)
-            task = await st.ledger.get_task(task.task_id)
-            assert task is not None
+            refreshed_task = await st.ledger.get_task(task.task_id)
+            assert refreshed_task is not None
+            task = refreshed_task
         card = LiveStatusCardSession(
             transport=tx,
             channel_id="oc_task",
@@ -3586,7 +3587,7 @@ async def test_user_steer_into_running_specialist_is_tagged_as_boss(
 async def test_watch_feishu_push_timeout_degrades_to_web_final(
     tmp_path: Path,
 ) -> None:
-    from support import StaticModelProvider
+    from tests.support import StaticModelProvider
 
     class _TimeoutFeishuTransport:
         async def send_card(self, dest: str, text: str) -> None:
@@ -3594,7 +3595,7 @@ async def test_watch_feishu_push_timeout_degrades_to_web_final(
 
     provider = StaticModelProvider()
     async with _round10b_stack(tmp_path, provider=provider) as stack:
-        stack.sched._deps.feishu_transport = _TimeoutFeishuTransport()
+        stack.sched._deps.feishu_transport = _TimeoutFeishuTransport()  # type: ignore[assignment]
         ledger = stack.ledger
         bus = stack.sched._deps.event_bus
         assert bus is not None

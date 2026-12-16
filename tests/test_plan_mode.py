@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,8 +20,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import LedgerStore, build_ledger_store, init_git_repo
-from support import integration_stack as _integration_stack
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -45,6 +44,13 @@ from nika.pocket import PocketRpcClient, register_pocket_tools
 from nika.schedules import register_schedule_tools
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
+    LedgerStore,
+    build_ledger_store,
+    init_git_repo,
+    require_rg,
+)
+from tests.support import integration_stack as _integration_stack
 
 # ===========================================================================
 # PART 1 — Exhaustive BFS formal state-machine proof
@@ -272,6 +278,7 @@ async def _call(scoped: Any, name: str, args: dict[str, Any], session_id: str) -
 
 
 async def test_plan_mode_bypass_matrix_blocks_all_mutations(tmp_path: Path) -> None:
+    require_rg()
     ws = tmp_path / "ws"
     init_git_repo(ws, {"README.md": "hello world\nfoo bar\n", "f.txt": "a\n"})
     storage = build_ledger_store(tmp_path / "plan.db")
@@ -280,7 +287,7 @@ async def test_plan_mode_bypass_matrix_blocks_all_mutations(tmp_path: Path) -> N
         register_workspace_tools(
             runtime,
             WorkspaceMount(roots=(ws,)),
-            base_env={"PATH": "/usr/bin:/bin", "PAGER": "cat"},
+            base_env={"PATH": os.environ.get("PATH", os.defpath), "PAGER": "cat"},
         )
         register_schedule_tools(runtime, storage.ledger)
         register_host_git_tools(runtime, workspace_roots=(ws,))
@@ -690,9 +697,9 @@ async def test_p0_submit_plan_survives_turn_settle_as_need_decision(
     (report_status='need_decision') and emit a need_decision event kind='plan';
     approving then flips to normal and the resumed turn can write."""
     from nextloop import FinishReason, ModelResponse
-    from support import StaticModelProvider, make_scheduler_deps
 
     from nika.scheduler import NikaScheduler
+    from tests.support import StaticModelProvider, make_scheduler_deps
 
     calls_seen: list[list[str]] = []
 
@@ -896,6 +903,7 @@ def test_p4_nul_tail_follow_du_files0_file_f_denied() -> None:
 async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
     """BLOCKER: hostile RIPGREP_CONFIG_PATH, GIT_CONFIG_PARAMETERS / COUNT env,
     and repo .git/config core.fsmonitor must never execute commands in plan bash."""
+    require_rg()
     import asyncio
 
     from nika.workspace import _BashLimit
@@ -914,7 +922,7 @@ async def test_p4_env_and_repo_config_rce_neutralized(tmp_path: Path) -> None:
     import os
 
     hostile_env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(tmp_path),
         "RIPGREP_CONFIG_PATH": str(rg_cfg),
         "GIT_CONFIG_PARAMETERS": f"'core.fsmonitor={pre_script}'",
@@ -1057,13 +1065,15 @@ async def test_r4_git_status_split_index_zero_mtime_mutation(
     (ws / "f0.txt").write_text("modified working tree\n", encoding="utf-8")
     await asyncio.sleep(0.02)
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(tmp_path),
         "TMPDIR": str(tmp_root),
     }
     limit = _BashLimit(cancel=asyncio.Event(), timeout=10.0)
     for cmd in ("git status", "git diff --stat", "git status --short"):
         out = await run_plan_readonly_command(cmd, ws, env, limit)
+        assert isinstance(out, Completed)
+        assert isinstance(out, Completed)
         assert not out.is_error, (cmd, out)
     after = snap_git()
     assert after == before

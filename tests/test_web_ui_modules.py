@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import re
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_markdown_escapes_fenced_code_and_renders_blocks() -> None:
@@ -2304,7 +2304,7 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
     import re
     from html.parser import HTMLParser
 
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
     static_dir = REPO_ROOT / "src" / "nika" / "static"
 
@@ -2371,7 +2371,7 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
 
 def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
     """网关模型下拉挂在输入框下方（不用原生 datalist），支持过滤与键盘。"""
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
     index_path = REPO_ROOT / "src/nika/static/index.html"
     html = index_path.read_text(encoding="utf-8")
@@ -2440,7 +2440,7 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     """拉取后展示常驻网关模型列表，一键填入，保存后保留且不挡提示。"""
     import re
 
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
     index_path = REPO_ROOT / "src/nika/static/index.html"
     html = index_path.read_text(encoding="utf-8")
@@ -2900,7 +2900,7 @@ def test_sidebar_truncates_titles_to_20_chars_and_renames_inline() -> None:
 
 
 def test_thread_list_css_prevents_horizontal_overflow() -> None:
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
     css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
         encoding="utf-8"

@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_plain_note_renders_without_toc_or_rich_assets() -> None:
@@ -292,11 +293,11 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(
 
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient
 
     from nika.auth import SingleUserAuth
     from nika.db import NikaLedger
     from nika.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
 
     course = tmp_path / "course"
     (course / "figs").mkdir(parents=True)
@@ -685,7 +686,8 @@ async def _assert_browser_loads_installed_fonts(
     tmp_path: Path, base: str
 ) -> None:
     import websockets
-    from test_dashboard import _CdpClient
+
+    from tests.test_dashboard import _CdpClient
 
     proc, page_ws = await _launch_chrome_page_ws(
         tmp_path / "chrome-wheel-profile"

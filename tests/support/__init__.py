@@ -62,7 +62,7 @@ from nika.tools import NikaToolRuntime
 from nika.wiki import WikiMount, register_wiki_tools
 from nika.workspace import WorkspaceMount, register_workspace_tools
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 class StaticModelProvider:
@@ -373,7 +373,9 @@ async def pocket_http_client(
     server: LocalPocketContractServer,
 ) -> AsyncIterator[httpx.AsyncClient]:
     async with httpx.AsyncClient(
-        transport=server.asgi_transport(), base_url="http://pocket.local"
+        transport=server.asgi_transport(),
+        base_url="http://pocket.local",
+        trust_env=False,
     ) as client:
         yield client
 
@@ -385,6 +387,7 @@ async def asgi_http_client(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),  # type: ignore[arg-type]
         base_url=base_url,
+        trust_env=False,
     ) as client:
         yield client
 
@@ -853,3 +856,18 @@ __all__ = [
     "wait_for_condition",
     "write_minimal_config",
 ]
+
+
+def require_rg() -> str:
+    """Fail fast with an actionable message when ripgrep is not installed."""
+    import shutil
+
+    import pytest
+
+    found = shutil.which("rg")
+    if not found:
+        pytest.fail(
+            "ripgrep (rg) executable not found on PATH; "
+            "install ripgrep (e.g. apt-get install ripgrep / brew install ripgrep)"
+        )
+    return found

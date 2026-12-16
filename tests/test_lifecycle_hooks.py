@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 from nextloop import Completed, ToolEffect, ToolExecutionMode, ToolSpec
-from support import StaticModelProvider, scheduler_stack
 
 from nika import extensions as ext_mod
 from nika.contracts import (
@@ -26,6 +25,7 @@ from nika.contracts import (
 from nika.extensions import FilesystemExtensionEngine
 from nika.tools import NikaToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import StaticModelProvider, scheduler_stack
 
 
 def _write_hook(directory: Path, name: str, body: str) -> Path:

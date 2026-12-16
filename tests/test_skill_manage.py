@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import http.server
 import io
@@ -27,6 +28,7 @@ from nextloop import (
     Completed,
     FinishReason,
     ModelResponse,
+    SkillRegistry,
     SQLiteEventStore,
     ToolCall,
     ToolContext,
@@ -34,7 +36,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import REPO_ROOT, STATIC_URI, run_web_module
 
 from nika.auth import SingleUserAuth
 from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
@@ -65,6 +66,7 @@ from nika.skill_admin import (
 )
 from nika.tool_admin import ToolGrantStore, register_tool_admin
 from nika.tools import NikaToolRuntime
+from tests.support import REPO_ROOT, STATIC_URI, run_web_module
 
 _ALL_TEST_TOOLS = (
     "wiki",
@@ -787,7 +789,9 @@ def _bare_clone(work: Path, root: Path) -> None:
     )
 
 
-def _make_tls_certs(cert_dir: Path, cn: str) -> tuple[Path, Path, Path]:
+def _make_tls_certs(
+    cert_dir: Path, cn: str, *, ca_cn: str = "TestSkillCA"
+) -> tuple[Path, Path, Path]:
     cert_dir.mkdir(parents=True, exist_ok=True)
     ca_key, ca_crt = cert_dir / "ca.key", cert_dir / "ca.crt"
     srv_key, srv_csr, srv_crt = (
@@ -800,7 +804,7 @@ def _make_tls_certs(cert_dir: Path, cn: str) -> tuple[Path, Path, Path]:
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
          "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1",
-         "-subj", "/CN=TestSkillCA"],
+         "-subj", f"/CN={ca_cn}"],
         check=True, capture_output=True,
     )
     subprocess.run(
@@ -877,11 +881,11 @@ async def test_real_git_clone_via_pinned_connect_proxy(
     def _proxy_init(
         self: object, hostname: str, ip: str, port: int = 443
     ) -> None:
-        orig_init(  # type: ignore[arg-type]
-            self, hostname, ip, port, dial_port=port_override[0]
+        orig_init(
+            self, hostname, ip, port, dial_port=port_override[0]  # type: ignore[arg-type]
         )
 
-    monkeypatch.setattr(si.socket, "getaddrinfo", _fake_dns)
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
     monkeypatch.setattr(si, "_is_non_global_ip", lambda _ip: False)
     monkeypatch.setattr(si._PinnedConnectProxy, "__init__", _proxy_init)
     monkeypatch.setenv("GIT_SSL_CAINFO", str(ca_crt))
@@ -912,12 +916,18 @@ async def test_real_git_clone_via_pinned_connect_proxy(
         assert not hook_marker.exists()
         assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
 
-        # Certificate for the wrong hostname must fail TLS verification.
+        # Untrusted CA + wrong hostname must fail TLS certificate verification
+        # after SNI is presented, before any Smart HTTP request is sent.
         bad_ca, bad_crt, bad_key = _make_tls_certs(
-            tmp_path / "bad_certs", "wrong.example.com"
+            tmp_path / "bad_certs",
+            "wrong.example.com",
+            ca_cn="UntrustedSkillCA",
         )
         del bad_ca
-        httpd2, port2, _ = _start_git_tls_server(www, bad_crt, bad_key, [])
+        bad_snis: list[str] = []
+        httpd2, port2, bad_handler = _start_git_tls_server(
+            www, bad_crt, bad_key, bad_snis
+        )
         port_override[0] = port2
         try:
             bad = await runtime.invoke_direct(
@@ -931,7 +941,10 @@ async def test_real_git_clone_via_pinned_connect_proxy(
                 session_id="s_main",
             )
             assert bad.is_error is True
-            assert "certificate" in bad.content.lower()
+            assert "public.example.com" in bad_snis
+            assert "certificate" in bad.content.lower(), bad.content
+            assert bad_handler.paths == []
+            assert "FROM_REAL_GIT_TLS" in (sdir / "SKILL.md").read_text()
             assert ".skill-stage-" not in bad.content
         finally:
             httpd2.shutdown()
@@ -944,7 +957,7 @@ async def test_real_git_clone_via_pinned_connect_proxy(
 async def test_git_dns_rebinding_never_dials_second_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Rebinding DNS to a loopback repo after check never reaches loopback."""
+    """Connector dials only the validated destination, never a later DNS answer."""
     import nika.skill_install as si
 
     cfg, _, runtime, _ = _make_stack(tmp_path)
@@ -957,35 +970,39 @@ async def test_git_dns_rebinding_never_dials_second_answer(
     ca_crt, srv_crt, srv_key = _make_tls_certs(
         tmp_path / "certs", "rebind.example.com"
     )
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(str(srv_crt), str(srv_key))
-    handler = type(
-        "InternalGitHandler",
-        (_GitSmartHandler,),
-        {"project_root": str(www), "paths": []},
-    )
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.2", 0), handler)
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    port = int(httpd.server_address[1])
-    hits = 0
+    snis: list[str] = []
+    httpd, port, handler = _start_git_tls_server(www, srv_crt, srv_key, snis)
 
-    def _rebind_dns(host: object, *_a: object, **_k: object) -> list[object]:
-        nonlocal hits
-        hits += 1
-        ip = "127.0.0.1" if hits == 1 else "127.0.0.2"
+    # Reserve and close a loopback port so dialing the approved address fails closed.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = int(probe.getsockname()[1])
+
+    # Controlled resolver using RFC 5737 documentation addresses: first answer is
+    # the validated destination; any later answer maps to the decoy listener.
+    approved_ip = "203.0.113.10"
+    second_ip = "203.0.113.20"
+    dns_hosts: list[str] = []
+
+    def _controlled_dns(host: object, *_a: object, **_k: object) -> list[object]:
+        dns_hosts.append(str(host))
+        ip = approved_ip if len(dns_hosts) == 1 else second_ip
         return [(socket.AF_INET, 1, 6, "", (ip, 443))]
 
     orig_init = si._PinnedConnectProxy.__init__
-    monkeypatch.setattr(si.socket, "getaddrinfo", _rebind_dns)
+    proxy_targets: list[tuple[str, str, int]] = []
+
+    def _recording_init(
+        self: si._PinnedConnectProxy, h: str, ip: str, p: int = 443
+    ) -> None:
+        proxy_targets.append((h, ip, p))
+        orig_init(
+            self, h, ip, p, dial_port=port if ip != approved_ip else closed_port
+        )
+
+    monkeypatch.setattr(socket, "getaddrinfo", _controlled_dns)
     monkeypatch.setattr(si, "_is_non_global_ip", lambda _ip: False)
-    monkeypatch.setattr(
-        si._PinnedConnectProxy,
-        "__init__",
-        lambda self, h, ip, p=443: orig_init(
-            self, h, ip, p, dial_port=port if ip == "127.0.0.2" else 1
-        ),
-    )
+    monkeypatch.setattr(si._PinnedConnectProxy, "__init__", _recording_init)
     monkeypatch.setenv("GIT_SSL_CAINFO", str(ca_crt))
     try:
         res = await runtime.invoke_direct(
@@ -998,11 +1015,50 @@ async def test_git_dns_rebinding_never_dials_second_answer(
         )
         assert res.is_error is True
         assert handler.paths == []
+        assert snis == []
         installed = cfg.runtime.home_dir / "skills" / "internal_secret"
         assert not installed.exists()
+        assert dns_hosts == ["rebind.example.com"]
+        assert proxy_targets == [("rebind.example.com", approved_ip, 443)]
+        assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+async def test_pinned_connect_proxy_rejects_unapproved_connect_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CONNECT requests for a non-target host are refused without dialing out."""
+    import nika.skill_install as si
+
+    dialed: list[tuple[str, int]] = []
+
+    real_connect = socket.socket.connect
+
+    def _fake_connect(sock: socket.socket, address: tuple[str, int]) -> None:
+        if address[0] != "127.0.0.1":
+            dialed.append(address)
+            raise OSError("unexpected upstream dial")
+        real_connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", _fake_connect)
+    async with si._PinnedConnectProxy("approved.example.com", "203.0.113.10") as proxy:
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+        try:
+            writer.write(
+                b"CONNECT other.example.com:443 HTTP/1.1\r\n"
+                b"Host: other.example.com:443\r\n\r\n"
+            )
+            with contextlib.suppress(ConnectionResetError, BrokenPipeError):
+                await writer.drain()
+            status = await asyncio.wait_for(reader.readline(), timeout=5)
+            assert status.startswith(b"HTTP/1.1 403")
+        finally:
+            writer.close()
+            with contextlib.suppress(ConnectionResetError, OSError):
+                await writer.wait_closed()
+    assert dialed == []
 
 
 async def test_executable_scripts_warn_and_never_execute(
@@ -1877,7 +1933,9 @@ async def test_p2_broken_user_override_keeps_builtin_active(
     _bind(runtime, "s_main")
     user_wiki = cfg.runtime.home_dir / "skills" / "wiki"
     user_wiki.parent.mkdir(parents=True, exist_ok=True)
-    user_wiki.symlink_to(Path("/etc"), target_is_directory=True)
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    user_wiki.symlink_to(outside_dir, target_is_directory=True)
     admin.refresh()
 
     entries = admin.snapshot("wiki")["skills"]
@@ -1900,7 +1958,7 @@ async def test_p2_broken_user_override_keeps_builtin_active(
     )
     assert rem.is_error is False, rem.content
     assert not user_wiki.is_symlink()
-    assert stat.S_ISDIR(os.lstat("/etc").st_mode)
+    assert stat.S_ISDIR(os.lstat(outside_dir).st_mode)
 
     user_wiki.mkdir(parents=True)
     (user_wiki / "SKILL.md").write_text("malformed frontmatter\n")
@@ -2367,6 +2425,17 @@ def test_frontend_stale_toggle_response_discarded() -> None:
     assert "OLD" not in out["text"]
 
 
+def _open_fd_count() -> int:
+    import os
+    import subprocess
+
+    proc_fd = Path("/proc/self/fd")
+    if proc_fd.is_dir():
+        return len(os.listdir(proc_fd))
+    out = subprocess.check_output(["lsof", "-p", str(os.getpid())], text=True)
+    return len(out.splitlines())
+
+
 async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2410,7 +2479,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
         lambda self, h, ip, p=443: orig_init(self, h, ip, p, dial_port=port),
     )
     await asyncio.sleep(0.05)
-    fds_before = len(os.listdir("/proc/self/fd"))
+    fds_before = _open_fd_count()
     try:
         cancel = asyncio.Event()
         install_task = asyncio.create_task(
@@ -2431,7 +2500,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
         assert leftover == []
         # Only the intentionally stuck upstream server's own accepted socket
         # remains open; the proxy must hold zero tasks and zero extra fds.
-        extra_fds = len(os.listdir("/proc/self/fd")) - fds_before
+        extra_fds = _open_fd_count() - fds_before
         assert extra_fds <= len(upstream_tasks)
         assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
     finally:
@@ -2440,7 +2509,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
         if upstream_tasks:
             await asyncio.gather(*upstream_tasks, return_exceptions=True)
         await asyncio.sleep(0.05)
-        assert len(os.listdir("/proc/self/fd")) == fds_before
+        assert _open_fd_count() == fds_before
         usrv.close()
         await usrv.wait_closed()
 
@@ -2470,7 +2539,8 @@ async def test_refresh_race_degrades_per_item_and_install_checks_disk(
 
     # Transient SkillRegistry failure after disk commit must not KeyError.
     src2 = _write_skill(cfg.workspace.roots[0], "race_skill")
-    real_reg = sa.SkillRegistry
+
+    real_reg = SkillRegistry
     calls = 0
 
     def _flaky_reg(paths: Sequence[str], **kw: object) -> object:
@@ -2760,14 +2830,15 @@ async def test_pinned_proxy_enforces_total_transfer_cap(
     ) -> None:
         try:
             writer.write(b"x" * (256 * 1024))
-            await writer.drain()
+            await asyncio.wait_for(writer.drain(), timeout=1.0)
             await asyncio.sleep(0.2)
-        except OSError:
+        except (OSError, TimeoutError):
             pass
         finally:
             writer.close()
 
     srv = await asyncio.start_server(_flood_upstream, "127.0.0.1", 0)
+    before_tasks = set(asyncio.all_tasks())
     port = int(srv.sockets[0].getsockname()[1])
     monkeypatch.setattr(si, "MAX_GIT_PROXY_BYTES", 64 * 1024)
     try:
@@ -2794,6 +2865,14 @@ async def test_pinned_proxy_enforces_total_transfer_cap(
     finally:
         srv.close()
         await srv.wait_closed()
+        lingering = [
+            t for t in asyncio.all_tasks()
+            if t not in before_tasks and t is not asyncio.current_task()
+        ]
+        for t in lingering:
+            t.cancel()
+        if lingering:
+            await asyncio.gather(*lingering, return_exceptions=True)
 
 
 async def test_zip_prefix_conflict_and_encrypted_or_unsupported_normalized(
@@ -2888,7 +2967,7 @@ def test_validate_git_url_sync_dns_is_bounded(
         time.sleep(5.0)
         return []
 
-    monkeypatch.setattr(si.socket, "getaddrinfo", _slow_dns)
+    monkeypatch.setattr(socket, "getaddrinfo", _slow_dns)
     monkeypatch.setattr(si, "DNS_TIMEOUT_SECONDS", 0.1)
     t0 = time.perf_counter()
     with pytest.raises(ValueError, match="Timed out resolving"):

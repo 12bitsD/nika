@@ -905,7 +905,6 @@ async def test_formal_skill_lifecycle_concrete_refinement(
     import shutil
 
     from nextloop import CandidateRequest, LoopConfig
-    from support import AckModelProvider
 
     from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
     from nika.contracts import SpecialistId, TaskStatus
@@ -917,6 +916,7 @@ async def test_formal_skill_lifecycle_concrete_refinement(
     from nika.packs import SpecialistPack
     from nika.scheduler import NikaScheduler
     from nika.skill_admin import SkillAdmin, register_skill_admin
+    from tests.support import AckModelProvider
 
     home = tmp_path / "home"
     ws = tmp_path / "ws"
@@ -1163,7 +1163,6 @@ async def test_formal_thread_queue_item_bfs_invariants(
 ) -> None:
     """Explore queue lifecycle transitions against real SQLite CAS methods."""
     from nextloop import FinishReason, ModelResponse
-    from support import build_ledger_store, make_scheduler_deps
 
     from nika.contracts import (
         QUEUE_DELETED_MARKER,
@@ -1176,6 +1175,7 @@ async def test_formal_thread_queue_item_bfs_invariants(
     )
     from nika.scheduler import NikaScheduler
     from nika.tools import NikaToolRuntime
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     class _OkProvider:
         async def complete(

@@ -30,12 +30,6 @@ from nextloop.events.approval import (
 )
 from nextloop.events.codec import message_to_data
 from nextloop.events.repair import repair_events
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-)
 
 from nika.compact_ops import compact_lock_for, preflight_compact_surface
 from nika.context_meter import CONTEXT_METERS
@@ -50,6 +44,12 @@ from nika.contracts import (
 from nika.feishu_commands import handle_feishu_slash_command
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
+)
 
 
 def _user_ev(turn: int, text: str, *, input_id: str = "") -> NewEvent:
@@ -1195,7 +1195,7 @@ async def test_compact_user_stop_returns_cancelled_code_and_neutral_notice(
         await sched.drain()
         provider.armed = True
         notices: list[str] = []
-        async with deps.event_bus.subscribe("web:stopcompact") as bus_q:
+        async with deps.event_bus.subscribe("web:stopcompact") as bus_q:  # type: ignore[union-attr]
             compact_task = asyncio.create_task(
                 sched.apply_control(
                     ControlAction(

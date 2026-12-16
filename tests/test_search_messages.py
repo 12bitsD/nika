@@ -21,13 +21,6 @@ from nextloop import (
     SQLiteEventStore,
     SurfaceOp,
 )
-from support import (
-    STATIC_URI,
-    chat_message_payload,
-    make_minimal_packs,
-    record_session_turn,
-    run_web_module,
-)
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth
@@ -49,6 +42,13 @@ from nika.redaction import redact_secrets
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
 from nika.trace_tools import purge_eligible_threads, register_trace_tools
+from tests.support import (
+    STATIC_URI,
+    chat_message_payload,
+    make_minimal_packs,
+    record_session_turn,
+    run_web_module,
+)
 
 
 def _tool_call_payload(name: str, arguments: str, call_id: str) -> dict[str, Any]:
@@ -225,7 +225,7 @@ async def test_fts_query_fuzz_never_raises_500(tmp_path: Path) -> None:
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     auth = SingleUserAuth.from_plaintext("search-pass-1")
-    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))
+    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))  # type: ignore[arg-type]
     login = await auth.login_async("127.0.0.1", "search-pass-1")
     cookies = {"nika_session": login.token}
     try:
@@ -291,7 +291,7 @@ async def test_fts_index_and_api_never_persist_plaintext_secrets(
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
     auth = SingleUserAuth.from_plaintext("search-pass-1")
-    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))
+    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))  # type: ignore[arg-type]
     login = await auth.login_async("127.0.0.1", "search-pass-1")
     cookies = {"nika_session": login.token}
     rsa_body = "MIIEowIBAAKCAQEA7f8s9dSecretKeyMaterial1234567890abcdef"
@@ -588,7 +588,7 @@ async def test_fts_failed_cancelled_and_retried_turns_remain_searchable(
             provider=provider,
             runtime=NikaToolRuntime(),
             packs=make_minimal_packs(),
-            feishu_transport=None,
+            feishu_transport=None,  # type: ignore[arg-type]
         )
     )
     try:
@@ -783,9 +783,9 @@ async def test_fts_search_api_auth_filters_and_bounds(tmp_path: Path) -> None:
     db_path = tmp_path / "api.db"
     ledger = NikaLedger(db_path)
     store = SQLiteEventStore(str(db_path))
-    unauth_app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger))
+    unauth_app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger))  # type: ignore[arg-type]
     auth = SingleUserAuth.from_plaintext("search-pass-1")
-    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))
+    app = create_http_app(HttpDaemonDeps(feishu_adapter=None, ledger=ledger, auth=auth))  # type: ignore[arg-type]
     login = await auth.login_async("127.0.0.1", "search-pass-1")
     cookies = {"nika_session": login.token}
     try:

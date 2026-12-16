@@ -22,9 +22,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import REPO_ROOT, ScriptedModelProvider
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
 from nika.auth import SingleUserAuth
 from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
@@ -49,6 +46,9 @@ from nika.plan_mode import register_plan_tools
 from nika.scheduler import NikaScheduler, _expand_skill_slash_prompt
 from nika.skill_admin import SkillAdmin
 from nika.tools import NikaToolRuntime
+from tests.support import REPO_ROOT, ScriptedModelProvider
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _STUB_TOOLS = (
     "wiki",
@@ -422,7 +422,7 @@ async def test_steer_expands_model_input_but_echoes_raw_prompt(
                 return ModelResponse(
                     content="working",
                     finish_reason=FinishReason.TOOL_CALLS,
-                    tool_calls=[
+                    tool_calls=[  # type: ignore[arg-type]
                         ToolCall(
                             call_id="c1",
                             name="read",
@@ -505,7 +505,7 @@ async def test_plan_mode_blocks_mutations_after_slash_skill(
             ModelResponse(
                 content="",
                 finish_reason=FinishReason.TOOL_CALLS,
-                tool_calls=[
+                tool_calls=[  # type: ignore[arg-type]
                     ToolCall(
                         call_id="w1",
                         name="wiki",

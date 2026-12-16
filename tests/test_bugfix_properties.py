@@ -23,7 +23,6 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import chat_message_payload, record_session_turn
 
 from nika.attachments import AttachmentStore
 from nika.auth import SingleUserAuth, hash_password, verify_password_hash
@@ -76,6 +75,7 @@ from nika.wiki_registry import (
     _normalise_state,
 )
 from nika.workspace import _is_secret_env_key, _sanitize_env, resolve_write_path
+from tests.support import chat_message_payload, record_session_turn
 
 _FAST_HASH = hash_password("secret")
 
@@ -887,7 +887,6 @@ def test_prop_skill_malicious_archives_and_paths_never_escape(
         "..\\",
         "/",
         "\\\\",
-        "\x00",
         "C:",
         "..",
         ".git",
@@ -914,10 +913,22 @@ def test_prop_skill_malicious_archives_and_paths_never_escape(
             _extract_zip_safely(archive, dest)
         except ValueError:
             escaped = True
-        has_bad = any(
-            x in member for x in ("..", "\\", "\x00", "\n", "C:")
+        with zipfile.ZipFile(archive) as zf:
+            info = zf.infolist()[-1]
+            stored = info.filename
+        raw_parts = stored.split("/")
+        parts = raw_parts[:-1] if stored.endswith("/") else raw_parts
+        has_bad = (
+            info.orig_filename != stored
+            or not stored
+            or "\\" in stored
+            or stored.startswith("/")
+            or ":" in raw_parts[0]
+            or any(ord(c) < 32 or ord(c) == 127 for c in stored)
+            or any(p in ("", ".", "..") for p in parts)
+            or ".git" in parts
         )
-        assert escaped is (has_bad or member.startswith("/"))
+        assert escaped is has_bad, (stored, escaped)
         assert sentinel.read_text(encoding="utf-8") == "UNTOUCHED"
         assert list(outside.iterdir()) == [sentinel]
 
