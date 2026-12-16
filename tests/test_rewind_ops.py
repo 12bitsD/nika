@@ -11,25 +11,25 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import FinishReason, LoopConfig, ModelResponse, ToolCall
-from support import (
+
+from nika.contracts import SpecialistId
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.feishu_commands import handle_feishu_slash_command
+from nika.runtime.rewind_ops import list_checkpoints, rewind
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
     ScriptedModelProvider,
     build_ledger_store,
     make_scheduler_deps,
 )
 
-from nika.contracts import SpecialistId
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.feishu_commands import handle_feishu_slash_command
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.packs import SpecialistPack
-from nika.rewind_ops import list_checkpoints, rewind
-from nika.scheduler import NikaScheduler
-from nika.workspace import WorkspaceMount, register_workspace_tools
-
 
 def _tool_turn(call_id: str, name: str, args: dict[str, Any]) -> ModelResponse:
     return ModelResponse(
-        tool_calls=[
+        tool_calls=[  # type: ignore[arg-type]
             ToolCall(
                 call_id=call_id,
                 name=name,
@@ -60,7 +60,7 @@ class _RewindEnv:
         self.storage = build_ledger_store(tmp_path / "rewind.db")
         self.ledger = self.storage.ledger
         self.store = self.storage.store
-        from nika.tools import NikaToolRuntime
+        from nika.core.tools import NikaToolRuntime
 
         self.runtime = NikaToolRuntime()
         register_workspace_tools(
@@ -196,7 +196,7 @@ async def test_rewind_chat_truncates_thread_without_touching_files(
 
 
 async def _assert_http_rewind(env: _RewindEnv, t1: str) -> None:
-    from nika.auth import SingleUserAuth
+    from nika.web.auth import SingleUserAuth
 
     tx = RecordedFeishuTransport()
     adapter = FeishuAdapter(
@@ -272,7 +272,7 @@ async def test_rewind_both_and_http_and_slash_entrypoints(
 
 async def test_checkpoint_archive_prunes_to_keep_limit(tmp_path: Path) -> None:
     from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-    from nika.write_journal import JournalEntry
+    from nika.core.write_journal import JournalEntry
 
     storage = build_ledger_store(tmp_path / "prune.db")
     ledger = storage.ledger
@@ -340,7 +340,7 @@ async def test_rewind_both_with_dispatch_child_sessions(tmp_path: Path) -> None:
         ReplyTarget,
         TaskKind,
     )
-    from nika.ledger_records import ChildTaskSpec
+    from nika.storage.ledger_records import ChildTaskSpec
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(
@@ -408,7 +408,7 @@ async def test_rewind_both_with_dispatch_child_sessions(tmp_path: Path) -> None:
 async def test_rewind_backup_restore_recovers_code_chat_and_fts(
     tmp_path: Path,
 ) -> None:
-    from nika import rewind_ops as rw_mod
+    from nika.runtime import rewind_ops as rw_mod
 
     assert pytest is not None and rw_mod is not None
     a = tmp_path / "ws" / "a.py"
@@ -476,8 +476,8 @@ async def test_rewind_rejects_when_dispatch_child_is_running(
     tmp_path: Path,
 ) -> None:
     from nika.contracts import TaskKind
-    from nika.ledger_records import ChildTaskSpec
-    from nika.rewind_ops import RewindBusyError
+    from nika.runtime.rewind_ops import RewindBusyError
+    from nika.storage.ledger_records import ChildTaskSpec
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(
@@ -517,7 +517,7 @@ async def test_rewind_rejects_when_dispatch_child_is_running(
 async def test_rewind_both_invalid_chat_boundary_leaves_files_untouched(
     tmp_path: Path,
 ) -> None:
-    from nika.rewind_ops import RewindError
+    from nika.runtime.rewind_ops import RewindError
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(
@@ -547,7 +547,7 @@ async def test_rewind_both_invalid_chat_boundary_leaves_files_untouched(
 async def test_rewind_both_rolls_back_files_when_db_commit_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika import rewind_ops as rw_mod
+    from nika.runtime import rewind_ops as rw_mod
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(
@@ -580,7 +580,10 @@ async def test_rewind_backups_pruned_to_twenty_per_thread(
 ) -> None:
     from nextloop import utc_now
 
-    from nika.rewind_restore import list_rewind_backups, prune_rewind_backups
+    from nika.runtime.rewind_restore import (
+        list_rewind_backups,
+        prune_rewind_backups,
+    )
 
     storage = build_ledger_store(tmp_path / "bk_prune.db")
     ledger = storage.ledger
@@ -608,9 +611,9 @@ async def test_rewind_backups_pruned_to_twenty_per_thread(
 async def test_rewind_undo_after_checkpoint_pruning_preserves_blobs(
     tmp_path: Path,
 ) -> None:
-    from nika import rewind_ops as rw_mod
     from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-    from nika.write_journal import JournalEntry
+    from nika.core.write_journal import JournalEntry
+    from nika.runtime import rewind_ops as rw_mod
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(
@@ -682,8 +685,8 @@ async def test_rewind_undo_missing_blob_aborts_instead_of_deleting(
 ) -> None:
     import hashlib
 
-    from nika import rewind_ops as rw_mod
-    from nika.rewind_restore import RewindBackupError
+    from nika.runtime import rewind_ops as rw_mod
+    from nika.runtime.rewind_restore import RewindBackupError
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(
@@ -729,8 +732,8 @@ async def test_rewind_undo_missing_blob_aborts_instead_of_deleting(
 async def test_rewind_truncates_session_meta_and_invalidates_caches(
     tmp_path: Path,
 ) -> None:
-    from nika import rewind_ops as rw_mod
-    from nika.history_view import HISTORY_CACHE
+    from nika.runtime import rewind_ops as rw_mod
+    from nika.runtime.history_view import HISTORY_CACHE
 
     a = tmp_path / "ws" / "a.py"
     env = _RewindEnv(

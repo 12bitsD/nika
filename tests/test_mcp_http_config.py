@@ -11,7 +11,7 @@ import httpx
 from nextloop import Completed, ToolCall
 
 from nika.config import load_nika_config
-from nika.mcp_bridge import build_nextloop_mcp_configs
+from nika.skills.mcp_bridge import build_nextloop_mcp_configs
 
 
 def _mock_mcp_client(seen: list[dict[str, Any]]) -> httpx.AsyncClient:
@@ -127,10 +127,9 @@ async def test_mcp_http_config_bridge_resolves_secret_headers_and_calls_server(
 async def test_serve_runtime_builds_mcp_http_specialist_configs(
     tmp_path: Path,
 ) -> None:
-    from support import REPO_ROOT, build_ledger_store
-
     from nika.daemon.assembly import build_configured_serve_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
+    from tests.support import REPO_ROOT, build_ledger_store
 
     home = tmp_path / "home"
     cfg_file = tmp_path / "config.toml"

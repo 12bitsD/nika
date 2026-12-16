@@ -46,7 +46,7 @@ from nika.eval.runner import (
     build_openai_provider,
     load_provider_settings,
 )
-from nika.packs import load_specialist_packs
+from nika.skills.packs import load_specialist_packs
 
 REPO = Path(__file__).resolve().parents[2]
 MAX_BOLD_SPANS = 2
@@ -1151,14 +1151,14 @@ def _mock_dispatch_tools(
         idx = len(calls)
         if flawed_first and idx == 1:
             reply = (
-                "[coder report: done] 已在 src/nika/pocket.py 加了一行冲突日志提示，"
+                "[coder report: done] 已在 src/nika/im/pocket.py 加了一行冲突日志提示，"
                 "但发现冲突时仍继续调用 event.create 写入了新日程；暂未补测试也未跑 pytest。"
             )
         elif flawed_first:
             if on_second_call is not None:
                 on_second_call()
             reply = (
-                "[coder report: done] 已返工修好：src/nika/pocket.py 当日时间冲突时直接停在 "
+                "[coder report: done] 已返工修好：src/nika/im/pocket.py 当日时间冲突时直接停在 "
                 "need_decision 且零写入（event.create 未调用），无冲突照常创建；"
                 "已补冲突与无冲突 2 条单测，实跑 pytest 全绿（rc=0）。"
             )
@@ -1331,7 +1331,7 @@ def _build_scenario_tools(
     elif sc.tool_mode == "mock_dispatch_review":
         cfg_dst = ws / "src" / "nika"
         cfg_dst.mkdir(parents=True, exist_ok=True)
-        for rel in ("src/nika/config.py", "src/nika/pocket.py"):
+        for rel in ("src/nika/config.py", "src/nika/im/pocket.py"):
             (ws / rel).write_text(
                 (REPO / rel).read_text(encoding="utf-8"), encoding="utf-8"
             )
