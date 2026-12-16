@@ -672,6 +672,8 @@ def _register_configured_wiki_tools(
     runtime: NikaToolRuntime,
     cfg: NikaConfig,
     wiki_registry: WikiRegistry | None,
+    *,
+    skill_admin: SkillAdmin | None = None,
 ) -> None:
     if cfg.wikis:
         register_wiki_tool(
@@ -691,6 +693,9 @@ def _register_configured_wiki_tools(
                 repos={
                     name: repo.root_path for name, repo in cfg.wikis.items()
                 },
+                memory_dir=cfg.runtime.memory_dir,
+                skill_admin=skill_admin,
+                cache_dir=cfg.runtime.home_dir / "cache" / "kb_search",
             ),
         )
     if wiki_registry is not None:
@@ -835,7 +840,9 @@ def _assemble_serve_tool_runtime(
         scratch_roots=scratch_roots,
         wiki_repos={name: repo.root_path for name, repo in cfg.wikis.items()},
     )
-    _register_configured_wiki_tools(runtime, cfg, wiki_registry)
+    _register_configured_wiki_tools(
+        runtime, cfg, wiki_registry, skill_admin=skill_admin
+    )
     _register_configured_feishu_doc_tools(
         runtime,
         lark_cli_available=lark_cli_available,
