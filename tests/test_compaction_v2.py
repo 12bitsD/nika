@@ -1467,3 +1467,69 @@ def test_gate_accepts_revoked_marker_with_or_without_brackets() -> None:
     )
     report = validate_compaction_output(out, finish_reason="stop", index=idx)
     assert report.ok, report.issues
+
+
+
+def test_open_handles_carry_forward_across_compaction_epochs() -> None:
+    from nika.core.compaction_v2 import (
+        extract_active_handles,
+        extract_handles_from_messages,
+    )
+
+    epoch_payload = {
+        "summary": (
+            "1. 当前目标：等待分身回包。\n"
+            "3. 活跃外部句柄与待决事项：\n"
+            "- task_0123456789abcdef0123456789abcdef 正在修改压缩模块，等待回包\n"
+            "- job_abc12345 后台评测运行中\n"
+            "- task_ffffffffffffffffffffffffffffffff 已完成并关闭"
+        ),
+        "ledger": "- (none)",
+    }
+    epoch = Event(
+        session_id="s",
+        seq=50,
+        turn=5,
+        step=1,
+        attempt=0,
+        writer_epoch=1,
+        event_id="e50",
+        event_type=EventType.COMPACTION,
+        surface_op=SurfaceOp.EPOCH,
+        payload=epoch_payload,
+        occurred_at="2026-01-01T00:00:00Z",
+        schema_version="2.0",
+    )
+    # After epoch 1, the original message_peer/bash tool results are gone.
+    handles = extract_active_handles([epoch])
+    assert "task_0123456789abcdef0123456789abcdef" in handles.task_ids
+    assert "job_abc12345" in handles.job_ids
+    assert "task_ffffffffffffffffffffffffffffffff" not in handles.task_ids
+
+    # Projected envelope path (auto-compaction) must also carry them forward.
+    envelope = Message(
+        role="user",
+        content="[Constraint ledger]\n- (none)\n\n[Task summary]\n" + epoch_payload["summary"],
+    )
+    m_handles = extract_handles_from_messages([envelope])
+    assert "task_0123456789abcdef0123456789abcdef" in m_handles.task_ids
+    assert "job_abc12345" in m_handles.job_ids
+
+    # A peer reply in the NEW epoch closes the carried task.
+    reply = Event(
+        session_id="s",
+        seq=60,
+        turn=6,
+        step=1,
+        attempt=0,
+        writer_epoch=1,
+        event_id="e60",
+        event_type=EventType.USER_MESSAGE,
+        surface_op=SurfaceOp.APPEND,
+        payload={"content": "[异步回包 | peer_reply_task_0123456789abcdef0123456789abcdef] done"},
+        occurred_at="2026-01-01T00:01:00Z",
+        schema_version="2.0",
+    )
+    after = extract_active_handles([epoch, reply])
+    assert "task_0123456789abcdef0123456789abcdef" not in after.task_ids
+    assert "job_abc12345" in after.job_ids

@@ -111,7 +111,7 @@ _ASYNC_TASK_CLOSE_RES = (
 _JOB_OPEN_RE = re.compile(r"\bjob_id=([A-Za-z0-9_-]+)")
 _JOB_JSON_RE = re.compile(r'"job_id"\s*:\s*"([A-Za-z0-9_-]+)"')
 _TERMINAL_JOB_STATUSES = frozenset(
-    {"exited", "killed", "timeout", "completed", "failed"}
+    {"exited", "killed", "timeout", "completed", "failed", "lost"}
 )
 _CMD_BRANCH_RES = (
     re.compile(
@@ -445,10 +445,53 @@ class _HandleScanner:
         )
 
 
+
+_HANDLE_CARRY_TASK_RE = re.compile(r"\btask_[A-Za-z0-9_-]{8,}\b")
+_HANDLE_CARRY_JOB_RE = re.compile(r"\bjob_[A-Za-z0-9_-]{4,}\b")
+_HANDLE_CLOSED_NEAR_RE = re.compile(
+    r"^(?:[^\n]{0,24}?)(?:已完成|已回包|已取消|已结束|completed|exited|killed|cancelled)",
+    re.I,
+)
+
+
+def _seed_handles_from_compaction(
+    scanner: _HandleScanner, payload: Mapping[str, Any], seq: int
+) -> None:
+    """Carry still-open handles across an epoch boundary before scanning new events."""
+    summary = str(payload.get("summary") or "")
+    scanner.scan_close_markers(summary)
+    raw = payload.get("open_handles")
+    seeded = False
+    if isinstance(raw, Mapping):
+        tids = raw.get("task_ids")
+        jids = raw.get("job_ids")
+        if isinstance(tids, list) or isinstance(jids, list):
+            seeded = True
+            for tid in tids if isinstance(tids, list) else ():
+                if isinstance(tid, str) and tid:
+                    scanner.open_tasks.setdefault(tid, seq)
+            for jid in jids if isinstance(jids, list) else ():
+                if isinstance(jid, str) and jid:
+                    scanner.open_jobs.setdefault(jid, seq)
+    if not seeded and summary:
+        for regex, target in (
+            (_HANDLE_CARRY_TASK_RE, scanner.open_tasks),
+            (_HANDLE_CARRY_JOB_RE, scanner.open_jobs),
+        ):
+            for m in regex.finditer(summary):
+                if not _HANDLE_CLOSED_NEAR_RE.match(summary[m.end() :]):
+                    target.setdefault(m.group(0), seq)
+
 def extract_active_handles(events: Sequence[Event]) -> ActiveHandles:
     """Scan events for still-open peer `task_id`s, detached `job_id`s, and coords."""
     scanner = _HandleScanner()
-    for event in events:
+    start = 0
+    for idx in range(len(events) - 1, -1, -1):
+        if events[idx].event_type == EventType.COMPACTION:
+            _seed_handles_from_compaction(scanner, events[idx].payload, events[idx].seq)
+            start = idx + 1
+            break
+    for event in events[start:]:
         for call_id, name, args in _iter_tool_calls(event):
             scanner.scan_tool_call(call_id, name, args)
         if event.event_type == EventType.TOOL_RESULT:
@@ -476,7 +519,16 @@ def extract_active_handles(events: Sequence[Event]) -> ActiveHandles:
 def extract_handles_from_messages(messages: Sequence[Message]) -> ActiveHandles:
     """Scan projected `Message`s (used by the auto-compaction provider wrapper)."""
     scanner = _HandleScanner()
-    for seq, msg in enumerate(messages, start=1):
+    start_idx = 0
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        content = msg.content.lstrip() if msg.role == "user" else ""
+        if content.startswith("[Constraint ledger]") and "\n\n[Task summary]\n" in content:
+            parsed = parse_compaction_output_v2(content)
+            _seed_handles_from_compaction(scanner, {"summary": parsed.summary}, idx + 1)
+            start_idx = idx + 1
+            break
+    for seq, msg in enumerate(messages[start_idx:], start=start_idx + 1):
         if msg.role == "assistant":
             for call in msg.tool_calls:
                 scanner.scan_tool_call(

@@ -389,6 +389,7 @@ def _v2_failure_telemetry(
         "finish_reason": outcome.finish_reason,
         "retry_count": outcome.retry_count,
         "ledger_item_count": 0,
+        "open_handles": {"task_ids": [], "job_ids": []},
         "prev_compaction_seq": outcome.prev_compaction_seq,
         "detail": outcome.error,
     }
@@ -604,6 +605,14 @@ async def _execute_compact(
         "finish_reason": finish_reason,
         "retry_count": retry_count,
         "ledger_item_count": count_ledger_items(ledger or ""),
+        "open_handles": (
+            {
+                "task_ids": list(v2_outcome.index.handles.task_ids),
+                "job_ids": list(v2_outcome.index.handles.job_ids),
+            }
+            if v2_outcome is not None
+            else {"task_ids": [], "job_ids": []}
+        ),
         "prev_compaction_seq": prev_compaction_seq,
     }
     epoch_events = (
