@@ -174,6 +174,7 @@ class DreamingSessionRef:
 
     thread_key: str
     session_id: str
+    source: str
 
 
 @dataclass(frozen=True)
@@ -303,7 +304,9 @@ def normalize_watch_target_source(
         raw = default
     if raw not in WATCH_TARGET_SOURCES:
         allowed = ", ".join(sorted(WATCH_TARGET_SOURCES))
-        raise ValueError(f"invalid watch target_source: {raw} (allowed: {allowed})")
+        raise ValueError(
+            f"invalid watch target_source: {raw} (allowed: {allowed})"
+        )
     return raw
 
 
@@ -528,9 +531,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             if "group_id" in keys and row["group_id"]
             else None
         ),
-        sort_order=(
-            int(row["sort_order"] or 0) if "sort_order" in keys else 0
-        ),
+        sort_order=(int(row["sort_order"] or 0) if "sort_order" in keys else 0),
         forked_from_thread_key=(
             row["forked_from_thread_key"]
             if "forked_from_thread_key" in keys
@@ -612,9 +613,7 @@ def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
         consecutive_failures=int(row["consecutive_failures"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
-        schedule_id=(
-            str(row["schedule_id"]) if row["schedule_id"] else None
-        ),
+        schedule_id=(str(row["schedule_id"]) if row["schedule_id"] else None),
         target_source=str(row["target_source"] or ""),
         last_run_at=row["last_run_at"],
     )

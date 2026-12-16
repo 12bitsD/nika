@@ -166,6 +166,7 @@ _T = TypeVar("_T")
 
 logger = logging.getLogger(__name__)
 
+
 def _task_status_in(statuses: frozenset[TaskStatus]) -> str:
     """Render a deterministic SQL IN-list from an authoritative set."""
     return ", ".join(f"'{s.value}'" for s in TaskStatus if s in statuses)
@@ -173,9 +174,7 @@ def _task_status_in(statuses: frozenset[TaskStatus]) -> str:
 
 _EXECUTABLE_STATUS_IN = _task_status_in(TASK_EXECUTABLE_STATUSES)
 _OPEN_STATUS_IN = _task_status_in(TASK_OPEN_STATUSES)
-_WAITING_APPROVAL_STATUS_IN = _task_status_in(
-    TASK_WAITING_APPROVAL_STATUSES
-)
+_WAITING_APPROVAL_STATUS_IN = _task_status_in(TASK_WAITING_APPROVAL_STATUSES)
 _TERMINAL_STATUS_IN = _task_status_in(TASK_TERMINAL_STATUSES)
 
 # Product policy exceptions (see P2-S2 FSM contract §1.1):
@@ -449,6 +448,7 @@ CREATE INDEX IF NOT EXISTS watch_events_kind_created_idx
     ON watch_events(kind, created_at);
 """
 
+
 def _thread_filter_clauses(
     source: str | None,
     include_archived: bool,
@@ -460,8 +460,7 @@ def _thread_filter_clauses(
         normalized = normalize_source(source)
         if normalized == "feishu":
             clauses.append(
-                "(source = 'feishu' OR "
-                "source LIKE 'feishu\\_%' ESCAPE '\\')"
+                "(source = 'feishu' OR source LIKE 'feishu\\_%' ESCAPE '\\')"
             )
         else:
             clauses.append("source = ?")
@@ -494,6 +493,7 @@ def _parse_utc_iso(raw: str) -> datetime:
         if parsed.tzinfo is None
         else parsed.astimezone(UTC)
     )
+
 
 _SETTLE_STATUS: dict[ReportStatus | None, TaskStatus] = {
     ReportStatus.NEED_DECISION: TaskStatus.NEED_DECISION,
@@ -845,7 +845,6 @@ class NikaLedger:
             with suppress(FileNotFoundError):
                 candidate.chmod(0o600)
 
-
     def _migrate_v14_locked(self) -> None:
         columns = {
             str(row["name"])
@@ -924,9 +923,7 @@ class NikaLedger:
         msg = str(exc).lower()
         return "locked" in msg or "busy" in msg
 
-    async def _read_fast(
-        self, fn: Callable[[sqlite3.Connection], _T]
-    ) -> _T:
+    async def _read_fast(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """Serve bounded reads on the in-loop WAL snapshot when available."""
         with observe("ledger.read"):
             if self._is_closed_for_caller():
@@ -977,9 +974,7 @@ class NikaLedger:
         fn: Callable[[sqlite3.Connection, int], _T],
     ) -> tuple[int, _T]:
         """Run fn(conn, activity_seq) on one pinned WAL read snapshot."""
-        return await self._read_fast(
-            lambda conn: self._pin_snapshot(conn, fn)
-        )
+        return await self._read_fast(lambda conn: self._pin_snapshot(conn, fn))
 
     async def read_snapshot_locked(
         self,
@@ -1075,9 +1070,7 @@ class NikaLedger:
     ) -> None:
         src = source or "feishu"
         active_sql = (
-            "active_task_id = excluded.active_task_id, "
-            if bind_active
-            else ""
+            "active_task_id = excluded.active_task_id, " if bind_active else ""
         )
         self._conn.execute(
             "INSERT INTO threads("
@@ -1439,11 +1432,13 @@ class NikaLedger:
         if not cleaned:
             return False
         return await self._read_fast(
-            lambda conn: conn.execute(
-                "SELECT 1 FROM ingress_events WHERE event_id = ?",
-                (cleaned,),
-            ).fetchone()
-            is not None
+            lambda conn: (
+                conn.execute(
+                    "SELECT 1 FROM ingress_events WHERE event_id = ?",
+                    (cleaned,),
+                ).fetchone()
+                is not None
+            )
         )
 
     async def try_claim_ingress_event(
@@ -1454,19 +1449,21 @@ class NikaLedger:
         if not cleaned:
             return True
         return await self._run_write(
-            lambda conn: conn.execute(
-                "INSERT INTO ingress_events("
-                "event_id, source, thread_key, task_id, received_at) "
-                "VALUES (?, ?, ?, '', ?) "
-                "ON CONFLICT(event_id) DO NOTHING",
-                (
-                    cleaned,
-                    normalize_source(source),
-                    thread_key,
-                    utc_now(),
-                ),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "INSERT INTO ingress_events("
+                    "event_id, source, thread_key, task_id, received_at) "
+                    "VALUES (?, ?, ?, '', ?) "
+                    "ON CONFLICT(event_id) DO NOTHING",
+                    (
+                        cleaned,
+                        normalize_source(source),
+                        thread_key,
+                        utc_now(),
+                    ),
+                ).rowcount
+                > 0
+            )
         )
 
     async def finalize_ingress_claim(
@@ -1574,19 +1571,23 @@ class NikaLedger:
     async def clear_terminal_task_grants(self) -> int:
         """Clear persisted grants on tasks already settled before a crash."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET granted_approval_scope = '' "
-                f"WHERE status IN ({_TERMINAL_STATUS_IN}) "
-                "AND granted_approval_scope != ''"
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET granted_approval_scope = '' "
+                    f"WHERE status IN ({_TERMINAL_STATUS_IN}) "
+                    "AND granted_approval_scope != ''"
+                ).rowcount
+            )
         )
 
     async def reap_unfinalized_ingress_claims(self) -> int:
         """Drop pre-hydration claims left behind by a crashed process."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "DELETE FROM ingress_events WHERE task_id = ''"
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "DELETE FROM ingress_events WHERE task_id = ''"
+                ).rowcount
+            )
         )
 
     async def get_control_receipt(
@@ -1861,9 +1862,8 @@ class NikaLedger:
             prompt = f"[从中断任务 {row['task_id']} 续跑] {row['prompt']}"
             if note.strip():
                 prompt += f"\n[续跑补充] {note.strip()}"
-            target = (
-                _decode_target(row["reply_target_json"])
-                or ReplyTarget(ReplyKind.WEB_ONLY)
+            target = _decode_target(row["reply_target_json"]) or ReplyTarget(
+                ReplyKind.WEB_ONLY
             )
             src = normalize_source(source)
             envelope = IngressEnvelope(
@@ -1930,11 +1930,7 @@ class NikaLedger:
                 )
                 created = replace(created, plan_taint=True)
         self._record_ingress_event_locked(envelope, created.task_id, now)
-        focus = (
-            None
-            if str(specialist) == WISH_SPECIALIST
-            else str(specialist)
-        )
+        focus = None if str(specialist) == WISH_SPECIALIST else str(specialist)
         if bind_active:
             self._bind_active_thread_locked(
                 envelope.thread_key,
@@ -2012,10 +2008,9 @@ class NikaLedger:
         if envelope.send_mode == "queue":
             # Read-only check: blocked rows decide START_NEW,
             # never get rewritten.
-            agent_decision_or_blocked = (
-                str(agent_row["status"])
-                in {s.value for s in _ROUTE_DECISION_OR_BLOCKED}
-            )
+            agent_decision_or_blocked = str(agent_row["status"]) in {
+                s.value for s in _ROUTE_DECISION_OR_BLOCKED
+            }
             if (
                 decision_row is not None
                 or active_row is not None
@@ -2118,12 +2113,14 @@ class NikaLedger:
     ) -> bool:
         """Switch the focused specialist; return False if thread is missing."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE threads SET focus_specialist = ?, updated_at = ? "
-                "WHERE thread_key = ?",
-                (specialist, utc_now(), thread_key),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE threads SET focus_specialist = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (specialist, utc_now(), thread_key),
+                ).rowcount
+                > 0
+            )
         )
 
     async def compare_and_set_focus_specialist(
@@ -2131,12 +2128,14 @@ class NikaLedger:
     ) -> bool:
         """Switch focus only if it still matches expected (avoids clobbering)."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE threads SET focus_specialist = ?, updated_at = ? "
-                "WHERE thread_key = ? AND focus_specialist = ?",
-                (specialist, utc_now(), thread_key, expected),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE threads SET focus_specialist = ?, updated_at = ? "
+                    "WHERE thread_key = ? AND focus_specialist = ?",
+                    (specialist, utc_now(), thread_key, expected),
+                ).rowcount
+                > 0
+            )
         )
 
     async def create_card_agent_task(self, spec: ChildTaskSpec) -> TaskRecord:
@@ -3008,9 +3007,7 @@ class NikaLedger:
             ).fetchall()
             now = utc_now()
             ids = [str(r["task_id"]) for r in rows]
-            root_ids = [
-                str(r["task_id"]) for r in rows if int(r["_is_root"])
-            ]
+            root_ids = [str(r["task_id"]) for r in rows if int(r["_is_root"])]
             ph = ",".join("?" for _ in ids)
             conn.execute(
                 f"UPDATE tasks SET status = 'failed', "
@@ -3047,13 +3044,15 @@ class NikaLedger:
     ) -> bool:
         """Atomically cancel a still-queued task on thread_key."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET status = ?, waiting_approval_json = '', "
-                "updated_at = ? "
-                "WHERE task_id = ? AND thread_key = ? AND status = 'queued'",
-                (TaskStatus.FAILED.value, utc_now(), task_id, thread_key),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET status = ?, waiting_approval_json = '', "
+                    "updated_at = ? "
+                    "WHERE task_id = ? AND thread_key = ? AND status = 'queued'",
+                    (TaskStatus.FAILED.value, utc_now(), task_id, thread_key),
+                ).rowcount
+                > 0
+            )
         )
 
     def _read_card_agents_sync(
@@ -3256,9 +3255,8 @@ class NikaLedger:
                     if approval_scope is not None
                     else _approval_scope_from_text(summary)
                 )
-                if (
-                    scope != task.pending_approval_scope
-                    or summary != (task.summary or "")
+                if scope != task.pending_approval_scope or summary != (
+                    task.summary or ""
                 ):
                     # Scope/reason changed: drop stale snapshot so delivery
                     # rebuilds the brief from the live store (no IO in lock).
@@ -3353,9 +3351,7 @@ class NikaLedger:
                 )
             return bool(updated)
 
-    def _insert_handoff_child_locked(
-        self, task: TaskRecord, now: str
-    ) -> str:
+    def _insert_handoff_child_locked(self, task: TaskRecord, now: str) -> str:
         call_id = f"handoff_{task.task_id}"
         found = self._conn.execute(
             "SELECT task_id FROM tasks WHERE parent_task_id = ? "
@@ -3404,8 +3400,7 @@ class NikaLedger:
         with self._write_tx() as conn:
             task = self._require_task_locked(task_id)
             blocked_retry = (
-                task.status == TaskStatus.BLOCKED
-                and not task.final_message_id
+                task.status == TaskStatus.BLOCKED and not task.final_message_id
             )
             if task.stop_reason or (
                 task.status not in TASK_OPEN_STATUSES and not blocked_retry
@@ -3416,9 +3411,7 @@ class NikaLedger:
             )
             snapshot = ""
             if next_status == TaskStatus.NEED_DECISION:
-                snapshot = (
-                    waiting_approval_json or task.waiting_approval_json
-                )
+                snapshot = waiting_approval_json or task.waiting_approval_json
                 if not snapshot:
                     snapshot = fallback_waiting_approval_snapshot(
                         plan_json=task.plan_json,
@@ -3463,9 +3456,7 @@ class NikaLedger:
             )
             return _row_to_task(updated)
 
-    def _settle_handoff_thread_locked(
-        self, task: TaskRecord, now: str
-    ) -> None:
+    def _settle_handoff_thread_locked(self, task: TaskRecord, now: str) -> None:
         if task.specialist == SpecialistId.MAIN and not task.handoff_target:
             return
         cid = self._insert_handoff_child_locked(task, now)
@@ -3798,12 +3789,14 @@ class NikaLedger:
     async def _set_thread_stamp(self, thread_key: str, column: str) -> bool:
         now = utc_now()
         return await self._run_write(
-            lambda conn: conn.execute(
-                f"UPDATE threads SET {column} = ?, updated_at = ? "
-                "WHERE thread_key = ?",
-                (now, now, thread_key),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    f"UPDATE threads SET {column} = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (now, now, thread_key),
+                ).rowcount
+                > 0
+            )
         )
 
     async def get_latest_failed_task(
@@ -3887,9 +3880,7 @@ class NikaLedger:
             now = utc_now()
             snapshot = waiting_approval_json
             if not snapshot:
-                brief = plan_brief_from_json(
-                    plan_json, scope="plan_approval"
-                )
+                brief = plan_brief_from_json(plan_json, scope="plan_approval")
                 snapshot = (
                     encode_waiting_approval(brief, requested_at=now)
                     if brief is not None
@@ -4002,12 +3993,14 @@ class NikaLedger:
     async def unarchive_thread(self, thread_key: str) -> bool:
         """Restore an archived thread back to the default sidebar list."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE threads SET archived_at = NULL, updated_at = ? "
-                "WHERE thread_key = ?",
-                (utc_now(), thread_key),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE threads SET archived_at = NULL, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (utc_now(), thread_key),
+                ).rowcount
+                > 0
+            )
         )
 
     async def mark_thread_dreamed_if_idle(self, thread_key: str) -> bool:
@@ -4141,9 +4134,7 @@ class NikaLedger:
 
         return await self._run_write(_mark)
 
-    async def session_input_owner_map(
-        self, session_id: str
-    ) -> dict[str, bool]:
+    async def session_input_owner_map(self, session_id: str) -> dict[str, bool]:
         """Map input_id (ingress event_id) -> authenticated is_owner flag."""
 
         def _fetch() -> dict[str, bool]:
@@ -4155,9 +4146,7 @@ class NikaLedger:
                 "AND t.origin_event_id != ''",
                 (session_id,),
             ).fetchall()
-            return {
-                str(r["input_id"]): bool(r["is_owner"]) for r in rows
-            }
+            return {str(r["input_id"]): bool(r["is_owner"]) for r in rows}
 
         return await self._locked(_fetch)
 
@@ -4250,16 +4239,16 @@ class NikaLedger:
             else:
                 join_cond += " AND t.source = ?"
                 join_params.append(norm)
-        visible_cond = (
-            "1 = 1" if include_archived else "t.archived_at IS NULL"
-        )
+        visible_cond = "1 = 1" if include_archived else "t.archived_at IS NULL"
         group_rows = conn.execute(
             "SELECT g.group_id, g.name, g.sort_order, g.collapsed, "
             "g.created_at, "
             "COUNT(t.thread_key) AS total_count, "
-            "COUNT(CASE WHEN " + visible_cond
+            "COUNT(CASE WHEN "
+            + visible_cond
             + " THEN t.thread_key END) AS thread_count, "
-            "COALESCE(SUM(CASE WHEN " + visible_cond
+            "COALESCE(SUM(CASE WHEN "
+            + visible_cond
             + " AND t.active_task_id IS NOT NULL "
             "THEN 1 ELSE 0 END), 0) AS active_count "
             "FROM thread_groups g LEFT JOIN threads t ON "
@@ -4315,9 +4304,7 @@ class NikaLedger:
                 [*base_params, bounded],
             ).fetchall()
         else:
-            expanded = [g.group_id for g in groups if not g.collapsed][
-                :25
-            ]
+            expanded = [g.group_id for g in groups if not g.collapsed][:25]
             branch_sql = (
                 "SELECT rowid AS _rid, thread_key, updated_at, sort_order "
                 f"FROM threads WHERE {where_sql} "
@@ -4411,9 +4398,7 @@ class NikaLedger:
                 limit=limit,
                 ungrouped_after=ungrouped_after,
             )
-            open_activity, group_active = self._read_open_activity_sync(
-                conn
-            )
+            open_activity, group_active = self._read_open_activity_sync(conn)
             prompts: dict[str, str] = {}
             if include_prompts:
                 keys = [t.thread_key for t in threads if not t.custom_title]
@@ -4472,7 +4457,8 @@ class NikaLedger:
             if sets:
                 params.append(group_id)
                 cur = conn.execute(
-                    "UPDATE thread_groups SET " + ", ".join(sets)
+                    "UPDATE thread_groups SET "
+                    + ", ".join(sets)
                     + " WHERE group_id = ?",
                     params,
                 )
@@ -4638,9 +4624,7 @@ class NikaLedger:
         placeholders = ",".join("?" for _ in keys)
 
         def _query() -> dict[str, str]:
-            return self._read_first_prompts_sync(
-                self._conn, keys, placeholders
-            )
+            return self._read_first_prompts_sync(self._conn, keys, placeholders)
 
         return await self._locked(_query)
 
@@ -4667,12 +4651,14 @@ class NikaLedger:
         """Persist a user-defined title (<=20 chars; empty clears override)."""
         cleaned = normalize_custom_title(title)
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE threads SET custom_title = ?, updated_at = ? "
-                "WHERE thread_key = ?",
-                (cleaned, utc_now(), thread_key),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE threads SET custom_title = ?, updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (cleaned, utc_now(), thread_key),
+                ).rowcount
+                > 0
+            )
         )
 
     async def mark_thread_read(self, thread_key: str, seq: int) -> int:
@@ -4743,12 +4729,11 @@ class NikaLedger:
         out: dict[str, tuple[int, int]] = {}
         for start in range(0, len(ids), 200):
             chunk = ids[start : start + 200]
+
             def _read_chunk(
                 conn: sqlite3.Connection, batch: Sequence[str] = chunk
             ) -> list[sqlite3.Row]:
-                return self._read_seq_ranges_chunk_sync(
-                    conn, thread_key, batch
-                )
+                return self._read_seq_ranges_chunk_sync(conn, thread_key, batch)
 
             rows = await self._read_fast(_read_chunk)
             self._collect_seq_ranges(rows, out)
@@ -4820,8 +4805,7 @@ class NikaLedger:
                 out.append(
                     ThreadTitleMatch(
                         thread=th,
-                        title=display_thread_title(th, auto)
-                        or th.thread_key,
+                        title=display_thread_title(th, auto) or th.thread_key,
                         session_id=str(row["resolved_sid"] or ""),
                     )
                 )
@@ -4880,7 +4864,9 @@ class NikaLedger:
             )
         )
         if not hits:
-            return (hits, truncated, reason) if with_reason else (hits, truncated)
+            return (
+                (hits, truncated, reason) if with_reason else (hits, truncated)
+            )
         keys = list(dict.fromkeys(h.thread_key for h in hits))
         threads = await self.get_threads_by_keys(keys)
         visible = [
@@ -4889,7 +4875,11 @@ class NikaLedger:
             if (th := threads.get(h.thread_key)) is not None
             and th.purged_at is None
         ]
-        return (visible, truncated, reason) if with_reason else (visible, truncated)
+        return (
+            (visible, truncated, reason)
+            if with_reason
+            else (visible, truncated)
+        )
 
     async def create_schedule(
         self,
@@ -5381,60 +5371,70 @@ class NikaLedger:
     async def mark_async_reply_delivered(self, task_id: str) -> bool:
         """Record that an async child result was steered or queued to main."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET reply_delivered_at = ?, "
-                "reply_claimed_at = NULL "
-                "WHERE task_id = ? AND reply_delivered_at IS NULL",
-                (utc_now(), task_id),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET reply_delivered_at = ?, "
+                    "reply_claimed_at = NULL "
+                    "WHERE task_id = ? AND reply_delivered_at IS NULL",
+                    (utc_now(), task_id),
+                ).rowcount
+                > 0
+            )
         )
 
     async def claim_async_reply_delivery(self, task_id: str) -> bool:
         """Atomically claim in-flight steer without marking delivered."""
         stale_before = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET reply_claimed_at = ? "
-                "WHERE task_id = ? AND reply_delivered_at IS NULL "
-                "AND (reply_claimed_at IS NULL OR reply_claimed_at < ?) "
-                "AND stop_reason = '' AND async_wait = 1",
-                (utc_now(), task_id, stale_before),
-            ).rowcount
-            == 1
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET reply_claimed_at = ? "
+                    "WHERE task_id = ? AND reply_delivered_at IS NULL "
+                    "AND (reply_claimed_at IS NULL OR reply_claimed_at < ?) "
+                    "AND stop_reason = '' AND async_wait = 1",
+                    (utc_now(), task_id, stale_before),
+                ).rowcount
+                == 1
+            )
         )
 
     async def release_async_reply_claim(self, task_id: str) -> bool:
         """Release an unconsumed steer claim so wake task can be queued."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET reply_claimed_at = NULL "
-                "WHERE task_id = ? AND reply_delivered_at IS NULL",
-                (task_id,),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET reply_claimed_at = NULL "
+                    "WHERE task_id = ? AND reply_delivered_at IS NULL",
+                    (task_id,),
+                ).rowcount
+                > 0
+            )
         )
 
     async def clear_stale_async_reply_claims(self) -> int:
         """Clear in-flight steer claims left behind by a daemon crash."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET reply_claimed_at = NULL "
-                "WHERE reply_claimed_at IS NOT NULL "
-                "AND reply_delivered_at IS NULL"
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET reply_claimed_at = NULL "
+                    "WHERE reply_claimed_at IS NOT NULL "
+                    "AND reply_delivered_at IS NULL"
+                ).rowcount
+            )
         )
 
     async def promote_dispatch_async(self, task_id: str) -> bool:
         """Atomically flip a still-queued sync dispatch to detached async."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE tasks SET async_wait = 1, updated_at = ? "
-                f"WHERE task_id = ? AND status IN ({_EXECUTABLE_STATUS_IN}) "
-                "AND kind = 'dispatch' AND async_wait = 0",
-                (utc_now(), task_id),
-            ).rowcount
-            > 0
+            lambda conn: (
+                conn.execute(
+                    "UPDATE tasks SET async_wait = 1, updated_at = ? "
+                    f"WHERE task_id = ? AND status IN ({_EXECUTABLE_STATUS_IN}) "
+                    "AND kind = 'dispatch' AND async_wait = 0",
+                    (utc_now(), task_id),
+                ).rowcount
+                > 0
+            )
         )
 
     async def list_unwoken_detached_children(
@@ -5549,9 +5549,7 @@ class NikaLedger:
             (session_id, final_message_id),
         )
 
-    async def has_accepted_input(
-        self, session_id: str, input_id: str
-    ) -> bool:
+    async def has_accepted_input(self, session_id: str, input_id: str) -> bool:
         """Read-only check for nextloop INPUT_ACCEPTED(input_id)."""
 
         def _query(conn: sqlite3.Connection) -> bool:
@@ -5644,9 +5642,7 @@ class NikaLedger:
                 (idempotency_key,),
             ).fetchone()
             if row is None:
-                raise LookupError(
-                    f"Outbox intent missing: {idempotency_key}"
-                )
+                raise LookupError(f"Outbox intent missing: {idempotency_key}")
             return _row_to_outbox(row)
 
         return await self._run_write(_insert)
@@ -5677,13 +5673,15 @@ class NikaLedger:
         ).isoformat()
         now = utc_now()
         claimed = await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET claimed_at = ? "
-                "WHERE outbox_id = ? AND status = 'pending' "
-                "AND (claimed_at = '' OR claimed_at < ?)",
-                (now, outbox_id, stale),
-            ).rowcount
-            == 1
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET claimed_at = ? "
+                    "WHERE outbox_id = ? AND status = 'pending' "
+                    "AND (claimed_at = '' OR claimed_at < ?)",
+                    (now, outbox_id, stale),
+                ).rowcount
+                == 1
+            )
         )
         return now if claimed else ""
 
@@ -5692,22 +5690,26 @@ class NikaLedger:
     ) -> bool:
         """Release an in-flight claim without recording a failure."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET claimed_at = '' "
-                "WHERE outbox_id = ? AND status = 'pending' "
-                "AND (? = '' OR claimed_at = ?)",
-                (outbox_id, claim, claim),
-            ).rowcount
-            == 1
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET claimed_at = '' "
+                    "WHERE outbox_id = ? AND status = 'pending' "
+                    "AND (? = '' OR claimed_at = ?)",
+                    (outbox_id, claim, claim),
+                ).rowcount
+                == 1
+            )
         )
 
     async def clear_stale_outbox_claims(self) -> int:
         """Reclaim in-flight outbox rows left behind by a daemon crash."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET claimed_at = '' "
-                "WHERE status = 'pending' AND claimed_at != ''"
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET claimed_at = '' "
+                    "WHERE status = 'pending' AND claimed_at != ''"
+                ).rowcount
+            )
         )
 
     async def cleanup_outbox_history(
@@ -5718,14 +5720,16 @@ class NikaLedger:
             datetime.now(UTC) - timedelta(days=max(0, retention_days))
         ).isoformat()
         return await self._run_write(
-            lambda conn: conn.execute(
-                "DELETE FROM delivery_outbox WHERE rowid IN ("
-                "  SELECT rowid FROM delivery_outbox "
-                "  WHERE status IN ('acked', 'superseded') "
-                "  AND updated_at < ? ORDER BY updated_at ASC LIMIT ?"
-                ")",
-                (cutoff, max(1, limit)),
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "DELETE FROM delivery_outbox WHERE rowid IN ("
+                    "  SELECT rowid FROM delivery_outbox "
+                    "  WHERE status IN ('acked', 'superseded') "
+                    "  AND updated_at < ? ORDER BY updated_at ASC LIMIT ?"
+                    ")",
+                    (cutoff, max(1, limit)),
+                ).rowcount
+            )
         )
 
     async def mark_outbox_sent(
@@ -5770,24 +5774,28 @@ class NikaLedger:
     ) -> bool:
         """Record a failed send attempt while keeping the row pending."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET attempts = attempts + 1, "
-                "last_error = ?, claimed_at = '', updated_at = ? "
-                "WHERE outbox_id = ? AND status = 'pending' "
-                "AND (? = '' OR claimed_at = ?)",
-                (error[:1000], utc_now(), outbox_id, claim, claim),
-            ).rowcount
-            == 1
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET attempts = attempts + 1, "
+                    "last_error = ?, claimed_at = '', updated_at = ? "
+                    "WHERE outbox_id = ? AND status = 'pending' "
+                    "AND (? = '' OR claimed_at = ?)",
+                    (error[:1000], utc_now(), outbox_id, claim, claim),
+                ).rowcount
+                == 1
+            )
         )
 
     async def ack_sent_outbox_for_task(self, task_id: str) -> int:
         """Mark sent outbox rows acked once their task is settled."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET status = 'acked', "
-                "updated_at = ? WHERE task_id = ? AND status = 'sent'",
-                (utc_now(), task_id),
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET status = 'acked', "
+                    "updated_at = ? WHERE task_id = ? AND status = 'sent'",
+                    (utc_now(), task_id),
+                ).rowcount
+            )
         )
 
     async def supersede_outbox_for_task(
@@ -5795,25 +5803,29 @@ class NikaLedger:
     ) -> int:
         """Cancel pending outbox rows for a stopped or decided task."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET status = 'superseded', "
-                "claimed_at = '', updated_at = ? "
-                "WHERE task_id = ? AND status = 'pending' "
-                "AND (? IS NULL OR kind = ?)",
-                (utc_now(), task_id, kind, kind),
-            ).rowcount
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET status = 'superseded', "
+                    "claimed_at = '', updated_at = ? "
+                    "WHERE task_id = ? AND status = 'pending' "
+                    "AND (? IS NULL OR kind = ?)",
+                    (utc_now(), task_id, kind, kind),
+                ).rowcount
+            )
         )
 
     async def supersede_outbox_row(self, outbox_id: str) -> bool:
         """Cancel a single pending outbox row (e.g. orphaned task)."""
         return await self._run_write(
-            lambda conn: conn.execute(
-                "UPDATE delivery_outbox SET status = 'superseded', "
-                "claimed_at = '', updated_at = ? "
-                "WHERE outbox_id = ? AND status = 'pending'",
-                (utc_now(), outbox_id),
-            ).rowcount
-            == 1
+            lambda conn: (
+                conn.execute(
+                    "UPDATE delivery_outbox SET status = 'superseded', "
+                    "claimed_at = '', updated_at = ? "
+                    "WHERE outbox_id = ? AND status = 'pending'",
+                    (utc_now(), outbox_id),
+                ).rowcount
+                == 1
+            )
         )
 
     async def has_outbox_intent(
@@ -5835,9 +5847,7 @@ class NikaLedger:
     ) -> tuple[OutboxRecord, ...]:
         """List pending outbound intents in creation order."""
 
-        stale = (
-            datetime.now(UTC) - timedelta(seconds=120)
-        ).isoformat()
+        stale = (datetime.now(UTC) - timedelta(seconds=120)).isoformat()
 
         def _read(conn: sqlite3.Connection) -> tuple[OutboxRecord, ...]:
             rows = conn.execute(

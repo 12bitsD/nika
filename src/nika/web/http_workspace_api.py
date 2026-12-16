@@ -45,7 +45,7 @@ from nika.workspace.workspace_browser import (
 )
 
 from .http_auth import _require_web_auth
-from .http_client_api import _MAX_CLIENT_JSON_BYTES, _workspace_syntax_error
+from .http_client_api import _MAX_CLIENT_JSON_BYTES
 from .http_errors import ERR_INVALID_JSON
 
 if TYPE_CHECKING:
@@ -171,7 +171,6 @@ def _etag_matches(header: str, etag: str) -> bool:
 
 
 class WorkspaceApi:
-
     def __init__(
         self,
         deps: HttpDaemonDeps,
@@ -181,9 +180,9 @@ class WorkspaceApi:
         self._deps = deps
         self._devices = devices or DeviceDirectory(deps.device_link)
         self._git = WorkspaceGitReader(asyncio.Semaphore(2))
-        self._index_cache: OrderedDict[
-            str, tuple[float, FileIndex]
-        ] = OrderedDict()
+        self._index_cache: OrderedDict[str, tuple[float, FileIndex]] = (
+            OrderedDict()
+        )
         self._index_locks: dict[str, asyncio.Lock] = {}
         self._status_inflight: dict[str, asyncio.Task[dict[str, Any]]] = {}
         self._workspaces_cache: tuple[float, dict[str, Any]] | None = None
@@ -268,9 +267,7 @@ class WorkspaceApi:
             return _json({"error": "thread_not_found"}, status_code=404)
         err_code = await self._devices.check_remote(device)
         if err_code is not None:
-            return _json(
-                {"error": err_code, "device": device}, status_code=409
-            )
+            return _json({"error": err_code, "device": device}, status_code=409)
         await self._deps.ledger.set_thread_device(tk, device)
         return _json({"ok": True, "thread_key": tk, "device": device})
 
@@ -368,14 +365,27 @@ class WorkspaceApi:
             recent = await self._deps.ledger.list_recent_thread_workspaces(
                 limit=20
             )
+        deadline = time.monotonic() + _WORKSPACES_BUDGET_SECONDS
         candidates = await asyncio.to_thread(
             self._scan_candidates_sync, roots, recent
         )
         entries: list[dict[str, Any]] = []
         probe_map: dict[asyncio.Task[bool | None], dict[str, Any]] = {}
         probes = 0
+        timed_out = False
         for eff, last_used in candidates:
-            info = await asyncio.to_thread(lightweight_git_info, eff)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                info = await asyncio.wait_for(
+                    asyncio.to_thread(lightweight_git_info, eff),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                timed_out = True
+                break
             is_repo = bool(info and info.get("is_repo"))
             item: dict[str, Any] = {
                 "name": eff.root_path.name or eff.display_name,
@@ -391,10 +401,12 @@ class WorkspaceApi:
             if is_repo and probes < _WORKSPACES_MAX_DIRTY_PROBES:
                 probes += 1
                 probe_map[asyncio.create_task(self._probe_dirty(eff))] = item
-        timed_out = False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
         if probe_map:
             _, pending = await asyncio.wait(
-                list(probe_map), timeout=_WORKSPACES_BUDGET_SECONDS
+                list(probe_map), timeout=max(0.0, remaining)
             )
             if pending:
                 timed_out = True
@@ -563,9 +575,7 @@ class WorkspaceApi:
             task.add_done_callback(_done)
         return await asyncio.shield(task)
 
-    async def _active_dir_for(
-        self, tk: str, eff: EffectiveRoot
-    ) -> str:
+    async def _active_dir_for(self, tk: str, eff: EffectiveRoot) -> str:
         tracker = self._tracker()
         acts = tracker.activities(tk, limit=40) if tracker else ()
         cwd = ""
@@ -620,7 +630,9 @@ class WorkspaceApi:
             )
         git_info = await asyncio.to_thread(lightweight_git_info, eff)
         if git_info is None:
-            status = await self._git_status_singleflight(eff, include_untracked=False)
+            status = await self._git_status_singleflight(
+                eff, include_untracked=False
+            )
             git_info = {
                 k: v
                 for k, v in status.items()

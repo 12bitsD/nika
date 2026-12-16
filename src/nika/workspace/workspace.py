@@ -34,6 +34,7 @@ from nextloop import (
     ToolExecutionMode,
     ToolOutcome,
     ToolSpec,
+    UncertainSettled,
 )
 
 from nika.contracts import SpecialistId, is_btw_session
@@ -136,7 +137,10 @@ def _allowed_roots_for(
 
 
 async def _session_explicit_workspace(
-    runtime: NikaToolRuntime, session_id: str, roots: Sequence[Path]
+    runtime: NikaToolRuntime,
+    session_id: str,
+    roots: Sequence[Path],
+    ledger: Any | None = None,
 ) -> Path | None:
     """Resolve a valid explicit /ws binding when no worktree owns this session.
 
@@ -150,7 +154,7 @@ async def _session_explicit_workspace(
     ident = runtime.get_identity(session_id)
     if ident is None or ident.specialist == SpecialistId.TOP_TALENT:
         return None
-    ledger = runtime.watch_ledger or runtime.plan_ledger
+    ledger = runtime.watch_ledger or runtime.plan_ledger or ledger
     if ledger is None or not ident.task_id:
         return None
     task = await ledger.get_task(ident.task_id)
@@ -365,9 +369,7 @@ def _over_diff_byte_cap(text: str) -> bool:
     return len(text.encode("utf-8", errors="surrogatepass")) > _DIFF_MAX_BYTES
 
 
-def _count_line_changes(
-    before: list[str], after: list[str]
-) -> tuple[int, int]:
+def _count_line_changes(before: list[str], after: list[str]) -> tuple[int, int]:
     matcher = difflib.SequenceMatcher(None, before, after, autojunk=True)
     added = 0
     removed = 0
@@ -500,9 +502,7 @@ def _grep_single_file(
 
 def _is_pruned_dir(name: str, extra: frozenset[str]) -> bool:
     return (
-        name in _PRUNED_WALK_DIRS
-        or name in extra
-        or name.endswith(".egg-info")
+        name in _PRUNED_WALK_DIRS or name in extra or name.endswith(".egg-info")
     )
 
 
@@ -628,6 +628,7 @@ def _bash_executable() -> str:
     raise FileNotFoundError(
         "Git Bash was not found; install Git for Windows or set NIKA_BASH_PATH"
     )
+
 
 # Git's built-in empty tree disables working-tree .gitattributes without
 # failing (unlike GIT_ATTR_SOURCE=/dev/null, which Git 2.47 rejects with
@@ -813,9 +814,11 @@ _GIT_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]")
 def _bare_config_has_worktree(git_dir: Path) -> bool:
     for cfg_name in ("config", "config.worktree"):
         try:
-            lines = (git_dir / cfg_name).read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            lines = (
+                (git_dir / cfg_name)
+                .read_text(encoding="utf-8", errors="replace")
+                .splitlines()
+            )
         except OSError:
             continue
         in_core = False
@@ -1003,8 +1006,10 @@ async def run_plan_readonly_command(
         except PermissionError as exc:
             return Completed(str(exc), is_error=True)
     try:
-        with nullcontext() if not is_git else _readonly_git_index_env(
-            git_sub, cwd, env, git_args
+        with (
+            nullcontext()
+            if not is_git
+            else _readonly_git_index_env(git_sub, cwd, env, git_args)
         ):
             result = await run_bounded_process(
                 argv,
@@ -1274,6 +1279,11 @@ class _WorkspaceToolSet:
                     is_error=True,
                 )
             return device, None
+        if (
+            self._device_link is None
+            and getattr(self._runtime, "device_link", None) is None
+        ):
+            return "local", None
         ledger = (
             self._ledger
             or getattr(self._runtime, "watch_ledger", None)
@@ -1289,9 +1299,7 @@ class _WorkspaceToolSet:
             return "local", None
         return thread.device or "local", None
 
-    async def _session_guard_state(
-        self, session_id: str
-    ) -> tuple[str, bool]:
+    async def _session_guard_state(self, session_id: str) -> tuple[str, bool]:
         ledger = (
             self._ledger
             or getattr(self._runtime, "watch_ledger", None)
@@ -1313,10 +1321,12 @@ class _WorkspaceToolSet:
     async def _bash_remote(
         self, device: str, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
+        tag = f"[device={device} · remote shell; file tools remain local]"
         if self._device_link is None:
             return Completed(
-                f"Remote bash on device '{device}' requires [device_link] "
-                "configuration and the `dl` binary; refusing local fallback.",
+                f"{tag}\nRemote bash on device '{device}' requires "
+                "[device_link] configuration and the `dl` binary; "
+                "refusing local fallback.",
                 is_error=True,
             )
         detach = bool(args.get("detach", False))
@@ -1335,13 +1345,18 @@ class _WorkspaceToolSet:
             detach=detach,
         )
         outcome = await self._device_link.exec_remote(req, ctx.cancel)
-        if (
-            isinstance(outcome, Completed)
-            and outcome.is_error
-            and device not in outcome.content
-        ):
+        if isinstance(outcome, Completed):
             return Completed(
-                f"[device={device}] {outcome.content}", is_error=True
+                f"{tag}\n{outcome.content}",
+                is_error=outcome.is_error,
+                structured=outcome.structured,
+            )
+        if isinstance(outcome, UncertainSettled):
+            return UncertainSettled(f"{tag}\n{outcome.content}")
+        if isinstance(outcome, Cancelled):
+            return Cancelled(
+                settled=outcome.settled,
+                partial_content=f"{tag}\n{outcome.partial_content}",
             )
         return outcome
 
@@ -1371,7 +1386,7 @@ class _WorkspaceToolSet:
             )
         try:
             cwd, roots = await resolve_session_readonly_bash_target(
-                self._runtime, ctx.session_id, raw_cwd
+                self._runtime, ctx.session_id, raw_cwd, ledger=self._ledger
             )
         except (OSError, RuntimeError, PermissionError) as exc:
             return Completed(str(exc), is_error=True)
@@ -1401,9 +1416,7 @@ class _WorkspaceToolSet:
 
             from .watch_guard import isolated_watch_env
 
-            with tempfile.TemporaryDirectory(
-                prefix="nika-watch-gh-"
-            ) as gh_dir:
+            with tempfile.TemporaryDirectory(prefix="nika-watch-gh-") as gh_dir:
                 env = isolated_watch_env(self._env, gh_dir)
                 return await run_plan_readonly_command(
                     str(args["command"]),
@@ -1470,7 +1483,10 @@ class _WorkspaceToolSet:
                 raw_cwd = str(wt.path)
             else:
                 ws = await _session_explicit_workspace(
-                    self._runtime, ctx.session_id, self._mount.roots
+                    self._runtime,
+                    ctx.session_id,
+                    self._mount.roots,
+                    ledger,
                 )
                 if ws is not None and ws.is_dir():
                     raw_cwd = str(ws)
@@ -1511,9 +1527,7 @@ class _WorkspaceToolSet:
 
             from .watch_guard import isolated_watch_env
 
-            with tempfile.TemporaryDirectory(
-                prefix="nika-watch-gh-"
-            ) as gh_dir:
+            with tempfile.TemporaryDirectory(prefix="nika-watch-gh-") as gh_dir:
                 env = isolated_watch_env(self._env, gh_dir)
                 return await _run_bash_command(
                     str(args["command"]), cwd, env, limit
@@ -1539,7 +1553,6 @@ def register_workspace_tools(
     runtime.workspace_mount = mount
     toolset = _WorkspaceToolSet(
         runtime, mount, clean_env, device_link, local_jobs, ledger=ledger
-
     )
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]

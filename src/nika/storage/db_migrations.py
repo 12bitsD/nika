@@ -647,9 +647,7 @@ def migrate_v18(
 def migrate_v20(
     conn: sqlite3.Connection,
 ) -> None:
-    cols = {
-        str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)")
-    }
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)")}
     if not cols:
         return
     if "workspace" not in cols:
