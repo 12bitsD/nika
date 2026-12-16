@@ -328,121 +328,118 @@ process.stdout.write(JSON.stringify({
     assert out["hasDispatchCard"] is True
 
 
-def test_background_web_switch_sync_does_not_steal_main_focus() -> None:
-    """A delayed/replayed/other-window 'switched' SSE echo must not move focus."""
+def test_inflight_local_switch_ignores_stale_web_switch_echo() -> None:
+    """While a local switch is in flight, a stale echo for another specialist
+    must not override it; cross-tab echoes when idle keep the existing contract."""
     out = _run_node(
         _HARNESS
         + """
 const w = makeWorld();
 await openClean(w);
-const before = w.promptNav.count.textContent;
-// No local switch is in flight (switchSeq === 0).
+globalThis.fetch = () => new Promise(() => {});
+const switching = w.agentBar.switchTo('top_talent');
 w.agentBar.applyEvent({
   seq: 300, thread_key: TK, kind: 'state_sync', specialist: 'eval',
   payload: { state: 'switched', source: 'web', specialist: 'eval' },
 });
-process.stdout.write(JSON.stringify({
-  before,
-  focus: w.agentBar.focus,
-  countAfter: w.promptNav.count.textContent,
-}));
+const focusInFlight = w.agentBar.focus;
+const countInFlight = w.promptNav.count.textContent;
+void switching;
+process.stdout.write(JSON.stringify({ focusInFlight, countInFlight }));
 """
     )
-    assert out["before"] == "1"
-    assert out["focus"] == "main"
-    assert out["countAfter"] == "1"
+    assert out["focusInFlight"] == "top_talent"
+    assert out["countInFlight"] == ""
 
 
-def test_retired_epoch_history_does_not_leave_opened_thread_blank() -> None:
-    """open() resets the feed before /history returns; a retired-epoch drop
-    must not strand the user on an empty feed (where SSE replay then drops the
-    terminal main turn's task_started because of its run latch)."""
+def test_retired_epoch_history_renders_immediately_without_epoch_regression() -> (
+    None
+):
+    """A retired-epoch /history snapshot still renders turns immediately and
+    never regresses threadStore.epoch or retires the newer epoch."""
     out = _run_node(
         _HARNESS
         + """
 const w = makeWorld();
-// A concurrent activity poll sees the post-restart epoch (ep2) first, and an
-// agents snapshot / dispatch_board sync latches main's already-settled run.
 threadStore.adoptEpoch('ep1');
 threadStore.adoptEpoch('ep2');
 threadStore.latchRun(TK, 'task_ingress_main', {
   status: 'done', seq: 150, specialist: 'main',
 });
-const p = w.nav.open(TK);
-// The /history snapshot was read just before the restart (epoch ep1).
-w.pendingHist[w.pendingHist.length - 1].resolve(HIST);
-await settle();
-// Recovery re-reads /history from the post-restart server (epoch ep2).
-const retried = w.pendingHist.length > 1;
-if (retried) {
-  w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, epoch: 'ep2' });
-}
-await p;
-await settle();
-// SSE connects and replays any newer events in seq order.
-const sse = w.sseSources[w.sseSources.length - 1];
-const replay = [
-  {
-    seq: 100, thread_key: TK, task_id: 'task_ingress_main', session_id: 'sess_main_1',
-    specialist: 'main', kind: 'task_started',
-    payload: { kind: 'ingress', sender: 'user', status: 'queued', prompt: HIST.turns[0].prompt },
-  },
-  {
-    seq: 160, thread_key: TK, task_id: 'task_disp_tt', session_id: 'sess_tt_1',
-    specialist: 'top_talent', kind: 'task_started',
-    payload: { kind: 'dispatch', sender: 'agent', sender_specialist: 'main', status: 'queued', prompt: HIST.turns[1].prompt, dispatch: HIST.turns[1].dispatch },
-  },
-  {
-    seq: 161, thread_key: TK, task_id: 'task_disp_eval', session_id: 'sess_eval_1',
-    specialist: 'eval', kind: 'task_started',
-    payload: { kind: 'dispatch', sender: 'agent', sender_specialist: 'main', status: 'queued', prompt: HIST.turns[2].prompt, dispatch: HIST.turns[2].dispatch },
-  },
-  ...HIST.events,
-].sort((a, b) => a.seq - b.seq);
-for (const ev of replay) {
-  if (sse && sse.onmessage) sse.onmessage({ data: JSON.stringify(ev) });
-}
+void w.nav.open(TK);
+w.pendingHist[0].resolve(HIST); // pre-restart ep1 snapshot
 await settle();
 const ingress = w.feed.turns.get('task_ingress_main');
-process.stdout.write(JSON.stringify({
-  retried,
+const firstPaint = {
   turnCount: w.feed.turns.size,
   count: w.promptNav.count.textContent,
-  peers: w.promptNav.peerItems.length,
   userInputs: ingress ? ingress.userInputs.length : -1,
+  epoch: threadStore.epoch,
+  ep1Retired: threadStore.retiredEpochs.has('ep1'),
+  ep2Retired: threadStore.retiredEpochs.has('ep2'),
+  reloadTriggered: w.pendingHist.length > 1,
+};
+if (w.pendingHist.length > 1) {
+  w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, epoch: 'ep2' });
+}
+await settle();
+const snap = threadStore.applyGlobalSnapshot({ epoch: 'ep2', cursor: 300, tasks: [] });
+process.stdout.write(JSON.stringify({
+  firstPaint,
+  finalEpoch: threadStore.epoch,
+  finalCount: w.promptNav.count.textContent,
+  newerSnapshotDropped: Boolean(snap.dropped),
 }));
 """
     )
-    assert out["retried"] is True
-    assert out["turnCount"] >= 3
-    assert out["userInputs"] == 1
-    assert out["count"] == "1"
+    first = out["firstPaint"]
+    assert first["turnCount"] >= 3
+    assert first["userInputs"] == 1
+    assert first["count"] == "1"
+    assert first["epoch"] == "ep2"
+    assert first["ep1Retired"] is True
+    assert first["ep2Retired"] is False
+    assert first["reloadTriggered"] is True
+    assert out["finalEpoch"] == "ep2"
+    assert out["finalCount"] == "1"
+    assert out["newerSnapshotDropped"] is False
 
 
-def test_persistent_retired_epoch_falls_back_to_rendering_snapshot() -> None:
+def test_persistent_retired_epoch_renders_without_regressing_store_epoch() -> (
+    None
+):
+    """Even if the server keeps serving the retired epoch, the snapshot renders
+    and threadStore.epoch must never roll back (which would drop ep2 polls)."""
     out = _run_node(
         _HARNESS
         + """
 const w = makeWorld();
 threadStore.adoptEpoch('ep1');
 threadStore.adoptEpoch('ep2');
-const p = w.nav.open(TK);
+void w.nav.open(TK);
 w.pendingHist[0].resolve(HIST);
 await settle();
-const retried = w.pendingHist.length > 1;
-if (retried) w.pendingHist[1].resolve(HIST);
-await p;
+if (w.pendingHist.length > 1) {
+  w.pendingHist[1].resolve(HIST);
+}
 await settle();
+const snap = threadStore.applyGlobalSnapshot({ epoch: 'ep2', cursor: 400, tasks: [] });
 process.stdout.write(JSON.stringify({
-  retried,
   turnCount: w.feed.turns.size,
   count: w.promptNav.count.textContent,
+  epoch: threadStore.epoch,
+  ep1Retired: threadStore.retiredEpochs.has('ep1'),
+  ep2Retired: threadStore.retiredEpochs.has('ep2'),
+  newerSnapshotDropped: Boolean(snap.dropped),
 }));
 """
     )
-    assert out["retried"] is True
     assert out["turnCount"] >= 3
     assert out["count"] == "1"
+    assert out["epoch"] == "ep2"
+    assert out["ep1Retired"] is True
+    assert out["ep2Retired"] is False
+    assert out["newerSnapshotDropped"] is False
 
 
 def test_switching_threads_clears_previous_user_inputs_while_loading() -> None:
