@@ -430,9 +430,6 @@ export class FindBar {
   }
 
   async ensureTurnLoaded(hit, jseq) {
-    if (jseq !== this.jumpSeq) {
-      return null;
-    }
     const feed = this.hooks.getFeed();
     const nav = this.hooks.getNav();
     const agentBar = this.hooks.getAgentBar?.();

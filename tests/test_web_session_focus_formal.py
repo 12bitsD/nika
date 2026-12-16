@@ -14,14 +14,17 @@ Python once via Node. BFS then explores every reachable state of the coupled
   I4  Explicit user switches (tab / arrow keys / slash / search hit) always take
       effect; re-clicking the already-open session is a focus-preserving no-op.
 
-Mutation tests verify that the legacy implementation and seven targeted
-mutants each produce a shortest BFS counterexample trace. Partition refinement
-proves the production focus controller is a minimal DFA (zero redundant bits).
+Mutation tests verify that the legacy implementation and targeted mutants each
+produce a shortest BFS counterexample trace. Partition refinement shows the
+controller reuses AgentBar's existing {threadKey, focus} fields (0 extra bits,
+no pendingFreshEntry flag) and that (A, spec) / (B, spec) are bisimilar for the
+user-observable focus policy.
 """
 
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
@@ -52,6 +55,7 @@ BACKGROUND_EVENTS = {
     "sse_reconnect",
     "dispatch_sync",
     "db_persist",
+    "mismatched_load",
 }
 
 
@@ -97,8 +101,10 @@ def _production_tables() -> dict[str, Any]:
         "  for (const currentKey of ['A', 'B']) {\n"
         "    for (const openedKey of ['-', 'A', 'B']) {\n"
         "      for (const sessionKey of ['', 'A', 'B']) {\n"
-        "        const same = isSameOpenSession({ targetKey, currentKey, openedKey, sessionKey });\n"
-        "        sameTable[[targetKey, currentKey, openedKey, sessionKey].join('|')] = same;\n"
+        "        for (const agentBarKey of ['', 'A', 'B']) {\n"
+        "          const same = isSameOpenSession({ targetKey, currentKey, openedKey, sessionKey, agentBarKey });\n"
+        "          sameTable[[targetKey, currentKey, openedKey, sessionKey, agentBarKey].join('|')] = same;\n"
+        "        }\n"
         "      }\n"
         "    }\n"
         "  }\n"
@@ -120,9 +126,11 @@ def _action_idx(action: dict[str, str]) -> int:
     return actions.index(action)
 
 
-def _prod_same_open(target: str, cur: str, opened: str, sess_tk: str) -> bool:
+def _prod_same_open(
+    target: str, cur: str, opened: str, sess_tk: str, bar_tk: str
+) -> bool:
     tables = _production_tables()
-    return bool(tables["sameTable"][f"{target}|{cur}|{opened}|{sess_tk}"])
+    return bool(tables["sameTable"][f"{target}|{cur}|{opened}|{sess_tk}|{bar_tk}"])
 
 
 def _focus_step(
@@ -137,13 +145,20 @@ def _focus_step(
             return action["threadKey"], s.db_focus or s.focus
     if mutant == "reset_keeps_focus" and action["type"] == "enter":
         return action["threadKey"], s.focus
+    if (
+        mutant == "sync_rebinds_mismatch"
+        and action["type"] == "sync"
+        and action["threadKey"] != s.bar_tk
+    ):
+        return action["threadKey"], "main"
     idx = _action_idx(action)
     return _prod_focus(s.bar_tk, s.focus, idx)
 
 
 def _do_open(s: State, tk: str, mutant: str | None) -> State:
+    bar_key = tk if mutant == "reclick_ignores_bar_binding" else s.bar_tk
     same = False if mutant == "reclick_resets" else _prod_same_open(
-        tk, s.cur, s.opened, s.sess_tk
+        tk, s.cur, s.opened, s.sess_tk, bar_key
     )
     if same:
         return s
@@ -194,11 +209,25 @@ def step(s: State, ev: tuple[str, ...], mutant: str | None = None) -> State | No
         if not accepted:
             return replace(s, latest_req="-")
         nxt = replace(s, latest_req="-", initial_loaded=True)
+        # thread_nav.onHistory self-heals a drifted non-empty AgentBar binding
+        # for the authoritative current session before calling load(data, tk).
+        if nxt.bar_tk and nxt.bar_tk != tk and tk == s.sess_tk:
+            nxt = replace(nxt, bar_tk=tk, focus="main")
         if kind == "history_latest_live" and tk == nxt.bar_tk:
             # hasNewerLive same-thread branch only refreshes agent presence.
             return replace(nxt, agents_req="cur")
         bar_tk, focus = _focus_step(nxt, {"type": "sync", "threadKey": tk}, mutant)
         return replace(nxt, bar_tk=bar_tk, focus=focus, agents_req="cur")
+    if kind == "mismatched_load":
+        _, tk = ev
+        if not s.bar_tk or tk == s.bar_tk:
+            return None
+        bar_tk, focus = _focus_step(s, {"type": "sync", "threadKey": tk}, mutant)
+        return replace(s, bar_tk=bar_tk, focus=focus)
+    if kind == "bar_drift":
+        if s.opened == "-" or not s.bar_tk:
+            return None
+        return replace(s, bar_tk="")
     if kind == "history_stale":
         if s.stale_req == "-":
             return None
@@ -322,10 +351,11 @@ def step(s: State, ev: tuple[str, ...], mutant: str | None = None) -> State | No
 
 
 def all_events() -> list[tuple[str, ...]]:
-    evs: list[tuple[str, ...]] = [("relogin",), ("reload_current",)]
+    evs: list[tuple[str, ...]] = [("relogin",), ("reload_current",), ("bar_drift",)]
     for src in ENTRY_SOURCES:
         for tk in THREADS:
             evs.append(("open", src, tk))
+            evs.append(("mismatched_load", tk))
     evs += [
         ("history_latest",),
         ("history_latest_live",),
@@ -360,12 +390,23 @@ def invariant_violation(s: State, ev: tuple[str, ...], nxt: State) -> str | None
         nxt.initial_loaded
         and not nxt.explicit_since_entry
         and nxt.search_hit == "-"
-        and (nxt.focus != "main" or nxt.bar_tk != nxt.cur)
+        and (nxt.focus != "main" or (nxt.bar_tk and nxt.bar_tk != nxt.cur))
     ):
         return f"I1: fresh entry loaded but focus={nxt.focus}, bar_tk={nxt.bar_tk}, cur={nxt.cur}"
-    # I2: AgentBar binding follows current session once opened; stale events never mutate view.
-    if nxt.opened != "-" and nxt.bar_tk != nxt.cur:
+    # I2: AgentBar is never bound to a different session; mismatched sync is a no-op;
+    # re-clicking the current session self-heals a drifted binding.
+    if nxt.bar_tk and nxt.bar_tk != nxt.cur:
         return f"I2: AgentBar bound to {nxt.bar_tk} while viewing {nxt.cur}"
+    if kind == "mismatched_load" and (nxt.bar_tk, nxt.focus) != (s.bar_tk, s.focus):
+        return "I2: mismatched sync rebound AgentBar or reset focus"
+    if (
+        kind == "open"
+        and ev[2] == s.cur
+        and s.opened == s.cur
+        and s.bar_tk != s.cur
+        and nxt.bar_tk != s.cur
+    ):
+        return "I2: re-clicking current session did not self-heal AgentBar binding"
     if kind == "history_stale" and (nxt.focus, nxt.bar_tk, nxt.cur) != (
         s.focus,
         s.bar_tk,
@@ -386,7 +427,7 @@ def invariant_violation(s: State, ev: tuple[str, ...], nxt: State) -> str | None
         return f"I3: background {kind} moved focus {s.focus} -> {nxt.focus}"
     if (
         kind == "open"
-        and _prod_same_open(ev[2], s.cur, s.opened, s.sess_tk)
+        and _prod_same_open(ev[2], s.cur, s.opened, s.sess_tk, s.bar_tk)
         and (nxt.focus != s.focus or nxt.latest_req != s.latest_req)
     ):
         return "I3: re-clicking the open session reset focus or reloaded"
@@ -449,16 +490,18 @@ def test_bfs_proves_session_focus_invariants() -> None:
 def test_bfs_catches_legacy_and_mutants_with_minimal_counterexamples() -> None:
     expected: dict[str, tuple[str, int]] = {
         # mutant -> (invariant prefix, exact shortest trace length found by BFS)
-        "legacy": ("I1:", 2),
+        "legacy": ("I2:", 2),
         "legacy_refresh": ("I1:", 3),
         "reload_resets": ("I3:", 3),
         "reclick_resets": ("I3:", 3),
         "reset_keeps_focus": ("I2:", 3),
-        "accept_stale_history": ("I2:", 3),
+        "accept_stale_history": ("I2:", 4),
         "search_no_guard": ("I2:", 5),
         "search_no_reveal_guard": ("I2:", 4),
         "switch_seq_leak": ("I2:", 5),
         "relogin_keeps_session": ("I2:", 2),
+        "sync_rebinds_mismatch": ("I2:", 2),
+        "reclick_ignores_bar_binding": ("I2:", 3),
     }
     for mutant, (prefix, shortest_len) in expected.items():
         _states, _trans, trace, bad = bfs_check(mutant)
@@ -468,10 +511,39 @@ def test_bfs_catches_legacy_and_mutants_with_minimal_counterexamples() -> None:
         print(f"MUTANT_CAUGHT {mutant}: len={len(trace)} {bad} trace={trace}")
 
 
-def test_focus_controller_is_minimal_dfa_without_pending_flag() -> None:
-    # 1. Enumerate reachable focus-controller states from ('', 'main').
-    #    AgentBar.switchTo is gated on a non-empty threadKey, so 'switch' actions
-    #    are only enabled once bound to a session.
+def _moore_quotient(
+    reachable: set[tuple[str, str]],
+    actions_for: Callable[[tuple[str, str]], list[int]],
+    output_of: Callable[[tuple[str, str]], Any],
+) -> list[set[tuple[str, str]]]:
+    by_output: dict[Any, set[tuple[str, str]]] = {}
+    for st in reachable:
+        by_output.setdefault(output_of(st), set()).add(st)
+    blocks: list[set[tuple[str, str]]] = list(by_output.values())
+    while True:
+        refined: list[set[tuple[str, str]]] = []
+        for block in blocks:
+            groups: dict[tuple[int, ...], set[tuple[str, str]]] = {}
+            for st in block:
+                sig = tuple(
+                    next(
+                        bi
+                        for bi, b in enumerate(blocks)
+                        if _prod_focus(st[0], st[1], ai) in b
+                    )
+                    for ai in actions_for(st)
+                )
+                groups.setdefault(sig, set()).add(st)
+            refined.extend(groups.values())
+        if len(refined) == len(blocks):
+            return blocks
+        blocks = refined
+
+
+def test_focus_controller_quotient_and_zero_extra_bits() -> None:
+    # Reachable {threadKey, focus} states from ('', 'main'); switchTo requires a
+    # bound threadKey. Production reuses these two existing AgentBar fields,
+    # adding 0 extra state bits.
     actions = _production_tables()["actions"]
     enabled = [
         ai for ai in range(len(actions)) if actions[ai]["type"] != "switch"
@@ -479,51 +551,46 @@ def test_focus_controller_is_minimal_dfa_without_pending_flag() -> None:
     switch_idxs = [
         ai for ai in range(len(actions)) if actions[ai]["type"] == "switch"
     ]
+    def actions_for(st: tuple[str, str]) -> list[int]:
+        return enabled + (switch_idxs if st[0] else [])
     start = ("", "main")
     reachable = {start}
     queue = deque([start])
     while queue:
         st = queue.popleft()
-        for ai in enabled + (switch_idxs if st[0] else []):
+        for ai in actions_for(st):
             nxt = _prod_focus(st[0], st[1], ai)
             if nxt not in reachable:
                 reachable.add(nxt)
                 queue.append(nxt)
+    assert len(reachable) == 1 + len(THREADS) * len(SPECS) == 7
 
-    # 2. Moore partition refinement seeded by observable output (bar_tk, focus):
-    #    two states are equivalent iff outputs match AND successor classes match.
-    by_output: dict[tuple[str, str], set[tuple[str, str]]] = {}
-    for st in reachable:
-        by_output.setdefault(st, set()).add(st)
-    blocks: list[set[tuple[str, str]]] = list(by_output.values())
-    while True:
-        refined: list[set[tuple[str, str]]] = []
-        for block in blocks:
-            groups: dict[tuple[int, ...], set[tuple[str, str]]] = {}
-            for st in block:
-                st_actions = enabled + (switch_idxs if st[0] else [])
-                sig = tuple(
-                    next(
-                        bi
-                        for bi, b in enumerate(blocks)
-                        if _prod_focus(st[0], st[1], ai) in b
-                    )
-                    for ai in st_actions
-                )
-                groups.setdefault(sig, set()).add(st)
-            refined.extend(groups.values())
-        if len(refined) == len(blocks):
-            break
-        blocks = refined
-    # Every reachable state is behaviorally distinct: zero redundant state bits.
-    assert len(blocks) == len(reachable) == 7
+    # (a) With full (threadKey, focus) output on the thread-tagged test alphabet,
+    #     all 7 states are distinguishable (7 Moore classes). This is a property
+    #     of the 2-thread / 3-specialist test alphabet, NOT a system lower bound.
+    full_classes = _moore_quotient(reachable, actions_for, output_of=lambda st: st)
+    assert len(full_classes) == 7
 
-    # 3. A 'pendingFreshEntry' bit added on top of eager focus='main' is redundant:
-    #    after enter(tk), focus is already 'main'; sync(tk) preserves focus, and
-    #    an explicit switch made while /history is in flight survives the sync.
-    #    Forcing focus='main' on that sync would clobber the user's switch.
+    # (b) For the user-observable focus policy (output = focus, plus whether the
+    #     bar is bound), (A, spec) and (B, spec) are bisimilar: the quotient has
+    #     exactly 4 classes — unbound + one class per specialist.
+    focus_classes = _moore_quotient(
+        reachable, actions_for, output_of=lambda st: (bool(st[0]), st[1])
+    )
+    assert len(focus_classes) == 1 + len(SPECS) == 4
+    for spec in SPECS:
+        merged = {("A", spec), ("B", spec)}
+        assert any(merged <= block for block in focus_classes), (spec, focus_classes)
+
+    # (c) No 'pendingFreshEntry' flag is needed BECAUSE background 'sync' never
+    #     writes focus: enter(tk) sets focus='main', sync(tk) is the identity on
+    #     focus, and an explicit switch before /history returns survives the sync.
     enter_idx = {tk: _action_idx({"type": "enter", "threadKey": tk}) for tk in THREADS}
     sync_idx = {tk: _action_idx({"type": "sync", "threadKey": tk}) for tk in THREADS}
+    other_sync_idx = {
+        tk: _action_idx({"type": "sync", "threadKey": "B" if tk == "A" else "A"})
+        for tk in THREADS
+    }
     switch_coder = _action_idx({"type": "switch", "specialist": "coder"})
     for tk in THREADS:
         after_enter = _prod_focus("", "main", enter_idx[tk])
@@ -532,6 +599,8 @@ def test_focus_controller_is_minimal_dfa_without_pending_flag() -> None:
         after_early_switch = _prod_focus(*after_enter, switch_coder)
         assert after_early_switch == (tk, "coder")
         assert _prod_focus(*after_early_switch, sync_idx[tk]) == (tk, "coder")
+        # Mismatched sync on a bound bar is an identity transition.
+        assert _prod_focus(*after_early_switch, other_sync_idx[tk]) == (tk, "coder")
 
 
 def test_real_modules_replay_bfs_traces_in_lockstep() -> None:

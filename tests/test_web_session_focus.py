@@ -60,15 +60,17 @@ function makeWorld({{ persistedFocus = 'coder', initialThread = 'web:a' }} = {{}
     if (u.searchParams.get('agents_only') === '1') {{
       return new Promise((resolve) => pendingAgents.push({{
         tk,
-        resolve: (spec) => resolve({{
+        resolve: (spec, extra = {{}}) => resolve({{
           ok: true,
           json: async () => ({{
             focus_specialist: spec || focusFor(tk),
+            activity_seq: 60,
             agents: [
               {{ specialist: 'main', session_id: 'sm:' + tk, status: 'idle' }},
               {{ specialist: 'coder', session_id: 'sc:' + tk, status: 'idle' }},
               {{ specialist: 'eval', session_id: 'se:' + tk, status: 'idle' }},
             ],
+            ...extra,
           }}),
         }}),
       }}));
@@ -115,13 +117,19 @@ function makeWorld({{ persistedFocus = 'coder', initialThread = 'web:a' }} = {{}
     input: msgInput,
   }};
   let nav = null;
+  const focusEvents = [];
   const agentBar = new AgentBar(fakeDoc, new FakeEl(), {{
     onFocus: (spec) => {{
+      focusEvents.push('focus:' + spec);
       feed.setViewKey(viewScrollKey(nav ? nav.curThread : '', spec));
       composer.setSpecialist(spec);
       msgInput.placeholder = '向 ' + spec + ' 发送消息…';
       feed.applyFilter();
       if (feed.domReady) feed.restoreViewScroll();
+    }},
+    onSession: () => {{
+      focusEvents.push('session');
+      feed.applyFilter();
     }},
   }});
   const palette = {{ open: false, isOpen() {{ return this.open; }}, close() {{ this.open = false; }} }};
@@ -177,7 +185,7 @@ function makeWorld({{ persistedFocus = 'coder', initialThread = 'web:a' }} = {{}
   }});
   return {{
     nav, session, agentBar, feed, composer, sidebar, threadStore,
-    pendingHistory, pendingAgents, pendingControl, requests, sseSources, dbFocus,
+    pendingHistory, pendingAgents, pendingControl, requests, sseSources, dbFocus, focusEvents,
     setHoldControl: (v) => {{ holdControl = v; }},
     flushAgents, openAndSettle, snap,
     setHash: (h) => {{
@@ -603,3 +611,145 @@ process.stdout.write(JSON.stringify({
     assert out["ghostAfterRefresh"] is False
     assert out["ghostSession"] is False
     assert out["focus"] == "main"
+
+
+def test_refresh_agents_forwards_activity_seq_and_keeps_running_status() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld({ persistedFocus: 'main' });
+await w.openAndSettle('web:a');
+// Run c9 previously blocked (latched at seq=50 without timestamps); user replied
+// and backend resumed c9 -> snapshot at activity_seq=60 reports it running.
+w.threadStore.latchRun('web:a', 'c9', { status: 'blocked', seq: 50, specialist: 'coder' });
+w.threadStore.latchRun('web:a', 'c8', {
+  status: 'done', seq: 50, settledAt: '2026-04-01T00:00:00Z', specialist: 'coder',
+});
+const staleWithoutSeq = w.threadStore.isStaleRunEvent('web:a', {
+  kind: 'state_sync', task_id: 'c8', payload: { state: 'running' },
+});
+const freshWithSeq = w.threadStore.isStaleRunEvent('web:a', {
+  kind: 'state_sync', task_id: 'c8', seq: 60, payload: { state: 'running' },
+});
+w.agentBar.agents.delete('coder');
+const p = w.nav.refreshAgents('web:a', w.agentBar.lifecycleSeq);
+w.pendingAgents.shift().resolve('main', {
+  activity_seq: 60,
+  agents: [
+    { specialist: 'main', session_id: 'sm:web:a', status: 'idle' },
+    { specialist: 'coder', session_id: 'sc:web:a', task_id: 'c9', status: 'running' },
+    { specialist: 'eval', session_id: 'se:web:a', task_id: 'e1', status: 'done', completed_at: '2026-04-01T00:01:00Z' },
+  ],
+});
+await p;
+const latchSeq = w.threadStore.runLatch('web:a', 'e1')?.seq || 0;
+// Contrast: the same snapshot applied WITHOUT activity_seq regresses running -> done.
+const barNoSeq = new AgentBar(fakeDoc, new FakeEl(), { onFocus() {} });
+barNoSeq.reset('web:a');
+barNoSeq.refreshAgents([
+  { specialist: 'coder', session_id: 'sc:web:a', task_id: 'c9', status: 'running' },
+]);
+const withoutSeqStatus = barNoSeq.agents.get('coder');
+process.stdout.write(JSON.stringify({
+  coderStatus: w.agentBar.agents.get('coder'), latchSeq, staleWithoutSeq, freshWithSeq, withoutSeqStatus,
+}));
+"""
+    )
+    assert out["coderStatus"] == "running", out
+    assert out["withoutSeqStatus"] == "done", out
+    assert out["latchSeq"] == 60, out
+    assert out["staleWithoutSeq"] is True
+    assert out["freshWithSeq"] is False
+
+
+def test_agent_bar_refresh_agents_tolerates_null_or_undefined() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld({ persistedFocus: 'main' });
+await w.openAndSettle('web:a');
+const errors = [];
+for (const bad of [null, undefined]) {
+  try { w.agentBar.refreshAgents(bad); } catch (e) { errors.push(String(e)); }
+}
+process.stdout.write(JSON.stringify({ errors, focus: w.agentBar.focus, hasMain: w.agentBar.agents.has('main') }));
+"""
+    )
+    assert out["errors"] == []
+    assert out["focus"] == "main"
+    assert out["hasMain"] is True
+
+
+def test_mismatched_sync_does_not_rebind_bound_agent_bar() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld({ persistedFocus: 'main' });
+await w.openAndSettle('web:a');
+await w.agentBar.switchTo('coder');
+// A cross-thread mismatched load for web:b must not hijack web:a's AgentBar.
+w.agentBar.load({
+  focus_specialist: 'eval',
+  agents: [{ specialist: 'eval', session_id: 'se_b', status: 'running' }],
+}, 'web:b');
+process.stdout.write(JSON.stringify({
+  barTk: w.agentBar.threadKey,
+  focus: w.agentBar.focus,
+  evalSession: w.agentBar.sessions.get('eval') || '',
+}));
+"""
+    )
+    assert out["barTk"] == "web:a"
+    assert out["focus"] == "coder"
+    assert out["evalSession"] == "se:web:a"
+
+
+def test_reclick_current_session_self_heals_unbound_agent_bar() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld({ persistedFocus: 'coder' });
+await w.openAndSettle('web:a');
+await w.agentBar.switchTo('coder');
+// Simulate AgentBar losing its thread binding while still viewing web:a.
+w.agentBar.threadKey = '';
+const p = w.nav.open('web:a');
+await Promise.resolve();
+w.pendingHistory.get('web:a')?.shift()?.resolve('coder');
+await p;
+await w.flushAgents();
+process.stdout.write(JSON.stringify(w.snap()));
+"""
+    )
+    assert out["thread"] == "web:a"
+    assert out["focus"] == "main"
+    assert out["composerSpec"] == "main"
+
+
+def test_entry_and_reload_fire_on_focus_once_without_duplicate_cascade() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld({ persistedFocus: 'main' });
+await w.openAndSettle('web:a');
+const afterEntry = [...w.focusEvents];
+await w.agentBar.switchTo('coder');
+const p = w.nav.reloadCurrent();
+await Promise.resolve();
+w.pendingHistory.get('web:a')?.shift()?.resolve('main');
+await p;
+await w.flushAgents();
+const afterReload = [...w.focusEvents];
+const snap = w.snap();
+process.stdout.write(JSON.stringify({ afterEntry, afterReload, snap }));
+"""
+    )
+    assert out["afterEntry"].count("focus:main") == 1, out
+    assert [e for e in out["afterReload"] if e.startswith("focus:")] == [
+        "focus:main",
+        "focus:coder",
+    ], out
+    assert out["snap"]["focus"] == "coder"
+    assert out["snap"]["composerSpec"] == "coder"
+    assert out["snap"]["placeholder"] == "向 coder 发送消息…"
+    assert out["snap"]["viewKey"] == "web:a\0coder"

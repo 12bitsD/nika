@@ -243,7 +243,7 @@ export class ThreadNavigator {
         (agentBar.lifecycleSeq || 0) === stamp &&
         Array.isArray(d?.agents)
       ) {
-        agentBar.refreshAgents(d.agents);
+        agentBar.refreshAgents(d.agents, Number(d?.activity_seq) || 0);
       }
     } catch {
       // Keep last known agent presence on transient errors.
@@ -1109,6 +1109,9 @@ export class ThreadNavigator {
           // backfill older turns without wiping optimistic/live state.
           if (agentBar) {
             if (agentBar.threadKey !== tk) {
+              if (agentBar.threadKey) {
+                agentBar.reset(tk);
+              }
               agentBar.load(data, tk);
             } else if (Array.isArray(data.agents)) {
               agentBar.refreshAgents(data.agents, histSeq);
@@ -1131,6 +1134,9 @@ export class ThreadNavigator {
         }
         feed.reset();
         if (agentBar) {
+          if (agentBar.threadKey && agentBar.threadKey !== tk) {
+            agentBar.reset(tk);
+          }
           agentBar.load(data, tk);
           void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
         }
@@ -1244,6 +1250,7 @@ export class ThreadNavigator {
         currentKey: prevTk,
         openedKey: this._openedTk || '',
         sessionKey: session?.threadKey || '',
+        agentBarKey: agentBar ? agentBar.threadKey : tk,
       })
     ) {
       return Promise.resolve();
