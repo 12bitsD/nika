@@ -12,6 +12,7 @@ import {
   FEED_LANE,
   classifyFeedProvenance,
 } from './feed_provenance.js';
+import { createChatImageLazyLoader } from './ref_render.js';
 import { SmartScrollController } from './smart_scroll.js';
 import {
   READING,
@@ -192,6 +193,7 @@ export class FeedView {
       },
     );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
+    this.imageLazy = createChatImageLazyLoader();
     bindInternalAnchors(feedEl, doc, () => {
       this.scroller.unpin?.();
     });
@@ -456,6 +458,8 @@ export class FeedView {
     for (const view of disposed) {
       view.dispose();
     }
+    this.imageLazy?.disconnect?.();
+    this.imageLazy = createChatImageLazyLoader();
     this.turns = new Map();
     this.sysLines = [];
     this.lastTaskId = '';
@@ -666,6 +670,17 @@ export class FeedView {
     view.onFetchModels = (spec) => this.hooks.onFetchModels?.(spec);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
+    view.onObserveImage = (img) => this.imageLazy.observe(img);
+    view.onSelectThread = (tk) => this.hooks.onSelectThread?.(tk);
+    view.onSwitchAgent = (spec) => this.hooks.onSwitchSpecialist?.(spec);
+    view.chatImageOpts = () => ({
+      threadKey: this.hooks.currentThread ? this.hooks.currentThread() : '',
+      observeImage: view.onObserveImage,
+      lazyLoader: this.imageLazy,
+      onOpenAttachment: view.onOpenAttachment,
+      onPreviewPath: (p, opt) => this.hooks.onPreviewPath?.(p, opt),
+      onMediaLoad: view.onMediaLoad,
+    });
     view.onWaitingTick = (elapsed) => {
       if (!this.replaying && this.isTurnVisible(view)) {
         this.hooks.onWaitingFirstToken?.(view.spec || 'main', elapsed);
@@ -1333,6 +1348,19 @@ export class FeedView {
     );
   }
 
+  hydrateTurnAttachments(view, attachments) {
+    if (!view || !Array.isArray(attachments)) {
+      return 0;
+    }
+    let added = 0;
+    for (const att of attachments) {
+      if (att?.url && view.attach(att)) {
+        added += 1;
+      }
+    }
+    return added;
+  }
+
   loadHistoryTurn(turn) {
     if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
       return null;
@@ -1351,6 +1379,7 @@ export class FeedView {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
       existing.setSourceMeta(turn);
+      this.hydrateTurnAttachments(existing, turn.attachments);
       return existing;
     }
     const prompt = String(turn.prompt || '');
@@ -1426,6 +1455,7 @@ export class FeedView {
     } else if (prompt) {
       this.renderPromptInput(view, turn);
     }
+    this.hydrateTurnAttachments(view, turn.attachments);
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
       view.markSettled();
     }
@@ -1656,6 +1686,9 @@ export class FeedView {
     }
     if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
       return;
+    }
+    if (Array.isArray(opts?.attachments) && opts.attachments.length) {
+      this.hydrateTurnAttachments(view, opts.attachments);
     }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
     this.hooks.onUserPrompt(text);

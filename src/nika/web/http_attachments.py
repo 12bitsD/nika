@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from starlette.datastructures import FormData
@@ -30,6 +32,29 @@ if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
 
 MULTIPART_OVERHEAD_BYTES = 64 * 1024
+INLINE_IMAGE_MIME_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+
+
+def _attachment_filename_header(filename: str) -> str:
+    cleaned = "".join(
+        ch
+        if 32 <= ord(ch) < 127 and ch not in ('"', "\\", "/", ";", "<", ">")
+        else "_"
+        for ch in filename.rsplit("/", 1)[-1]
+    ).lstrip(". ")
+    return cleaned[:120] or "attachment"
+
+
+def _if_none_match_hit(header: str, etag: str) -> bool:
+    for part in header.split(","):
+        tag = part.strip()
+        if tag.startswith("W/"):
+            tag = tag[2:].strip()
+        if tag in (etag, "*"):
+            return True
+    return False
 
 
 async def _store_attachment_form(
@@ -138,25 +163,41 @@ class AttachmentApi:
         deny = _require_web_auth(deps, request)
         if deny is not None:
             return deny
-        if deps.attachments is None:
+        store = deps.attachments
+        if store is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
         raw_id = str(request.path_params["attachment_id"])
-        ref = deps.attachments.get_ref(raw_id)
+        ref = await asyncio.to_thread(store.get_ref, raw_id)
         if ref is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
+
+        def _resolve() -> tuple[Path, os.stat_result]:
+            resolved = store.resolve_path(ref)
+            return resolved, resolved.stat()
+
         try:
-            path = deps.attachments.resolve_path(ref)
-        except FileNotFoundError:
+            path, st = await asyncio.to_thread(_resolve)
+        except (FileNotFoundError, PermissionError, OSError):
             return JSONResponse({"error": "not_found"}, status_code=404)
-        return FileResponse(
-            path,
-            media_type=ref.mime_type,
-            filename=ref.filename,
-            headers={
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox; default-src 'none'",
-            },
+        etag = f'"{ref.attachment_id}-{st.st_mtime_ns:x}-{st.st_size:x}"'
+        disposition = (
+            "inline"
+            if ref.mime_type.lower().strip() in INLINE_IMAGE_MIME_TYPES
+            else "attachment"
         )
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Referrer-Policy": "no-referrer",
+            "Cache-Control": "private, max-age=300, must-revalidate",
+            "ETag": etag,
+            "Content-Disposition": (
+                f'{disposition}; filename="{_attachment_filename_header(ref.filename)}"'
+            ),
+        }
+        if _if_none_match_hit(request.headers.get("if-none-match", ""), etag):
+            return Response(status_code=304, headers=headers)
+        return FileResponse(path, media_type=ref.mime_type, headers=headers)
 
     def routes(self) -> list[Route]:
         return [

@@ -163,6 +163,8 @@ class NikaApp {
         this.unread?.onUserSent(this.nav?.curThread || '', this.feed),
       api: (url, opt) => this.api(url, opt),
       currentThread: () => this.nav.curThread,
+      onSelectThread: (tk) => this.nav.select(tk),
+      onPreviewPath: (path, opt) => this.wsDrawer?.openPreviewPath(path, opt),
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
       onFileChip: (file) => {
         void copyText(this.doc, file);
