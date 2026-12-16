@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+import pytest
+
 from nika.contracts import (
     ALL_DECLARED_TOOLS,
     RESERVED_SLASH_NAMES,
@@ -107,3 +109,22 @@ def test_arm_a_adds_no_formal_tools_or_engine() -> None:
     for forbidden in ("state_check", "spec_card", "prove_audit"):
         assert forbidden not in ALL_DECLARED_TOOLS
     assert "prove" in RESERVED_SLASH_NAMES
+
+
+def test_prove_fragment_embedded_survives_wheel_without_repo_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import nika.core.prove_mode as pm
+
+    monkeypatch.setattr(
+        pm, "_default_specialists_root", lambda: tmp_path / "missing_specialists"
+    )
+    fragment = load_prove_fragment()
+    expected = (REPO_ROOT / "specialists" / "_shared" / "PROVE.md").read_text(
+        encoding="utf-8"
+    )
+    assert fragment == expected
+    assert hashlib.sha256(fragment.encode("utf-8")).hexdigest() == _sha256(
+        REPO_ROOT / "specialists" / "_shared" / "PROVE.md"
+    )
+    assert expected.strip() in expand_prove_prompt("/prove check")
