@@ -722,3 +722,28 @@ def test_retry_transient_recovers_from_provider_error() -> None:
 
     assert asyncio.run(_retry_transient(_flaky, base_delay=0.0)) == "ok"
     assert calls == 3
+
+
+async def test_eval_retry_transient_does_not_retry_deterministic_400() -> None:
+    from nextloop import ProviderError
+
+    from scripts.eval_compaction import _retry_transient
+
+    calls = {"bad": 0, "flaky": 0}
+
+    async def _bad_request() -> None:
+        calls["bad"] += 1
+        raise ProviderError("HTTP 400: invalid model", retryable=False, code="400")
+
+    with pytest.raises(ProviderError):
+        await _retry_transient(_bad_request, attempts=4, base_delay=0.0)
+    assert calls["bad"] == 1
+
+    async def _flaky() -> str:
+        calls["flaky"] += 1
+        if calls["flaky"] < 3:
+            raise ProviderError("HTTP 429: rate limited", retryable=True, code="429")
+        return "ok"
+
+    assert await _retry_transient(_flaky, attempts=4, base_delay=0.0) == "ok"
+    assert calls["flaky"] == 3

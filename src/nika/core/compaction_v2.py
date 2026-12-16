@@ -508,10 +508,20 @@ def extract_prior_ledger_from_messages(messages: Sequence[Message]) -> str:
             body = block.strip()
             return "" if _is_none_ledger_body(body) else body
     for msg in reversed(messages[:-1]):
-        if msg.role == "user" and "[Constraint ledger]" in msg.content:
-            parsed = parse_compaction_output_v2(msg.content)
-            if parsed.has_ledger_header:
-                return "" if parsed.ledger_explicitly_empty else parsed.ledger
+        # Only match nextloop's projected compaction envelope
+        # (`[Constraint ledger]\n...\n\n[Task summary]\n...`), never a user
+        # message quoting or discussing the heading format.
+        if msg.role != "user":
+            continue
+        content = msg.content.lstrip()
+        if not (
+            content.startswith("[Constraint ledger]")
+            and "\n\n[Task summary]\n" in content
+        ):
+            continue
+        parsed = parse_compaction_output_v2(content)
+        if parsed.has_ledger_header:
+            return "" if parsed.ledger_explicitly_empty else parsed.ledger
     return ""
 
 
@@ -1270,13 +1280,13 @@ class CompactionV2Provider(ModelProvider):
         )
         index = build_compaction_index_from_messages(history_msgs, prior_ledger)
         retry_count = 0
-        base_est = request_token_estimate(request)
-        outgoing = self._build_auto_request(
-            request,
-            index,
-            max_tokens=self._window_budget(base_est, COMPACTION_V2_MAX_TOKENS),
-        )
+        outgoing = self._build_auto_request(request, index)
         pre_tokens = request_token_estimate(outgoing)
+        initial_budget = self._window_budget(pre_tokens, COMPACTION_V2_MAX_TOKENS)
+        if initial_budget != COMPACTION_V2_MAX_TOKENS:
+            outgoing = self._build_auto_request(
+                request, index, max_tokens=initial_budget
+            )
 
         # Never stream internal compaction attempts (failed attempt + retry
         # would concatenate in the preview channel).
