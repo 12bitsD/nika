@@ -486,7 +486,9 @@ async def _collect(base: str, browser_ws: str, chrome: subprocess.Popen[str]) ->
                 "Emulation.setDeviceMetricsOverride",
                 {"width": vw, "height": vh, "deviceScaleFactor": 1, "mobile": False},
             )
-            await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": False})
+            # Do NOT call setTouchEmulationEnabled(False) here: on Linux headless it
+            # explicitly resets emulated pointer/hover to none; the launch flag below
+            # already provides fine/hover capabilities for the desktop pass.
             await cdp.call("Emulation.setEmulatedMedia", {"features": desktop_media})
             if vw == 1440:
                 prev_origin = await cdp.eval("performance.timeOrigin")
@@ -508,7 +510,10 @@ async def _collect(base: str, browser_ws: str, chrome: subprocess.Popen[str]) ->
                 "Emulation.setDeviceMetricsOverride",
                 {"width": vw, "height": vh, "deviceScaleFactor": 2, "mobile": True},
             )
-            await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True})
+            await cdp.call(
+                "Emulation.setTouchEmulationEnabled",
+                {"enabled": True, "maxTouchPoints": 1},
+            )
             await cdp.call("Emulation.setEmulatedMedia", {"features": mobile_media})
             if vw == 390:
                 # Cold mobile boot: reload (same-URL Page.navigate can be a no-op).
