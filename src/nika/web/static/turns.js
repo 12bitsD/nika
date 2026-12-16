@@ -672,7 +672,6 @@ export class FeedView {
       this.hooks.codeActions?.onOpenAttachment?.(att);
     view.onObserveImage = (img) => this.imageLazy.observe(img);
     view.onSelectThread = (tk) => this.hooks.onSelectThread?.(tk);
-    view.onSwitchAgent = (spec) => this.hooks.onSwitchSpecialist?.(spec);
     view.chatImageOpts = () => ({
       threadKey: this.hooks.currentThread ? this.hooks.currentThread() : '',
       observeImage: view.onObserveImage,
@@ -1691,11 +1690,11 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, view.spec);
     }
-    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
-      return;
-    }
     if (Array.isArray(opts?.attachments) && opts.attachments.length) {
       this.hydrateTurnAttachments(view, opts.attachments);
+    }
+    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
+      return;
     }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
     this.hooks.onUserPrompt(text);

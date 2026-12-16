@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import struct
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
@@ -158,20 +159,22 @@ def _prompt_attachment_ids(prompt: str) -> list[str]:
 
 @lru_cache(maxsize=256)
 def _probe_attachment_dims(
-    root: str, attachment_id: str, local_path: str, size_bytes: int
+    root: str, local_path: str, size_bytes: int
 ) -> tuple[int, int] | None:
     """Read bounded image headers once per immutable attachment (O(1) cached)."""
-    del attachment_id, size_bytes
+    del size_bytes
     base = Path(root).resolve()
     try:
         target = (base / local_path).resolve()
-        if base not in target.parents or target.is_symlink():
-            return None
         with target.open("rb") as fh:
-            head = fh.read(_IMAGE_HEADER_PROBE_LIMIT)
-    except OSError:
+            head = (
+                fh.read(_IMAGE_HEADER_PROBE_LIMIT)
+                if base in target.parents
+                else b""
+            )
+        return probe_image_dimensions(head) if head else None
+    except (OSError, ValueError, struct.error):
         return None
-    return probe_image_dimensions(head)
 
 
 def _resolve_turns_attachments(
@@ -198,7 +201,7 @@ def _resolve_turns_attachments(
             }
             if ref.kind == "image":
                 dims = _probe_attachment_dims(
-                    root, ref.attachment_id, ref.local_path, ref.size_bytes
+                    root, ref.local_path, ref.size_bytes
                 )
                 if dims is not None:
                     entry["width"], entry["height"] = dims

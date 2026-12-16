@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -35,6 +36,16 @@ MULTIPART_OVERHEAD_BYTES = 64 * 1024
 INLINE_IMAGE_MIME_TYPES = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp"}
 )
+_MIME_TOKEN_RE = re.compile(
+    r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+/[!#$%&'*+\-.^_`|~0-9A-Za-z]+$"
+)
+
+
+def _safe_media_type(mime_type: str) -> str:
+    cleaned = mime_type.strip()
+    if len(cleaned) <= 127 and _MIME_TOKEN_RE.match(cleaned):
+        return cleaned
+    return DEFAULT_ATTACHMENT_MIME_TYPE
 
 
 def _attachment_filename_header(filename: str) -> str:
@@ -180,16 +191,18 @@ class AttachmentApi:
         except (FileNotFoundError, PermissionError, OSError):
             return JSONResponse({"error": "not_found"}, status_code=404)
         etag = f'"{ref.attachment_id}-{st.st_mtime_ns:x}-{st.st_size:x}"'
+        media_type = _safe_media_type(ref.mime_type)
         disposition = (
             "inline"
-            if ref.mime_type.lower().strip() in INLINE_IMAGE_MIME_TYPES
+            if media_type.lower() in INLINE_IMAGE_MIME_TYPES
             else "attachment"
         )
         headers = {
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "sandbox; default-src 'none'",
             "Referrer-Policy": "no-referrer",
-            "Cache-Control": "private, max-age=300, must-revalidate",
+            "Cache-Control": "private, no-cache",
+            "Vary": "Cookie",
             "ETag": etag,
             "Content-Disposition": (
                 f'{disposition}; filename="{_attachment_filename_header(ref.filename)}"'
@@ -197,7 +210,7 @@ class AttachmentApi:
         }
         if _if_none_match_hit(request.headers.get("if-none-match", ""), etag):
             return Response(status_code=304, headers=headers)
-        return FileResponse(path, media_type=ref.mime_type, headers=headers)
+        return FileResponse(path, media_type=media_type, headers=headers)
 
     def routes(self) -> list[Route]:
         return [
