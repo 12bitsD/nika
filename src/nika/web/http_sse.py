@@ -91,16 +91,6 @@ async def _iter_replay_since(
     """
     run: list[OutputEvent] = []
     run_bytes = 0
-
-    def flush_run() -> bytes | None:
-        nonlocal run, run_bytes
-        if not run:
-            return None
-        frame = _format_merged_run(run)
-        run = []
-        run_bytes = 0
-        return frame
-
     while not remaining or state.count < remaining:
         page = await bus.replay(
             thread_key, after_seq=state.cursor, limit=_SSE_REPLAY_PAGE_SIZE
@@ -114,24 +104,22 @@ async def _iter_replay_since(
                 or len(run) >= _DELTA_COALESCE_MAX_EVENTS
                 or run_bytes + nbytes > _DELTA_COALESCE_MAX_BYTES
             ):
-                frame = flush_run()
-                if frame is not None:
-                    yield frame
+                yield _format_merged_run(run)
+                run.clear()
+                run_bytes = 0
             if ev.kind == "text_delta":
                 run.append(ev)
                 run_bytes += nbytes
             else:
                 yield _format_sse_event(ev.seq, _event_wire_dict(ev))
             if remaining and state.count >= remaining:
-                frame = flush_run()
-                if frame is not None:
-                    yield frame
-                return
-        if len(page) < _SSE_REPLAY_PAGE_SIZE:
+                break
+        if len(page) < _SSE_REPLAY_PAGE_SIZE or (
+            remaining and state.count >= remaining
+        ):
             break
-    frame = flush_run()
-    if frame is not None:
-        yield frame
+    if run:
+        yield _format_merged_run(run)
 
 
 async def _replay_since(
