@@ -249,6 +249,111 @@ async def test_indexed_without_operation_id_with_system_prefix(
         await store.close()
 
 
+def _late_result_event(
+    turn: int, origin_turn: int, cid: str, name: str, content: str
+) -> NewEvent:
+    return NewEvent(
+        EventType.TOOL_RESULT,
+        turn,
+        1,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "call_id": cid,
+            "origin_turn": origin_turn,
+            "origin_step": 2,
+            "message": {
+                "role": "tool",
+                "content": content,
+                "name": name,
+                "tool_call_id": cid,
+            },
+            "outcome": {"kind": "completed", "content": content},
+        },
+    )
+
+
+async def test_missing_op_duplicate_call_id_same_assistant_consumed_in_order(
+    tmp_path: Path,
+) -> None:
+    """eval fuzz iter=27: no operation_id + duplicate call_id in one assistant."""
+    reg = ToolProvenanceRegistry()
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "dup_noop.db")), reg
+    )
+    try:
+        sid = "s_dup_both"
+        evs = _seed_events(
+            [
+                (
+                    1,
+                    [
+                        ("dup_cid", "read", None, None),
+                        ("dup_cid", "read", None, None),
+                    ],
+                ),
+                (2, []),
+            ]
+        )
+        evs.extend(
+            _late_result_event(2, 1, "dup_cid", "read", text)
+            for text in ("first dup output", "second dup output")
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        raw = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, raw, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        a_idx = out.index(assistants[0])
+        block = [m.content for m in out[a_idx + 1 : a_idx + 3]]
+        assert block == ["first dup output", "second dup output"]
+        assert out[a_idx + 3].content == "q2"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_missing_op_duplicate_call_id_out_of_order_names_match_slots(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_dup_names"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "dup_names.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (
+                    1,
+                    [
+                        ("dup_cid", "read", None, None),
+                        ("dup_cid", "bash", None, None),
+                    ],
+                ),
+                (2, []),
+            ]
+        )
+        evs.extend(
+            [
+                _late_result_event(2, 1, "dup_cid", "bash", "bash body"),
+                _late_result_event(2, 1, "dup_cid", "read", "read body"),
+            ]
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        raw = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, raw, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        a_idx = out.index(assistants[0])
+        block = [(m.name, m.content) for m in out[a_idx + 1 : a_idx + 3]]
+        assert block == [("read", "read body"), ("bash", "bash body")]
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
 async def test_e2e_mock_provider_without_operation_id_and_system_prefix(
     tmp_path: Path,
 ) -> None:

@@ -73,7 +73,8 @@ class _ResultEntry(NamedTuple):
 class _CallStep(NamedTuple):
     seq: int
     origin: tuple[int, int]
-    calls: tuple[tuple[str, str], ...]  # (call_id, operation_id) per call_idx
+    # (call_id, name, operation_id) per call_idx
+    calls: tuple[tuple[str, str, str], ...]
 
 
 def _content_fp(content: str) -> _Fingerprint:
@@ -105,11 +106,13 @@ class _SessionToolIndex:
         self.results: list[_ResultEntry] = []
         self._steps: list[_CallStep] = []
         self._step_pos: dict[tuple[int, int], int] = {}
+        self._consumed: dict[tuple[int, int], set[int]] = {}
 
     def _reindex_steps(self) -> None:
         self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
 
     def _drop_step(self, origin: tuple[int, int]) -> None:
+        self._consumed.pop(origin, None)
         pos = self._step_pos.pop(origin, None)
         if pos is not None:
             self._steps.pop(pos)
@@ -127,20 +130,45 @@ class _SessionToolIndex:
         self.results = [r for r in self.results if r.seq >= cut]
         self._steps = [s for s in self._steps if s.seq >= cut]
         self._reindex_steps()
+        live = set(self._step_pos)
+        self._consumed = {o: c for o, c in self._consumed.items() if o in live}
 
-    def _owner_key(self, e: Event | NewEvent) -> str:
+    @staticmethod
+    def _take_call_slot(
+        calls: tuple[tuple[str, str, str], ...],
+        used: set[int],
+        cid: str,
+        name: str | None,
+    ) -> int | None:
+        fallback: int | None = None
+        for k, (step_cid, step_name, _op) in enumerate(calls):
+            if k in used or step_cid != cid:
+                continue
+            if not name or step_name == name:
+                return k
+            if fallback is None:
+                fallback = k
+        return fallback
+
+    def _owner_key(self, e: Event | NewEvent, name: str | None) -> str:
         op = str(e.payload.get("operation_id") or "")
         if op:
             return f"op:{op}"
-        turn = int(e.payload.get("origin_turn", e.turn))
-        step = int(e.payload.get("origin_step", e.step))
+        origin = (
+            int(e.payload.get("origin_turn", e.turn)),
+            int(e.payload.get("origin_step", e.step)),
+        )
         cid = str(e.payload.get("call_id") or "")
-        pos = self._step_pos.get((turn, step))
+        pos = self._step_pos.get(origin)
         if pos is not None:
-            for k, (step_cid, step_op) in enumerate(self._steps[pos].calls):
-                if step_cid == cid:
-                    return f"op:{step_op}" if step_op else f"coord:{pos}:{k}"
-        return f"coord:{turn}:{step}:{cid}"
+            calls = self._steps[pos].calls
+            used = self._consumed.setdefault(origin, set())
+            k = self._take_call_slot(calls, used, cid, name)
+            if k is not None:
+                used.add(k)
+                step_op = calls[k][2]
+                return f"op:{step_op}" if step_op else f"coord:{pos}:{k}"
+        return f"coord:{origin[0]}:{origin[1]}:{cid}"
 
     def _record_assistant(
         self, seq: int, e: Event | NewEvent, msg: Mapping[str, object]
@@ -158,6 +186,7 @@ class _SessionToolIndex:
                 tuple(
                     (
                         str(c.get("call_id") or ""),
+                        str(c.get("name") or ""),
                         str(c.get("operation_id") or ""),
                     )
                     for c in calls
@@ -171,14 +200,15 @@ class _SessionToolIndex:
     ) -> None:
         size, digest, head = _content_fp(str(msg.get("content") or ""))
         raw_name = msg.get("name")
+        name = str(raw_name) if raw_name else None
         cid = e.payload.get("call_id") or msg.get("tool_call_id") or ""
         self.results.append(
             _ResultEntry(
                 seq,
                 e.event_id,
-                self._owner_key(e),
+                self._owner_key(e, name),
                 str(cid),
-                str(raw_name) if raw_name else None,
+                name,
                 size,
                 digest,
                 head,
