@@ -19,15 +19,27 @@ function entrySourceRole(view, input) {
   return role === 'peer' ? 'peer' : 'user';
 }
 
-// Measure the .turn container: children inside a content-visibility:auto
-// skipped subtree report rect.top = 0, while the turn box keeps its real or
-// contain-intrinsic-size placeholder position.
+// Prefer the input's own rect so multiple inputs/steers within one tall turn
+// resolve individually; fall back to the sized .turn container only when the
+// child sits inside a content-visibility:auto skipped subtree (empty 0x0 rect).
 function entryRectTop(entry) {
-  const el = entry?.view?.root || entry?.flashEl;
-  if (typeof el?.getBoundingClientRect !== 'function') {
-    return null;
+  const flashEl = entry?.flashEl;
+  if (flashEl && typeof flashEl.getBoundingClientRect === 'function') {
+    const rect = flashEl.getBoundingClientRect();
+    const skipped =
+      !rect ||
+      (typeof flashEl.getClientRects === 'function'
+        ? flashEl.getClientRects().length === 0
+        : !(rect.width > 0 || rect.height > 0));
+    if (!skipped) {
+      return rect.top;
+    }
   }
-  return el.getBoundingClientRect().top;
+  const root = entry?.view?.root;
+  if (typeof root?.getBoundingClientRect === 'function') {
+    return root.getBoundingClientRect().top;
+  }
+  return null;
 }
 
 function syncListActive(list, idx, scrollList) {
