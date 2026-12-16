@@ -984,7 +984,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 19 and ver == 19
+        assert SCHEMA_VERSION == 20 and ver == 20
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")
@@ -1166,7 +1166,7 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
             body = (
-                await client.get(f"/api/threads/{tk}/history")
+                await client.get(f"/api/threads/{tk}/history?include_panels=1")
             ).json()
             board_ids = {d["task_id"] for d in body["dispatch_tasks"]}
             assert board_ids == expected_open

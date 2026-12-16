@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -115,7 +115,7 @@ def _load_or_build_task(
     conn: sqlite3.Connection,
     thread_key: str,
     task: TaskRecord,
-    proj_row: sqlite3.Row | None,
+    proj_row: Mapping[str, Any] | None,
     max_seq: int,
     pending: list[PendingProjection],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -342,14 +342,84 @@ def persist_pending_projections_sync(
     return written
 
 
+@dataclass(frozen=True)
+class IncrementalSync:
+    """Delta payload for /history/sync within an unchanged thread epoch."""
+
+    events: list[dict[str, Any]]
+    turns: list[dict[str, Any]]
+    replace_events: dict[str, list[dict[str, Any]]]
+    pending: list[PendingProjection]
+
+
+def read_older_open_tasks_sync(
+    conn: sqlite3.Connection,
+    thread_key: str,
+    before_ordinal: int,
+    existing_ids: set[str],
+    pending: list[PendingProjection],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Include active turns older than the tail window so live work stays visible."""
+    if before_ordinal <= 0:
+        return [], []
+    rows = conn.execute(
+        "SELECT t.*, p.turn_ordinal AS proj_ord, p.is_terminal AS proj_term, "
+        "p.last_seq AS proj_seq, p.task_updated_at AS proj_stamp, "
+        "p.turn_json AS proj_turn, p.events_json AS proj_events "
+        "FROM tasks t LEFT JOIN turn_projections p ON p.task_id = t.task_id "
+        "WHERE t.thread_key = ? AND t.status NOT IN "
+        "('done', 'failed', 'interrupted', 'blocked') "
+        "ORDER BY t.created_at ASC, t.rowid ASC",
+        (thread_key,),
+    ).fetchall()
+    turns: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    for row in rows:
+        if str(row["task_id"]) in existing_ids:
+            continue
+        task = _row_to_task(row)
+        ord_val = (
+            int(row["proj_ord"])
+            if row["proj_ord"] is not None
+            else task_turn_ordinal_sync(conn, thread_key, task.task_id)
+        )
+        if ord_val >= before_ordinal:
+            continue
+        proj_row: dict[str, Any] | None = (
+            {
+                "is_terminal": row["proj_term"],
+                "last_seq": row["proj_seq"],
+                "task_updated_at": row["proj_stamp"],
+                "turn_json": row["proj_turn"],
+                "events_json": row["proj_events"],
+            }
+            if row["proj_turn"] is not None
+            else None
+        )
+        max_row = conn.execute(
+            "SELECT MAX(seq) FROM output_events WHERE thread_key = ? AND task_id = ?",
+            (thread_key, task.task_id),
+        ).fetchone()
+        turn, task_evs = _load_or_build_task(
+            conn, thread_key, task, proj_row, int(max_row[0] or 0) if max_row else 0, pending
+        )
+        turns.append(turn)
+        events.extend(task_evs)
+    return turns, events
+
+
 def read_incremental_sync(
     conn: sqlite3.Connection,
     thread_key: str,
     *,
     since_seq: int,
-    tracked_task_ids: Sequence[str] = (),
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[PendingProjection]]:
-    """Read compacted events in (since_seq, latest] + settled tracked turns."""
+) -> IncrementalSync:
+    """Read compacted events in (since_seq, latest] + full projections of settled turns.
+
+    Newly settled turns also ship their complete compacted event list in
+    ``replace_events`` so clients can ReplaceTurn and drop pre-cursor deltas
+    that were superseded by ``final``/``agent_report``.
+    """
     rows = conn.execute(
         "SELECT * FROM output_events "
         "WHERE thread_key = ? AND seq > ? AND ("
@@ -359,45 +429,60 @@ def read_incremental_sync(
         (thread_key, since_seq),
     ).fetchall()
     raw_evs = [_row_to_output(r) for r in rows]
-    events = [_event_wire_dict(e) for e in compact_history_events(raw_evs)]
-
-    # Refresh turns that were active in the client's snapshot and have since
-    # settled (so their text_delta -> final collapse is reflected losslessly).
-    turns: list[dict[str, Any]] = []
+    delta_tids = list(dict.fromkeys(e.task_id for e in raw_evs if e.task_id))
+    turns_by_id: dict[str, dict[str, Any]] = {}
+    replace_events: dict[str, list[dict[str, Any]]] = {}
+    settled_ids: set[str] = set()
     pending: list[PendingProjection] = []
-    dirty_ids = list(dict.fromkeys([*tracked_task_ids, *(e.task_id for e in raw_evs if e.task_id)]))
-    if not dirty_ids:
-        return events, turns, pending
-    marks = ",".join("?" for _ in dirty_ids)
-    task_rows = conn.execute(
-        "SELECT t.*, p.turn_json AS proj_turn_json "
-        "FROM tasks t LEFT JOIN turn_projections p ON p.task_id = t.task_id "
-        f"WHERE t.thread_key = ? AND t.task_id IN ({marks}) "
-        "ORDER BY t.created_at ASC, t.rowid ASC",
-        (thread_key, *dirty_ids),
-    ).fetchall()
-    raw_tids = {e.task_id for e in raw_evs}
-    for row in task_rows:
-        task = _row_to_task(row)
-        terminal = task.status in TASK_TERMINAL_STATUSES
-        proj_turn_json = row["proj_turn_json"]
-        if terminal and proj_turn_json is not None and (
-            task.task_id in raw_tids or task.task_id in tracked_task_ids
-        ):
-            turns.append(json.loads(str(proj_turn_json)))
-            continue
-        if task.task_id not in raw_tids and task.task_id not in tracked_task_ids:
-            continue
-        built = build_task_projection(
-            task, [e for e in raw_evs if e.task_id == task.task_id]
-        )
-        if terminal:
-            # Full terminal rebuild ensures text_delta collapse matches /history.
-            full_evs, parent_spec = read_task_projection_sync(conn, task)
-            built = build_task_projection(task, full_evs, parent_specialist=parent_spec)
-            pending.append(_pending_for(task, built))
-        turns.append(built.turn)
-    return events, turns, pending
+
+    if delta_tids:
+        marks = ",".join("?" for _ in delta_tids)
+        task_rows = conn.execute(
+            "SELECT t.*, p.is_terminal AS proj_term, p.task_updated_at AS proj_stamp, "
+            "p.last_seq AS proj_seq, p.turn_json AS proj_turn, "
+            "p.events_json AS proj_events "
+            "FROM tasks t LEFT JOIN turn_projections p ON p.task_id = t.task_id "
+            f"WHERE t.thread_key = ? AND t.task_id IN ({marks}) "
+            "ORDER BY t.created_at ASC, t.rowid ASC",
+            (thread_key, *delta_tids),
+        ).fetchall()
+        for row in task_rows:
+            task = _row_to_task(row)
+            if task.status in TASK_TERMINAL_STATUSES:
+                proj_row = (
+                    {
+                        "is_terminal": row["proj_term"],
+                        "task_updated_at": row["proj_stamp"],
+                        "last_seq": row["proj_seq"],
+                        "turn_json": row["proj_turn"],
+                        "events_json": row["proj_events"],
+                    }
+                    if row["proj_turn"] is not None
+                    else None
+                )
+                turn, full_evs = _load_or_build_task(
+                    conn, thread_key, task, proj_row, 0, pending
+                )
+                turns_by_id[task.task_id] = turn
+                replace_events[task.task_id] = full_evs
+                settled_ids.add(task.task_id)
+            else:
+                active_raw = [e for e in raw_evs if e.task_id == task.task_id]
+                built = build_task_projection(task, active_raw)
+                turns_by_id[task.task_id] = built.turn
+
+    live_evs = [e for e in raw_evs if e.task_id not in settled_ids]
+    events = [_event_wire_dict(e) for e in compact_history_events(live_evs)]
+    for tid in settled_ids:
+        events.extend(replace_events[tid])
+    events.sort(key=lambda e: int(e["seq"]))
+    turns = [turns_by_id[tid] for tid in delta_tids if tid in turns_by_id]
+    return IncrementalSync(
+        events=events,
+        turns=turns,
+        replace_events=replace_events,
+        pending=pending,
+    )
 
 
 def backfill_thread_projections_sync(
