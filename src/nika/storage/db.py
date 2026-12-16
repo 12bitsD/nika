@@ -5908,21 +5908,45 @@ class NikaLedger:
             )
         )
 
-    async def supersede_failed_outbox_for_task(
-        self, task_id: str, *, kind: str | None = None
+    async def retire_failed_outbox_for_redelivery(
+        self, task_id: str, *, kind: str
     ) -> int:
-        """Retire terminally failed rows so recovery can mint a fresh intent."""
+        """Retire failed rows and return a monotonic suffix for a fresh intent.
+
+        Returns 0 when no intent exists yet (first send) or when an active
+        pending/sent/acked intent already exists and no failed row was retired,
+        so callers reuse the canonical idempotency key. Otherwise returns the
+        total row count for ``(task_id, kind)``, which grows by at least one on
+        every redelivery and therefore never collides with retired keys.
+        """
 
         def _upd(conn: sqlite3.Connection) -> int:
             now = utc_now()
-            cur = conn.execute(
+            retired = conn.execute(
                 "UPDATE delivery_outbox SET status = 'superseded', "
                 "claimed_at = '', updated_at = ? "
-                "WHERE task_id = ? AND (? IS NULL OR kind = ?) "
-                "AND status = 'failed'",
-                (now, task_id, kind, kind),
+                "WHERE task_id = ? AND kind = ? AND status = 'failed'",
+                (now, task_id, kind),
+            ).rowcount
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM delivery_outbox "
+                    "WHERE task_id = ? AND kind = ?",
+                    (task_id, kind),
+                ).fetchone()[0]
             )
-            return cur.rowcount
+            if total == 0:
+                return 0
+            if retired == 0:
+                active = conn.execute(
+                    "SELECT 1 FROM delivery_outbox "
+                    "WHERE task_id = ? AND kind = ? "
+                    "AND status IN ('pending', 'sent', 'acked') LIMIT 1",
+                    (task_id, kind),
+                ).fetchone()
+                if active is not None:
+                    return 0
+            return total
 
         return await self._run_write(_upd)
 
