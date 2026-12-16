@@ -596,9 +596,12 @@ class UnifiedPreviewBridge:
         if self._drainer is not None and self._drainer.done():
             logger.warning("Dropping bridged %s: drainer stopped", kind)
             return
+        if self._close_sentinel_queued:
+            logger.warning("Dropping bridged %s: bridge is closing", kind)
+            return
         if self._drainer is None:
             self._drainer = asyncio.create_task(self._drain())
-        if self._queue.full():
+        if self._queue.full() or self._overflow_items:
             self._coalesce_into_full_queue(kind, payload)
         else:
             self._queue.put_nowait((kind, payload))
@@ -653,20 +656,23 @@ class UnifiedPreviewBridge:
         self, kind: OutputEventKind, payload: dict[str, Any]
     ) -> None:
         """Bound memory under SQLite stalls without spawning writer tasks."""
-        if not self._close_sentinel_queued:
-            drained: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
-            while True:
-                try:
-                    item = self._queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                self._queue.task_done()
-                drained.append(item)
-            for surviving in self._compact_full_queue(drained):
-                self._queue.put_nowait(surviving)
-        if not self._queue.full():
-            self._queue.put_nowait((kind, payload))
-            return
+        if not self._overflow_items:
+            if not self._close_sentinel_queued:
+                drained: list[
+                    tuple[OutputEventKind, dict[str, Any]] | None
+                ] = []
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    self._queue.task_done()
+                    drained.append(item)
+                for surviving in self._compact_full_queue(drained):
+                    self._queue.put_nowait(surviving)
+            if not self._queue.full():
+                self._queue.put_nowait((kind, payload))
+                return
         self._overflow_items.append((kind, payload))
         if len(self._overflow_items) > 256:
             self._overflow_items = deque(
@@ -676,14 +682,13 @@ class UnifiedPreviewBridge:
     def _refill_queue_from_overflow(self) -> None:
         """Feed older overflow items into the queue before newer items/sentinel."""
         while self._overflow_items and not self._queue.full():
-            if self._close_sentinel_queued:
-                return
             self._queue.put_nowait(self._overflow_items.popleft())
 
     def _arm_close_sentinel(self) -> None:
         if (
             not self._closing
             or self._close_sentinel_queued
+            or self._overflow_items
             or self._drainer is None
             or self._drainer.done()
         ):

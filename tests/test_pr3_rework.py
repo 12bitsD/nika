@@ -9,6 +9,7 @@ import runpy
 import sqlite3
 import unittest.mock
 from collections.abc import Callable
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
@@ -827,3 +828,149 @@ async def test_full_queue_interleaved_tools_and_close_keep_tail_bounded_tasks(
         assert "".join(tool_texts[1]) == "b" * 3000
     finally:
         await ledger.close()
+
+
+class _OverflowWindowRig:
+    """Park the drainer mid-batch with both spare _queue capacity and a
+    non-empty _overflow_items backlog (queue maxsize 255): after batch 2
+    collects _BRIDGE_BATCH_MAX (128) items, _queue holds exactly 128 items
+    (spare room) while 19 older events still sit in _overflow_items."""
+
+    def __init__(self, ledger: NikaLedger, task: Any) -> None:
+        self.ledger = ledger
+        self.task = task
+        self.bridge = UnifiedPreviewBridge(
+            bus=OutputEventBus(ledger),
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist="coder",
+        )
+        self.bridge._queue = asyncio.Queue(maxsize=255)
+        self.first_gate = asyncio.Event()
+        self.second_gate = asyncio.Event()
+        self.first_entered = asyncio.Event()
+        self.second_entered = asyncio.Event()
+        self._orig_emit = self.bridge._emit_batch_safely
+        self._calls = 0
+        emit = self._gated_emit
+        self.bridge._emit_batch_safely = emit  # type: ignore[method-assign]
+
+    async def _gated_emit(self, batch: list[Any]) -> None:
+        self._calls += 1
+        if self._calls == 1:
+            self.first_entered.set()
+            await self.first_gate.wait()
+        elif self._calls == 2:
+            self.second_entered.set()
+            await self.second_gate.wait()
+        await self._orig_emit(batch)
+
+    def publish(self, step: int) -> None:
+        self.bridge.publish(
+            PreviewEvent(
+                stream_id="s1",
+                seq=step + 1,
+                session_id=self.task.session_id,
+                turn=1,
+                step=step,
+                attempt=1,
+                kind=PreviewKind.ATTEMPT_STARTED,
+                delta={},
+            )
+        )
+
+    async def prime(self) -> None:
+        self.publish(0)
+        await asyncio.wait_for(self.first_entered.wait(), timeout=2.0)
+        for step in range(1, 276):
+            self.publish(step)
+        await asyncio.sleep(0)
+        assert len(self.bridge._overflow_items) == 20
+        self.first_gate.set()
+        await asyncio.wait_for(self.second_entered.wait(), timeout=2.0)
+        assert not self.bridge._queue.full()
+        assert len(self.bridge._overflow_items) == 19
+
+    async def persisted_steps(self) -> list[Any]:
+        rows = await self.ledger.list_output_events(
+            self.task.thread_key, limit=1000
+        )
+        return [
+            r.payload.get("step")
+            for r in rows
+            if r.kind == "step" and r.payload.get("status") == "running"
+        ]
+
+    async def close(self) -> None:
+        self.second_gate.set()
+        bridge = self.bridge
+        tasks = [
+            t
+            for t in (bridge._drainer, bridge._trace_task, bridge._surface_task)
+            if t is not None and not t.done()
+        ]
+        for t in tasks:
+            t.cancel()
+        for t in tasks:
+            with suppress(BaseException):
+                await t
+        await self.ledger.close()
+
+
+async def _prime_overflow_rig(tmp_path: Path) -> _OverflowWindowRig:
+    ledger = NikaLedger(tmp_path / "fifo.db")
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            "ev_fifo",
+            "web",
+            "web:fifo",
+            "go",
+            ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    assert dec.task is not None
+    rig = _OverflowWindowRig(ledger, dec.task)
+    await rig.prime()
+    return rig
+
+
+async def test_overflow_backlog_preserves_global_fifo_when_queue_has_room(
+    tmp_path: Path,
+) -> None:
+    """When _overflow_items still holds older events and _queue has spare
+    capacity, _enqueue must append behind the overflow backlog instead of
+    jumping the line into _queue."""
+    rig = await _prime_overflow_rig(tmp_path)
+    bridge = rig.bridge
+    try:
+        rig.publish(276)
+        await asyncio.sleep(0)
+        rig.second_gate.set()
+        await asyncio.wait_for(bridge._queue.join(), timeout=2.0)
+        await asyncio.wait_for(bridge.flush(), timeout=2.0)
+        assert await rig.persisted_steps() == list(range(277))
+    finally:
+        await rig.close()
+
+
+async def test_flush_with_overflow_backlog_and_spare_queue_capacity_drains_all(
+    tmp_path: Path,
+) -> None:
+    """flush() while _overflow_items is non-empty and _queue has spare room
+    must not place the close sentinel ahead of overflow items (which strands
+    the drainer awaiting _queue.get() forever); every accepted event must be
+    persisted in FIFO order before flush() returns."""
+    rig = await _prime_overflow_rig(tmp_path)
+    bridge = rig.bridge
+    try:
+        flush_task = asyncio.create_task(bridge.flush())
+        await asyncio.wait_for(bridge._close_signalled.wait(), timeout=2.0)
+        rig.second_gate.set()
+        await asyncio.wait_for(flush_task, timeout=2.0)
+        # Post-close publishes are rejected without hanging or reviving tasks.
+        rig.publish(999)
+        await asyncio.sleep(0)
+        assert await rig.persisted_steps() == list(range(276))
+    finally:
+        await rig.close()
