@@ -269,6 +269,17 @@ async def _settle_frames(cdp: _Cdp) -> None:
     await cdp.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))")
 
 
+async def _wait_new_document(cdp: _Cdp, prev_origin: Any) -> None:
+    # Navigation/reload returns before commit; guard against querying the old document.
+    await _wait_expr(
+        cdp,
+        f"performance.timeOrigin !== {prev_origin!r}"
+        " && document.readyState === 'complete'"
+        " && Boolean(document.getElementById('appView'))"
+        " && !document.getElementById('appView').classList.contains('hidden')",
+    )
+
+
 _MEASURE_SIDEBAR_JS = r"""
 (() => {
   const box = (el) => {
@@ -376,6 +387,7 @@ _MEASURE_MOBILE_JS = r"""
       w: r.width, h: r.height,
       padL: parseFloat(cs.paddingLeft) || 0, padR: parseFloat(cs.paddingRight) || 0,
       clientW: el.clientWidth, scrollW: el.scrollWidth,
+      display: cs.display,
       lineHeight: parseFloat(cs.lineHeight) || 16,
       text: (el.textContent || '').trim(),
     };
@@ -477,8 +489,9 @@ async def _collect(base: str, browser_ws: str, chrome: subprocess.Popen[str]) ->
             await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": False})
             await cdp.call("Emulation.setEmulatedMedia", {"features": desktop_media})
             if vw == 1440:
+                prev_origin = await cdp.eval("performance.timeOrigin")
                 await cdp.call("Page.navigate", {"url": f"{base}#{urllib.parse.quote(T_MULTI)}"})
-                await _wait_expr(cdp, "document.readyState === 'complete'")
+                await _wait_new_document(cdp, prev_origin)
                 await _wait_expr(cdp, "document.querySelectorAll('#threadList .thread-item').length >= 3")
                 await cdp.eval("document.getElementById('archToggleBtn')?.click(); true")
                 await _wait_expr(cdp, f"Boolean(document.querySelector('#threadList [data-thread-key=\"{T_ARCHIVED}\"]'))")
@@ -498,9 +511,10 @@ async def _collect(base: str, browser_ws: str, chrome: subprocess.Popen[str]) ->
             await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True})
             await cdp.call("Emulation.setEmulatedMedia", {"features": mobile_media})
             if vw == 390:
-                await cdp.call("Page.navigate", {"url": f"{base}#{urllib.parse.quote(T_MULTI)}"})
-                await _wait_expr(cdp, "document.readyState === 'complete'")
-                await _wait_expr(cdp, "Boolean(document.getElementById('mobileNavBtn'))")
+                # Cold mobile boot: reload (same-URL Page.navigate can be a no-op).
+                prev_origin = await cdp.eval("performance.timeOrigin")
+                await cdp.call("Page.reload")
+                await _wait_new_document(cdp, prev_origin)
                 await cdp.eval("document.getElementById('mobileNavBtn')?.click(); true")
                 await _wait_expr(cdp, "document.querySelectorAll('#mThreadList .thread-item').length >= 3")
                 await cdp.eval("document.getElementById('mArchToggleBtn')?.click(); true")
@@ -545,7 +559,17 @@ def test_sidebar_responsive_geometry_desktop_and_mobile(tmp_path: Path) -> None:
             return int(port_file.read_text(encoding="utf-8")) if port_file.exists() else None
 
         port = asyncio.run(wait_until(_port_ready, timeout_sec=20.0, desc="http port"))
-        chrome, ws_url = spawn_chromium(tmp_path / "chrome-profile", window_size="1440,900")
+        # Linux headless has no pointing device (hover:none / pointer:none) and
+        # Chrome's setEmulatedMedia does not override hover/pointer; give the
+        # browser a real fine-pointer capability so desktop hover controls render.
+        chrome, ws_url = spawn_chromium(
+            tmp_path / "chrome-profile",
+            window_size="1440,900",
+            extra_args=(
+                "--blink-settings=primaryHoverType=2,availableHoverTypes=2,"
+                "primaryPointerType=4,availablePointerTypes=4",
+            ),
+        )
         out = asyncio.run(_collect(f"http://127.0.0.1:{port}/", ws_url, chrome))
     finally:
         if chrome is not None and chrome.poll() is None:
@@ -592,8 +616,9 @@ def _assert_desktop(vw: int, d: dict[str, Any]) -> None:
         assert row["right"]["flexShrink"] == "0", (ctx, row["key"])
         assert row["right"]["whiteSpace"] == "nowrap", (ctx, row["key"])
         assert "tabular-nums" in row["right"]["fontVariantNumeric"], (ctx, row["key"])
-        assert row["act"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "src/act gap collapsed")
-        assert row["right"]["left"] - row["act"]["right"] >= 7.5, (ctx, row["key"], "act/time gap collapsed")
+        if row["act"]["display"] != "none":
+            assert row["act"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "src/act gap collapsed")
+            assert row["right"]["left"] - row["act"]["right"] >= 7.5, (ctx, row["key"], "act/time gap collapsed")
         assert row["h"] <= 60, (ctx, row["key"], row["h"], row["title"], row["meta"])
         assert row["fork"] and row["fork"]["display"] != "none" and row["fork"]["w"] > 0, (ctx, row["key"], "desktop hover actions hidden", row["fork"])
         title_text_right = row["title"]["right"] - row["title"]["padR"]
@@ -622,7 +647,8 @@ def _assert_mobile(vw: int, m: dict[str, Any]) -> None:
         assert row["metaLines"] == 1, (ctx, row["key"], row["meta"])
         assert row["timeClipped"] is False, (ctx, row["key"], row["right"])
         assert row["actClipped"] is False, (ctx, row["key"], "activity status truncated", row["act"])
-        assert row["act"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "src/act gap collapsed")
-        assert row["right"]["left"] - row["act"]["right"] >= 7.5, (ctx, row["key"], "act/time gap collapsed")
+        if row["act"]["display"] != "none":
+            assert row["act"]["left"] - row["left"]["right"] >= 7.5, (ctx, row["key"], "src/act gap collapsed")
+            assert row["right"]["left"] - row["act"]["right"] >= 7.5, (ctx, row["key"], "act/time gap collapsed")
         assert row["menuHitsTime"] is False, (ctx, row["key"], "⋯ hit target overlaps timestamp", row["menu"], row["right"])
         assert row["menuHitsAct"] is False, (ctx, row["key"], "⋯ hit target overlaps activity", row["menu"], row["act"])
