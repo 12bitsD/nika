@@ -161,51 +161,70 @@ export class SkillSettingsController {
     if (target) {
       target.disabled = true;
     }
-    const send = () => this._sendToggle(name, role, enabled);
-    const queued = this._toggleChain.then(send, send);
+    const run = async () => {
+      const { r, epoch } = await this._sendToggle(name, role, enabled);
+      const data = r ? await r.json().catch(() => ({})) : {};
+      const succeeded = Boolean(r && r.ok && data.ok);
+      if (seq !== this._cellSeq.get(key)) {
+        if (succeeded && epoch >= this._appliedToggleEpoch) {
+          this._appliedToggleEpoch = epoch;
+          this._recordConfirmed(data);
+        }
+        return;
+      }
+      if (this._busySeq.get(key) === seq) {
+        this._busySeq.delete(key);
+      }
+      const liveInput =
+        target && this._isConnected(target) ? target : this._findInput(name, role);
+      if (succeeded && epoch < this._appliedToggleEpoch) {
+        // Never let an older snapshot overwrite newer state for other cells.
+        const confirmed = this._confirmedSkills.get(name);
+        if (confirmed && liveInput && this._isConnected(liveInput)) {
+          const checked = (confirmed.enabled_roles || []).includes(role);
+          liveInput.checked = checked;
+          liveInput.disabled =
+            this._busySeq.has(key) || this._isCellBlocked(name, role, checked);
+        }
+        return;
+      }
+      if (succeeded) {
+        this._appliedToggleEpoch = epoch;
+        this._recordConfirmed(data);
+      }
+      if (!succeeded) {
+        const reason = data.error || String(r?.status || '网络错误');
+        const confirmed = this._confirmedSkills.get(name);
+        const rollback = confirmed
+          ? (confirmed.enabled_roles || []).includes(role)
+          : !enabled;
+        if (liveInput && this._isConnected(liveInput)) {
+          liveInput.checked = rollback;
+          liveInput.disabled =
+            this._busySeq.has(key) || this._isCellBlocked(name, role, rollback);
+        }
+        this._restoreCellFocus(name, role);
+        this.setStatus('切换失败: ' + reason, true);
+        void this.load({ keepStatus: true });
+        return;
+      }
+      if (data.registry_error || !liveInput) {
+        this.render(data);
+      } else {
+        this._applySnapshotInPlace(data);
+      }
+      this._restoreCellFocus(name, role);
+      this.setStatus('已更新，下一轮对话生效。');
+      this.hooks.onChanged?.();
+    };
+    // Serialize request + body parse + snapshot application as one critical
+    // section so snapshots are applied in the exact order the server committed.
+    const queued = this._toggleChain.then(run, run);
     this._toggleChain = queued.then(
       () => undefined,
       () => undefined,
     );
-    const { r, epoch } = await queued;
-    const data = r ? await r.json().catch(() => ({})) : {};
-    const succeeded = Boolean(r && r.ok && data.ok);
-    if (succeeded) {
-      this._appliedToggleEpoch = Math.max(this._appliedToggleEpoch, epoch);
-      this._recordConfirmed(data);
-    }
-    if (seq !== this._cellSeq.get(key)) {
-      return;
-    }
-    if (this._busySeq.get(key) === seq) {
-      this._busySeq.delete(key);
-    }
-    const liveInput =
-      target && this._isConnected(target) ? target : this._findInput(name, role);
-    if (!succeeded) {
-      const reason = data.error || String(r?.status || '网络错误');
-      const confirmed = this._confirmedSkills.get(name);
-      const rollback = confirmed
-        ? (confirmed.enabled_roles || []).includes(role)
-        : !enabled;
-      if (liveInput && this._isConnected(liveInput)) {
-        liveInput.checked = rollback;
-        liveInput.disabled =
-          this._busySeq.has(key) || this._isCellBlocked(name, role, rollback);
-      }
-      this._restoreCellFocus(name, role);
-      this.setStatus('切换失败: ' + reason, true);
-      void this.load({ keepStatus: true });
-      return;
-    }
-    if (data.registry_error || !liveInput) {
-      this.render(data);
-    } else {
-      this._applySnapshotInPlace(data);
-    }
-    this._restoreCellFocus(name, role);
-    this.setStatus('已更新，下一轮对话生效。');
-    this.hooks.onChanged?.();
+    await queued;
   }
 
   _recordConfirmed(data) {

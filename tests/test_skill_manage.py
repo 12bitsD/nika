@@ -3267,18 +3267,6 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 "[data-role=\"doc_research\"]'))"
             )
             click_expr = (
-                "(async () => {"
-                "for (let i = 0; i < 60; i++) {"
-                "  const cb = document.querySelector("
-                "  '#skillsCfgList input[data-skill=\"wiki\"]"
-                "  [data-role=\"doc_research\"]');"
-                "  if (cb && !cb.disabled) { cb.click(); return true; }"
-                "  await new Promise((r) => setTimeout(r, 25));"
-                "}"
-                "return false;"
-                "})()"
-            )
-            click_expr = (
                 "(() => {"
                 "const cb = document.querySelector("
                 "'#skillsCfgList input[data-skill=\"wiki\"]"
