@@ -645,6 +645,16 @@ class TaskDeliveryOwner:
         """Emit and send recovered native approval without settling."""
         self._outbox_kind = "need_decision"
         self._final_message_id = f"approval:{self._task.task_id}"
+        retired = await self._deps.ledger.supersede_failed_outbox_for_task(
+            self._task.task_id, kind="need_decision"
+        )
+        if retired:
+            # Previous approval card hit terminal failed (e.g. transient outage
+            # across retries); use a fresh deterministic intent key so recovery
+            # actually re-enqueues and redelivers the approval prompt.
+            self._final_message_id = (
+                f"approval:{self._task.task_id}:redeliver:{retired}"
+            )
         text = f"{brief.render_markdown()}\n\n请选择批准或拒绝后继续。"
         if self._deps.event_bus is not None and not (
             await self._deps.ledger.has_output_event(
