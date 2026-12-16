@@ -445,7 +445,10 @@ export class TurnSteps {
       return true;
     }
     const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
-    const toolsSettled = hasTools && payload.tools.every((t) => t.done !== false);
+    // Tool-start snapshot frames omit `done`; only result frames confirm completion.
+    const toolsSettled =
+      hasTools
+      && payload.tools.every((t) => t && (t.done === true || t.is_error !== undefined));
     if (toolsSettled) {
       this.settledToolsByStep.set(stepNum, payload.tools);
     }
@@ -482,7 +485,10 @@ export class TurnSteps {
       info.label = this.withTtft(info.baseLabel, info.ttftMs);
       if (isNewest) {
         this.lastLabel = info.label;
-        this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+        this.toggle.textContent = stepSummary(
+          this.byNum.size,
+          this.syncPending ? '连接中断，待重连同步…' : info.label,
+        );
         this.syncPhaseFromPayload(stepNum, payload, info);
       }
       if (hasError && this.isCollapsed() && !this.deferDom) {
@@ -527,7 +533,7 @@ export class TurnSteps {
     }
     info.waitingSince = 0;
     info.label = this.withTtft(info.baseLabel || info.label, info.ttftMs);
-    if (stepNum === this.lastNum || !this.waitingStep()) {
+    if (!this.syncPending && (stepNum === this.lastNum || !this.waitingStep())) {
       this.toggle.textContent = stepSummary(this.byNum.size, info.label);
     }
     this.renderIncremental(stepNum);
@@ -567,19 +573,18 @@ export class TurnSteps {
     const prevPhase = this.phase;
     let nextPhase = this.phase;
     let nextTool = this.activeTool;
-    if (payload.status === 'retry' || payload.status === 'running') {
+    const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+    if (hasTools && !info.settled) {
+      nextPhase = 'tool';
+      nextTool = payload.tools[payload.tools.length - 1].name || 'tool';
+    } else if (payload.status === 'retry' || payload.status === 'running') {
       nextPhase = 'ttft';
       nextTool = '';
       this.activeAttempts = this.attemptByStep.get(stepNum) || 0;
-    } else if (Array.isArray(payload.tools) && payload.tools.length) {
-      if (info.settled) {
-        if (this.phase === 'tool') {
-          nextPhase = 'running';
-          nextTool = '';
-        }
-      } else {
-        nextPhase = 'tool';
-        nextTool = payload.tools[payload.tools.length - 1].name || 'tool';
+    } else if (hasTools) {
+      if (this.phase === 'tool') {
+        nextPhase = 'running';
+        nextTool = '';
       }
     } else if (payload.channel === 'tool_call' && !info.settled) {
       nextPhase = 'tool';

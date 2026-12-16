@@ -499,3 +499,129 @@ def test_reconcile_epoch_change_routes_to_full_reload() -> None:
         "process.stdout.write(JSON.stringify({ calls }));"
     )
     assert out["calls"] == ["refresh", "reload"]
+
+
+def test_reconcile_restores_missed_approval_bar_and_clears_revoked_one() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ showApprovalUi }} from '{_STATIC}controls.js';\n"
+        "const approvals = [];\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  currentThread: () => 'web:ap',\n"
+        "  onApproval: (ap) => { approvals.push(ap ? ap.id : null); showApprovalUi(fakeDoc, ap); },\n"
+        "});\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 't_ap', specialist: 'main', kind: 'ingress', prompt: 'deploy?',\n"
+        "    status: 'running', first_seq: 1, last_seq: 1 },\n"
+        "], []);\n"
+        "feed.setConnectionState('offline');\n"
+        "// Missed need_decision while offline; /history backfills it.\n"
+        "feed.reconcileHistory({\n"
+        "  latest_seq: 3,\n"
+        "  turns: [{ task_id: 't_ap', specialist: 'main', kind: 'ingress', prompt: 'deploy?',\n"
+        "    status: 'need_decision', first_seq: 1, last_seq: 3 }],\n"
+        "  events: [{ kind: 'need_decision', task_id: 't_ap', specialist: 'main', seq: 3,\n"
+        "    payload: { approval_id: 'ap1', text: '确认部署到生产环境吗？' } }],\n"
+        "});\n"
+        "const barShownAfterMiss = !fakeDoc.getElementById('decisionBar').classList.contains('hidden');\n"
+        "const approvalAfterMiss = approvals[approvals.length - 1] || null;\n"
+        "// Approved elsewhere while offline again; reconcile must clear the stale bar.\n"
+        "feed.setConnectionState('offline');\n"
+        "feed.reconcileHistory({\n"
+        "  latest_seq: 6,\n"
+        "  turns: [{ task_id: 't_ap', specialist: 'main', kind: 'ingress', prompt: 'deploy?',\n"
+        "    status: 'done', first_seq: 1, last_seq: 6 }],\n"
+        "  events: [\n"
+        "    { kind: 'state_sync', task_id: 't_ap', specialist: 'main', seq: 4,\n"
+        "      payload: { state: 'decided', decision: 'approve', approval_id: 'ap1' } },\n"
+        "    { kind: 'final', task_id: 't_ap', specialist: 'main', seq: 6,\n"
+        "      payload: { text: 'deployed' } },\n"
+        "  ],\n"
+        "});\n"
+        "const barHiddenAfterClear = fakeDoc.getElementById('decisionBar').classList.contains('hidden');\n"
+        "const approvalAfterClear = approvals[approvals.length - 1];\n"
+        "feed.reset();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  barShownAfterMiss, approvalAfterMiss, barHiddenAfterClear, approvalAfterClear, approvals,\n"
+        "}));"
+    )
+    assert out["barShownAfterMiss"] is True, out
+    assert out["approvalAfterMiss"] == "ap1", out
+    assert out["barHiddenAfterClear"] is True, out
+    assert out["approvalAfterClear"] is None, out
+
+
+def test_tool_start_snapshot_keeps_tool_stopwatch_until_result_frame() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ setRunningUi }} from '{_STATIC}controls.js';\n"
+        "let now = 1000;\n"
+        "globalThis.performance = { now: () => now };\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  onRunning: (r, l) => setRunningUi(fakeDoc, r, l),\n"
+        "});\n"
+        "feed.clock = () => now;\n"
+        "const state = fakeDoc.getElementById('runState');\n"
+        "// Backend events.py:894 tool-start snapshot frame has NO done field.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't1', specialist: 'main', seq: 1,\n"
+        "  payload: { step: 1, tools: [{ index: 0, name: 'bash', args_summary: 'pytest -q' }] },\n"
+        "});\n"
+        "const phaseAtStart = feed.taskProgress.get('t1')?.phase;\n"
+        "const topAtStart = state.textContent;\n"
+        "now = 3000;\n"
+        "feed.tickStopwatch();\n"
+        "const topDuringTool = state.textContent;\n"
+        "const stepDuringTool = feed.turns.get('t1').steps.toggle.textContent;\n"
+        "const timerDuringTool = Boolean(feed.stopwatchTimer);\n"
+        "// Tool result frame (events.py:167-180) carries done: true.\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't1', specialist: 'main', seq: 2,\n"
+        "  payload: { step: 1, tools: [{ index: 0, name: 'bash', args_summary: 'pytest -q',\n"
+        "    done: true, is_error: false, duration_ms: 1950 }] },\n"
+        "});\n"
+        "const phaseAtDone = feed.taskProgress.get('t1')?.phase;\n"
+        "const topAtDone = state.textContent;\n"
+        "const timerAtDone = Boolean(feed.stopwatchTimer);\n"
+        "feed.reset();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  phaseAtStart, topAtStart, topDuringTool, stepDuringTool, timerDuringTool,\n"
+        "  phaseAtDone, topAtDone, timerAtDone,\n"
+        "}));"
+    )
+    assert out["phaseAtStart"] == "tool", out
+    assert "执行工具 bash" in out["topAtStart"], out
+    assert "执行工具 bash 2s…" in out["topDuringTool"], out
+    assert "执行工具 bash 2.0s…" in out["stepDuringTool"], out
+    assert out["timerDuringTool"] is True
+    assert out["phaseAtDone"] == "running", out
+    assert out["topAtDone"] == "main · 运行中", out
+    assert out["timerAtDone"] is False
+
+
+def test_offline_history_load_marks_new_turn_steps_sync_pending() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.setConnectionState('offline');\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 't1', specialist: 'main', kind: 'ingress', prompt: 'hi',\n"
+        "    status: 'running', first_seq: 1, last_seq: 2 },\n"
+        "], [\n"
+        "  { kind: 'step', task_id: 't1', specialist: 'main', seq: 2,\n"
+        "    payload: { step: 1, status: 'running' } },\n"
+        "]);\n"
+        "const stepLabel = feed.turns.get('t1').steps.toggle.textContent;\n"
+        "const view = feed.turns.get('t1');\n"
+        "feed.applyEvent({\n"
+        "  kind: 'step', task_id: 't2', specialist: 'coder', seq: 3,\n"
+        "  payload: { step: 1, status: 'running' },\n"
+        "});\n"
+        "const liveCreatedOfflineLabel = feed.turns.get('t2').steps.toggle.textContent;\n"
+        "const timersActive = Boolean(view.waitTimer || feed.turns.get('t2').waitTimer);\n"
+        "feed.reset();\n"
+        "process.stdout.write(JSON.stringify({ stepLabel, liveCreatedOfflineLabel, timersActive }));"
+    )
+    assert "连接中断" in out["stepLabel"], out
+    assert "连接中断" in out["liveCreatedOfflineLabel"], out
+    assert out["timersActive"] is False
