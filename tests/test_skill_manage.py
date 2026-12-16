@@ -236,9 +236,7 @@ async def test_skill_manage_ls_install_enable_disable_remove(
     assert snap["origin"] == "user"
     assert snap["default_roles"] == []
     assert snap["enabled_roles"] == []
-    installed_md = (
-        cfg.runtime.home_dir / "skills" / "code_review" / "SKILL.md"
-    )
+    installed_md = cfg.runtime.home_dir / "skills" / "code_review" / "SKILL.md"
     assert installed_md.is_file()
 
     en = await runtime.invoke_direct(
@@ -427,9 +425,7 @@ async def test_adversarial_zip_nul_bytes_rejected(
         entries.append((placeholder, b"x", 0o100644))
     data = _zip_bytes(entries)
     needle = (
-        b"SKILL.md"
-        if raw_name.startswith(b"SKILL.m")
-        else placeholder.encode()
+        b"SKILL.md" if raw_name.startswith(b"SKILL.m") else placeholder.encode()
     )
     data = data.replace(needle, raw_name)
     archive.write_bytes(data)
@@ -478,9 +474,7 @@ async def test_zip_bombs_and_size_caps(tmp_path: Path) -> None:
 
     many = ws / "many.zip"
     entries = [("SKILL.md", _skill_md_bytes("many"), 0o100644)]
-    entries.extend(
-        (f"f{i}.txt", b"x", 0o100644) for i in range(201)
-    )
+    entries.extend((f"f{i}.txt", b"x", 0o100644) for i in range(201))
     many.write_bytes(_zip_bytes(entries))
     r1 = await runtime.invoke_direct(
         "skill_manage",
@@ -511,10 +505,7 @@ async def test_zip_bombs_and_size_caps(tmp_path: Path) -> None:
         _zip_bytes(
             [
                 ("SKILL.md", _skill_md_bytes("big_total"), 0o100644),
-                *[
-                    (f"part{i}.bin", chunk, 0o100644)
-                    for i in range(12)
-                ],
+                *[(f"part{i}.bin", chunk, 0o100644) for i in range(12)],
             ]
         )
     )
@@ -762,8 +753,16 @@ class _GitSmartHandler(http.server.BaseHTTPRequestHandler):
 
 def _git(cwd: Path, *args: str) -> None:
     subprocess.run(
-        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@t",
-         *args],
+        [
+            "git",
+            "-C",
+            str(cwd),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            *args,
+        ],
         check=True,
         capture_output=True,
     )
@@ -804,21 +803,63 @@ def _make_tls_certs(
     san = cert_dir / "san.ext"
     san.write_text(f"subjectAltName=DNS:{cn}\n", encoding="utf-8")
     subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-         "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "1",
-         "-subj", f"/CN={ca_cn}"],
-        check=True, capture_output=True,
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(ca_key),
+            "-out",
+            str(ca_crt),
+            "-days",
+            "1",
+            "-subj",
+            f"/CN={ca_cn}",
+        ],
+        check=True,
+        capture_output=True,
     )
     subprocess.run(
-        ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
-         "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", f"/CN={cn}"],
-        check=True, capture_output=True,
+        [
+            "openssl",
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(srv_key),
+            "-out",
+            str(srv_csr),
+            "-subj",
+            f"/CN={cn}",
+        ],
+        check=True,
+        capture_output=True,
     )
     subprocess.run(
-        ["openssl", "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt),
-         "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_crt),
-         "-days", "1", "-extfile", str(san)],
-        check=True, capture_output=True,
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(srv_csr),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(srv_crt),
+            "-days",
+            "1",
+            "-extfile",
+            str(san),
+        ],
+        check=True,
+        capture_output=True,
     )
     return ca_crt, srv_crt, srv_key
 
@@ -857,8 +898,14 @@ async def test_real_git_clone_via_pinned_connect_proxy(
         www / "org.git", "git_skill", "FROM_REAL_GIT_TLS", hook_marker
     )
     _git(
-        www / "org.work", "-c", "protocol.file.allow=always",
-        "submodule", "add", "-q", str(www / "sub.git"), "skills/vendor_sub",
+        www / "org.work",
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        str(www / "sub.git"),
+        "skills/vendor_sub",
     )
     _git(www / "org.work", "commit", "-q", "-m", "add submodule")
     shutil.rmtree(www / "org.git")
@@ -884,7 +931,11 @@ async def test_real_git_clone_via_pinned_connect_proxy(
         self: object, hostname: str, ip: str, port: int = 443
     ) -> None:
         orig_init(
-            self, hostname, ip, port, dial_port=port_override[0]  # type: ignore[arg-type]
+            self,
+            hostname,
+            ip,
+            port,
+            dial_port=port_override[0],  # type: ignore[arg-type]
         )
 
     monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
@@ -986,7 +1037,9 @@ async def test_git_dns_rebinding_never_dials_second_answer(
     second_ip = "203.0.113.20"
     dns_hosts: list[str] = []
 
-    def _controlled_dns(host: object, *_a: object, **_k: object) -> list[object]:
+    def _controlled_dns(
+        host: object, *_a: object, **_k: object
+    ) -> list[object]:
         dns_hosts.append(str(host))
         ip = approved_ip if len(dns_hosts) == 1 else second_ip
         return [(socket.AF_INET, 1, 6, "", (ip, 443))]
@@ -1045,7 +1098,9 @@ async def test_pinned_connect_proxy_rejects_unapproved_connect_target(
         real_connect(sock, address)
 
     monkeypatch.setattr(socket.socket, "connect", _fake_connect)
-    async with si._PinnedConnectProxy("approved.example.com", "203.0.113.10") as proxy:
+    async with si._PinnedConnectProxy(
+        "approved.example.com", "203.0.113.10"
+    ) as proxy:
         reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
         try:
             writer.write(
@@ -1161,7 +1216,9 @@ async def test_requires_tools_gate_and_tool_manage_integration(
     cfg, _, runtime, admin = _make_stack(tmp_path)
     _bind(runtime, "s_main")
     src = _write_skill(
-        cfg.workspace.roots[0], "wiki_helper", requires_tools="[wiki, read]"
+        cfg.workspace.roots[0],
+        "wiki_helper",
+        requires_tools="[feishu_doc, read]",
     )
     res = await runtime.invoke_direct(
         "skill_manage",
@@ -1187,7 +1244,7 @@ async def test_requires_tools_gate_and_tool_manage_integration(
 
     grant = await runtime.invoke_direct(
         "tool_manage",
-        {"action": "grant", "tool": "wiki", "role": "coder"},
+        {"action": "grant", "tool": "feishu_doc", "role": "coder"},
         session_id="s_main",
     )
     assert grant.is_error is False
@@ -1205,7 +1262,7 @@ async def test_requires_tools_gate_and_tool_manage_integration(
     # Revoking a required tool via tool_manage refreshes and skips the skill.
     rev = await runtime.invoke_direct(
         "tool_manage",
-        {"action": "revoke", "tool": "wiki", "role": "coder"},
+        {"action": "revoke", "tool": "feishu_doc", "role": "coder"},
         session_id="s_main",
     )
     assert rev.is_error is False
@@ -1214,13 +1271,11 @@ async def test_requires_tools_gate_and_tool_manage_integration(
     )
     assert "wiki_helper" not in coder_pack.skills
     snap = admin.snapshot("wiki_helper")["skills"][0]
-    assert "wiki" in snap["missing_tools_by_role"]["coder"]
+    assert "feishu_doc" in snap["missing_tools_by_role"]["coder"]
 
 
 async def test_authz_consult_and_cross_role_denied(tmp_path: Path) -> None:
-    cfg, _, runtime, _ = _make_stack(
-        tmp_path, skill_roles=("main", "coder")
-    )
+    cfg, _, runtime, _ = _make_stack(tmp_path, skill_roles=("main", "coder"))
     assert "skill_manage" in SKILL_MANAGE_SPEC.name
     src = _write_skill(cfg.workspace.roots[0], "authz_skill")
     _bind(runtime, "s_consult", SpecialistId.MAIN, TaskKind.CONSULT)
@@ -1434,9 +1489,7 @@ class _LiveCoderProvider:
         del attempt, cancel
         sys_prompt = request.messages[0].content or ""
         self.prompts.setdefault(request.session_id, []).append(sys_prompt)
-        users = [
-            m.content or "" for m in request.messages if m.role == "user"
-        ]
+        users = [m.content or "" for m in request.messages if m.role == "user"]
         last_user = users[-1] if users else ""
         seen = self.user_prompts.setdefault(request.session_id, [])
         if not seen or seen[-1] != last_user:
@@ -1573,8 +1626,9 @@ async def test_live_resident_session_hot_reload_keeps_frozen_system_prompt(
         await _turn("ev_t3")
         provider.call_skill_view = False
         assert provider.prompts[s0][2] == frozen_sys
-        assert "- live_coder_skill: Updated V2 description" in (
-            provider.user_prompts[s0][2]
+        assert (
+            "- live_coder_skill: Updated V2 description"
+            in (provider.user_prompts[s0][2])
         )
         assert any(
             "LIVE_SKILL_SENTINEL_V2" in out for out in provider.tool_outputs
@@ -1797,9 +1851,7 @@ async def test_p1_local_subdir_symlink_escape_denied(tmp_path: Path) -> None:
     assert r4.is_error is True
 
     user_root = cfg.runtime.home_dir / "skills"
-    installed = (
-        list(user_root.rglob("*")) if user_root.exists() else []
-    )
+    installed = list(user_root.rglob("*")) if user_root.exists() else []
     assert not any(p.is_file() for p in installed)
     assert not list(cfg.runtime.home_dir.glob(".skill-stage-*"))
 
@@ -1906,9 +1958,7 @@ async def test_p1_skill_view_toctou_symlink_read_blocked_without_refresh(
             "MEMORY_SECRET_SENTINEL\n",
             encoding="utf-8",
         )
-        target_md = (
-            cfg.runtime.home_dir / "skills" / "good_skill" / "SKILL.md"
-        )
+        target_md = cfg.runtime.home_dir / "skills" / "good_skill" / "SKILL.md"
         target_md.unlink()
         target_md.symlink_to(mem_md)
         # Intentionally NO refresh() here: the frozen session registry is live.
@@ -2027,7 +2077,9 @@ async def test_p2_stray_regular_file_target_refused_atomically(
 
     import unittest.mock as mock
 
-    with mock.patch("nika.skills.skill_admin._rmtree_no_follow", _fail_backup_rm):
+    with mock.patch(
+        "nika.skills.skill_admin._rmtree_no_follow", _fail_backup_rm
+    ):
         ok2 = await runtime.invoke_direct(
             "skill_manage",
             {
@@ -2239,9 +2291,7 @@ async def test_symlinked_home_dir_and_attachments_zip_install(
     assert denied.is_error is True
 
     # skill_view works across the symlinked home_dir.
-    coder_pack = next(
-        p for p in packs.values() if str(p.specialist) == "coder"
-    )
+    coder_pack = next(p for p in packs.values() if str(p.specialist) == "coder")
     assert coder_pack.skill_registry is not None
     from nika.skills.skill_admin import safe_skill_view
 
@@ -2391,14 +2441,30 @@ def test_frontend_toggle_failure_keeps_error_after_rollback() -> None:
 
 def test_frontend_stale_toggle_response_discarded() -> None:
     old_snap = {
-        "ok": True, "roles": ["coder"],
-        "skills": [{"name": "demo", "origin": "user", "status": "ok",
-                    "description": "OLD", "enabled_roles": ["coder"]}],
+        "ok": True,
+        "roles": ["coder"],
+        "skills": [
+            {
+                "name": "demo",
+                "origin": "user",
+                "status": "ok",
+                "description": "OLD",
+                "enabled_roles": ["coder"],
+            }
+        ],
     }
     new_snap = {
-        "ok": True, "roles": ["coder"],
-        "skills": [{"name": "demo", "origin": "user", "status": "ok",
-                    "description": "NEW", "enabled_roles": []}],
+        "ok": True,
+        "roles": ["coder"],
+        "skills": [
+            {
+                "name": "demo",
+                "origin": "user",
+                "status": "ok",
+                "description": "NEW",
+                "enabled_roles": [],
+            }
+        ],
     }
     out = run_web_module(
         "import { SkillSettingsController } from "
@@ -2593,9 +2659,7 @@ async def test_check_config_pack_load_keeps_team_ops_without_false_warning(
                     lark_cli_available=True,
                 )
         main_pack = next(
-            p
-            for p in configured.packs.values()
-            if str(p.specialist) == "main"
+            p for p in configured.packs.values() if str(p.specialist) == "main"
         )
         assert "team_ops" in main_pack.skills
         assert "Skipping skill team_ops" not in caplog.text
@@ -2868,7 +2932,8 @@ async def test_pinned_proxy_enforces_total_transfer_cap(
         srv.close()
         await srv.wait_closed()
         lingering = [
-            t for t in asyncio.all_tasks()
+            t
+            for t in asyncio.all_tasks()
             if t not in before_tasks and t is not asyncio.current_task()
         ]
         for t in lingering:
@@ -3135,9 +3200,7 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
         ws_url = ""
         async with httpx.AsyncClient(trust_env=False) as client:
             targets = (await client.get(f"{dbg_http}/json/list")).json()
-            page = next(
-                (t for t in targets if t.get("type") == "page"), None
-            )
+            page = next((t for t in targets if t.get("type") == "page"), None)
             if page:
                 ws_url = page["webSocketDebuggerUrl"]
         assert ws_url, f"Chromium page target missing from {dbg_http}/json/list"
@@ -3263,14 +3326,14 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
             assert "doc_research" in cur["enabled_roles"]
             await cdp.wait_for(
                 "Boolean(document.querySelector("
-                "'#skillsCfgList input[data-skill=\"wiki\"]"
-                "[data-role=\"doc_research\"]'))"
+                '\'#skillsCfgList input[data-skill="wiki"]'
+                '[data-role="doc_research"]\'))'
             )
             click_expr = (
                 "(() => {"
                 "const cb = document.querySelector("
-                "'#skillsCfgList input[data-skill=\"wiki\"]"
-                "[data-role=\"doc_research\"]');"
+                '\'#skillsCfgList input[data-skill="wiki"]'
+                '[data-role="doc_research"]\');'
                 "if (!cb || cb.disabled) return false;"
                 "cb.click();"
                 "return true;"
@@ -3279,8 +3342,8 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
             for want in (False, True):
                 await cdp.wait_for(
                     "(() => { const cb = document.querySelector("
-                    "'#skillsCfgList input[data-skill=\"wiki\"]"
-                    "[data-role=\"doc_research\"]');"
+                    '\'#skillsCfgList input[data-skill="wiki"]'
+                    '[data-role="doc_research"]\');'
                     "return Boolean(cb && !cb.disabled); })()"
                 )
                 assert await cdp.eval(click_expr) is True
@@ -3311,18 +3374,18 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 " && document.getElementById('settingsTabSkills')"
                 ".getAttribute('aria-selected') === 'true';"
                 "const cb = document.querySelector("
-                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                '\'#skillsCfgList input[data-skill="wiki"][data-role="doc_research"]\');'
                 "const before = cb.checked;"
                 "cb.focus();"
                 "cb.click();"
                 "for (let i = 0; i < 40; i++) {"
                 "  const now = document.querySelector("
-                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                '\'#skillsCfgList input[data-skill="wiki"][data-role="doc_research"]\');'
                 "  if (now && now.checked !== before && !now.disabled) break;"
                 "  await new Promise((r) => setTimeout(r, 50));"
                 "}"
                 "const after = document.querySelector("
-                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                '\'#skillsCfgList input[data-skill="wiki"][data-role="doc_research"]\');'
                 "return { leftOk, rightOk, sameNode: cb === after,"
                 " focusKept: document.activeElement === after,"
                 " toggled: after.checked !== before };"
@@ -3366,8 +3429,8 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 "  return origFetch(...args);"
                 "};"
                 "const cb = document.querySelector("
-                "'#skillsCfgList input[data-skill=\"wiki\"]"
-                "[data-role=\"doc_research\"]');"
+                '\'#skillsCfgList input[data-skill="wiki"]'
+                '[data-role="doc_research"]\');'
                 "cb.focus();"
                 "cb.click();"
                 "})()"
@@ -3394,8 +3457,8 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 "(async () => {"
                 "for (let i = 0; i < 40; i++) {"
                 "  const now = document.querySelector("
-                "  '#skillsCfgList input[data-skill=\"wiki\"]"
-                "  [data-role=\"doc_research\"]');"
+                '  \'#skillsCfgList input[data-skill="wiki"]'
+                '  [data-role="doc_research"]\');'
                 "  if (now && !now.disabled) break;"
                 "  await new Promise((r) => setTimeout(r, 50));"
                 "}"
