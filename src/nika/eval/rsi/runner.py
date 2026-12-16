@@ -87,11 +87,13 @@ def _resolve_prompts(
     for key, pack in packs.items():
         prompt = pack.loop_config.system_prompt
         if pack.skill_registry is not None:
-            meta = "\n".join(
-                f"- {s.name}: {s.description}"
-                for s in pack.skill_registry.list()
-            )
-            prompt = f"{prompt}\n\nAvailable Skills:\n{meta}"
+            from nika.skills.catalog import render_compact_skills_block
+
+            block = render_compact_skills_block(
+                pack.skill_registry.list(), budget_chars=0
+            ).strip()
+            if block:
+                prompt = f"{prompt}\n\n{block}"
         prompts[str(key)] = prompt
     for alias in aliases:
         role = pack_role_for_specialist(alias)

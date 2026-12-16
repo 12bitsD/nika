@@ -1,4 +1,7 @@
-// Pure SSE watermark, terminal-state, turn-order, and resume-parent gates.
+// Pure session UI gates: focus ownership, SSE watermark, terminal-state,
+// turn-order, and resume-parent rules.
+// Focus ownership: fresh entry ('enter') focuses 'main'; explicit user
+// selection ('switch') owns focus changes; background 'sync' never writes focus.
 // NOTE: output_events.seq is a GLOBAL SQLite lastrowid, NOT a per-thread +1 counter.
 // Gaps like 40 -> 103 within one session are normal cross-thread interleaving;
 // missed frames are replayed from SQLite via /events?after_seq=<lastSeq> on reconnect.
@@ -19,6 +22,55 @@ export function shouldApplyTaskSync({ terminal, state }) {
 
 export function shouldRepositionTurn(prevFirstSeq, nextFirstSeq) {
   return Number.isFinite(nextFirstSeq) && nextFirstSeq < prevFirstSeq;
+}
+
+export const DEFAULT_FOCUS = 'main';
+export const HIDDEN_AGENTS = new Set(['wish']);
+
+function sanitizeFocus(spec) {
+  return spec && !HIDDEN_AGENTS.has(spec) ? spec : DEFAULT_FOCUS;
+}
+
+/**
+ * Pure focus ownership FSM ({ threadKey, focus }).
+ *
+ * - 'enter' (fresh session entry) always focuses DEFAULT_FOCUS ('main').
+ * - 'switch' (explicit user selection) focuses the chosen specialist.
+ * - 'sync' (history load, agents refresh, epoch reload, reconnect) is the
+ *   identity on focus for the bound thread; server-persisted focus_specialist
+ *   is intentionally ignored so background updates never steal focus.
+ *   An unbound bar binds on first sync; a mismatched threadKey is ignored.
+ */
+export function transitionAgentFocus(state, action) {
+  const threadKey = state?.threadKey || '';
+  const focus = sanitizeFocus(state?.focus);
+  if (action.type === 'enter') {
+    return { threadKey: action.threadKey || '', focus: DEFAULT_FOCUS };
+  }
+  if (action.type === 'switch') {
+    return { threadKey, focus: sanitizeFocus(action.specialist) };
+  }
+  const target = action.threadKey || '';
+  if (threadKey && target !== threadKey) {
+    return { threadKey, focus };
+  }
+  return { threadKey: target, focus };
+}
+
+export function isSameOpenSession({
+  targetKey,
+  currentKey,
+  openedKey,
+  sessionKey,
+  agentBarKey = targetKey,
+}) {
+  return Boolean(
+    targetKey &&
+      targetKey === currentKey &&
+      openedKey === targetKey &&
+      sessionKey === targetKey &&
+      agentBarKey === targetKey,
+  );
 }
 
 function isDecisionResumePrompt(prompt) {
