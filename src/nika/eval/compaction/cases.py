@@ -19,8 +19,10 @@ from nika.storage.compaction_cases import (
     export_compaction_case as export_compaction_case,
 )
 from nika.storage.compaction_cases import (
-    open_readonly_db,
-    reconstruct_compaction_case,
+    open_readonly_db as open_readonly_db,
+)
+from nika.storage.compaction_cases import (
+    reconstruct_compaction_case as reconstruct_compaction_case,
 )
 
 
