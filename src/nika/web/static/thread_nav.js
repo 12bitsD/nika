@@ -367,13 +367,21 @@ export class ThreadNavigator {
     const cardQueued = state === 'queued' && act.queued > 0;
     const runningTasks =
       ctx.runningTasks ||
-      (act.running > 0
-        ? Array.from({ length: act.running }, (_, i) => ({
-            taskId: `__card_${i}`,
-            specialist: act.specs[i] || act.specs[0] || 'main',
-            parentTaskId: '',
-            status: 'running',
-          }))
+      (act.running > 0 || act.queued > 0
+        ? [
+            ...Array.from({ length: act.running }, (_, i) => ({
+              taskId: `__card_r_${i}`,
+              specialist: act.specs[i] || act.specs[0] || 'main',
+              parentTaskId: '',
+              status: 'running',
+            })),
+            ...Array.from({ length: act.queued }, (_, i) => ({
+              taskId: `__card_q_${i}`,
+              specialist: act.specs[act.running + i] || act.specs[0] || 'main',
+              parentTaskId: '',
+              status: 'queued',
+            })),
+          ]
         : null);
     const uiCtx = runningTasks ? { ...ctx, runningTasks } : ctx;
     if (running || pending || cardRunning) {

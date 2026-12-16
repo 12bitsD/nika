@@ -936,6 +936,29 @@ export class TurnView {
     return true;
   }
 
+  addPeerLine(text, opts = {}) {
+    if (this.promptRendered) {
+      return false;
+    }
+    this.promptRendered = true;
+    const el = this.doc.createElement('div');
+    el.className = 'peer-input-line';
+    el.dataset.sender = String(opts.source?.senderSpecialist || opts.source?.sender || 'main');
+    const sign = this.doc.createElement('span');
+    sign.className = 'prompt-sign prompt-sign-origin';
+    sign.textContent = String(opts.origin || '来自分身');
+    sign.title = sign.textContent;
+    const content = this.doc.createElement('span');
+    content.className = 'peer-input-line-text';
+    content.textContent = text;
+    el.append(sign, content);
+    this.root.insertBefore(el, this.steps.box);
+    if (this.terminal) {
+      this.markSettled();
+    }
+    return true;
+  }
+
   addUserLine(text, opts = {}) {
     const {
       isSteer = false, isEcho = false, skipBalance = false, origin = '',

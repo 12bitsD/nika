@@ -6,6 +6,7 @@ import {
   shouldClearDraft,
   shouldDedupSubmit,
 } from './composer_state.js';
+import { resolveTargetSendContext } from './controls.js';
 import { ComposerDrafts } from './drafts.js';
 import { icon, setIconText } from './icons.js';
 import { MentionController } from './mentions.js';
@@ -74,26 +75,34 @@ export class ComposerController {
   }
 
   syncSendModeUi() {
-    const isRunning = !this.doc
-      .getElementById('stopBtn')
-      ?.classList?.contains('hidden');
+    const target = resolveTargetSendContext(this.doc, {}, this.specialist);
     const ui = describeSendUi({
       sendMode: this.sendMode,
-      isRunning,
-      targetSpecialist: this.specialist,
+      isRunning: target.isRunning,
+      targetSpecialist: target.targetSpecialist,
+      targetStatus: target.targetStatus,
     });
     const btn = this.modeToggle;
     if (btn) {
-      btn.textContent = ui.modeLabel;
-      btn.dataset.mode = ui.sendMode;
-      btn.setAttribute('aria-pressed', ui.modeAriaPressed);
+      if (btn.textContent !== ui.modeLabel) btn.textContent = ui.modeLabel;
+      if (btn.dataset && btn.dataset.mode !== ui.sendMode) btn.dataset.mode = ui.sendMode;
+      if (btn.getAttribute('aria-pressed') !== ui.modeAriaPressed) {
+        btn.setAttribute('aria-pressed', ui.modeAriaPressed);
+      }
       btn.classList.toggle('is-queue', ui.isQueue);
-      btn.title = ui.modeTitle;
+      if (btn.title !== ui.modeTitle) btn.title = ui.modeTitle;
     }
     const sendBtn = this.doc.getElementById('sendBtn');
     if (sendBtn) {
-      sendBtn.title = ui.sendTitle;
-      sendBtn.setAttribute('aria-label', ui.sendAriaLabel);
+      if (sendBtn.title !== ui.sendTitle) sendBtn.title = ui.sendTitle;
+      if (sendBtn.getAttribute('aria-label') !== ui.sendAriaLabel) {
+        sendBtn.setAttribute('aria-label', ui.sendAriaLabel);
+      }
+    }
+    const hint = this.doc.getElementById('sendStatusHint');
+    if (hint) {
+      if (hint.textContent !== ui.statusHint) hint.textContent = ui.statusHint;
+      hint.classList.toggle('hidden', !ui.statusHint);
     }
   }
 

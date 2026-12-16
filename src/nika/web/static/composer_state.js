@@ -377,18 +377,21 @@ export function describeSendUi({
     ` · Enter 发送，Cmd/Ctrl+Enter 切换为${otherLabel}发送`;
   let sendTitle = '发送 (Enter)';
   let sendAriaLabel = '发送消息';
+  const awaitingDecision =
+    targetStatus === 'need_decision' || targetStatus === 'waiting';
   if (isQueue && running) {
     sendTitle = `发送（加入 ${spec} 队列） (Enter)`;
     sendAriaLabel = `发送（加入 ${spec} 队列）`;
   } else if (!isQueue && running) {
     sendTitle = `发送（立即插话 ${spec}） (Enter)`;
     sendAriaLabel = `发送（立即插话 ${spec}）`;
+  } else if (awaitingDecision) {
+    sendTitle = `发送（${spec} 待拍板 · 消息将排队） (Enter)`;
+    sendAriaLabel = `发送消息（${spec} 待拍板，消息将排队）`;
   } else if (isQueue) {
     sendTitle = `发送（排队模式 · ${spec} 空闲时立即执行） (Enter)`;
     sendAriaLabel = `发送消息（排队模式）`;
   }
-  const awaitingDecision =
-    targetStatus === 'need_decision' || targetStatus === 'waiting';
   const statusHint = awaitingDecision
     ? `${spec} 正在等待拍板，建议先在上方拍板栏处理${!isQueue && running ? '，或切换为排队模式发送' : ''}`
     : '';

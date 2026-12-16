@@ -2,13 +2,17 @@
 // Shared by FeedView / controls / ThreadActions and formal BFS proofs.
 // Zero DOM / network dependencies.
 
-const HIGH_RISK_SCOPES = new Set([
-  'dangerous_bash',
-  'git_host_push',
-  'lark_high_risk',
-  'wiki_curate',
-  'host_exec',
+const MAX_PENDING_APPROVALS = 32;
+const MAX_RESOLVED_APPROVALS = 128;
+
+const APPROVE_ON_SHORTCUT_IDS = new Set([
+  'approveBtn',
+  'decisionPrevBtn',
+  'decisionNextBtn',
+  'decisionBar',
+  'decisionPrompt',
 ]);
+const NON_APPROVE_IDS = new Set(['decisionNote', 'rejectBtn', 'reviseBtn']);
 
 export function createDecisionState() {
   return {
@@ -17,235 +21,268 @@ export function createDecisionState() {
     activeTab: 'main',
     focusZone: 'composer',
     resolved: [],
+    resolvedSeq: {},
+    resolvedOrder: [],
+    revision: 0,
   };
 }
 
-function classifyApprovalRisk(approval) {
-  const scope = String(approval?.brief?.scope || '').toLowerCase();
-  if (HIGH_RISK_SCOPES.has(scope)) {
-    return 'high';
+function rememberResolved(state, entry) {
+  const resolved = [...state.resolved, entry].slice(-MAX_RESOLVED_APPROVALS);
+  const resolvedSeq = { ...state.resolvedSeq };
+  let resolvedOrder = [...state.resolvedOrder];
+  if (!Object.prototype.hasOwnProperty.call(resolvedSeq, entry.id)) {
+    resolvedOrder.push(entry.id);
   }
-  const text = String(approval?.text || '');
-  if (/\b(rm\s+-rf|git\s+push|drop\s+table|truncate)\b/i.test(text)) {
-    return 'high';
+  resolvedSeq[entry.id] = Math.max(resolvedSeq[entry.id] || 0, entry.seq || 1);
+  if (resolvedOrder.length > MAX_RESOLVED_APPROVALS) {
+    const evicted = resolvedOrder.slice(0, resolvedOrder.length - MAX_RESOLVED_APPROVALS);
+    resolvedOrder = resolvedOrder.slice(-MAX_RESOLVED_APPROVALS);
+    for (const id of evicted) {
+      delete resolvedSeq[id];
+    }
   }
-  return 'normal';
+  return { resolved, resolvedSeq, resolvedOrder };
 }
 
-function normalizeApproval(ev) {
-  const id = String(ev.id || '').trim();
-  if (!id) {
-    return null;
+function forgetResolved(state, id) {
+  if (!Object.prototype.hasOwnProperty.call(state.resolvedSeq, id)) {
+    return state;
   }
-  const taskId = String(ev.taskId || ev.task_id || id);
-  const specialist = String(ev.specialist || 'main').trim() || 'main';
+  const resolvedSeq = { ...state.resolvedSeq };
+  delete resolvedSeq[id];
+  return {
+    ...state,
+    resolvedSeq,
+    resolvedOrder: state.resolvedOrder.filter((k) => k !== id),
+    resolved: state.resolved.filter((r) => r.id !== id),
+  };
+}
+
+function normalizeItem(ev) {
+  const id = String(ev.id || ev.taskId || 'default').trim() || 'default';
+  const rawBrief = ev.brief && typeof ev.brief === 'object' ? ev.brief : null;
+  const brief = rawBrief
+    ? {
+        scope: String(rawBrief.scope || '').trim(),
+        command: String(rawBrief.command || '').trim(),
+        paths: Array.isArray(rawBrief.paths) ? rawBrief.paths.slice(0, 8).map(String) : [],
+        items: Array.isArray(rawBrief.items)
+          ? rawBrief.items.slice(0, 8).map(String)
+          : Array.isArray(rawBrief.paths)
+            ? rawBrief.paths.slice(0, 8).map(String)
+            : [],
+        impact: String(rawBrief.impact || '').trim(),
+        reversible: Boolean(rawBrief.reversible),
+      }
+    : null;
   return {
     id,
-    taskId,
-    specialist,
-    text: String(ev.text || '').trim(),
-    brief: ev.brief || null,
-    risk: classifyApprovalRisk(ev),
+    taskId: String(ev.taskId || id).trim(),
+    specialist: String(ev.specialist || 'main').trim() || 'main',
+    text: String(ev.text || '需要拍板').trim() || '需要拍板',
+    brief,
+    raisedAt: String(ev.raisedAt || '').trim(),
     seq: Number(ev.seq) || 0,
+    status: 'pending',
   };
 }
 
-function upsertItem(items, nextItem, singleton) {
-  const byId = items.findIndex((it) => it.id === nextItem.id);
-  if (byId >= 0) {
-    const copy = items.slice();
-    copy[byId] = { ...copy[byId], ...nextItem };
-    return copy;
-  }
-  const byTask = items.findIndex(
-    (it) => it.taskId && it.taskId === nextItem.taskId,
+function upsertItem(items, nextItem, opts = {}) {
+  const idx = items.findIndex(
+    (it) => it.id === nextItem.id || (opts.dedupByTask && it.taskId && it.taskId === nextItem.taskId),
   );
-  if (byTask >= 0) {
+  if (idx >= 0) {
+    const prev = items[idx];
+    if (nextItem.seq > 0 && prev.seq > 0 && nextItem.seq < prev.seq) {
+      return items;
+    }
     const copy = items.slice();
-    copy[byTask] = nextItem;
+    copy[idx] = { ...prev, ...nextItem, raisedAt: nextItem.raisedAt || prev.raisedAt };
     return copy;
   }
-  if (singleton) {
-    return [nextItem];
+  if (items.length >= MAX_PENDING_APPROVALS) {
+    return [...items.slice(1), nextItem];
   }
   return [...items, nextItem];
 }
 
-function removeAt(items, id) {
-  const idx = items.findIndex((it) => it.id === id);
-  if (idx < 0) {
-    return { items, removed: null, nextActiveId: '' };
+function activeDecisionItem(state) {
+  return state.items.find((it) => it.id === state.activeId) || state.items[0] || null;
+}
+
+export function stepDecision(state, ev, opts = {}) {
+  const type = ev?.type || '';
+  const revision = (state.revision || 0) + 1;
+  if (type === 'raise') {
+    const item = normalizeItem(ev);
+    if (opts.singleton) {
+      return {
+        ...state,
+        items: [item],
+        activeId: item.id,
+        revision,
+      };
+    }
+    const prevResolvedSeq = opts.ignoreReplay ? 0 : (state.resolvedSeq?.[item.id] || 0);
+    if (prevResolvedSeq && item.seq <= prevResolvedSeq) {
+      return state;
+    }
+    const base = prevResolvedSeq ? forgetResolved(state, item.id) : state;
+    const items = upsertItem(base.items, item, opts);
+    const focusRequested = Boolean(ev.focus);
+    const activeId =
+      focusRequested || !items.some((it) => it.id === base.activeId)
+        ? (focusRequested ? item.id : items[0]?.id || '')
+        : base.activeId;
+    return { ...base, items, activeId, revision };
   }
-  const removed = items[idx];
-  const rest = items.filter((_, i) => i !== idx);
-  const next = rest[Math.min(idx, rest.length - 1)] || null;
-  return { items: rest, removed, nextActiveId: next ? next.id : '' };
+  if (type === 'decide') {
+    if (!state.items.length) return state;
+    const targetId = ev.id || state.activeId || state.items[0].id;
+    const idx = state.items.findIndex((it) => it.id === targetId);
+    if (idx < 0) return state;
+    const item = state.items[idx];
+    const items = [...state.items.slice(0, idx), ...state.items.slice(idx + 1)];
+    const nextActive = items[Math.min(idx, items.length - 1)]?.id || '';
+    const remembered = rememberResolved(state, {
+      id: item.id,
+      taskId: item.taskId,
+      decision: String(ev.decision || 'approve'),
+      seq: item.seq,
+    });
+    return {
+      ...state,
+      ...remembered,
+      items,
+      activeId: nextActive,
+      focusZone: items.length === 0 && state.focusZone === 'decision' ? 'composer' : state.focusZone,
+      revision,
+    };
+  }
+  if (type === 'clear_task') {
+    const taskId = String(ev.taskId || '').trim();
+    if (!taskId) return state;
+    const removed = state.items.filter((it) => it.taskId === taskId || it.id === taskId);
+    if (!removed.length) return state;
+    const removedIds = new Set(removed.map((it) => it.id));
+    const items = state.items.filter((it) => !removedIds.has(it.id));
+    let cur = state;
+    for (const it of removed) {
+      cur = { ...cur, ...rememberResolved(cur, { id: it.id, taskId: it.taskId, decision: 'cleared', seq: it.seq }) };
+    }
+    const activeId = items.some((it) => it.id === cur.activeId) ? cur.activeId : (items[0]?.id || '');
+    return {
+      ...cur,
+      items,
+      activeId,
+      focusZone: items.length === 0 && cur.focusZone === 'decision' ? 'composer' : cur.focusZone,
+      revision,
+    };
+  }
+  if (type === 'cycle') {
+    if (state.items.length < 2) return state;
+    const idx = Math.max(0, state.items.findIndex((it) => it.id === state.activeId));
+    const delta = Number(ev.delta) >= 0 ? 1 : -1;
+    const nextIdx = (idx + delta + state.items.length) % state.items.length;
+    return { ...state, activeId: state.items[nextIdx].id, focusZone: 'decision', revision };
+  }
+  if (type === 'switch_tab') {
+    return { ...state, activeTab: String(ev.specialist || 'main'), revision };
+  }
+  if (type === 'focus') {
+    return { ...state, focusZone: String(ev.zone || 'composer'), revision };
+  }
+  if (type === 'shortcut') {
+    if ((ev.repeat && !opts.allowRepeat) || (ev.allowApprove === false && !opts.allowNoteApprove)) {
+      return state;
+    }
+    if (ev.key !== 'Enter' || (!ev.metaKey && !ev.ctrlKey)) return state;
+    const zone =
+      opts.globalShortcut || (opts.allowNoteApprove && ev.allowApprove === false)
+        ? 'decision'
+        : (ev.zone || state.focusZone);
+    if (zone !== 'decision') return state;
+    return stepDecision(state, { type: 'decide', decision: 'approve' }, opts);
+  }
+  return state;
+}
+
+function isHighRiskApproval(item) {
+  const scope = String(item?.brief?.scope || '').toLowerCase();
+  if (['dangerous_bash', 'file_write', 'bash', 'delete', 'drop', 'force_push'].some((k) => scope.includes(k))) {
+    return true;
+  }
+  if (item?.brief && item.brief.reversible === false && scope) {
+    return true;
+  }
+  const text = String(item?.text || '');
+  return /rm\s+-rf|DROP\s|TRUNCATE\s|强推|删库|高危/i.test(text);
 }
 
 export function describeDecisionQueue(state, opts = {}) {
-  const items = state.items;
-  const visible = opts.tabScoped
-    ? items.some((it) => it.specialist === state.activeTab)
-    : items.length > 0;
-  let idx = items.findIndex((it) => it.id === state.activeId);
-  if (idx < 0) {
-    idx = 0;
-  }
-  const current = items[idx] || null;
+  const pending = opts.tabScoped
+    ? state.items.filter((it) => it.specialist === state.activeTab)
+    : state.items;
+  const current = activeDecisionItem({ ...state, items: pending });
+  const idx = current ? pending.findIndex((it) => it.id === current.id) : -1;
+  const total = pending.length;
+  const high = isHighRiskApproval(current);
   return {
-    visible,
-    total: items.length,
-    index: current ? idx + 1 : 0,
-    positionText: current ? `待拍板 ${idx + 1}/${items.length}` : '',
+    visible: total > 0,
     current,
+    index: idx >= 0 ? idx + 1 : 0,
+    total,
+    positionText: total > 0 ? `待拍板 ${idx + 1}/${total}` : '',
     badgeText: current ? `[${current.specialist}]` : '',
-    summaryText: current ? current.text : '',
-    canCycle: items.length > 1,
-    isPlan: current?.brief?.kind === 'plan',
-    focusNoteByDefault: Boolean(current && current.risk === 'high'),
+    showNoteSuggestion: high,
+    focusNoteByDefault: high,
+    risk: high ? 'high' : 'normal',
+    canCycle: total > 1,
   };
 }
 
-function applyDecision(state, targetId, decision, opts) {
-  const id = targetId || state.activeId;
-  if (!id || !state.items.some((it) => it.id === id)) {
-    return state;
-  }
-  const wasActive = id === state.activeId;
-  const { items, removed, nextActiveId } = removeAt(state.items, id);
-  return {
-    ...state,
-    items,
-    activeId: wasActive ? nextActiveId : state.activeId,
-    resolved: [
-      ...state.resolved,
-      { id: removed.id, taskId: removed.taskId, decision },
-    ],
-  };
-}
-
-export function stepDecision(state, event, opts = {}) {
-  if (!event || typeof event !== 'object') {
-    return state;
-  }
-  switch (event.type) {
-    case 'raise': {
-      const item = normalizeApproval(event);
-      if (!item) {
-        return state;
-      }
-      const items = upsertItem(state.items, item, Boolean(opts.singleton));
-      const activeId =
-        !state.activeId || !items.some((it) => it.id === state.activeId)
-          ? items[0].id
-          : state.activeId;
-      return { ...state, items, activeId };
-    }
-    case 'decide':
-      return applyDecision(
-        state,
-        String(event.id || ''),
-        String(event.decision || 'approve'),
-        opts,
-      );
-    case 'shortcut': {
-      if (
-        event.key !== 'Enter' ||
-        !(event.metaKey || event.ctrlKey) ||
-        event.altKey
-      ) {
-        return state;
-      }
-      const zone = event.zone || state.focusZone;
-      if (!opts.globalShortcut && zone !== 'decision') {
-        return state;
-      }
-      return applyDecision(state, state.activeId, 'approve', opts);
-    }
-    case 'switch_tab':
-      return { ...state, activeTab: String(event.specialist || 'main') };
-    case 'focus':
-      return { ...state, focusZone: String(event.zone || 'other') };
-    case 'cycle': {
-      if (state.items.length <= 1) {
-        return state;
-      }
-      const delta = Number(event.delta) < 0 ? -1 : 1;
-      const idx = Math.max(
-        0,
-        state.items.findIndex((it) => it.id === state.activeId),
-      );
-      const nextIdx =
-        (idx + delta + state.items.length) % state.items.length;
-      return { ...state, activeId: state.items[nextIdx].id };
-    }
-    case 'select': {
-      const id = String(event.id || '');
-      return state.items.some((it) => it.id === id)
-        ? { ...state, activeId: id }
-        : state;
-    }
-    case 'clear_task': {
-      const taskId = String(event.taskId || '');
-      if (!taskId) {
-        return state;
-      }
-      const hit = state.items.find((it) => it.taskId === taskId);
-      if (!hit) {
-        return state;
-      }
-      if (hit.id !== state.activeId) {
-        return {
-          ...state,
-          items: state.items.filter((it) => it.taskId !== taskId),
-        };
-      }
-      const { items, nextActiveId } = removeAt(state.items, hit.id);
-      return { ...state, items, activeId: nextActiveId };
-    }
-    default:
-      return state;
-  }
-}
-
-function isDecisionShortcut(ev) {
-  return Boolean(
-    ev &&
-      ev.key === 'Enter' &&
-      (ev.metaKey || ev.ctrlKey) &&
-      !ev.altKey &&
-      !ev.isComposing &&
-      ev.keyCode !== 229,
-  );
-}
-
-function isWithin(node, ancestor) {
+function isInside(node, root) {
   let cur = node;
   while (cur) {
-    if (cur === ancestor) {
-      return true;
-    }
+    if (cur === root) return true;
     cur = cur.parentNode;
   }
   return false;
 }
 
-// Only allow Cmd/Ctrl+Enter to approve when keyboard focus is actually inside
-// the decision bar (and never inside the chat composer or queue editor).
+function isEditableElement(el) {
+  if (!el) return false;
+  const tag = String(el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = String(el.type || 'text').toLowerCase();
+    return !['button', 'submit', 'checkbox', 'radio'].includes(type);
+  }
+  return Boolean(el.isContentEditable);
+}
+
+function isDecisionShortcut(target) {
+  if (!target) return false;
+  if (NON_APPROVE_IDS.has(target.id)) return false;
+  if (isEditableElement(target)) return false;
+  return APPROVE_ON_SHORTCUT_IDS.has(target.id) || target.dataset?.role === 'decision-approve';
+}
+
 export function shouldRouteDecisionShortcut(ev, barEl, doc) {
-  if (!isDecisionShortcut(ev) || !barEl) {
-    return false;
+  if (!ev || ev.repeat || ev.defaultPrevented) return false;
+  if (ev.key !== 'Enter' || (!ev.metaKey && !ev.ctrlKey)) return false;
+  if (barEl?.classList?.contains('hidden')) return false;
+  const target = ev.target || doc?.activeElement;
+  if (!target) return false;
+  const inBar =
+    Boolean(barEl && isInside(target, barEl)) ||
+    APPROVE_ON_SHORTCUT_IDS.has(target.id) ||
+    NON_APPROVE_IDS.has(target.id);
+  if (!inBar) return false;
+  if (isEditableElement(target) || NON_APPROVE_IDS.has(target.id)) return false;
+  if (APPROVE_ON_SHORTCUT_IDS.has(target.id) || target.dataset?.role === 'decision-approve') {
+    return true;
   }
-  if (barEl.classList?.contains('hidden')) {
-    return false;
-  }
-  const target = ev.target || doc?.activeElement || null;
-  if (!target || !isWithin(target, barEl)) {
-    return false;
-  }
-  const tag = String(target.tagName || '').toUpperCase();
-  if (target.id === 'msgInput' || target.id === 'queueEditInput') {
-    return false;
-  }
-  return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'BUTTON' || tag === 'DIV';
+  return Boolean(barEl && isInside(target, barEl));
 }

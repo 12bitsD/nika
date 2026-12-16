@@ -1125,9 +1125,14 @@ export class FeedView {
       return;
     }
     const source = resolveTurnSource(meta);
+    const memoKey = [prompt, source.sender, source.kind, meta.origin_call_id || ''].join('\u0000');
+    if (view._provMemoKey === memoKey) {
+      return;
+    }
     const prov = classifyFeedProvenance({
       text: prompt,
-      role: meta.role,
+      kind: meta.kind || source.kind,
+      role: meta.role || source.role,
       sender: source.sender || meta.sender,
       senderSpecialist: source.senderSpecialist || meta.sender_specialist,
       originCallId: meta.origin_call_id,
@@ -1140,15 +1145,26 @@ export class FeedView {
     });
     if (prov.lane === FEED_LANE.RECEIPT) {
       view.promptText = prov.summary;
-      view.addPeerReceipt(prov, { source });
+      if (view.addPeerReceipt(prov, { source })) {
+        view._provMemoKey = memoKey;
+      }
       return;
     }
     const displayText = prov.cleanText || String(prompt);
     view.promptText = displayText;
-    view.addUserLine(displayText, {
+    if (prov.lane === FEED_LANE.PEER) {
+      const origin = this.originForKind(meta.kind, meta) || `来自 ${prov.senderSpecialist || 'main'}`;
+      if (view.addPeerLine(displayText, { origin, source })) {
+        view._provMemoKey = memoKey;
+      }
+      return;
+    }
+    if (view.addUserLine(displayText, {
       origin: this.originForKind(meta.kind, meta),
       source,
-    });
+    })) {
+      view._provMemoKey = memoKey;
+    }
   }
 
   originForKind(_kind, meta = {}) {
@@ -1486,22 +1502,24 @@ export class FeedView {
     const out = new Map();
     for (const id of this.activeTasks) {
       const prog = this.taskProgress.get(id);
-      if (prog?.phase && prog.phase !== 'queued') {
-        out.set(id, {
-          taskId: id,
-          specialist: this.turns.get(id)?.spec || prog.specialist || 'main',
-          parentTaskId: '',
-          status: 'running',
-        });
+      if (!prog?.phase || prog.phase === 'terminal' || prog.phase === 'approval') {
+        continue;
       }
+      const view = this.turns.get(id);
+      out.set(id, {
+        taskId: id,
+        specialist: view?.spec || prog.specialist || 'main',
+        parentTaskId: '',
+        status: prog.phase === 'queued' ? 'queued' : 'running',
+      });
     }
     for (const [id, item] of this.board?.items || []) {
-      if (item?.status === 'running') {
+      if (item?.status === 'running' || item?.status === 'queued') {
         out.set(id, {
           taskId: id,
           specialist: item.specialist || 'main',
           parentTaskId: item.parent_task_id || '',
-          status: 'running',
+          status: item.status,
         });
       }
     }
@@ -1540,7 +1558,11 @@ export class FeedView {
       }
       this.activeSig = 'idle';
       this.activeSpec = '';
-      this.hooks.onRunning(false, '');
+      this.hooks.onRunning(false, '', {
+        agentStatus: this.agentStatusMap(),
+        targetSpecialist: focused || 'main',
+        targetStatus: 'idle',
+      });
       return;
     }
     const idsKey = running.length
@@ -1607,11 +1629,53 @@ export class FeedView {
     }
     this.activeSpec = spec;
     this.activeSig = sig;
+    const agentStatus = this.agentStatusMap();
     this.hooks.onRunning(true, label, {
       runningTasks: cardRunning,
-      targetSpecialist: spec,
-      targetStatus: phase === 'approval' ? 'need_decision' : phase,
+      agentStatus,
+      targetSpecialist: focused || spec,
+      targetStatus:
+        (focused && agentStatus[focused]) ||
+        (phase === 'approval' ? 'need_decision' : phase),
     });
+  }
+
+  agentStatusMap() {
+    const rankMap = new Map();
+    const mark = (spec, rank, status) => {
+      const s = spec || 'main';
+      if ((rankMap.get(s)?.rank || 0) < rank) {
+        rankMap.set(s, { rank, status });
+      }
+    };
+    for (const [id, prog] of this.taskProgress) {
+      if (!prog || prog.phase === 'terminal') continue;
+      const spec = this.turns.get(id)?.spec || prog.specialist || 'main';
+      if (prog.phase === 'approval') {
+        mark(spec, 3, 'need_decision');
+      } else if (prog.phase === 'queued') {
+        mark(spec, 1, 'queued');
+      } else {
+        mark(spec, 2, 'running');
+      }
+    }
+    const out = {};
+    for (const [spec, v] of rankMap) {
+      out[spec] = v.status;
+    }
+    return out;
+  }
+
+  confirmStopAll() {
+    this.taskStopState = stepTaskStop(this.taskStopState, { type: 'confirm_global_stop' });
+    const bar = this.doc?.getElementById?.('stopConfirmBar');
+    bar?.classList?.add('hidden');
+  }
+
+  cancelStopConfirm() {
+    this.taskStopState = stepTaskStop(this.taskStopState, { type: 'cancel_confirm' });
+    const bar = this.doc?.getElementById?.('stopConfirmBar');
+    bar?.classList?.add('hidden');
   }
 
   progressFor(taskId, specialist) {
@@ -1988,6 +2052,7 @@ export class FeedView {
     this.approvalSeq += 1;
     const id = p.approval_id || ev.task_id || 'default';
     view.promptRendered = false;
+    view._provMemoKey = '';
     view.approval = {
       id,
       text: p.text || '需要拍板',

@@ -779,6 +779,7 @@ class NikaApp {
         );
       },
       confirmStopAll: () => {
+        this.feed?.confirmStopAll?.();
         byId(this.doc, 'stopConfirmBar')?.classList.add('hidden');
         return postControl(
           this.nav.curThread,
@@ -787,6 +788,7 @@ class NikaApp {
         );
       },
       cancelStopAll: () => {
+        this.feed?.cancelStopConfirm?.();
         byId(this.doc, 'stopConfirmBar')?.classList.add('hidden');
       },
       cycleDecision: (delta) => this.feed.cycleApproval(delta),

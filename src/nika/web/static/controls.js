@@ -101,6 +101,64 @@ function setClassIfChanged(el, name, force) {
   }
 }
 
+const BUSY_TARGET_STATUSES = new Set(['running', 'queued', 'ttft', 'tool']);
+
+export function resolveTargetSendContext(doc, ctx = {}, specialist = '') {
+  const spec = String(
+    specialist || ctx.targetSpecialist || doc?.getElementById?.(IDS.specSel)?.value || 'main',
+  );
+  const agentStatus = ctx.agentStatus || doc?.__sendUiCtx?.agentStatus || null;
+  let targetStatus;
+  let targetRunning;
+  if (agentStatus && typeof agentStatus === 'object') {
+    targetStatus = String(agentStatus[spec] || 'idle');
+    targetRunning = BUSY_TARGET_STATUSES.has(targetStatus);
+  } else if (ctx.targetStatus) {
+    targetStatus = String(ctx.targetStatus);
+    targetRunning = BUSY_TARGET_STATUSES.has(targetStatus);
+  } else {
+    const stopEl = doc?.getElementById?.(IDS.stopBtn);
+    const running = Boolean(stopEl && !stopEl.classList.contains('hidden'));
+    targetStatus = running ? 'running' : 'idle';
+    targetRunning = running;
+  }
+  return { targetSpecialist: spec, targetStatus, isRunning: targetRunning, agentStatus };
+}
+
+function applySendAffordance(doc, ui) {
+  const send = doc.getElementById(IDS.sendBtn);
+  setClassIfChanged(send, 'hidden', false);
+  if (send.title !== ui.sendTitle) {
+    send.title = ui.sendTitle;
+  }
+  if (send.getAttribute('aria-label') !== ui.sendAriaLabel) {
+    send.setAttribute('aria-label', ui.sendAriaLabel);
+  }
+  const modeToggle = doc.getElementById('sendModeToggle');
+  if (modeToggle) {
+    if (modeToggle.textContent !== ui.modeLabel) {
+      modeToggle.textContent = ui.modeLabel;
+    }
+    if (modeToggle.title !== ui.modeTitle) {
+      modeToggle.title = ui.modeTitle;
+    }
+    if (modeToggle.getAttribute('aria-pressed') !== ui.modeAriaPressed) {
+      modeToggle.setAttribute('aria-pressed', ui.modeAriaPressed);
+    }
+    if (modeToggle.dataset) {
+      modeToggle.dataset.mode = ui.sendMode;
+    }
+    modeToggle.classList.toggle('is-queue', ui.isQueue);
+  }
+  const hint = doc.getElementById('sendStatusHint');
+  if (hint) {
+    if (hint.textContent !== ui.statusHint) {
+      hint.textContent = ui.statusHint;
+    }
+    setClassIfChanged(hint, 'hidden', !ui.statusHint);
+  }
+}
+
 export function setRunningUi(doc, running, label, ctx = {}) {
   const stop = doc.getElementById(IDS.stopBtn);
   setClassIfChanged(stop, 'hidden', !running);
@@ -149,27 +207,18 @@ export function setRunningUi(doc, running, label, ctx = {}) {
       setClassIfChanged(stopTextEl, 'hidden', !nextStopText);
     }
   }
-  const send = doc.getElementById(IDS.sendBtn);
-  setClassIfChanged(send, 'hidden', false);
   const modeToggle = doc.getElementById('sendModeToggle');
   const sendMode =
     ctx.sendMode || modeToggle?.dataset?.mode || readSendMode();
-  const targetSpecialist =
-    ctx.targetSpecialist ||
-    doc.getElementById(IDS.specSel)?.value ||
-    'main';
+  const target = resolveTargetSendContext(doc, ctx);
+  doc.__sendUiCtx = target;
   const sendUi = describeSendUi({
     sendMode,
-    isRunning: running,
-    targetSpecialist,
-    targetStatus: ctx.targetStatus || '',
+    isRunning: target.isRunning,
+    targetSpecialist: target.targetSpecialist,
+    targetStatus: target.targetStatus,
   });
-  if (send.title !== sendUi.sendTitle) {
-    send.title = sendUi.sendTitle;
-  }
-  if (send.getAttribute('aria-label') !== sendUi.sendAriaLabel) {
-    send.setAttribute('aria-label', sendUi.sendAriaLabel);
-  }
+  applySendAffordance(doc, sendUi);
   const state = doc.getElementById(IDS.runState);
   const next = running ? label || 'running' : '';
   if (state.textContent !== next) {
@@ -241,6 +290,44 @@ function syncPlanDecisionChrome(doc, approval, highRisk) {
   }
 }
 
+function resolveApprovalQueueState(doc, approval) {
+  const prev = doc.__decisionState || createDecisionState();
+  if (!approval) {
+    doc.__decisionState = createDecisionState();
+    return doc.__decisionState;
+  }
+  if (approval.queue && Array.isArray(approval.queue.items)) {
+    doc.__decisionState = approval.queue;
+    return approval.queue;
+  }
+  if (approval.state && Array.isArray(approval.state.items)) {
+    doc.__decisionState = approval.state;
+    return approval.state;
+  }
+  if (approval.cleared) {
+    const next = approval.taskId
+      ? stepDecision(prev, { type: 'clear_task', taskId: approval.taskId })
+      : createDecisionState();
+    doc.__decisionState = next;
+    return next;
+  }
+  if (approval.id || approval.text) {
+    const next = stepDecision(prev, {
+      type: 'raise',
+      id: approval.id,
+      taskId: approval.taskId || approval.task_id || approval.id,
+      specialist: approval.specialist || 'main',
+      text: approval.text,
+      brief: approval.brief,
+      seq: approval.seq || 0,
+      focus: true,
+    });
+    doc.__decisionState = next;
+    return next;
+  }
+  return prev;
+}
+
 export function showApprovalUi(doc, approval) {
   const bar = doc.getElementById(IDS.decisionBar);
   if (!bar) {
@@ -248,34 +335,33 @@ export function showApprovalUi(doc, approval) {
   }
   const briefEl = doc.getElementById(IDS.decisionBrief);
   const noteEl = doc.getElementById(IDS.decisionNote);
-  let state = approval?.queue || null;
-  if (!state && approval && approval.id) {
-    state = stepDecision(createDecisionState(), {
-      type: 'raise',
-      id: approval.id,
-      taskId: approval.taskId || approval.task_id,
-      specialist: approval.specialist,
-      text: approval.text,
-      brief: approval.brief,
-    });
+  const notes = approval?.notes || doc.__decisionNotes || (doc.__decisionNotes = {});
+  const state = resolveApprovalQueueState(doc, approval);
+  for (const [id, delta] of [['decisionPrevBtn', -1], ['decisionNextBtn', 1]]) {
+    const navBtn = doc.getElementById(id);
+    if (navBtn && !navBtn.onclick) {
+      navBtn.onclick = () => {
+        const next = stepDecision(doc.__decisionState || state, { type: 'cycle', delta });
+        showApprovalUi(doc, { state: next, notes });
+      };
+    }
   }
   const view = state ? describeDecisionQueue(state) : null;
   if (!view || !view.visible || !view.current) {
-    bar.classList.add('hidden');
-    bar.dataset.approvalId = '';
-    if (noteEl) {
+    if (!bar.classList.contains('hidden')) bar.classList.add('hidden');
+    if (bar.dataset.approvalId) bar.dataset.approvalId = '';
+    if (noteEl && noteEl.value) {
       noteEl.value = '';
     }
     return;
   }
   const cur = view.current;
   const prevId = bar.dataset.approvalId || '';
-  const notes = approval?.notes || null;
   if (prevId !== cur.id && noteEl) {
-    if (notes && prevId) {
+    if (prevId) {
       notes[prevId] = noteEl.value || '';
     }
-    noteEl.value = notes?.[cur.id] || '';
+    noteEl.value = notes[cur.id] || '';
   }
   bar.dataset.approvalId = cur.id;
   bar.dataset.specialist = cur.specialist;
@@ -299,9 +385,6 @@ export function showApprovalUi(doc, approval) {
   renderApprovalBrief(briefEl, cur.brief);
   syncPlanDecisionChrome(doc, cur, cur.risk === 'high');
   bar.classList.remove('hidden');
-  if (prevId !== cur.id && view.focusNoteByDefault && noteEl) {
-    noteEl.focus?.();
-  }
   if (prevId !== cur.id) {
     announceStatus(
       doc,

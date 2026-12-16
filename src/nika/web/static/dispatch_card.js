@@ -311,7 +311,8 @@ export class DispatchCard {
     this.stopBtn.setAttribute('aria-label', '停止该分身任务');
     this.stopBtn.onclick = (e) => {
       e?.stopPropagation?.();
-      if (this.state.taskId) {
+      const key = normalizeDispatchStatus(this.state.status, this.state.reportStatus);
+      if (this.state.taskId && canStopTask(key)) {
         this.hooks.onStopTask?.(this.state.taskId);
       }
     };
@@ -385,7 +386,6 @@ export class DispatchCard {
       `dispatch-body-${cardId} dispatch-foot-${cardId}`,
     );
     this.footTools = makeEl(doc, 'div', 'dispatch-foot-tools');
-    this.footTools.append(this.footLabel);
     this.goalBodyBtn = makeEl(
       doc,
       'button',

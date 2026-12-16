@@ -1,5 +1,7 @@
 // Pure feed provenance classifier & internal protocol envelope stripper.
 // Single-pass O(len) line scan; zero DOM / network dependencies.
+// Provenance is decided from message metadata (sender / kind / origin_call_id)
+// first; human speech is never scrubbed for receipt/intervention tokens.
 
 export const FEED_LANE = Object.freeze({
   USER: 'user',
@@ -18,14 +20,13 @@ const REPORT_STATUS_LABELS = Object.freeze({
 });
 
 const RE_RUNTIME = /^\[RuntimeContext:[^\n]*\]$/;
-const RE_PEER_HEADER = /^\[异步回包\s*\|\s*peer_reply_([^\]\s]+)\]/;
+const RE_PEER_HEADER = /^\[异步回包\s*\|\s*peer_reply_([^\]\s]+)\]\s*$/;
 const RE_PEER_WRAPPER = /^你之前通过 message_peer 发给\s+(\S+)\s+的异步/;
 const RE_PEER_INTERRUPT = /中断（状态：([^）]+)）/;
 const RE_REPORT_HEADER = /^\[([a-zA-Z0-9_-]+)\s+report:\s*(done|need_decision|blocked|handoff|dispatched)\]$/i;
-const RE_RECEIPT = /^\[execution_receipt:\s*([^\]]*)\]$/;
-const RE_STEER_PREFIX = /^\[来自 牢大[^\]]*\]\s*$/;
-const RE_MSG_CTX_LINE = /^(from:|reply_to:|queue:|- #\d+\s)/;
-const RE_QUEUE_ITEM = /^\d+\.\s/;
+const RE_RECEIPT = /^\[execution_receipt:\s*([^\]]*)\]\s*$/;
+const RE_STEER_PREFIX = /^\[来自 牢大（本人插话[^\]]*）\]\s*$/;
+const RE_DELIVERY_HINT = /^请验收后直接向牢大交付\/汇总，或推进下一棒。\s*$/;
 
 function reportStatusLabel(status) {
   return REPORT_STATUS_LABELS[String(status || '').trim()] || '回执';
@@ -63,79 +64,79 @@ function formatReceiptMeta(meta) {
   return parts.join(' · ');
 }
 
-// Strip [RuntimeContext], [MessageContext], [QueueReminder], [execution_receipt],
-// [异步回包 | peer_reply_*] protocol envelopes while preserving human words.
-export function stripProtocolEnvelope(raw) {
+function isEnvelopeBlock(lines, start) {
+  // A runtime envelope block ([MessageContext] / [QueueReminder]) is always
+  // terminated by a blank line before the body and contains envelope fields.
+  let end = start + 1;
+  let sawField = false;
+  while (end < lines.length && lines[end].trim() !== '') {
+    const t = lines[end].trim();
+    if (t.startsWith('from:') || t.startsWith('reply_to:') || t.startsWith('queue:') || /^\d+\.\s/.test(t)) {
+      sawField = true;
+    }
+    end++;
+  }
+  return sawField && end < lines.length ? end : -1;
+}
+
+function emptyParse(cleanText) {
+  return {
+    cleanText,
+    stripped: false,
+    isPeerReply: false,
+    wasSteer: false,
+    envelopeFrom: '',
+    peerReplyTaskId: '',
+    senderSpecialist: '',
+    reportStatus: '',
+    receiptMeta: null,
+    interventions: [],
+  };
+}
+
+// Strip protocol envelopes according to the message's provenance channel.
+// `channel` is 'user' | 'peer' | 'receipt' (decided from metadata first).
+export function stripProtocolEnvelope(raw, { channel = 'user' } = {}) {
   const text = String(raw || '');
   if (!text || text.indexOf('[') < 0) {
-    return {
-      cleanText: text.trim(),
-      stripped: false,
-      isPeerReply: false,
-      wasSteer: false,
-      peerReplyTaskId: '',
-      senderSpecialist: '',
-      reportStatus: '',
-      receiptMeta: null,
-      interventions: [],
-    };
+    return emptyParse(text.trim());
   }
   const lines = text.split('\n');
-  const kept = [];
-  const interventions = [];
   let i = 0;
   let stripped = false;
-  let isPeerReply = false;
   let wasSteer = false;
-  let peerReplyTaskId = '';
-  let senderSpecialist = '';
-  let reportStatus = '';
-  let receiptMeta = null;
-  let skipDeliveryHint = false;
+  let envelopeFrom = '';
+  let sawEnvelope = false;
 
+  // 1. Leading runtime envelope headers (only at the head of the turn).
   while (i < lines.length) {
-    const line = lines[i];
-    const trimmed = line.trim();
+    const trimmed = lines[i].trim();
     if (RE_RUNTIME.test(trimmed)) {
       stripped = true;
+      sawEnvelope = true;
       i++;
       continue;
     }
     if (trimmed === '[MessageContext]') {
-      stripped = true;
-      i++;
-      while (i < lines.length) {
-        const sub = lines[i].trim();
-        if (!sub) {
-          i++;
-          break;
+      const end = isEnvelopeBlock(lines, i);
+      if (end < 0) break;
+      for (let k = i + 1; k < end; k++) {
+        const sub = lines[k].trim();
+        if (sub.startsWith('from:')) {
+          envelopeFrom = sub.slice(5).trim();
         }
-        if (RE_MSG_CTX_LINE.test(sub)) {
-          i++;
-          continue;
-        }
-        break;
       }
+      stripped = true;
+      sawEnvelope = true;
+      i = end + 1;
       continue;
     }
-    if (trimmed === '[QueueReminder]') {
+    if (trimmed === '[QueueReminder]' && (sawEnvelope || channel !== 'user' || i === 0)) {
+      const end = isEnvelopeBlock(lines, i);
+      if (end < 0) break;
       stripped = true;
-      i++;
-      while (i < lines.length) {
-        const sub = lines[i].trim();
-        if (!sub) {
-          i++;
-          if (i < lines.length && lines[i].trim() === '') {
-            break;
-          }
-          continue;
-        }
-        if (RE_QUEUE_ITEM.test(sub)) {
-          i++;
-          continue;
-        }
-        break;
-      }
+      sawEnvelope = true;
+      i = end + 1;
       continue;
     }
     if (RE_STEER_PREFIX.test(trimmed) && !wasSteer) {
@@ -144,78 +145,111 @@ export function stripProtocolEnvelope(raw) {
       i++;
       continue;
     }
-    const peerMatch = RE_PEER_HEADER.exec(trimmed);
-    if (peerMatch) {
-      isPeerReply = true;
-      stripped = true;
-      skipDeliveryHint = true;
-      peerReplyTaskId = peerMatch[1] || '';
-      const rest = trimmed.slice(peerMatch[0].length).trim();
-      i++;
-      let nextTrimmed = i < lines.length ? lines[i].trim() : '';
-      const wrapMatch = RE_PEER_WRAPPER.exec(nextTrimmed);
-      if (wrapMatch) {
-        senderSpecialist = wrapMatch[1] || senderSpecialist;
-        const intr = RE_PEER_INTERRUPT.exec(nextTrimmed);
-        if (intr) {
-          reportStatus = String(intr[1] || 'failed').trim();
-          kept.push(`子任务执行中断（${reportStatus}），未产出最终结果。`);
-        }
-        i++;
-        nextTrimmed = i < lines.length ? lines[i].trim() : '';
-      }
-      if (rest) {
-        kept.push(rest);
-      }
-      continue;
-    }
-    const reportMatch = isPeerReply ? RE_REPORT_HEADER.exec(trimmed) : null;
-    if (reportMatch) {
-      stripped = true;
-      senderSpecialist = reportMatch[1] || senderSpecialist;
-      reportStatus = reportMatch[2] || reportStatus;
-      i++;
-      continue;
-    }
-    const receiptMatch = RE_RECEIPT.exec(trimmed);
-    if (receiptMatch) {
-      stripped = true;
-      receiptMeta = parseReceiptMeta(receiptMatch[1]);
-      i++;
-      continue;
-    }
-    if (trimmed.startsWith('[user_intervention:')) {
-      stripped = true;
-      const block = [trimmed];
-      i++;
-      while (!block[block.length - 1].trim().endsWith(']') && i < lines.length) {
-        block.push(lines[i]);
-        i++;
-      }
-      interventions.push(block.join('\n'));
-      continue;
-    }
-    if (
-      skipDeliveryHint &&
-      trimmed === '请验收后直接向牢大交付/汇总，或推进下一棒。'
-    ) {
-      stripped = true;
-      i++;
-      continue;
-    }
-    if (trimmed) {
-      skipDeliveryHint = false;
-    }
-    kept.push(line);
+    break;
+  }
+  while (i < lines.length && !lines[i].trim()) {
     i++;
   }
 
-  const cleanText = kept.join('\n').replace(/^\n+|\n+$/g, '').trim();
+  const isReceipt = channel === 'receipt' || RE_PEER_HEADER.test((lines[i] || '').trim());
+  if (!isReceipt) {
+    const body = lines.slice(i).join('\n').trim();
+    return { ...emptyParse(body), stripped, wasSteer, envelopeFrom };
+  }
+
+  // 2. Async peer-reply receipt envelope (metadata or explicit machine header).
+  let peerReplyTaskId = '';
+  let senderSpecialist = '';
+  let reportStatus = '';
+  let receiptMeta = null;
+  const interventions = [];
+  const bodyLines = [];
+
+  if (i < lines.length) {
+    const headMatch = RE_PEER_HEADER.exec(lines[i].trim());
+    if (headMatch) {
+      peerReplyTaskId = headMatch[1] || '';
+      stripped = true;
+      i++;
+    }
+  }
+  if (i < lines.length) {
+    const wrap = RE_PEER_WRAPPER.exec(lines[i].trim());
+    if (wrap) {
+      senderSpecialist = wrap[1] || '';
+      const intr = RE_PEER_INTERRUPT.exec(lines[i].trim());
+      if (intr) {
+        reportStatus = String(intr[1] || 'failed').trim();
+        bodyLines.push(`子任务执行中断（${reportStatus}），未产出最终结果。`);
+      }
+      stripped = true;
+      i++;
+    }
+  }
+  while (i < lines.length && !lines[i].trim()) i++;
+  if (i < lines.length) {
+    const rep = RE_REPORT_HEADER.exec(lines[i].trim());
+    if (rep) {
+      senderSpecialist = rep[1] || senderSpecialist;
+      reportStatus = rep[2] || reportStatus;
+      stripped = true;
+      i++;
+    }
+  }
+
+  let end = lines.length;
+  while (end > i && !lines[end - 1].trim()) end--;
+  // Consume trailing machine footer lines (delivery hint / receipt / intervention)
+  // strictly from the tail of a confirmed peer-reply message.
+  let changed = true;
+  while (changed && end > i) {
+    changed = false;
+    const last = lines[end - 1].trim();
+    if (RE_DELIVERY_HINT.test(last)) {
+      stripped = true;
+      end--;
+      changed = true;
+      continue;
+    }
+    const rec = RE_RECEIPT.exec(last);
+    if (rec) {
+      receiptMeta = parseReceiptMeta(rec[1]);
+      stripped = true;
+      end--;
+      changed = true;
+      continue;
+    }
+    // [user_intervention: ...] may span multiple lines and ends with ']'.
+    if (last.endsWith(']')) {
+      let start = end - 1;
+      while (start >= i && !lines[start].trim().startsWith('[user_intervention:')) {
+        start--;
+      }
+      if (start >= i && start < lines.length) {
+        interventions.unshift(lines.slice(start, end).join('\n'));
+        stripped = true;
+        end = start;
+        changed = true;
+        continue;
+      }
+    }
+  }
+  for (let k = i; k < end; k++) {
+    const rec = RE_RECEIPT.exec(lines[k].trim());
+    if (rec && !receiptMeta) {
+      receiptMeta = parseReceiptMeta(rec[1]);
+      stripped = true;
+      continue;
+    }
+    bodyLines.push(lines[k]);
+  }
+  const cleanText = bodyLines.join('\n').trim();
   return {
     cleanText,
     stripped,
-    isPeerReply,
+    isPeerReply: true,
     wasSteer,
+    envelopeFrom,
     peerReplyTaskId,
     senderSpecialist,
     reportStatus,
@@ -227,13 +261,25 @@ export function stripProtocolEnvelope(raw) {
 export function classifyFeedProvenance(input = {}) {
   const raw = String(input.text ?? input.prompt ?? '');
   const sender = String(input.sender || input.sender_type || '').trim();
+  const kind = String(input.kind || '').trim();
   const originCallId = String(input.originCallId || input.origin_call_id || '');
   const role = String(input.role || '').trim();
-  const stripped = stripProtocolEnvelope(raw);
-  const isReceipt =
-    sender === 'peer_reply' ||
-    originCallId.startsWith('peer_reply_') ||
-    stripped.isPeerReply;
+  const metaReceipt = sender === 'peer_reply' || originCallId.startsWith('peer_reply_');
+  const metaPeer =
+    Boolean(input.isAgent) ||
+    sender === 'agent' ||
+    sender === 'consult' ||
+    sender === 'handoff' ||
+    sender === 'wish' ||
+    sender === 'dispatch' ||
+    (kind && kind !== 'ingress' && sender !== 'user') ||
+    (role === 'peer' && sender !== 'user');
+  const channel = metaReceipt ? 'receipt' : metaPeer ? 'peer' : 'user';
+  let stripped = stripProtocolEnvelope(raw, { channel });
+  if (!metaReceipt && !metaPeer && stripped.envelopeFrom.includes('（分身协作')) {
+    stripped = stripProtocolEnvelope(raw, { channel: 'peer' });
+  }
+  const isReceipt = metaReceipt || stripped.isPeerReply;
   const senderSpecialist =
     stripped.senderSpecialist ||
     String(input.senderSpecialist || input.sender_specialist || '').trim();
@@ -256,26 +302,19 @@ export function classifyFeedProvenance(input = {}) {
       interventions: stripped.interventions,
     };
   }
-  const isAgentSender =
-    sender === 'agent' ||
-    sender === 'consult' ||
-    sender === 'handoff' ||
-    sender === 'wish';
-  const isHuman =
-    !input.isAgent &&
-    !isAgentSender &&
-    (sender === 'user' || role === 'user' || !sender);
-  if (isHuman && !input.isSteer && !stripped.wasSteer) {
+  const isPeerLane =
+    metaPeer || (!sender || sender !== 'user') && stripped.envelopeFrom.includes('（分身协作');
+  if (isPeerLane) {
     return {
-      lane: FEED_LANE.USER,
+      lane: FEED_LANE.PEER,
       cleanText: stripped.cleanText,
-      isUserBubble: true,
+      isUserBubble: false,
       isReceiptCard: false,
       isSteer: false,
-      senderSpecialist: '',
+      senderSpecialist: senderSpecialist || String(input.sender_specialist || 'main'),
     };
   }
-  if (isHuman && (input.isSteer || stripped.wasSteer)) {
+  if (input.isSteer || stripped.wasSteer) {
     return {
       lane: FEED_LANE.STEER,
       cleanText: stripped.cleanText,
@@ -286,12 +325,12 @@ export function classifyFeedProvenance(input = {}) {
     };
   }
   return {
-    lane: FEED_LANE.PEER,
+    lane: FEED_LANE.USER,
     cleanText: stripped.cleanText,
-    isUserBubble: false,
+    isUserBubble: true,
     isReceiptCard: false,
     isSteer: false,
-    senderSpecialist: senderSpecialist || String(input.sender_specialist || 'main'),
+    senderSpecialist: '',
   };
 }
 
