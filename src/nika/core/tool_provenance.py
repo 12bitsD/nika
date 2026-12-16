@@ -15,6 +15,7 @@ import re
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from typing import NamedTuple, cast
 
 from nextloop import (
@@ -62,7 +63,10 @@ class _Slot:
 class _ResultEntry(NamedTuple):
     seq: int
     event_id: str
-    owner_key: str
+    owner_key: str  # "op:{operation_id}" when known, else ""
+    origin: tuple[
+        int, int, int
+    ]  # immutable (origin_turn, origin_step, call_idx)
     call_id: str
     name: str | None
     size: int
@@ -89,14 +93,34 @@ def _header_event_id(content: str) -> str:
     return match.group(1) if match else ""
 
 
+def _same_fingerprint(content: str, p: _ResultEntry) -> bool:
+    raw = content.encode("utf-8", errors="replace")
+    return (
+        len(raw) == p.size
+        and content[:96] == p.head
+        and hashlib.sha256(raw).digest() == p.digest
+    )
+
+
 def _matches_event(m: Message, p: _ResultEntry) -> bool:
     cid = m.tool_call_id or ""
     if cid and p.call_id and cid != p.call_id:
         return False
     content = m.content or ""
-    if _content_fp(content) == (p.size, p.digest, p.head):
-        return (m.name or None) == p.name
+    if (m.name or None) == p.name and _same_fingerprint(content, p):
+        return True
     return bool(p.event_id) and _header_event_id(content) == p.event_id
+
+
+def _epoch_cut(e: Event | NewEvent) -> int:
+    retained = e.payload.get("retained_from_seq")
+    if (
+        isinstance(retained, int)
+        and not isinstance(retained, bool)
+        and retained >= 0
+    ):
+        return retained
+    return getattr(e, "seq", 0) + 1
 
 
 class _SessionToolIndex:
@@ -118,15 +142,18 @@ class _SessionToolIndex:
             self._steps.pop(pos)
             self._reindex_steps()
 
-    def _apply_epoch(self, seq: int, payload: Mapping[str, object]) -> None:
-        retained = payload.get("retained_from_seq")
-        cut = (
-            retained
-            if isinstance(retained, int)
-            and not isinstance(retained, bool)
-            and retained >= 0
-            else seq + 1
-        )
+    def _apply_epoch(self, e: Event | NewEvent, seq: int) -> None:
+        if isinstance(e, Event):
+            cut = _epoch_cut(e)
+        else:
+            retained = e.payload.get("retained_from_seq")
+            cut = (
+                retained
+                if isinstance(retained, int)
+                and not isinstance(retained, bool)
+                and retained >= 0
+                else seq + 1
+            )
         self.results = [r for r in self.results if r.seq >= cut]
         self._steps = [s for s in self._steps if s.seq >= cut]
         self._reindex_steps()
@@ -150,10 +177,13 @@ class _SessionToolIndex:
                 fallback = k
         return fallback
 
-    def _owner_key(self, e: Event | NewEvent, name: str | None) -> str:
+    def _owner_ref(
+        self, e: Event | NewEvent, name: str | None
+    ) -> tuple[str, tuple[int, int, int]]:
+        """Return (op_key, immutable_origin) without freezing mutable list pos."""
         op = str(e.payload.get("operation_id") or "")
         if op:
-            return f"op:{op}"
+            return (f"op:{op}", (-1, -1, -1))
         origin = (
             int(e.payload.get("origin_turn", e.turn)),
             int(e.payload.get("origin_step", e.step)),
@@ -167,8 +197,10 @@ class _SessionToolIndex:
             if k is not None:
                 used.add(k)
                 step_op = calls[k][2]
-                return f"op:{step_op}" if step_op else f"coord:{pos}:{k}"
-        return f"coord:{origin[0]}:{origin[1]}:{cid}"
+                if step_op:
+                    return (f"op:{step_op}", (-1, -1, -1))
+                return ("", (origin[0], origin[1], k))
+        return ("", (origin[0], origin[1], -1))
 
     def _record_assistant(
         self, seq: int, e: Event | NewEvent, msg: Mapping[str, object]
@@ -202,11 +234,13 @@ class _SessionToolIndex:
         raw_name = msg.get("name")
         name = str(raw_name) if raw_name else None
         cid = e.payload.get("call_id") or msg.get("tool_call_id") or ""
+        owner_key, origin = self._owner_ref(e, name)
         self.results.append(
             _ResultEntry(
                 seq,
                 e.event_id,
-                self._owner_key(e, name),
+                owner_key,
+                origin,
                 str(cid),
                 name,
                 size,
@@ -236,11 +270,20 @@ class _SessionToolIndex:
         for offset, e in enumerate(events):
             seq = getattr(e, "seq", base_seq + offset + 1)
             if e.surface_op == SurfaceOp.EPOCH:
-                self._apply_epoch(seq, e.payload)
+                self._apply_epoch(e, seq)
             elif e.event_type == EventType.TOOL_BATCH_REJECTED:
                 self._drop_step((e.turn, e.step))
             elif e.surface_op == SurfaceOp.APPEND:
                 self._feed_surface(seq, e)
+
+    def _resolve_key(self, p: _ResultEntry) -> str:
+        if p.owner_key:
+            return p.owner_key
+        turn, step, k = p.origin
+        ord_n = self._step_pos.get((turn, step))
+        if ord_n is not None and k >= 0:
+            return f"coord:{ord_n}:{k}"
+        return f"raw:{turn}:{step}:{k}"
 
     def resolve(self, messages: Sequence[Message]) -> dict[int, str] | None:
         """Map tool-message indices to owner keys, or None if sliced."""
@@ -252,15 +295,16 @@ class _SessionToolIndex:
         for i, m in enumerate(messages):
             if m.role == _ROLE_TOOL and j < len(entries):
                 if _matches_event(m, entries[j]):
-                    owners[i] = entries[j].owner_key
+                    owners[i] = self._resolve_key(entries[j])
                     j += 1
         return owners if j == len(entries) else None
 
 
 @dataclass(slots=True)
 class _LoadGuard:
+    generation: int = 0
     pending: list[Event] = field(default_factory=list)
-    deleted: bool = False
+    invalidated: bool = False
 
 
 class ToolProvenanceRegistry:
@@ -270,6 +314,10 @@ class ToolProvenanceRegistry:
         self._max = max_sessions
         self._by_session: OrderedDict[str, _SessionToolIndex] = OrderedDict()
         self._loads: dict[str, list[_LoadGuard]] = {}
+        self._generations: dict[str, int] = {}
+
+    def _bump(self, session_id: str) -> None:
+        self._generations[session_id] = self._generations.get(session_id, 0) + 1
 
     def get(self, session_id: str | None) -> _SessionToolIndex | None:
         if not session_id:
@@ -289,9 +337,13 @@ class ToolProvenanceRegistry:
 
     def evict(self, session_id: str) -> None:
         self._by_session.pop(session_id, None)
+        self._bump(session_id)
+        for guard in self._loads.get(session_id, ()):
+            guard.invalidated = True
+            guard.pending.clear()
 
     def begin_load(self, session_id: str) -> _LoadGuard:
-        guard = _LoadGuard()
+        guard = _LoadGuard(generation=self._generations.get(session_id, 0))
         self._loads.setdefault(session_id, []).append(guard)
         return guard
 
@@ -305,24 +357,55 @@ class ToolProvenanceRegistry:
     def apply_load(
         self, session_id: str, guard: _LoadGuard, events: Sequence[Event]
     ) -> None:
-        if guard.deleted:
+        if guard.invalidated:
             return
+        snapshot_seq = events[-1].seq if events else 0
+        tail = [e for e in guard.pending if e.seq > snapshot_seq]
+        epoch_ev = next(
+            (e for e in reversed(tail) if e.surface_op == SurfaceOp.EPOCH), None
+        )
+        stale = guard.generation != self._generations.get(session_id, 0)
+        if stale and epoch_ev is None:
+            return  # evicted/deleted during the read with no EPOCH to replay
         idx = self.reset(session_id)
-        idx.feed(events)
-        last_seq = events[-1].seq if events else 0
-        if guard.pending:
-            idx.feed([e for e in guard.pending if e.seq > last_seq])
+        if epoch_ev is not None:
+            cut = _epoch_cut(epoch_ev)
+            idx.feed([e for e in events if e.seq >= cut])
+        else:
+            idx.feed(events)
+        if tail:
+            idx.feed(tail)
 
-    def record_commit(self, session_id: str, events: Sequence[Event]) -> None:
+    def notify_committed(
+        self,
+        session_id: str,
+        events: Sequence[Event],
+        *,
+        keep_index: bool = True,
+    ) -> None:
+        """Single broadcast path for append / attach_writer_checked commits."""
+        has_epoch = any(e.surface_op == SurfaceOp.EPOCH for e in events)
+        if has_epoch:
+            self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
-            guard.pending.extend(events)
+            if not guard.invalidated:
+                guard.pending.extend(events)
+        if not keep_index and has_epoch:
+            self._by_session.pop(session_id, None)
+            last_epoch = max(
+                i
+                for i, e in enumerate(events)
+                if e.surface_op == SurfaceOp.EPOCH
+            )
+            post_epoch = events[last_epoch + 1 :]
+            if post_epoch:
+                self.reset(session_id).feed(post_epoch)
+            return
         idx = self._by_session.get(session_id)
         if idx is not None:
             idx.feed(events)
 
     def record_delete(self, session_id: str) -> None:
-        for guard in self._loads.pop(session_id, ()):
-            guard.deleted = True
         self.evict(session_id)
 
 
@@ -396,7 +479,9 @@ class ProvenanceEventStore(EventStoreWrapper):
         ):
             self._prov.apply_load(session_id, _LoadGuard(), attached.surface)
             if attached.initial_committed:
-                self._prov.record_commit(session_id, attached.initial_committed)
+                self._prov.notify_committed(
+                    session_id, attached.initial_committed
+                )
         return attached
 
     async def append(
@@ -410,8 +495,40 @@ class ProvenanceEventStore(EventStoreWrapper):
             session_id, writer_epoch, expected_seq, events
         )
         if committed:
-            self._prov.record_commit(session_id, committed)
+            self._prov.notify_committed(session_id, committed)
         return committed
+
+    @staticmethod
+    def _committed_initial_events(
+        session_id: str,
+        epoch: int,
+        last_seq: int,
+        history: Sequence[Event],
+        initial_events: Sequence[NewEvent],
+    ) -> tuple[Event, ...]:
+        base_seq = last_seq - len(initial_events)
+        if len(history) == last_seq and all(
+            h.event_id == d.event_id
+            for h, d in zip(history[base_seq:], initial_events, strict=True)
+        ):
+            return tuple(history[base_seq:])
+        occurred_at = datetime.now(UTC).isoformat()
+        return tuple(
+            Event(
+                session_id=session_id,
+                seq=base_seq + offset + 1,
+                turn=draft.turn,
+                step=draft.step,
+                attempt=draft.attempt,
+                writer_epoch=epoch,
+                event_id=draft.event_id,
+                event_type=draft.event_type,
+                surface_op=draft.surface_op,
+                payload=draft.payload,
+                occurred_at=occurred_at,
+            )
+            for offset, draft in enumerate(initial_events)
+        )
 
     async def attach_writer_checked(
         self,
@@ -421,6 +538,9 @@ class ProvenanceEventStore(EventStoreWrapper):
         force: bool = False,
         initial_events: Sequence[NewEvent] = (),
     ) -> tuple[int, int, int, Sequence[Event]]:
+        native_checked = callable(
+            getattr(self._store, "attach_writer_checked", None)
+        )
         (
             epoch,
             last_seq,
@@ -429,16 +549,13 @@ class ProvenanceEventStore(EventStoreWrapper):
         ) = await super().attach_writer_checked(
             session_id, check, force=force, initial_events=initial_events
         )
-        if initial_events:
-            if any(e.surface_op == SurfaceOp.EPOCH for e in initial_events):
-                self._prov.evict(session_id)
-            else:
-                idx = self._prov.get(session_id)
-                if idx is not None:
-                    idx.feed(
-                        initial_events,
-                        base_seq=history[-1].seq if history else 0,
-                    )
+        # Fallback super() routes initial_events through self.append (already
+        # broadcast); only native attach_writer_checked needs notification here.
+        if initial_events and native_checked:
+            committed = self._committed_initial_events(
+                session_id, epoch, last_seq, history, initial_events
+            )
+            self._prov.notify_committed(session_id, committed, keep_index=False)
         return epoch, last_seq, last_turn, history
 
     async def delete_session(self, session_id: str) -> None:
@@ -534,15 +651,18 @@ class _Pairing:
             if slot is not None and slot.result_idx is None:
                 slot.result_idx = j
                 self.bound.add(j)
-        # Store-matched orphans (compacted owner) and duplicates are proven
-        # non-local; only store-unmatched messages (synthesized placeholders
-        # or extra/storeless real results) bind locally.
+        # Only exact op: keys or proven-compacted raw: origins are treated as
+        # orphans/duplicates when unbound; coord: fallbacks and store-unmatched
+        # messages fall back to local pairing rather than dropping real output.
         adj_keys: list[str] | None = None
         for j, m in enumerate(self.messages):
             if m.role != _ROLE_TOOL:
                 adj_keys = self.asst_keys.get(j)
-            elif j not in provenance:
-                self._bind_unindexed(m, j, adj_keys)
+                continue
+            key = provenance.get(j, "")
+            if j in self.bound or key.startswith(("op:", "raw:")):
+                continue
+            self._bind_unindexed(m, j, adj_keys)
 
     def _bind_unindexed(
         self, m: Message, j: int, adj_keys: list[str] | None

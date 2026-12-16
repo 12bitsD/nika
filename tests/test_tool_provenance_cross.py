@@ -672,6 +672,167 @@ async def test_mid_turn_epoch_compaction_retains_real_results(
         await store.close()
 
 
+async def test_noop_incremental_epoch_keeps_retained_and_new_results_aligned(
+    tmp_path: Path,
+) -> None:
+    """Without operation_id, incremental EPOCH must not shift frozen pos keys."""
+    reg = ToolProvenanceRegistry()
+    sid = "s_noop_epoch"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "noop_epoch.db")), reg
+    )
+    try:
+        t1 = _seed_events([(1, [("c1", "read", None, "old turn1 result")])])
+        t2_head = _seed_events([(2, [("c2", "read", None, "retained data")])])[
+            :-1
+        ]
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        c1 = await store.append(sid, ep, sq + 1, t1)
+        c2 = await store.append(sid, ep, c1[-1].seq + 1, t2_head)
+        surface = list(await store.load_surface(sid))
+        retain_from = next(
+            e.seq
+            for e in surface
+            if e.turn == 2 and e.event_type == EventType.USER_MESSAGE
+        )
+        comp = compaction_events(
+            "summary of turn 1",
+            surface,
+            turn=2,
+            step=3,
+            retained_from_seq=retain_from,
+        )
+        c3 = await store.append(sid, ep, c2[-1].seq + 1, comp)
+        retained_tail = [
+            e
+            for e in surface
+            if e.seq >= retain_from and e.surface_op != SurfaceOp.EPOCH
+        ]
+        surface = [c3[0], *retained_tail, *c3[1:]]
+        step4 = _seed_events(
+            [
+                (
+                    2,
+                    [
+                        ("c3", "read", None, "post-epoch r3"),
+                        ("c3b", "bash", None, None),
+                    ],
+                )
+            ]
+        )[5:-1]
+        step4 = [
+            NewEvent(
+                e.event_type,
+                2,
+                4 if e.step == 2 else e.step,
+                surface_op=e.surface_op,
+                payload={
+                    **e.payload,
+                    **(
+                        {"origin_turn": 2, "origin_step": 4}
+                        if e.event_type == EventType.TOOL_RESULT
+                        else {}
+                    ),
+                },
+            )
+            for e in step4
+        ]
+        c4 = await store.append(sid, ep, c3[-1].seq + 1, step4)
+        surface.extend(c4)
+        msgs = _project(sid, surface, turn=2, step=5)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        a2_pos = out.index(assistants[0])
+        a3_pos = out.index(assistants[1])
+        assert out[a2_pos + 1].content == "retained data"
+        assert out[a2_pos + 1].tool_call_id == "c2"
+        assert [m.content for m in out[a3_pos + 1 : a3_pos + 3]] == [
+            "post-epoch r3",
+            INTERRUPTED_TOOL_RESULT,
+        ]
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_load_surface_during_attach_checked_epoch_never_resurrects(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_epoch_race"
+    raw = SQLiteEventStore(str(tmp_path / "epoch_race.db"))
+    snapshot_taken = asyncio.Event()
+    release = asyncio.Event()
+    armed = False
+
+    class _PausableSurface(EventStoreWrapper):
+        async def load_surface(self, session_id: str) -> Any:
+            events = await super().load_surface(session_id)
+            if armed:
+                snapshot_taken.set()
+                await release.wait()
+            return events
+
+    store = ProvenanceEventStore(_PausableSurface(raw), reg)
+    load_task: asyncio.Task[Any] | None = None
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events(
+                [(1, [("c1", "read", "op_1", "pre-compaction secret")])]
+            ),
+        )
+        await store.load_surface(sid)
+        armed = True
+        load_task = asyncio.create_task(store.load_surface(sid))
+        await asyncio.wait_for(snapshot_taken.wait(), timeout=5.0)
+        # Manual /compact commits EPOCH via attach_writer_checked while the
+        # pre-compaction load_surface snapshot is still in flight.
+        post_epoch = _seed_events(
+            [(2, [("c2", "read", "op_2", "post-epoch r2")])]
+        )[3:-1]
+        await store.attach_writer_checked(
+            sid,
+            lambda h: None,
+            initial_events=[
+                NewEvent(
+                    EventType.COMPACTION,
+                    2,
+                    1,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={"summary": "folded"},
+                ),
+                *post_epoch,
+            ],
+        )
+        idx_mid = reg.get(sid)
+        assert idx_mid is None or all(
+            r.head != "pre-compaction secret" for r in idx_mid.results
+        )
+        release.set()
+        stale_events = await asyncio.wait_for(load_task, timeout=5.0)
+        assert stale_events  # the in-flight read itself saw pre-EPOCH rows
+        idx = reg.get(sid)
+        assert idx is None or all(
+            r.head != "pre-compaction secret" for r in idx.results
+        )
+        # Post-EPOCH events from the same batch must also survive in the index.
+        surf = await store.load_surface(sid)
+        msgs = _project(sid, surf, turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        assert out is msgs
+        assert [m.content for m in out if m.role == "tool"] == ["post-epoch r2"]
+    finally:
+        release.set()
+        if load_task is not None:
+            await asyncio.gather(load_task, return_exceptions=True)
+        await store.close()
+
+
 async def test_e2e_loop_compaction_mid_turn_then_more_tools() -> None:
     reg = ToolProvenanceRegistry()
     sid = "s_e2e_compact"
