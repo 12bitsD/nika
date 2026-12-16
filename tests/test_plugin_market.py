@@ -11,11 +11,11 @@ from pathlib import Path
 import httpx
 import pytest
 
-from nika.auth import SingleUserAuth
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.plugin_convert import ConversionManager
-from nika.plugin_market import PluginMarket
-from nika.plugin_types import PackageSnapshot
+from nika.skills.plugin_convert import ConversionManager
+from nika.skills.plugin_market import PluginMarket
+from nika.skills.plugin_types import PackageSnapshot
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 def _index(path: Path) -> Path:
@@ -178,7 +178,7 @@ async def test_npm_download_checks_integrity_and_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(
-        "nika.plugin_market._assert_public_dns", lambda _host: None
+        "nika.skills.plugin_market._assert_public_dns", lambda _host: None
     )
     archive_buffer = io.BytesIO()
     with tarfile.open(fileobj=archive_buffer, mode="w:gz") as bundle:

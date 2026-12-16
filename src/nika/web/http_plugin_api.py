@@ -9,11 +9,12 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from .config import load_nika_config
+from nika.config import load_nika_config
+from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
+from nika.skills.plugin_market import PluginMarket
+
 from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON, ERR_PAYLOAD_TOO_LARGE
-from .plugin_market import PluginMarket
-from .webhook_ingress import _parse_json_object, _read_bounded_body
 
 _MAX_PLUGIN_JSON_BYTES = 32 * 1024
 
