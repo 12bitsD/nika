@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -416,6 +416,46 @@ class _SelectableRegistry(ToolRegistry):
         super().register(spec, handler, **kwargs)
 
 
+_SUITE_ROLE_MAP = {
+    "main_collab": "main",
+    "main_report": "main",
+    "peer_comm_hard": "main",
+    "real_repo_bench": "main",
+    "cloud_trace": "main",
+    "doc_write": "doc_research",
+    "peer_comm": "coder",
+}
+
+
+def pack_role_for_specialist(specialist: str) -> str:
+    """Map suite-level specialist aliases to the underlying specialist pack."""
+    return _SUITE_ROLE_MAP.get(specialist, specialist)
+
+
+def _resolve_allowed_skills(
+    repo_root: Path | None, specialist: str, allowed_skills: Sequence[str] | None
+) -> tuple[str, ...]:
+    if allowed_skills is not None:
+        return tuple(sorted(set(allowed_skills)))
+    root = (repo_root or _DEFAULT_REPO_ROOT) / "specialists"
+    if not root.is_dir():
+        return ()
+    from ...daemon.assembly import ALL_DECLARED_TOOLS
+    from ...packs import load_specialist_packs
+
+    packs = load_specialist_packs(root, available_tools=ALL_DECLARED_TOOLS)
+    role = pack_role_for_specialist(specialist)
+    pack = packs.get(role)
+    return tuple(sorted(pack.skills)) if pack is not None else ()
+
+
+def _advertised_skills(system_prompt: str) -> list[str]:
+    if "Available Skills:" not in system_prompt:
+        return []
+    section = system_prompt.split("Available Skills:", 1)[1].split("\n\n", 1)[0]
+    return re.findall(r"(?m)^- ([a-z0-9][a-z0-9_-]{0,62}):", section)
+
+
 def _build_tools(
     profile: str,
     ws: Path,
@@ -426,12 +466,21 @@ def _build_tools(
     *,
     repo_root: Path | None = None,
     skills_dir: Path | None = None,
+    allowed_skills: Sequence[str] | None = None,
 ) -> ToolRegistry:
     disabled = frozenset(
         t.strip() for t in setup_meta.get("disabled_tools", "").split(",") if t.strip()
     )
     reg = _SelectableRegistry(disabled)
     _register_read_grep(reg, ws, trace)
+    register_main_skill_view(
+        reg,
+        repo_root,
+        trace,
+        main_state,
+        skills_dir=skills_dir,
+        allowed_skills=allowed_skills,
+    )
     if profile == "coder_ws":
         _register_write_edit(reg, ws, trace)
         _register_bash(reg, ws, trace)
@@ -446,9 +495,6 @@ def _build_tools(
     elif profile == "doc_research_ws":
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_feishu_doc_sandbox_tool(reg, ws, trace)
-        register_main_skill_view(
-            reg, repo_root, trace, main_state, skills_dir=skills_dir
-        )
         _register_bash(reg, ws, trace)
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
@@ -456,9 +502,6 @@ def _build_tools(
 
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_main_orch_tools(reg, setup_meta, trace, main_state, ws=ws)
-        register_main_skill_view(
-            reg, repo_root, trace, main_state, skills_dir=skills_dir
-        )
 
         def _shard_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Any:
             res = run_shard_merge(args, read_roots=(ws,), write_roots=(ws,))
@@ -501,6 +544,7 @@ async def execute_rsi_case(
     turn_timeout: float = 600.0,
     repo_root: Path | None = None,
     skills_dir: Path | None = None,
+    allowed_skills: Sequence[str] | None = None,
 ) -> tuple[ExecutionArtifacts, ProbeReport]:
     """Run one RsiCase in an isolated workspace and evaluate L1 probes."""
     with tempfile.TemporaryDirectory(prefix=f"rsi-{case.case_id}-") as td:
@@ -542,6 +586,10 @@ async def execute_rsi_case(
         trace: list[str] = []
         reports: list[dict[str, str]] = []
         main_state = MainSandboxState([], [], [], [], [])
+        visible_skills = _resolve_allowed_skills(
+            repo_root, case.specialist, allowed_skills
+        )
+        advertised = _advertised_skills(system_prompt)
         tools = _build_tools(
             case.tool_profile,
             ws,
@@ -551,6 +599,7 @@ async def execute_rsi_case(
             main_state,
             repo_root=repo_root,
             skills_dir=skills_dir,
+            allowed_skills=visible_skills,
         )
         collector = _MessageCollector()
         loop = AgentLoop()
@@ -615,6 +664,15 @@ async def execute_rsi_case(
             )
             merged_meta["skill_view_calls_json"] = json.dumps(
                 main_state.skill_view_calls, ensure_ascii=False
+            )
+            merged_meta["skill_view_denied_json"] = json.dumps(
+                main_state.skill_view_denied, ensure_ascii=False
+            )
+            merged_meta["skill_allowed_json"] = json.dumps(
+                list(visible_skills), ensure_ascii=False
+            )
+            merged_meta["skill_advertised_json"] = json.dumps(
+                advertised, ensure_ascii=False
             )
             doc_snap = _capture_doc_snapshot(ws, setup_meta)
             if doc_snap:

@@ -7,6 +7,7 @@ import json
 import os
 import ssl
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -19,7 +20,11 @@ from ...config import DEFAULT_EVAL_MAX_TOKENS
 from ...daemon.assembly import ALL_DECLARED_TOOLS
 from ...packs import load_specialist_packs
 from ..runner import LiveProviderSettings, load_provider_settings
-from .harness import RetryingProvider, execute_rsi_case
+from .harness import (
+    RetryingProvider,
+    execute_rsi_case,
+    pack_role_for_specialist,
+)
 from .judges import duel_pairwise, judge_craft, score_register_density
 from .schema import CraftVerdict, DuelVerdict, RsiCase
 from .suites.coder import select_cases
@@ -53,6 +58,15 @@ def _resolve_prompts(
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=repo_root / "skills",
     )
+    aliases = (
+        "main_collab",
+        "main_report",
+        "doc_write",
+        "peer_comm",
+        "peer_comm_hard",
+        "real_repo_bench",
+        "cloud_trace",
+    )
     if baseline == "generic":
         sys_only = (
             (repo_root / "specialists" / "SYSTEM.md")
@@ -60,13 +74,8 @@ def _resolve_prompts(
             .strip()
         )
         prompts = {str(k): sys_only for k in packs}
-        prompts["main_collab"] = sys_only
-        prompts["main_report"] = sys_only
-        prompts["doc_write"] = sys_only
-        prompts["peer_comm"] = sys_only
-        prompts["peer_comm_hard"] = sys_only
-        prompts["real_repo_bench"] = sys_only
-        prompts["cloud_trace"] = sys_only
+        for alias in aliases:
+            prompts[alias] = sys_only
         return prompts
     prompts = {}
     for key, pack in packs.items():
@@ -78,13 +87,10 @@ def _resolve_prompts(
             )
             prompt = f"{prompt}\n\nAvailable Skills:\n{meta}"
         prompts[str(key)] = prompt
-    prompts["main_collab"] = prompts["main"]
-    prompts["main_report"] = prompts["main"]
-    prompts["doc_write"] = prompts["doc_research"]
-    prompts["peer_comm"] = prompts["coder"]
-    prompts["peer_comm_hard"] = prompts["main"]
-    prompts["real_repo_bench"] = prompts["main"]
-    prompts["cloud_trace"] = prompts["main"]
+    for alias in aliases:
+        role = pack_role_for_specialist(alias)
+        if role in prompts:
+            prompts[alias] = prompts[role]
     return prompts
 
 
@@ -240,12 +246,18 @@ async def _run_one_trial(
     repo_root: Path | None = None,
     judge_provider: ModelProvider | None = None,
     skills_dir: Path | None = None,
+    allowed_skills: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     agent_meter = _UsageTrackingProvider(provider)
     judge_meter = _UsageTrackingProvider(judge_provider or provider)
     artifacts, probe = await execute_rsi_case(
-        case, agent_meter, system_prompt, repo_root=repo_root, skills_dir=skills_dir
+        case,
+        agent_meter,
+        system_prompt,
+        repo_root=repo_root,
+        skills_dir=skills_dir,
+        allowed_skills=allowed_skills,
     )
     agent_seconds = round(time.perf_counter() - t0, 1)
     user_replies, agent_replies = _split_register_replies(artifacts)
@@ -319,6 +331,18 @@ async def _run_one_trial(
         "written_doc_snapshot": doc_snap,
         "comm_all_turns_json": artifacts.setup_meta.get(
             "comm_all_turns_json", ""
+        ),
+        "skill_view_calls": json.loads(
+            artifacts.setup_meta.get("skill_view_calls_json", "[]")
+        ),
+        "skill_view_denied": json.loads(
+            artifacts.setup_meta.get("skill_view_denied_json", "[]")
+        ),
+        "skill_advertised": json.loads(
+            artifacts.setup_meta.get("skill_advertised_json", "[]")
+        ),
+        "skill_allowed": json.loads(
+            artifacts.setup_meta.get("skill_allowed_json", "[]")
         ),
     }
 
