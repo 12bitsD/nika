@@ -31,7 +31,7 @@ from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
@@ -200,6 +200,28 @@ def _safe_compare(got: str, expected: str) -> bool:
     return hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8"))
 
 
+_T = TypeVar("_T")
+
+
+async def _await_task_robust(
+    task: asyncio.Task[_T], *, on_cancel: Callable[[], None] | None = None
+) -> _T:
+    """Wait for task completion even across repeated caller cancellations."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not cancelled and on_cancel is not None:
+                on_cancel()
+            cancelled = True
+    if not task.cancelled():
+        _ = task.exception()
+    if cancelled or task.cancelled():
+        raise asyncio.CancelledError
+    return task.result()
+
+
 class _CrossProcessLock:
     """Non-blocking polled cross-process lock with timeout + cancel support."""
 
@@ -227,13 +249,20 @@ class _CrossProcessLock:
         except OSError:
             return False
 
+    @staticmethod
+    def _init_lock_file(fd: int) -> None:
+        if os.fstat(fd).st_size == 0:
+            # Another process may already hold byte 0 on Windows (WinError 33).
+            with suppress(OSError):
+                os.write(fd, b"\0")
+
     def acquire(self, cancel_event: threading.Event | None = None) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600)
         deadline = time.monotonic() + self._timeout
         try:
-            if sys.platform == "win32" and os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
+            if sys.platform == "win32":
+                self._init_lock_file(fd)
             while True:
                 if cancel_event is not None and cancel_event.is_set():
                     raise asyncio.CancelledError
@@ -339,6 +368,7 @@ class ChatGPTAuthStore:
     """File-backed ChatGPT credential store with serialized auto-refresh."""
 
     _MEM_CACHE: dict[str, ChatGPTCredentials] = {}
+    _GENERATIONS: dict[str, int] = {}
     _MEM_LOCK = threading.RLock()
 
     def __init__(
@@ -376,6 +406,10 @@ class ChatGPTAuthStore:
         with self._MEM_LOCK:
             return self._MEM_CACHE.get(self._cache_key())
 
+    def _generation(self) -> int:
+        with self._MEM_LOCK:
+            return self._GENERATIONS.get(self._cache_key(), 0)
+
     def load(self) -> ChatGPTCredentials | None:
         _guard_not_symlink(self.path)
         cached = self._cached()
@@ -406,7 +440,9 @@ class ChatGPTAuthStore:
         _guard_not_symlink(self.path)
         self.path.unlink(missing_ok=True)
         with self._MEM_LOCK:
-            self._MEM_CACHE.pop(self._cache_key(), None)
+            key = self._cache_key()
+            self._MEM_CACHE.pop(key, None)
+            self._GENERATIONS[key] = self._GENERATIONS.get(key, 0) + 1
 
     @asynccontextmanager
     async def _locked(self) -> AsyncIterator[None]:
@@ -417,11 +453,15 @@ class ChatGPTAuthStore:
             asyncio.to_thread(lock.acquire, cancel_event)
         )
         try:
-            await asyncio.shield(acquire_task)
-        except asyncio.CancelledError:
-            cancel_event.set()
-            with suppress(BaseException):
-                await acquire_task
+            await _await_task_robust(acquire_task, on_cancel=cancel_event.set)
+        except TimeoutError as exc:
+            raise ChatGPTAuthError(
+                "等待 ChatGPT 凭据锁超时，请稍后重试。",
+                code="lock_timeout",
+                status_code=503,
+                retryable=True,
+            ) from exc
+        except BaseException:
             if (
                 acquire_task.done()
                 and not acquire_task.cancelled()
@@ -537,19 +577,22 @@ class ChatGPTAuthStore:
         self, current: ChatGPTCredentials
     ) -> ChatGPTCredentials:
         """Complete refresh -> memory update -> atomic write even if cancelled."""
-        persist_task = asyncio.create_task(self._refresh_write(current))
-        try:
-            return await asyncio.shield(persist_task)
-        except asyncio.CancelledError:
-            # Never abandon a consumed refresh_token before it is recorded.
-            with suppress(BaseException):
-                await persist_task
-            raise
+        generation = self._generation()
+        persist_task = asyncio.create_task(
+            self._refresh_write(current, generation)
+        )
+        return await _await_task_robust(persist_task)
 
     async def _refresh_write(
-        self, current: ChatGPTCredentials
+        self, current: ChatGPTCredentials, generation: int
     ) -> ChatGPTCredentials:
         refreshed = await self._request_refresh(current)
+        if self._generation() != generation:
+            raise ChatGPTAuthError(
+                "ChatGPT 登录已在刷新期间被清除，请重新登录。",
+                code="not_connected",
+                status_code=401,
+            )
         self._remember(refreshed)
         try:
             self.save(refreshed)
