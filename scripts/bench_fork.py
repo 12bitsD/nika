@@ -26,8 +26,8 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 
-from nika.db import NikaLedger
-from nika.fork_ops import commit_fork, prepare_fork
+from nika.runtime.fork_ops import commit_fork, prepare_fork
+from nika.storage.db import NikaLedger
 
 
 def _pct(values: list[float], q: float) -> float:
@@ -104,7 +104,7 @@ async def _seed(
             (seq_out, tk, tid, sid_main, "main", "final", json.dumps({"text": f"回复{t}"}), now)
         )
         # Realistic per-turn session events (~10 events/turn) plus extra audit steps.
-        drafts = [
+        drafts: list[tuple[str, str, int, dict[str, object]]] = [
             (EventType.INPUT_ACCEPTED.value, "none", 0, {"input_id": input_id, "content": prompt}),
             (EventType.TURN_START.value, "none", 0, {}),
             (EventType.USER_MESSAGE.value, "append", 1, {"input_id": input_id, "message": message_to_data(Message(role="user", content=prompt))}),

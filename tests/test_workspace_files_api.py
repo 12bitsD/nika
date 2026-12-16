@@ -7,10 +7,10 @@ from typing import Any
 
 import httpx
 
-from nika.auth import SingleUserAuth
-from nika.db import NikaLedger
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.scheduler import _expand_mention_prompt
+from nika.runtime.scheduler import _expand_mention_prompt
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 def _realpath(p: Path | str) -> str:
@@ -109,9 +109,12 @@ async def test_explicit_ws_aligns_bash_read_grep_and_invalid_falls_back(
         SessionIdentity,
         TaskKind,
     )
-    from nika.tools import NikaToolRuntime
-    from nika.wiki import register_read_tool
-    from nika.workspace import WorkspaceMount, register_workspace_tools
+    from nika.core.tools import NikaToolRuntime
+    from nika.memory.wiki import register_read_tool
+    from nika.workspace.workspace import (
+        WorkspaceMount,
+        register_workspace_tools,
+    )
 
     repos = tmp_path / "repos"
     proj = repos / "proj-a"

@@ -11,9 +11,9 @@ import pytest
 from nextloop import utc_now
 
 from nika.contracts import TaskKind, TaskStatus
-from nika.db import NikaLedger
-from nika.ledger_records import ChildTaskSpec
-from nika.watch_expr import evaluate, parse_expr, validate_expr
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.storage.watch_expr import evaluate, parse_expr, validate_expr
 
 
 def _iso(dt: datetime) -> str:
@@ -314,14 +314,13 @@ async def test_try_wake_watch_budgets_planning_and_terminal_states(
 async def test_scheduler_launch_watch_task_runs_claimed_turn(
     tmp_path: Path,
 ) -> None:
-    from support import (
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
 
     storage = build_ledger_store(tmp_path / "sched_watch.db")
     sched = NikaScheduler(
@@ -356,7 +355,7 @@ async def test_scheduler_launch_watch_task_runs_claimed_turn(
 def test_watch_fsm_exhaustive_bfs_invariants() -> None:
     from collections import deque
 
-    from nika.watch_fsm import WatchSnapshot, step_watch
+    from nika.storage.watch_fsm import WatchSnapshot, step_watch
 
     events = (
         "timer_tick",
@@ -459,15 +458,14 @@ def test_watch_fsm_exhaustive_bfs_invariants() -> None:
 async def test_watch_runner_burst_coalesces_and_dedups_events(
     tmp_path: Path,
 ) -> None:
-    from support import (
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.watches import WatchRunner
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner
 
     storage = build_ledger_store(tmp_path / "burst.db")
     sched = NikaScheduler(
@@ -547,15 +545,14 @@ async def test_watch_runner_burst_coalesces_and_dedups_events(
 async def test_watch_need_decision_gate_and_crash_recovery(
     tmp_path: Path,
 ) -> None:
-    from support import (
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.watches import WatchRunner
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner
 
     storage = build_ledger_store(tmp_path / "recover.db")
     sched = NikaScheduler(
@@ -615,15 +612,14 @@ async def test_watch_need_decision_gate_and_crash_recovery(
 async def test_watch_until_cmd_json_marks_done_on_settle(
     tmp_path: Path,
 ) -> None:
-    from support import (
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.watches import WatchRunner
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner
 
     storage = build_ledger_store(tmp_path / "until.db")
     sched = NikaScheduler(
@@ -663,16 +659,15 @@ async def test_watch_until_cmd_json_marks_done_on_settle(
 async def test_watch_autonomy_guards_pr_only_and_read_only(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import ApprovalScope, SessionIdentity, TaskKind
-    from nika.tools import NikaToolRuntime
-    from nika.watches import register_watch_tools
-    from nika.workspace import (
+    from nika.core.tools import NikaToolRuntime
+    from nika.watch.watches import register_watch_tools
+    from nika.workspace.workspace import (
         WRITE_SPEC,
         WorkspaceMount,
         register_workspace_tools,
     )
+    from tests.support import build_ledger_store
 
     storage = build_ledger_store(tmp_path / "guard.db")
     try:
@@ -821,20 +816,20 @@ async def test_watch_plan_first_kickoff_and_http_control_e2e(
     tmp_path: Path,
 ) -> None:
     import httpx
-    from support import (
+
+    from nika.contracts import SessionIdentity, TaskKind
+    from nika.core.tools import NikaToolRuntime
+    from nika.im.feishu import FeishuAdapter
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.watches import WatchRunner, register_watch_tools
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from nika.workspace.plan_mode import register_plan_tools
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.auth import SingleUserAuth
-    from nika.contracts import SessionIdentity, TaskKind
-    from nika.feishu import FeishuAdapter
-    from nika.http_app import HttpDaemonDeps, create_http_app
-    from nika.plan_mode import register_plan_tools
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner, register_watch_tools
 
     storage = build_ledger_store(tmp_path / "kickoff.db")
     rt = NikaToolRuntime()
@@ -1004,15 +999,15 @@ async def test_watch_github_and_internal_sources_and_self_trigger_suppression(
     import hashlib
 
     import httpx
-    from support import (
+
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.watches import WatchRunner, _event_matches
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner, _event_matches
 
     storage = build_ledger_store(tmp_path / "sources.db")
     sched = NikaScheduler(
@@ -1119,15 +1114,14 @@ async def test_watch_github_and_internal_sources_and_self_trigger_suppression(
 async def test_watch_three_consecutive_failures_parks_failed(
     tmp_path: Path,
 ) -> None:
-    from support import (
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.watches import WatchRunner
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner
 
     storage = build_ledger_store(tmp_path / "fails.db")
     sched = NikaScheduler(
@@ -1165,21 +1159,21 @@ async def test_watch_http_target_source_patch_and_feishu_wake(
     tmp_path: Path,
 ) -> None:
     import httpx
-    from support import (
+
+    from nika.contracts import ReplyKind
+    from nika.core.tools import NikaToolRuntime
+    from nika.im.feishu import FeishuAdapter
+    from nika.im_settings import ImSettings, ImSettingsStore
+    from nika.runtime.scheduler import NikaScheduler
+    from nika.watch.schedules import ScheduleRunner
+    from nika.watch.watches import WatchRunner, register_watch_tools
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.support import (
         AckModelProvider,
         build_ledger_store,
         make_scheduler_deps,
     )
-
-    from nika.auth import SingleUserAuth
-    from nika.contracts import ReplyKind
-    from nika.feishu import FeishuAdapter
-    from nika.http_app import HttpDaemonDeps, create_http_app
-    from nika.im_settings import ImSettings, ImSettingsStore
-    from nika.scheduler import NikaScheduler
-    from nika.schedules import ScheduleRunner
-    from nika.tools import NikaToolRuntime
-    from nika.watches import WatchRunner, register_watch_tools
 
     storage = build_ledger_store(tmp_path / "target.db")
     im_store = ImSettingsStore(tmp_path / "im_settings.toml")
@@ -1314,8 +1308,6 @@ async def test_watch_http_target_source_patch_and_feishu_wake(
 async def test_late_settle_after_plan_approve_never_revives_need_decision(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import (
         IngressEnvelope,
         ReplyKind,
@@ -1324,6 +1316,7 @@ async def test_late_settle_after_plan_approve_never_revives_need_decision(
         TaskKind,
         TaskStatus,
     )
+    from tests.support import build_ledger_store
 
     storage = build_ledger_store(tmp_path / "plan_race.db")
     ledger = storage.ledger
