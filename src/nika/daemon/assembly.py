@@ -523,6 +523,7 @@ def _build_serve_http(
     workspace_roots: Sequence[Path] = (),
     worktree_root: Path | None = None,
     scratch_root: Path | None = None,
+    home_dir: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -559,6 +560,7 @@ def _build_serve_http(
             workspace_roots=tuple(workspace_roots),
             worktree_root=worktree_root,
             scratch_root=scratch_root,
+            home_dir=home_dir,
         )
     )
 
@@ -598,6 +600,14 @@ def _unusable_backend_reason(
                 f"model '{alias}' references unknown provider "
                 f"'{entry.provider}' (check {config_path})"
             )
+        elif provider.auth.strip().lower() == "chatgpt":
+            from nika.models.chatgpt_auth import ChatGPTAuthStore
+
+            if not ChatGPTAuthStore(home).has_credentials():
+                reason = reason or (
+                    f"provider '{provider.name}' 尚未登录 ChatGPT"
+                    "（请在模型设置中点击「使用 ChatGPT 登录」）"
+                )
         elif not provider.api_key_env.strip():
             reason = reason or (
                 f"provider '{provider.name}' has no api_key_env configured "
@@ -618,6 +628,7 @@ def _build_routing_provider_graph(
 ) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
     from nika.model_catalog import ModelCatalogStore
     from nika.model_routes import ModelRouteStore
+    from nika.models.chatgpt_auth import ChatGPTAuthStore
 
     main = RoutingModelProvider.from_config(
         config,
@@ -631,6 +642,7 @@ def _build_routing_provider_graph(
         catalog_store=ModelCatalogStore(
             config.runtime.home_dir / "model_catalog.toml"
         ),
+        auth_store=ChatGPTAuthStore(config.runtime.home_dir),
     )
     if not main.has_usable_backend():
         reason = _unusable_backend_reason(config, env)
