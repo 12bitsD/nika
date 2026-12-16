@@ -695,3 +695,66 @@ def test_chat_math_streaming_unclosed_delimiters_and_frontier_safety() -> None:
     assert 'data-md-math="block"' in out["got"]
     assert "未闭合 $e+f 后续文字仍在" in out["got"]
     assert '<span data-md-math="inline">$g+h$</span>' in out["got"]
+
+
+def test_chat_math_does_not_cross_code_links_or_blank_paragraphs() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const cases = {\n"
+        "  codeSpan: '$x is `a$b` and $y$',\n"
+        "  linkUrl: '$x see [a](https://e.com/$y) and $z$',\n"
+        "  strayBlock: '$$x\\n\\n正文段落保持原样。\\n\\n另一段 $$y = 1$$ 结束。',\n"
+        "  realMultiline: '$$\\na = 1\\n\\nb = 2\\n$$',\n"
+        "  trailingSpaces: '$$E=mc^2$$   \\n下行文字',\n"
+        "};\n"
+        "const out = {};\n"
+        "for (const [k, v] of Object.entries(cases)) out[k] = renderMarkdown(v);\n"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    assert "<code>a$b</code>" in out["codeSpan"], out["codeSpan"]
+    assert '<span data-md-math="inline">$y$</span>' in out["codeSpan"]
+    assert 'href="https://e.com/$y"' in out["linkUrl"], out["linkUrl"]
+    assert ">a</a>" in out["linkUrl"]
+    assert "正文段落保持原样。" in out["strayBlock"]
+    assert out["strayBlock"].count('data-md-math="block"') == 1, out["strayBlock"]
+    assert out["strayBlock"].startswith("<p>$$x</p>"), out["strayBlock"]
+    assert out["realMultiline"].startswith('<span data-md-math="block">')
+    assert out["trailingSpaces"].startswith('<span data-md-math="block">'), out["trailingSpaces"]
+
+
+def test_chat_math_clamps_oversized_tex_rules() -> None:
+    out = _run_node(
+        f"import {{ hydrateMathElements }} from '{_STATIC}math_render.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const el = fakeDoc.createElement('span');\n"
+        "el.setAttribute('data-md-math', 'inline');\n"
+        "el.textContent = '$\\\\rule[-500em]{1000em}{1000em}$';\n"
+        "host.appendChild(el);\n"
+        "hydrateMathElements(host, { katex, doc: fakeDoc });\n"
+        "const visual = host.children[0].innerHTML.replace(/<annotation[\\s\\S]*?<\\/annotation>/g, '');\n"
+        "process.stdout.write(JSON.stringify({ visual }));"
+    )
+    assert "1000em" not in out["visual"]
+    assert "border-right-width:10em" in out["visual"]
+
+
+def test_hydrate_math_elements_self_completes_after_lazy_load() -> None:
+    out = _run_node(
+        f"import {{ hydrateMathElements, isKatexLoaded }} from '{_STATIC}math_render.js';\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const el = fakeDoc.createElement('span');\n"
+        "el.setAttribute('data-md-math', 'inline');\n"
+        "el.textContent = '$N$';\n"
+        "host.appendChild(el);\n"
+        "const before = isKatexLoaded();\n"
+        "hydrateMathElements(host, { doc: fakeDoc });\n"
+        "for (let i = 0; i < 50 && host.children[0].className !== 'md-math'; i++) {\n"
+        "  await Promise.resolve();\n"
+        "}\n"
+        "await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({ before, cls: host.children[0].className, html: host.children[0].innerHTML }));"
+    )
+    assert out["before"] is False
+    assert out["cls"] == "md-math"
+    assert 'class="katex"' in out["html"]
