@@ -436,7 +436,7 @@ def test_history_cache_indexeddb_roundtrip_eviction_and_logout() -> None:
             c2.put('web:' + i, body, '"e' + i + '"');
             await wait(2);
           }}
-          await wait(15);
+          await c2.flush();
           const c3 = new HistoryCache(opts);
           const hit13 = await c3.get('web:13');
           const miss0 = await c3.get('web:0');
@@ -1113,7 +1113,7 @@ def test_f5_localstorage_etag_304_and_idb_miss_retry() -> None:
             JSON.parse(storage.getItem('nika-history-etags')),
           ).length;
           c1.put('web:warm', snap, '"warm-etag"');
-          await wait(15);
+          await c1.flush();
 
           // Fresh cache instance = F5 warm reload (empty memory, IDB + LS hit).
           const c2 = new HistoryCache({{ indexedDB: idb, storage }});
@@ -1722,3 +1722,169 @@ def test_unread_does_not_autoread_during_cache_catchup_hold() -> None:
         """
     )
     assert out == {"autoReadDuringHold": False, "floorDuringHold": 0}
+
+
+async def test_history_etag_changes_when_db_epoch_changes(tmp_path: Path) -> None:
+    app, ledger, _auth = _make_app(tmp_path / "ep1.db")
+    deps = next(
+        r.endpoint.__self__._deps
+        for r in app.routes
+        if hasattr(getattr(r, "endpoint", None), "__self__")
+        and hasattr(r.endpoint.__self__, "_deps")
+    )
+    await ledger.accept_ingress(
+        IngressEnvelope(
+            "ev-ep-1",
+            "web",
+            "web:ep_chat",
+            "hello",
+            ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            r1 = await client.get("/api/threads/web:ep_chat/history")
+            assert r1.status_code == 200
+            etag1 = r1.headers["etag"]
+            r304 = await client.get(
+                "/api/threads/web:ep_chat/history",
+                headers={"If-None-Match": etag1},
+            )
+            assert r304.status_code == 304
+            # Simulate daemon restart / DB swap: new NikaLedger on the same file
+            # gets a fresh DB epoch while latest_seq and updated_at are unchanged.
+            ledger2 = NikaLedger(tmp_path / "ep1.db")
+            assert ledger2.get_db_epoch() != ledger.get_db_epoch()
+            object.__setattr__(deps, 'ledger', ledger2)
+            try:
+                r2 = await client.get(
+                    "/api/threads/web:ep_chat/history",
+                    headers={"If-None-Match": etag1},
+                )
+                assert r2.status_code == 200
+                assert r2.headers["etag"] != etag1
+            finally:
+                await ledger2.close()
+    finally:
+        await ledger.close()
+
+
+async def test_static_range_not_gzipped_and_304_keeps_gzip_etag_variant(
+    tmp_path: Path,
+) -> None:
+    app, ledger, _auth = _make_app(tmp_path / "range.db")
+    rev = web_ui.static_asset_rev()
+    raw_turns = (web_ui._STATIC_DIR / "turns.js").read_bytes()
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            r_full = await client.get(
+                f"/static/_v/{rev}/turns.js",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            assert r_full.status_code == 200
+            etag_gzip = r_full.headers["etag"]
+            assert etag_gzip.endswith('-gzip"')
+            r_304 = await client.get(
+                f"/static/_v/{rev}/turns.js",
+                headers={
+                    "Accept-Encoding": "gzip",
+                    "If-None-Match": etag_gzip,
+                },
+            )
+            assert r_304.status_code == 304
+            assert r_304.headers.get("etag") == etag_gzip
+
+            r_range = await client.get(
+                "/static/turns.js",
+                headers={"Range": "bytes=0-99", "Accept-Encoding": "gzip"},
+            )
+            assert r_range.status_code == 206
+            assert r_range.headers.get("content-encoding") is None
+            assert "content-range" in r_range.headers
+            assert r_range.content == raw_turns[:100]
+    finally:
+        await ledger.close()
+
+
+def test_inplace_static_edit_refreshes_asset_rev_and_index_without_cache_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dst = tmp_path / "static"
+    shutil.copytree(web_ui._STATIC_DIR, dst)
+    monkeypatch.setattr(web_ui, "_STATIC_DIR", dst)
+    web_ui.static_asset_rev.cache_clear()
+    web_ui.render_index_html.cache_clear()
+    web_ui.render_manifest.cache_clear()
+    web_ui.load_web_asset.cache_clear()
+    try:
+        rev_before = web_ui.static_asset_rev()
+        html_before = web_ui.render_index_html()
+        assert f"/static/_v/{rev_before}/" in html_before
+        target = dst / "turns.js"
+        target.write_bytes(target.read_bytes() + b"\n// inplace edit\n")
+        rev_after = web_ui.static_asset_rev()
+        html_after = web_ui.render_index_html()
+        assert rev_after != rev_before
+        assert f"/static/_v/{rev_after}/" in html_after
+    finally:
+        web_ui.static_asset_rev.cache_clear()
+        web_ui.render_index_html.cache_clear()
+        web_ui.render_manifest.cache_clear()
+        web_ui.load_web_asset.cache_clear()
+
+
+def test_history_cache_avoids_full_stringify_and_debounces_idb_persist() -> None:
+    out = _run_node(
+        f"""
+        import {{ HistoryCache }} from '{_STATIC}history_cache.js';
+        {_FAKE_IDB_JS}
+        (async () => {{
+          const listeners = {{}};
+          globalThis.addEventListener = (ev, fn) => {{ listeners[ev] = fn; }};
+          const idb = createFakeIdb();
+          const c = new HistoryCache({{ indexedDB: idb }});
+          let txCount = 0;
+          const origTx = c._runTransaction.bind(c);
+          c._runTransaction = (db, work) => {{ txCount++; return origTx(db, work); }};
+          const origStringify = JSON.stringify;
+          let fullEntryStringifies = 0;
+          JSON.stringify = function (val, ...rest) {{
+            if (val && typeof val === 'object' && Array.isArray(val.earlierTurns) && val.threadKey) {{
+              fullEntryStringifies++;
+            }}
+            return origStringify.call(this, val, ...rest);
+          }};
+          const bigTurns = Array.from({{ length: 40 }}, (_, i) => ({{
+            task_id: 't' + i, first_seq: i * 10, last_seq: i * 10 + 5,
+            prompt: 'p'.repeat(200),
+          }}));
+          c.put('web:perf', {{ epoch: 'e1', turns: bigTurns.slice(30), events: [] }}, '"e1"');
+          for (let page = 3; page >= 1; page--) {{
+            c.prependEarlier('web:perf', {{
+              turns: bigTurns.slice((page - 1) * 10, page * 10), events: [],
+            }});
+          }}
+          const txImmediate = txCount;
+          const hasPagehide = typeof listeners.pagehide === 'function';
+          listeners.pagehide?.();
+          await new Promise((r) => setTimeout(r, 30));
+          const txAfterFlush = txCount;
+          JSON.stringify = origStringify;
+          const back = await new HistoryCache({{ indexedDB: idb }}).get('web:perf');
+          process.stdout.write(JSON.stringify({{
+            fullEntryStringifies, txImmediate, txAfterFlush, hasPagehide,
+            earlierCount: back?.earlierTurns?.length ?? -1,
+          }}));
+        }})();
+        """
+    )
+    assert out["fullEntryStringifies"] == 0, out
+    assert out["txImmediate"] == 0, out
+    assert out["txAfterFlush"] == 1, out
+    assert out["hasPagehide"] is True, out
+    assert out["earlierCount"] == 30, out

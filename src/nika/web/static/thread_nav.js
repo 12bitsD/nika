@@ -1021,6 +1021,7 @@ export class ThreadNavigator {
   async loadEarlier(beforeTurn) {
     const { api, feed } = this.deps;
     const tk = this.curThread;
+    const sessionGen = this.deps.session?.generation;
     const url =
       threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
       encodeURIComponent(beforeTurn);
@@ -1028,9 +1029,19 @@ export class ThreadNavigator {
     if (!r.ok || tk !== this.curThread) {
       return;
     }
-    feed.cancelCacheCatchUp?.();
     const data = await r.json();
-    this.deps.session?.prependEarlier?.(tk, data);
+    if (
+      tk !== this.curThread
+      || (
+        sessionGen !== undefined
+        && this.deps.session?.generation !== sessionGen
+      )
+    ) {
+      return;
+    }
+    feed.cancelCacheCatchUp?.();
+    const byteHint = Number(r.headers?.get?.('content-length')) || 0;
+    this.deps.session?.prependEarlier?.(tk, data, byteHint);
     const feedEl = byId(this.deps.doc, 'feed');
     const scroller = feed.scroller;
     const snap = scroller?.captureAnchor?.();

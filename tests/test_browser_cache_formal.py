@@ -1,0 +1,442 @@
+"""Formal finite-state checks + race regressions for session/static caching.
+
+Drives the real bundled ``HistoryCache`` + ``ThreadSession`` + ``ThreadNavigator``
++ ``FeedView`` modules against a deterministic fake network/SSE harness, plus a
+real Chromium CDP pass for static caching, ETag variants, Range, and IndexedDB
+debounced persistence.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import signal
+import socket
+from pathlib import Path
+
+import httpx
+import pytest
+
+from tests.support import STATIC_URI, run_web_module
+from tests.support.browser import chromium_bin, spawn_chromium
+
+_DOM_SHIM_JS = """
+if (!fakeDoc.createTreeWalker) {
+  fakeDoc.createTreeWalker = (root) => {
+    const nodes = [];
+    const walk = (el) => {
+      for (const c of el.children || []) {
+        if (c.nodeType === 3) { nodes.push(c); } else { walk(c); }
+      }
+    };
+    walk(root);
+    let idx = -1;
+    return { nextNode: () => { idx += 1; return nodes[idx] || null; } };
+  };
+}
+const _proto = Object.getPrototypeOf(fakeDoc.createElement('div'));
+if (!_proto.normalize) _proto.normalize = function () {};
+if (!_proto.replaceChildren) _proto.replaceChildren = function (...nodes) { this.children = []; this.append(...nodes); };
+"""
+
+_TRACE_RUNNER_JS = f"""
+{_DOM_SHIM_JS}
+const OLD_TURN = {{ task_id: 't_old', kind: 'ingress', specialist: 'main', session_id: 's1', status: 'done', prompt: 'old', first_seq: 10, last_seq: 12 }};
+const OLD_EVENTS = [
+  {{ seq: 10, kind: 'task_started', task_id: 't_old', specialist: 'main', session_id: 's1', payload: {{ prompt: 'old', kind: 'ingress', status: 'done' }} }},
+  {{ seq: 12, kind: 'final', task_id: 't_old', specialist: 'main', session_id: 's1', payload: {{ text: 'old reply' }} }},
+];
+const NEW_RUNNING_TURN = {{ task_id: 't_new', kind: 'ingress', specialist: 'main', session_id: 's1', status: 'running', prompt: 'new question', first_seq: 13, last_seq: 14 }};
+const EV_13 = {{ seq: 13, kind: 'task_started', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ prompt: 'new question', kind: 'ingress', status: 'running' }} }};
+const EV_14 = {{ seq: 14, kind: 'text_delta', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ step: 1, delta: 'Hi ' }} }};
+const EV_15 = {{ seq: 15, kind: 'text_delta', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ step: 1, delta: 'world' }} }};
+const EV_16 = {{ seq: 16, kind: 'final', task_id: 't_new', specialist: 'main', session_id: 's1', payload: {{ text: 'Hi world' }} }};
+const EARLIER_TURN = {{ task_id: 't_prev', kind: 'ingress', specialist: 'main', session_id: 's1', status: 'done', prompt: 'earlier', first_seq: 2, last_seq: 3 }};
+const EARLIER_EVENTS = [
+  {{ seq: 2, kind: 'task_started', task_id: 't_prev', specialist: 'main', session_id: 's1', payload: {{ prompt: 'earlier', kind: 'ingress', status: 'done' }} }},
+  {{ seq: 3, kind: 'final', task_id: 't_prev', specialist: 'main', session_id: 's1', payload: {{ text: 'earlier reply' }} }},
+];
+
+const tick = () => new Promise((r) => setImmediate(r));
+
+export async function runTrace(trace, staticBase) {{
+  // Cache-busted imports isolate module-level singletons (threadStore) per trace
+  // without spawning a child process per state.
+  const tag = '?bfs=' + Math.random().toString(36).slice(2);
+  const [{{ HistoryCache }}, {{ ThreadSession }}, {{ ThreadNavigator }}, {{ ThreadListModel }}, {{ FeedView }}] =
+    await Promise.all([
+      import(staticBase + 'history_cache.js' + tag),
+      import(staticBase + 'session.js' + tag),
+      import(staticBase + 'thread_nav.js' + tag),
+      import(staticBase + 'sidebar.js' + tag),
+      import(staticBase + 'turns.js' + tag),
+    ]);
+  const cache = new HistoryCache();
+  cache.put('web:a', {{ epoch: 'ep1', activity_seq: 12, latest_seq: 12, last_read_seq: 5, has_more_turns: true, turns: [OLD_TURN], events: OLD_EVENTS }}, '"v1"');
+  cache.put('web:b', {{ epoch: 'epB', activity_seq: 50, latest_seq: 50, last_read_seq: 50, has_more_turns: false, turns: [{{ task_id: 'tb', kind: 'ingress', specialist: 'main', session_id: 'sb', status: 'done', prompt: 'B', first_seq: 49, last_seq: 50 }}], events: [{{ seq: 50, kind: 'final', task_id: 'tb', specialist: 'main', session_id: 'sb', payload: {{ text: 'B reply' }} }}] }}, '"vB"');
+
+  const net = {{ pending: [], sources: [], earlierGate: null }};
+  let curThread = 'web:a';
+  const readReports = [];
+  const noop = () => {{}};
+  const feed = new FeedView(fakeDoc, fakeDoc.createElement('div'), {{
+    bootStarters: () => [], onUserPrompt: noop, onRunning: noop,
+    onApproval: noop, onSettled: noop,
+    currentThread: () => curThread,
+    onReportRead: (seq) => readReports.push({{ tk: curThread, seq }}),
+  }});
+  feed.reset();
+  const session = new ThreadSession({{
+    cache,
+    fetchImpl: (url) => new Promise((resolve) => {{
+      net.pending.push({{ url, settled: false, resolve: (r) => {{ net.pending.at(-1).settled = true; resolve(r); }} }});
+    }}),
+    eventSourceFactory: (url) => {{
+      const s = {{ url, close() {{ this.closed = true; }} }};
+      net.sources.push(s);
+      return s;
+    }},
+  }});
+  const nav = new ThreadNavigator('web:a', {{
+    doc: fakeDoc, feed, session, agentBar: null,
+    api: (url) => new Promise((resolve) => {{
+      net.pending.push({{ url, kind: 'earlier', resolve }});
+    }}),
+    model: new ThreadListModel(),
+    sidebar: {{ renderContainer() {{}}, updateThreadTitle() {{}} }},
+    isMobile: () => false,
+  }});
+  const handlers = nav.sessionHandlers();
+  const lastNet = () => net.pending.filter((p) => p.kind !== 'earlier' && !p.settled).pop();
+  const lastEarlier = () => net.pending.filter((p) => p.kind === 'earlier').pop();
+  const sendSse = (ev) => {{ session.source?.onmessage?.({{ data: JSON.stringify(ev) }}); }};
+
+  for (const step of trace) {{
+    if (step === 'open_A') {{
+      feed.cancelCacheCatchUp?.();
+      curThread = 'web:a';
+      nav.curThread = 'web:a';
+      feed.reset();
+      void session.open('web:a', handlers);
+      await tick();
+    }} else if (step === 'switch_B') {{
+      feed.cancelCacheCatchUp?.();
+      curThread = 'web:b';
+      nav.curThread = 'web:b';
+      feed.reset();
+      void session.open('web:b', handlers);
+      await tick();
+    }} else if (step === 'net_200_running') {{
+      if (!lastNet()) void session.open(curThread, handlers);
+      await tick();
+      lastNet()?.resolve({{
+        ok: true, status: 200, headers: {{ get: () => '"v2"' }},
+        json: async () => ({{
+          epoch: 'ep1', activity_seq: 14, latest_seq: 14, last_read_seq: 5, has_more_turns: true,
+          turns: [OLD_TURN, NEW_RUNNING_TURN],
+          events: [...OLD_EVENTS, EV_13, EV_14],
+        }}),
+      }});
+      await tick(); await tick();
+    }} else if (step === 'net_304') {{
+      if (!lastNet()) void session.open(curThread, handlers);
+      await tick();
+      lastNet()?.resolve({{ ok: true, status: 304, headers: {{ get: () => '"v1"' }} }});
+      await tick(); await tick();
+    }} else if (step === 'net_500') {{
+      if (!lastNet()) void session.open(curThread, handlers);
+      await tick();
+      lastNet()?.resolve({{ ok: false, status: 500, headers: {{ get: () => null }} }});
+      await tick(); await tick();
+    }} else if (step === 'sse_13_14') {{
+      sendSse(EV_13); sendSse(EV_14);
+      await tick();
+    }} else if (step === 'sse_15') {{
+      sendSse(EV_15);
+      await tick();
+    }} else if (step === 'sse_16_final') {{
+      sendSse(EV_16);
+      await tick();
+    }} else if (step === 'load_earlier') {{
+      // Drive the real ThreadNavigator.loadEarlier: headers resolve immediately,
+      // body json() is held until 'earlier_body' so switching threads in between
+      // exercises the r.json() interleave.
+      void nav.loadEarlier('t_old');
+      await tick();
+      const req = lastEarlier();
+      if (req) {{
+        req.resolve({{
+          ok: true, status: 200, headers: {{ get: () => null }},
+          json: () => new Promise((res) => {{
+            net.earlierGate = () => res({{
+              has_more_turns: false, turns: [EARLIER_TURN], events: EARLIER_EVENTS, last_read_seq: 5,
+            }});
+          }}),
+        }});
+      }}
+      await tick();
+    }} else if (step === 'earlier_body') {{
+      net.earlierGate?.();
+      await tick(); await tick();
+    }} else if (step === 'user_scroll_up') {{
+      feed.scroller.applyAction({{ type: 'wheel-up', canScrollUp: true }});
+      feed.scroller.pinned = false;
+      await tick();
+    }}
+  }}
+  session.close();
+  cache.flush?.();
+  const tNew = feed.turns.get('t_new');
+  const turnsInDom = [...feed.turns.keys()];
+  return {{
+    curThread,
+    hasBInA: curThread === 'web:a' && turnsInDom.includes('tb'),
+    hasAInB: curThread === 'web:b' && turnsInDom.some((id) => id !== 'tb'),
+    bHasMore: curThread === 'web:b' ? Boolean(feed.historyMeta?.hasMoreTurns) : null,
+    hasNewRunning: Boolean(tNew),
+    tNewText: tNew ? tNew._rawText : '',
+    tNewFinalized: Boolean(tNew?.finalized),
+    catchUpPending: Boolean(feed.pendingCacheCatchUp),
+    scrollMode: feed.scroller.state?.mode,
+    firstTurn: feed.oldestTurnId?.(),
+    turnCount: turnsInDom.length,
+    lastSeq: session.lastSeq,
+    readReports: readReports.filter((r) => r.tk === 'web:a'),
+  }};
+}}
+"""
+
+_BFS_JS = f"""
+{_TRACE_RUNNER_JS}
+const staticBase = {str(STATIC_URI)!r};
+const ACTIONS = [
+  'net_200_running', 'net_304', 'net_500', 'sse_13_14', 'sse_15',
+  'sse_16_final', 'load_earlier', 'earlier_body', 'user_scroll_up',
+  'switch_B', 'open_A',
+];
+const seen = new Set();
+const violations = {{}};
+const traces = {{}};
+const queue = [['open_A']];
+let states = 0, edges = 0;
+const MAX_DEPTH = 6;
+const STATE_CAP = 2000;
+let hitCap = false;
+
+while (queue.length) {{
+  const trace = queue.shift();
+  const st = await runTrace(trace, staticBase);
+  const key = JSON.stringify([
+    st.curThread, st.turnCount, st.hasNewRunning, st.tNewText,
+    st.tNewFinalized, st.catchUpPending, st.scrollMode, st.firstTurn,
+    st.lastSeq, st.bHasMore,
+  ]);
+  if (seen.has(key)) continue;
+  seen.add(key);
+  states++;
+
+  if (st.hasNewRunning && !st.tNewFinalized && !'Hi world'.startsWith(st.tNewText)) {{
+    violations.I1_STREAM_TEXT_DUPLICATED_OR_CORRUPT ??= st.tNewText;
+    traces.I1_STREAM_TEXT_DUPLICATED_OR_CORRUPT ??= trace.join(' -> ');
+  }}
+  if (st.hasNewRunning && trace.includes('sse_15') && st.tNewText !== 'Hi world') {{
+    violations.I1B_STREAM_LOST_OR_DUP_AFTER_SSE15 ??= st.tNewText;
+    traces.I1B_STREAM_LOST_OR_DUP_AFTER_SSE15 ??= trace.join(' -> ');
+  }}
+  if (st.hasBInA || st.hasAInB || (st.curThread === 'web:b' && st.bHasMore !== false)) {{
+    violations.I2_CROSS_THREAD_POLLUTION ??= JSON.stringify(st);
+    traces.I2_CROSS_THREAD_POLLUTION ??= trace.join(' -> ');
+  }}
+  if (st.catchUpPending && st.readReports.length > 0) {{
+    violations.I3_UNREAD_REPORTED_DURING_CATCHUP ??= JSON.stringify(st.readReports);
+    traces.I3_UNREAD_REPORTED_DURING_CATCHUP ??= trace.join(' -> ');
+  }}
+  if (st.curThread === 'web:a' && st.catchUpPending && trace.includes('net_304')) {{
+    violations.I4_CATCHUP_STUCK_AFTER_304 ??= 'pendingCacheCatchUp=true after 304';
+    traces.I4_CATCHUP_STUCK_AFTER_304 ??= trace.join(' -> ');
+  }}
+  if (seen.size > STATE_CAP) {{ hitCap = true; break; }}
+  if (trace.length - 1 >= MAX_DEPTH) continue;
+  for (const act of ACTIONS) {{
+    if (act === 'open_A' && st.curThread === 'web:a') continue;
+    if (act === 'switch_B' && st.curThread === 'web:b') continue;
+    if (act === 'earlier_body' && trace.lastIndexOf('earlier_body') >= trace.lastIndexOf('load_earlier')) continue;
+    if (act === 'load_earlier' && trace.lastIndexOf('earlier_body') < trace.lastIndexOf('load_earlier')) continue;
+    if (st.curThread === 'web:b' && act.startsWith('sse_')) continue;
+    if (act === 'sse_15' && !trace.includes('sse_13_14')) continue;
+    if (act === 'sse_16_final' && !trace.includes('sse_15')) continue;
+    if (act === 'sse_13_14' && trace.includes('sse_13_14')) continue;
+    if (act === 'sse_15' && trace.includes('sse_15')) continue;
+    if (act === 'sse_16_final' && trace.includes('sse_16_final')) continue;
+    if (act.startsWith('net_') && trace.filter((s) => s.startsWith('net_')).length >= 2) continue;
+    edges++;
+    queue.push([...trace, act]);
+  }}
+}}
+process.stdout.write(JSON.stringify({{ states, edges, hitCap, violations, traces }}));
+"""
+
+
+def test_browser_cache_bfs_invariants() -> None:
+    out = run_web_module(_BFS_JS)
+    assert out["violations"] == {}, (out["violations"], out["traces"])
+    assert out["hitCap"] is False, out
+    assert out["states"] >= 28, out
+    assert out["edges"] >= 150, out
+
+
+@pytest.mark.parametrize(
+    ("trace", "want_text"),
+    [
+        (["open_A", "net_200_running", "sse_13_14"], "Hi "),
+        (["open_A", "net_200_running", "sse_13_14", "sse_15"], "Hi world"),
+    ],
+)
+def test_revalidate_running_turn_then_sse_replay_has_no_duplicate_delta(
+    trace: list[str], want_text: str
+) -> None:
+    out = run_web_module(
+        _TRACE_RUNNER_JS
+        + f"""
+const st = await runTrace({json.dumps(trace)}, {str(STATIC_URI)!r});
+process.stdout.write(JSON.stringify(st));
+"""
+    )
+    assert out["tNewText"] == want_text, out
+
+
+def test_load_earlier_body_resolving_after_thread_switch_does_not_pollute() -> None:
+    out = run_web_module(
+        _TRACE_RUNNER_JS
+        + f"""
+const st = await runTrace(
+  ['open_A', 'load_earlier', 'switch_B', 'earlier_body'],
+  {str(STATIC_URI)!r},
+);
+process.stdout.write(JSON.stringify(st));
+"""
+    )
+    assert out["curThread"] == "web:b", out
+    assert out["hasAInB"] is False, out
+    assert out["bHasMore"] is False, out
+
+
+@pytest.mark.skipif(chromium_bin() is None, reason="chromium missing")
+async def test_real_chromium_static_range_304_etag_and_idb_debounce(
+    tmp_path: Path,
+) -> None:
+    import uvicorn
+    import websockets
+
+    from nika.im.feishu import FeishuAdapter
+    from nika.runtime.events import OutputEventBus
+    from nika.storage.db import NikaLedger
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
+
+    ledger = NikaLedger(tmp_path / "cdp.db")
+    auth = SingleUserAuth.from_plaintext("pw")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(
+                scheduler=None,  # type: ignore[arg-type]
+                allowlist=frozenset(),
+            ),
+            auth=auth,
+            ledger=ledger,
+            event_bus=OutputEventBus(ledger),
+        )
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    chrome, browser_ws = await asyncio.to_thread(
+        spawn_chromium, tmp_path / "chrome", window_size="1280,800"
+    )
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        ws_url = ""
+        async with httpx.AsyncClient(trust_env=False) as client:
+            targets = (await client.get(f"{dbg_http}/json/list")).json()
+            page = next((t for t in targets if t.get("type") == "page"), None)
+            if page:
+                ws_url = page["webSocketDebuggerUrl"]
+        assert ws_url
+        base = f"http://127.0.0.1:{port}"
+        async with websockets.connect(ws_url, max_size=16_000_000) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd("Runtime.enable")
+            await cdp.cmd("Network.enable")
+            await cdp.cmd("Page.navigate", {"url": base + "/"})
+            await cdp.wait_for("document.readyState === 'complete'")
+            probe = await cdp.eval(
+                "(async () => {"
+                "const indexHtml = await (await fetch('/')).text();"
+                "const m = indexHtml.match(/\\/static\\/_v\\/([^/]+)\\/turns\\.js/);"
+                "const assetUrl = m ? m[0] : '/static/turns.js';"
+                "const r1 = await fetch(assetUrl, { headers: { 'Accept-Encoding': 'gzip' } });"
+                "const etag1 = r1.headers.get('etag');"
+                "await r1.arrayBuffer();"
+                "const r304 = await fetch(assetUrl, { headers: {"
+                "  'Accept-Encoding': 'gzip', 'If-None-Match': etag1 || ''"
+                "} });"
+                "const etag304 = r304.headers.get('etag');"
+                "const rRange = await fetch('/static/turns.js', { headers: {"
+                "  'Range': 'bytes=0-99', 'Accept-Encoding': 'gzip'"
+                "} });"
+                "const rangeBuf = await rRange.arrayBuffer();"
+                "const { HistoryCache } = await import('/static/history_cache.js');"
+                "let puts = 0;"
+                "const origOpen = indexedDB.open.bind(indexedDB);"
+                "const cache = new HistoryCache({ dbName: 'cdp-debounce-probe' });"
+                "const origTx = cache._runTransaction.bind(cache);"
+                "cache._runTransaction = (db, work) => { puts++; return origTx(db, work); };"
+                "for (let i = 0; i < 5; i++) {"
+                "  cache.put('web:cdp', { epoch: 'e1', latest_seq: i, turns: [{ task_id: 't' + i }], events: [] }, '\"e' + i + '\"');"
+                "}"
+                "const putsImmediate = puts;"
+                "window.dispatchEvent(new Event('pagehide'));"
+                "await new Promise((r) => setTimeout(r, 150));"
+                "const putsAfterPagehide = puts;"
+                "const roundtrip = await new HistoryCache({ dbName: 'cdp-debounce-probe' }).get('web:cdp');"
+                "cache.clear();"
+                "return {"
+                "  assetUrl, etag1, status304: r304.status, etag304,"
+                "  rangeStatus: rRange.status,"
+                "  rangeEncoding: rRange.headers.get('content-encoding'),"
+                "  rangeLen: rangeBuf.byteLength,"
+                "  putsImmediate, putsAfterPagehide,"
+                "  persistedSeq: roundtrip?.data?.latest_seq ?? null,"
+                "};"
+                "})()"
+            )
+            assert probe["assetUrl"].startswith("/static/_v/"), probe
+            assert probe["etag1"] and probe["etag1"].endswith('-gzip"'), probe
+            assert probe["status304"] == 304, probe
+            assert probe["etag304"] == probe["etag1"], probe
+            assert probe["rangeStatus"] == 206, probe
+            assert probe["rangeEncoding"] is None, probe
+            assert probe["rangeLen"] == 100, probe
+            assert probe["putsImmediate"] == 0, probe
+            assert probe["putsAfterPagehide"] == 1, probe
+            assert probe["persistedSeq"] == 4, probe
+            assert cdp.exceptions == []
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(chrome.pid, signal.SIGKILL)
+        await asyncio.to_thread(chrome.wait, 5)
+        await ledger.close()

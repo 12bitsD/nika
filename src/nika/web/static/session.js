@@ -105,8 +105,8 @@ export class ThreadSession {
     }
   }
 
-  prependEarlier(threadKey, pageData) {
-    this.cache?.prependEarlier?.(threadKey, pageData);
+  prependEarlier(threadKey, pageData, byteHint = 0) {
+    this.cache?.prependEarlier?.(threadKey, pageData, byteHint);
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
@@ -263,7 +263,8 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      this.cache.put(ctx.threadKey, data, nextEtag);
+      const byteHint = Number(resp.headers?.get?.('content-length')) || 0;
+      this.cache.put(ctx.threadKey, data, nextEtag, byteHint);
       this._deliverRevalidated(ctx, data);
     } finally {
       if (this.isCurrent(ctx)) {
@@ -341,12 +342,13 @@ export class ThreadSession {
 
     const applyFresh = async (resp) => {
       const etag = resp.headers?.get?.('etag') || '';
+      const byteHint = Number(resp.headers?.get?.('content-length')) || 0;
       const data = await resp.json();
       if (!this.isCurrent(ctx)) {
         return;
       }
       this.retryFailures = 0;
-      this.cache?.put?.(ctx.threadKey, data, etag);
+      this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       if (usedCache) {
         this._deliverRevalidated(ctx, data);
         return;
