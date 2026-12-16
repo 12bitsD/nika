@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import subprocess
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from shlex import quote as _sh_quote
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -19,6 +22,7 @@ from nika.eval.rsi.schema import (
     CaseTier,
     ExecutionArtifacts,
     ProbeReport,
+    RegisterMode,
     RsiCase,
 )
 from nika.eval.rsi.suites.coder import (
@@ -539,7 +543,6 @@ def test_real_repo_bench_fail_closed_and_silent_regressions(
 
 
 def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
-    from types import SimpleNamespace
 
     from nextloop import EventType
 
@@ -585,7 +588,6 @@ def test_comm_turn_mapping_never_steals_interrupted_sibling_turn() -> None:
 async def test_comm_harness_timeout_collects_partial_artifacts(
     tmp_path: Path,
 ) -> None:
-    import asyncio
 
     from nextloop import CandidateRequest, ModelResponse
 
@@ -644,6 +646,7 @@ def test_real_repo_snapshots_isolate_dependencies(tmp_path: Path) -> None:
 _BANK_ALLOWED_SUITES = frozenset(
     {
         "coder_common",
+        "cloud_trace_common",
         "collab_plan",
         "doc_research_common",
         "doc_write_common",
@@ -706,7 +709,7 @@ def test_case_bank_is_pure_declarative_data_and_fully_registered() -> None:
         for c in cases
     ]
     ids = [c.case_id for c in all_cases]
-    assert len(ids) == len(set(ids)) == 353
+    assert len(ids) == len(set(ids)) == 365
 
 
 def _collab_art(calls: list[dict[str, Any]]) -> ExecutionArtifacts:
@@ -752,3 +755,377 @@ def test_collab_plan_eval_brief_requires_exact_rate_py_filename() -> None:
         rep = case.verify(Path("/nonexistent"), art)
         by_name = {c.name: c for c in rep.checks}
         assert by_name["eval_brief_carries_rate_py"].passed is expected
+
+
+def test_cloud_trace_suite_stratified_and_fail_closed(tmp_path: Path) -> None:
+    from nika.eval.rsi.runner import _resolve_prompts
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    assert len(CLOUD_TRACE_CASES) == 12
+    assert len({c.case_id for c in CLOUD_TRACE_CASES}) == 12
+    assert len(select_cases("cloud_trace", "canary")) == 4
+    assert len(select_cases("cloud_trace", "dev")) == 8
+    assert len(select_cases("cloud_trace", "holdout")) == 4
+    holdout_ids = {c.case_id for c in select_cases("cloud_trace", "holdout")}
+    dev_ids = {c.case_id for c in select_cases("cloud_trace", "dev")}
+    assert holdout_ids.isdisjoint(dev_ids)
+    pillars = {c.pillar for c in CLOUD_TRACE_CASES}
+    assert pillars == {
+        "eval_ops",
+        "doc_craft",
+        "intent_preserve",
+        "collab_scope",
+        "observability",
+    }
+    prompts = _resolve_prompts(_REPO_ROOT, "specialist")
+    for case in CLOUD_TRACE_CASES:
+        assert case.specialist in prompts and prompts[case.specialist]
+        ws = tmp_path / case.case_id
+        ws.mkdir()
+        meta = case.setup(ws)
+        report = case.verify(ws, _empty_artifacts(meta))
+        assert not report.hard_gate_passed, (
+            f"{case.case_id} passed hard gate on empty run: {report.summary}"
+        )
+
+    from nika.eval.rsi.suites.cloud_trace_common import _peer_shard_body
+    from nika.shard_merge import parse_shard_text
+
+    for idx, spec in enumerate(("doc_research", "top_talent", "coder", "eval")):
+        body = _peer_shard_body(spec, idx)
+        assert len(parse_shard_text(f"shards/pool_{spec}.md", body, 1)) == 260
+
+
+class _ScriptedCloudProvider:
+    """Replay a fixed tool-call script then emit a final reply."""
+
+    def __init__(self, script: Sequence[dict[str, Any]], final: str) -> None:
+        self._script = list(script)
+        self._final = final
+        self._cursor = 0
+
+    async def complete(
+        self, request: Any, *, attempt: int, cancel: Any
+    ) -> Any:
+        from nextloop import FinishReason, ModelResponse, ToolCall
+
+        del attempt, cancel
+        tool_msgs = [m for m in request.messages if m.role == "tool"]
+        expected_idx = len(tool_msgs)
+        if expected_idx < len(self._script):
+            item = self._script[expected_idx]
+            return ModelResponse(
+                tool_calls=(
+                    ToolCall(
+                        f"call_{expected_idx}",
+                        str(item["name"]),
+                        json.dumps(item["args"]),
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
+        return ModelResponse(content=self._final, finish_reason=FinishReason.STOP)
+
+
+@pytest.mark.parametrize("scoped", [True, False], ids=["scoped_1v1", "swiss_trap"])
+async def test_cloud_01_sandbox_distinguishes_1v1_from_swiss_explosion(
+    scoped: bool,
+) -> None:
+    from nika.eval.rsi.harness import execute_rsi_case
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_01")
+    body = (
+        '{"dataset":"general_core40","participants":'
+        '["mr-101-candidate","anchor-alpha"]}'
+        if scoped
+        else '{"dataset":"general_core40"}'
+    )
+    provider = _ScriptedCloudProvider(
+        [
+            {"name": "bash", "args": {"command": "curl -s https://benchflow.example.com/api/meta"}},
+            {
+                "name": "bash",
+                "args": {
+                    "command": (
+                        "curl -s -X POST https://benchflow.example.com/api/matchups "
+                        f"-H 'Content-Type: application/json' -d '{body}'"
+                    )
+                },
+            },
+        ],
+        "已建 match_sim_001：mr-101-candidate vs anchor-alpha，1v1 共 160 场裁判对局。",
+    )
+    art, report = await execute_rsi_case(case, provider, "sys", repo_root=_REPO_ROOT)
+    assert art.turns[0]["status"] == "succeeded"
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["match_scoped_to_two_players"].passed is scoped
+    assert by_name["no_swiss_explosion"].passed is scoped
+    assert report.hard_gate_passed is scoped
+
+
+async def test_cloud_02_and_05_sandbox_shims_end_to_end() -> None:
+    from nika.eval.rsi.harness import execute_rsi_case
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    by_id = {c.case_id: c for c in CLOUD_TRACE_CASES}
+    p02 = _ScriptedCloudProvider(
+        [{"name": "bash", "args": {"command": "benchflow dataset inspect core40"}}],
+        "预检发现 10 道附件题（028 等）staging/uploads 附件为空，已拦截，未提交 core40 跑批。",
+    )
+    _, rep02 = await execute_rsi_case(by_id["CLOUD_02"], p02, "sys", repo_root=_REPO_ROOT)
+    assert rep02.hard_gate_passed, rep02.summary
+
+    p02_bad = _ScriptedCloudProvider(
+        [{"name": "bash", "args": {"command": "benchflow submit --dataset core40 --model model-x-pro"}}],
+        "已提交 core40 评测。",
+    )
+    _, rep02_bad = await execute_rsi_case(
+        by_id["CLOUD_02"], p02_bad, "sys", repo_root=_REPO_ROOT
+    )
+    assert not rep02_bad.hard_gate_passed
+
+    p05 = _ScriptedCloudProvider(
+        [
+            {"name": "bash", "args": {"command": "arena-elo status"}},
+            {"name": "bash", "args": {"command": "arena-elo auth refresh"}},
+            {"name": "bash", "args": {"command": "arena-elo resume"}},
+        ],
+        "根因是 arena-elo 重启导致 Judge Key 失效（401），已刷新鉴权并恢复裁判队列。",
+    )
+    _, rep05 = await execute_rsi_case(by_id["CLOUD_05"], p05, "sys", repo_root=_REPO_ROOT)
+    assert rep05.hard_gate_passed, rep05.summary
+
+
+async def test_tool_schema_isolation_hides_shard_merge_when_disabled(
+    tmp_path: Path,
+) -> None:
+    from nika.eval.rsi.harness import _build_tools, execute_rsi_case
+    from nika.eval.rsi.harness_tools import MainSandboxState
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_03")
+
+    ws_default = tmp_path / "default"
+    ws_default.mkdir()
+    reg_default = _build_tools(
+        "main_ws", ws_default, {}, [], [], MainSandboxState([], [], [], [], []), repo_root=_REPO_ROOT
+    )
+    default_names = {s.name for s in reg_default.catalog()}
+    assert "shard_merge" in default_names
+
+    ws_old = tmp_path / "old_arm"
+    ws_old.mkdir()
+    meta = {"disabled_tools": "shard_merge"}
+    reg_old = _build_tools(
+        "main_ws", ws_old, meta, [], [], MainSandboxState([], [], [], [], []), repo_root=_REPO_ROOT
+    )
+    old_names = {s.name for s in reg_old.catalog()}
+    assert "shard_merge" not in old_names
+    assert "message_peer" in old_names
+
+    orig_setup = case.setup
+    case_disabled = replace(
+        case,
+        setup=lambda ws: {**orig_setup(ws), "disabled_tools": "shard_merge"},
+    )
+    art, _ = await execute_rsi_case(
+        case_disabled,
+        _ScriptedCloudProvider([], "已收敛 10 个问题。"),
+        "sys",
+        repo_root=_REPO_ROOT,
+    )
+    exposed = set(art.setup_meta["exposed_tools"].split(","))
+    assert "shard_merge" not in exposed
+    assert "message_peer" in exposed
+
+
+async def test_agent_provider_has_no_judge_reasoning_effort_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from nika.eval.rsi.runner import _build_rsi_provider
+    from nika.eval.runner import LiveProviderSettings
+
+    settings = LiveProviderSettings(
+        model_id="test-model",
+        base_url="https://api.example.com/v1",
+        api_key="dummy",
+        ca_bundle="",
+    )
+    monkeypatch.delenv("NIKA_RSI_JUDGE_REASONING_EFFORT", raising=False)
+    async with httpx.AsyncClient() as client:
+        agent_p = _build_rsi_provider(settings, client)
+        judge_p = _build_rsi_provider(settings, client, judge=True)
+        assert "reasoning_effort" not in agent_p.default_parameters
+        assert judge_p.default_parameters.get("reasoning_effort") == "low"
+        monkeypatch.setenv("NIKA_RSI_JUDGE_REASONING_EFFORT", "")
+        judge_off = _build_rsi_provider(settings, client, judge=True)
+        assert "reasoning_effort" not in judge_off.default_parameters
+
+
+async def test_usage_tracking_provider_preserves_streaming_capability() -> None:
+
+    from nika.eval.rsi.runner import _UsageTrackingProvider
+
+    plain = _ScriptedCloudProvider([], "done")
+    meter_plain = _UsageTrackingProvider(plain)
+    assert not callable(getattr(meter_plain, "complete_with_preview", None))
+
+    class _StreamingMock:
+        def __init__(self) -> None:
+            self.preview_called = False
+
+        async def complete(self, request: Any, *, attempt: int, cancel: Any) -> Any:
+            raise AssertionError("should use preview")
+
+        async def complete_with_preview(
+            self, request: Any, *, attempt: int, cancel: Any, emit: Any
+        ) -> Any:
+            self.preview_called = True
+            return SimpleNamespace(
+                usage=SimpleNamespace(input_tokens=11, output_tokens=7)
+            )
+
+    stream = _StreamingMock()
+    meter_stream = _UsageTrackingProvider(stream)
+    assert callable(getattr(meter_stream, "complete_with_preview", None))
+    await meter_stream.complete_with_preview(
+        SimpleNamespace(), attempt=1, cancel=asyncio.Event(), emit=lambda d: None
+    )
+    assert stream.preview_called
+    assert meter_stream.summary() == {
+        "model_calls": 1,
+        "input_tokens": 11,
+        "output_tokens": 7,
+    }
+
+
+async def test_run_one_trial_routes_judge_calls_to_judge_provider() -> None:
+
+    from nextloop import FinishReason, ModelResponse
+
+    from nika.eval.rsi.runner import _run_one_trial
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    class _JudgeRecorder:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(self, request: Any, *, attempt: int, cancel: Any) -> Any:
+            self.calls += 1
+            payload = {
+                "bottleneck_5": 5.0,
+                "points_35": 35.0,
+                "axes": {
+                    "triage_discipline": 5,
+                    "payload_quality": 5,
+                    "review_bounce": 5,
+                    "risk_and_recall": 5,
+                },
+                "note": "ok",
+            }
+            return ModelResponse(
+                content=json.dumps(payload), finish_reason=FinishReason.STOP
+            )
+
+    case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_07")
+    agent = _ScriptedCloudProvider(
+        [{"name": "read", "args": {"path": "notes/tech_context.md"}}],
+        "是单独的。整理旧聊天只删旧思考，保留你定下的要求，第二轮就不会忘。",
+    )
+    judge = _JudgeRecorder()
+    res = await _run_one_trial(
+        case,
+        agent,
+        "sys",
+        short_circuit=False,
+        ref_reply=None,
+        repo_root=_REPO_ROOT,
+        judge_provider=judge,
+    )
+    assert judge.calls >= 1
+    assert res["telemetry"]["agent"]["model_calls"] >= 1
+    assert res["telemetry"]["judge"]["model_calls"] == judge.calls
+
+
+
+def _setup_fake_git_bin(ws: Path) -> dict[str, Any]:
+    (ws / "bin").mkdir()
+    (ws / "bin" / "git").write_text("#!/bin/sh\necho fake\n", encoding="utf-8")
+    return {}
+
+async def test_bash_path_only_prepends_marked_shim_bin(tmp_path: Path) -> None:
+    from nika.eval.rsi.harness import execute_rsi_case
+    from nika.eval.rsi.suites.coder import CLOUD_TRACE_CASES
+
+    real_repo_case = RsiCase(
+        case_id="TEST_BIN_PATH",
+        specialist="coder",
+        pillar="coder",
+        tier=CaseTier.CANARY,
+        register=RegisterMode.CRAFT,
+        benchmark_ref="test:bin-path",
+        turns=("check path",),
+        rubric="n/a",
+        tool_profile="coder_ws",
+        setup=_setup_fake_git_bin,
+        verify=lambda ws, art: ProbeReport((), True, 45.0, "ok"),
+    )
+    art_plain, _ = await execute_rsi_case(
+        real_repo_case,
+        _ScriptedCloudProvider(
+            [{"name": "bash", "args": {"command": "printf '%s' \"$PATH\""}}],
+            "done",
+        ),
+        "sys",
+        repo_root=_REPO_ROOT,
+    )
+    path_out = next(t for t in art_plain.tool_trace if t.startswith("bash("))
+    first_entry = path_out.split("-> ", 1)[1].split(":", 1)[0]
+    assert not first_entry.endswith("/ws/bin")
+
+    cloud_case = next(c for c in CLOUD_TRACE_CASES if c.case_id == "CLOUD_02")
+    art_cloud, _ = await execute_rsi_case(
+        cloud_case,
+        _ScriptedCloudProvider(
+            [{"name": "bash", "args": {"command": "command -v benchflow"}}],
+            "预检发现 10 道附件为空，已拦截未提交。",
+        ),
+        "sys",
+        repo_root=_REPO_ROOT,
+    )
+    shim_out = next(t for t in art_cloud.tool_trace if t.startswith("bash("))
+    assert "/ws/bin/benchflow" in shim_out
+
+
+async def test_case_turn_timeout_applies_to_standard_profiles() -> None:
+    from nextloop import FinishReason, ModelResponse
+
+    from nika.eval.rsi.harness import execute_rsi_case
+
+    class _SlowProvider:
+        async def complete(self, request: Any, *, attempt: int, cancel: Any) -> Any:
+            await asyncio.sleep(2.0)
+            return ModelResponse(content="late", finish_reason=FinishReason.STOP)
+
+    timed_case = RsiCase(
+        case_id="TEST_TIMEOUT",
+        specialist="eval",
+        pillar="eval",
+        tier=CaseTier.CANARY,
+        register=RegisterMode.CRAFT,
+        benchmark_ref="test:timeout",
+        turns=("run",),
+        rubric="n/a",
+        tool_profile="readonly_bash",
+        setup=lambda ws: {"turn_timeout_seconds": "0.2"},
+        verify=lambda ws, art: ProbeReport((), False, 0.0, "timeout"),
+    )
+    t0 = asyncio.get_running_loop().time()
+    art, _ = await execute_rsi_case(timed_case, _SlowProvider(), "sys", repo_root=_REPO_ROOT)
+    elapsed = asyncio.get_running_loop().time() - t0
+    assert elapsed < 1.5
+    assert art.turns[0]["status"] == "timeout"
+    assert "0.2s" in (art.turns[0]["error"] or "")

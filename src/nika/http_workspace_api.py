@@ -28,6 +28,7 @@ from .workspace_browser import (
     WorkspaceGitReader,
     WorkspaceUnavailable,
     build_file_index,
+    collect_thread_scratch_paths,
     collect_touched_files,
     compute_active_dir,
     lightweight_git_info,
@@ -279,13 +280,29 @@ class WorkspaceApi:
                 for key in ("path", "cwd")
                 if act.get(key)
             ]
+            sc_root = self._scratch_root()
+            ledger = self._deps.ledger
+            if str(ledger.path) == ":memory:":
+                sql_scratch = await ledger._locked(
+                    lambda: collect_thread_scratch_paths(
+                        ledger._conn,
+                        thread_key=tk,
+                        scratch_root=sc_root,
+                        max_rows=80,
+                    )
+                )
+            else:
+                sql_scratch = await asyncio.to_thread(
+                    _read_scratch_paths_off_loop, Path(ledger.path), tk, sc_root
+                )
+            scratch_paths.extend(sql_scratch)
             eff = await asyncio.to_thread(
                 resolve_thread_browse_target,
                 target,
                 workspace_roots=roots,
                 card_worktree=wt_path,
                 worktree_root=self._worktree_root(),
-                scratch_root=self._scratch_root(),
+                scratch_root=sc_root,
                 thread_scratch_paths=scratch_paths,
             )
             return eff, False, wt_payload, wt_base
@@ -744,6 +761,22 @@ def _resolve_root_and_follow(
         return eff, True
     explicit = resolve_effective_root(roots, raw_ws)
     return eff, isinstance(explicit, WorkspaceUnavailable)
+
+
+def _read_scratch_paths_off_loop(
+    db_path: Path, thread_key: str, scratch_root: Path
+) -> list[str]:
+    uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA busy_timeout=2000")
+        return collect_thread_scratch_paths(
+            conn, thread_key=thread_key, scratch_root=scratch_root, max_rows=80
+        )
+    finally:
+        conn.close()
 
 
 def _read_touched_off_loop(

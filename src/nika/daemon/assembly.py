@@ -83,6 +83,7 @@ from ..scheduler import (
 )
 from ..schedules import SCHEDULE_CTL_SPEC, register_schedule_tools
 from ..sessions import SESSION_CTL_SPEC, register_session_tools
+from ..shard_merge import SHARD_MERGE_SPEC, register_shard_merge_tool
 from ..skill_admin import (
     SKILL_MANAGE_SPEC,
     SkillAdmin,
@@ -141,6 +142,7 @@ _DECLARED_TOOL_SPECS = (
     LARK_FULL_SPEC,
     POCKET_TOOL_SPEC,
     SESSION_CTL_SPEC,
+    SHARD_MERGE_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
     WATCH_CTL_SPEC,
@@ -773,17 +775,19 @@ def _assemble_serve_tool_runtime(
     jobs = local_jobs or LocalJobManager(
         cfg.runtime.home_dir, ledger, base_env=env
     )
+    mount = WorkspaceMount(
+        roots=cfg.workspace.roots,
+        scratch_roots=scratch_roots,
+        denied_write_roots=(cfg.runtime.home_dir / "specialists",),
+    )
     register_workspace_tools(
         runtime,
-        WorkspaceMount(
-            roots=cfg.workspace.roots,
-            scratch_roots=scratch_roots,
-            denied_write_roots=(cfg.runtime.home_dir / "specialists",),
-        ),
+        mount,
         base_env=env,
         device_link=dl_runner,
         local_jobs=jobs,
     )
+    register_shard_merge_tool(runtime, mount)
     wt_manager = WorktreeManager(
         cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
     )

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
+from ..bank.cloud_trace_doc_craft import CLOUD_DOC_CRAFT_CASES
+from ..bank.cloud_trace_eval_ops import CLOUD_EVAL_OPS_CASES
+from ..bank.cloud_trace_intent_collab import CLOUD_INTENT_COLLAB_CASES
+from ..bank.cloud_trace_observability import CLOUD_OBSERVABILITY_CASES
 from ..bank.coder_p1 import CODER_P1_CASES
 from ..bank.coder_p2 import CODER_P2_CASES
 from ..bank.coder_p3 import CODER_P3_CASES
@@ -130,6 +134,13 @@ SUITE_REGISTRY = MappingProxyType(
     }
 )
 
+CLOUD_TRACE_CASES: tuple[RsiCase, ...] = (
+    *CLOUD_EVAL_OPS_CASES,
+    *CLOUD_DOC_CRAFT_CASES,
+    *CLOUD_INTENT_COLLAB_CASES,
+    *CLOUD_OBSERVABILITY_CASES,
+)
+
 EXTRA_SUITE_REGISTRY = MappingProxyType(
     {
         "main_collab": MAIN_COLLAB_CASES,
@@ -138,6 +149,7 @@ EXTRA_SUITE_REGISTRY = MappingProxyType(
         "peer_comm": PEER_COMM_CASES,
         "peer_comm_hard": PEER_COMM_HARD_CASES,
         "real_repo_bench": REAL_REPO_BENCH_CASES,
+        "cloud_trace": CLOUD_TRACE_CASES,
     }
 )
 

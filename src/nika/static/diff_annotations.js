@@ -5,7 +5,15 @@ export function annotationId({ path, side, line }) {
   return String(path || '') + '\0' + (side === 'old' ? 'old' : 'new') + '\0' + String(Number(line) || 0);
 }
 
-export function formatAnnotationsDraft(items) {
+export function worktreeScopeNote(worktreePath) {
+  const target = String(worktreePath || '').trim();
+  if (!target || target.length > 300) {
+    return '';
+  }
+  return '（以下位置基于本卡副本 ' + target + '，主仓尚未合入这些改动）';
+}
+
+export function formatAnnotationsDraft(items, { worktreePath = '' } = {}) {
   const list = (items || [])
     .filter((it) => it && String(it.comment || '').trim())
     .sort(
@@ -17,7 +25,14 @@ export function formatAnnotationsDraft(items) {
   if (!list.length) {
     return '';
   }
-  const out = ['请处理以下代码批注（共 ' + String(list.length) + ' 条）：', ''];
+  const out = [
+    '请处理以下代码批注（共 ' +
+      String(list.length) +
+      ' 条）' +
+      worktreeScopeNote(worktreePath) +
+      '：',
+    '',
+  ];
   list.forEach((it, idx) => {
     const ln = Math.max(1, Number(it.line) || 1);
     const ref =
