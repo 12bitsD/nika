@@ -645,7 +645,7 @@ def migrate_v18(
     conn.execute("DROP INDEX IF EXISTS tasks_running_specialist_idx")
 
 
-def _copy_orphan_outbox_v21(conn: sqlite3.Connection) -> None:
+def _copy_orphan_outbox_v20(conn: sqlite3.Connection) -> None:
     """Recover rows from delivery_outbox_v19 left by an interrupted copy."""
     cols = [
         str(r["name"])
@@ -659,7 +659,7 @@ def _copy_orphan_outbox_v21(conn: sqlite3.Connection) -> None:
     conn.execute("DROP TABLE delivery_outbox_v19")
 
 
-def migrate_v21(conn: sqlite3.Connection) -> None:
+def migrate_v20(conn: sqlite3.Connection) -> None:
     """Add tasks.wake_retries and widen delivery_outbox.status CHECK."""
     cols = {
         str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")
@@ -679,7 +679,7 @@ def migrate_v21(conn: sqlite3.Connection) -> None:
     ).fetchone()
     if row is None or "'failed'" in str(row[0]):
         if orphan is not None and row is not None:
-            _copy_orphan_outbox_v21(conn)
+            _copy_orphan_outbox_v20(conn)
         return
     for idx in (
         "idx_delivery_outbox_status",
@@ -693,7 +693,7 @@ def migrate_v21(conn: sqlite3.Connection) -> None:
     for stmt in _OUTBOX_TABLE_SQL.split(";"):
         if stmt.strip():
             conn.execute(stmt)
-    _copy_orphan_outbox_v21(conn)
+    _copy_orphan_outbox_v20(conn)
 
 
 def _dedupe_peer_reply_wakes(
@@ -828,8 +828,8 @@ def init_or_migrate(
     if owns_tx:
         conn.execute("BEGIN IMMEDIATE")
     try:
-        if version < 21:
-            migrate_v21(conn)
+        if version < 20:
+            migrate_v20(conn)
         if version < schema_version:
             conn.execute(f"PRAGMA user_version = {schema_version}")
         if owns_tx:
