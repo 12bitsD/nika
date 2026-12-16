@@ -509,12 +509,14 @@ class NikaApp {
       }
     }
     byId(this.doc, IDS.appView).dataset.mobilePage = page;
-    this.connState = stepConnection(this.connState, {
-      type: 'mobile_nav',
-      page,
-    });
     this.syncInert();
-    this.syncConnectionChrome();
+    if (this.connState) {
+      this.connState = stepConnection(this.connState, {
+        type: 'mobile_nav',
+        page,
+      });
+      this.syncConnectionChrome();
+    }
   }
 
   handleConnState(text) {
