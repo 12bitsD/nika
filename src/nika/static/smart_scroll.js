@@ -12,6 +12,17 @@ import {
 const PILL_BASE_CLASS = 'scroll-pill';
 const SCROLLBAR_TRACK_PX = 18;
 
+function nodeWithin(root, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === root) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 export class SmartScrollController {
   constructor(doc, feedEl) {
     this.doc = doc;
@@ -24,7 +35,6 @@ export class SmartScrollController {
     this._progTimer = null;
     this._touchY = null;
     this._touchStartY = null;
-    this._touchStartScrollTop = null;
     this._settle = { active: false };
     this._settleRaf = 0;
     this._observedChildren = new Set();
@@ -75,6 +85,14 @@ export class SmartScrollController {
   bindGestures() {
     const el = this.feedEl;
     const win = this.doc.defaultView || globalThis;
+    const endDrag = () => {
+      if (this.state.mode === DRAGGING) {
+        this.applyAction({ type: 'drag-end', dist: this.distanceFromBottom() });
+        if (this.pinned) {
+          this.scrollToBottom();
+        }
+      }
+    };
     el.addEventListener(
       'wheel',
       (e) => {
@@ -83,6 +101,7 @@ export class SmartScrollController {
         if (Math.abs(e.deltaX) >= Math.abs(e.deltaY)) {
           return;
         }
+        endDrag();
         this.cancelAnchorSettle();
         if (e.deltaY < 0) {
           this._clearProgrammatic();
@@ -103,10 +122,10 @@ export class SmartScrollController {
     el.addEventListener(
       'touchstart',
       (e) => {
+        endDrag();
         const y = e.touches?.[0]?.clientY ?? null;
         this._touchY = y;
         this._touchStartY = y;
-        this._touchStartScrollTop = el.scrollTop;
       },
       { passive: true },
     );
@@ -119,14 +138,11 @@ export class SmartScrollController {
         }
         const dy = y - this._touchY;
         this._touchY = y;
-        // Distinguish a deliberate slow upward drag from 1-2px tap jitter:
-        // require >6px accumulated travel OR an actual upward scrollTop move.
+        // Require deliberate downward finger travel (>6px cumulative) so tap
+        // micro-jitter plus layout/scroll-anchoring shifts never unpin.
         const totalUp =
           this._touchStartY === null ? 0 : y - this._touchStartY;
-        const scrolledUp =
-          this._touchStartScrollTop !== null &&
-          el.scrollTop < this._touchStartScrollTop - 0.5;
-        if ((dy > 0 && totalUp > 6) || scrolledUp) {
+        if (dy > 0 && totalUp > 6) {
           this.cancelAnchorSettle();
           this._clearProgrammatic();
           this.applyAction({ type: 'wheel-up', canScrollUp: el.scrollTop > 1 });
@@ -141,7 +157,6 @@ export class SmartScrollController {
     const endTouch = () => {
       this._touchY = null;
       this._touchStartY = null;
-      this._touchStartScrollTop = null;
     };
     el.addEventListener('touchend', endTouch, { passive: true });
     el.addEventListener('touchcancel', endTouch, { passive: true });
@@ -154,28 +169,31 @@ export class SmartScrollController {
         if (e.button !== undefined && e.button !== 0) {
           return;
         }
+        const rect = el.getBoundingClientRect?.();
+        const onTrack =
+          rect &&
+          typeof e.clientX === 'number' &&
+          e.clientX >= rect.right - SCROLLBAR_TRACK_PX;
+        if (!onTrack) {
+          endDrag();
+          return;
+        }
         if (el.scrollHeight - el.clientHeight <= 1) {
           return;
         }
-        const rect = el.getBoundingClientRect?.();
-        if (rect && typeof e.clientX === 'number' && e.clientX >= rect.right - SCROLLBAR_TRACK_PX) {
-          this.cancelAnchorSettle();
-          this._clearProgrammatic();
-          this.applyAction({ type: 'drag-start' });
-        }
+        this.cancelAnchorSettle();
+        this._clearProgrammatic();
+        this.applyAction({ type: 'drag-start' });
       },
       { passive: true },
     );
-    const endDrag = () => {
-      if (this.state.mode === DRAGGING) {
-        this.applyAction({ type: 'drag-end', dist: this.distanceFromBottom() });
-        if (this.pinned) {
-          this.scrollToBottom();
-        }
-      }
-    };
     win.addEventListener?.('pointerup', endDrag, { passive: true });
     win.addEventListener?.('pointercancel', endDrag, { passive: true });
+    win.addEventListener?.('pointermove', (e) => {
+      if (this.state.mode === DRAGGING && e.buttons === 0) {
+        endDrag();
+      }
+    }, { passive: true });
     win.addEventListener?.('blur', endDrag);
     this.doc.addEventListener?.('pointerup', endDrag, { passive: true });
     el.addEventListener('lostpointercapture', endDrag);
@@ -188,10 +206,23 @@ export class SmartScrollController {
       this.applyAction({ type: 'select-text' });
     });
     this.doc.addEventListener?.('keydown', (e) => {
-      if (e.defaultPrevented) {
+      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) {
         return;
       }
-      if (e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) {
+      const target = e.target;
+      if (
+        target?.closest?.(
+          'input, textarea, select, [contenteditable="true"], button, a, summary, [role="button"], [role="treeitem"], [role="tab"], [role="menuitem"]',
+        )
+      ) {
+        return;
+      }
+      if (
+        target &&
+        target !== this.doc.body &&
+        target !== this.doc.documentElement &&
+        !nodeWithin(el, target)
+      ) {
         return;
       }
       const down =
