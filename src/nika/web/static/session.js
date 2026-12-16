@@ -21,7 +21,8 @@ export class ThreadSession {
     this.cache = cache;
     this.generation = 0;
     this.threadKey = '';
-    this.epoch = '';
+    this.threadEpoch = '';
+    this.taskRev = 0;
     this.lastSeq = 0;
     this.abortController = null;
     this.source = null;
@@ -55,7 +56,8 @@ export class ThreadSession {
     }
     this.generation += 1;
     this.threadKey = '';
-    this.epoch = '';
+    this.threadEpoch = '';
+    this.taskRev = 0;
     this._syncSnapshot = null;
     if (this.abortController) {
       this.abortController.abort();
@@ -130,9 +132,10 @@ export class ThreadSession {
   async open(threadKey, handlers) {
     const next = makeContext(this, threadKey, handlers);
     const cached = this.cache?.getMemory(threadKey) || null;
-    if (cached && cached.epoch && cached.latestSeq > 0) {
+    if (cached && cached.threadEpoch && cached.latestSeq > 0) {
       this._loadingCtx = next;
-      this.epoch = cached.epoch;
+      this.threadEpoch = cached.threadEpoch;
+      this.taskRev = Number(cached.taskRev) || 0;
       this.noteSeq(cached.latestSeq);
       this._syncSnapshot = cached;
       this._retryKind = 'sync';
@@ -154,8 +157,9 @@ export class ThreadSession {
     if (!this.isCurrent(next)) {
       return;
     }
-    if (persisted && persisted.epoch && persisted.latestSeq > 0) {
-      this.epoch = persisted.epoch;
+    if (persisted && persisted.threadEpoch && persisted.latestSeq > 0) {
+      this.threadEpoch = persisted.threadEpoch;
+      this.taskRev = Number(persisted.taskRev) || 0;
       this.noteSeq(persisted.latestSeq);
       this._syncSnapshot = persisted;
       this._retryKind = 'sync';
@@ -171,8 +175,9 @@ export class ThreadSession {
     ctx.handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     const baseSeq = Number(prevSnap.latestSeq) || 0;
-    const query = '/history/sync?epoch=' + encodeURIComponent(prevSnap.epoch || '')
-      + '&since_seq=' + String(baseSeq);
+    const query = '/history/sync?thread_epoch=' + encodeURIComponent(prevSnap.threadEpoch || '')
+      + '&since_seq=' + String(baseSeq)
+      + '&since_task_rev=' + String(Number(prevSnap.taskRev) || 0);
     try {
       const resp = await this.fetchImpl(threadApiUrl(ctx.threadKey, query), { signal });
       if (!this.isCurrent(ctx)) return;
@@ -187,7 +192,8 @@ export class ThreadSession {
       if (data?.epoch_mismatch || data?.reset) {
         // Server returns the full tail snapshot in the same response: apply it
         // once and reconnect SSE at the new epoch watermark (no refetch loop).
-        this.epoch = String(data.epoch || '');
+        this.threadEpoch = String(data.thread_epoch || '');
+        this.taskRev = Number(data.task_rev) || 0;
         this.lastSeq = Number(data.latest_seq) || 0;
         this._retryKind = 'cold';
         const snap = snapshotFromHistory(ctx.threadKey, data, 0);
@@ -205,6 +211,7 @@ export class ThreadSession {
         return;
       }
       this.noteSeq(data?.latest_seq || baseSeq);
+      this.taskRev = Math.max(this.taskRev, Number(data?.task_rev) || 0);
       const appliedFloor = this.lastSeq;
       const snap = mergeSyncIntoSnapshot(prevSnap, data, prevSnap.scrollTop);
       snap.threadKey = ctx.threadKey;
@@ -244,7 +251,8 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      this.epoch = String(data?.epoch || '');
+      this.threadEpoch = String(data?.thread_epoch || '');
+      this.taskRev = Number(data?.task_rev) || 0;
       this.noteSeq(data.latest_seq || 0);
       for (const ev of data.events || []) {
         this.noteSeq(ev.seq);
@@ -276,8 +284,8 @@ export class ThreadSession {
       return;
     }
     let path = '/events?after_seq=' + this.lastSeq;
-    if (this.epoch) {
-      path += '&epoch=' + encodeURIComponent(this.epoch);
+    if (this.threadEpoch) {
+      path += '&epoch=' + encodeURIComponent(this.threadEpoch);
     }
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;

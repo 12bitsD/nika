@@ -21,6 +21,7 @@ export class ThreadNavigator {
     this.curThread = initialThread;
     this.deps = deps;
     this.refreshSeq = 0;
+    this.reqGen = 0;
     this.paletteSeq = 0;
     this.paletteRows = [];
     this.paletteQuery = '';
@@ -221,7 +222,7 @@ export class ThreadNavigator {
     this.scheduleActivityRefreshSoon();
   }
 
-  async refreshAgents(tk, baseLifecycleSeq) {
+  async refreshAgents(tk, baseLifecycleSeq, reqGen = this.reqGen) {
     const { api, agentBar } = this.deps;
     if (!tk || !agentBar || typeof api !== 'function') {
       return;
@@ -239,6 +240,7 @@ export class ThreadNavigator {
       const d = await r.json();
       if (
         tk === this.curThread &&
+        reqGen === this.reqGen &&
         (agentBar.agentsReqSeq || 0) === reqSeq &&
         (agentBar.lifecycleSeq || 0) === stamp
       ) {
@@ -1110,7 +1112,7 @@ export class ThreadNavigator {
         // threadStore.epoch is the global DB identity (from /api/threads);
         // /history also carries a per-thread epoch for snapshot SWR. Never feed
         // the per-thread UUID into the global store or it wipes sidebar state.
-        const globalEpoch = data?.db_epoch || (fromSnapshot ? threadStore.epoch : data?.epoch);
+        const globalEpoch = data?.epoch;
         const epChanged = Boolean(
           globalEpoch
           && threadStore.epoch
@@ -1339,6 +1341,7 @@ export class ThreadNavigator {
     }
     feed.setViewKey?.(viewScrollKey(tk, DEFAULT_FOCUS));
     this._openedTk = tk;
+    this.reqGen += 1;
     this.curThread = tk;
     this.deps.onThreadChanged?.(tk);
     writeText(STORAGE_KEYS.lastThread, tk);
@@ -1367,7 +1370,7 @@ export class ThreadNavigator {
     composer.activateThread(tk);
     this.pruneAbandonedGroupThread(prevTk, tk);
     if (agentBar && tk) {
-      void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
+      void this.refreshAgents(tk, agentBar.lifecycleSeq || 0, this.reqGen);
     }
     return session.open(tk, this.sessionHandlers());
   }
@@ -1377,6 +1380,7 @@ export class ThreadNavigator {
     if (!tk || !this.deps.session) {
       return Promise.resolve();
     }
+    this.reqGen += 1;
     return this.deps.session.open(tk, this.sessionHandlers());
   }
 

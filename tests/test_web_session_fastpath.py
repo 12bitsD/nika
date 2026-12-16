@@ -232,7 +232,7 @@ def test_cached_open_renders_immediately_and_applies_sync_delta() -> None:
         f"import {{ SessionSnapshotCache }} from '{_STATIC}session_cache.js';\n"
         "const cache = new SessionSnapshotCache({ idbFactory: null });\n"
         "cache.putMemory('web:a', {\n"
-        "  threadKey: 'web:a', epoch: 'ep1', latestSeq: 100,\n"
+        "  threadKey: 'web:a', threadEpoch: '1:ep1', latestSeq: 100, taskRev: 3,\n"
         "  turns: [{ task_id: 't1', prompt: 'hi', status: 'done' }],\n"
         "  events: [{ seq: 100, task_id: 't1', kind: 'final', payload: { text: 'old' } }],\n"
         "  oldestOrdinal: 0, totalTurns: 1,\n"
@@ -245,7 +245,7 @@ def test_cached_open_renders_immediately_and_applies_sync_delta() -> None:
         "  fetchImpl: async (url) => {\n"
         "    urls.push(url);\n"
         "    return { ok: true, json: async () => ({\n"
-        "      epoch: 'ep1', latest_seq: 105, last_read_seq: 104,\n"
+        "      epoch: 'db-ep', thread_epoch: '1:ep1', task_rev: 4, latest_seq: 105, last_read_seq: 104,\n"
         "      unchanged: false, reset: false, epoch_mismatch: false,\n"
         "      turns: [{ task_id: 't2', prompt: 'next', status: 'running' }],\n"
         "      events: [{ seq: 105, task_id: 't2', kind: 'text_delta', payload: { delta: 'abc' } }],\n"
@@ -270,7 +270,7 @@ def test_cached_open_renders_immediately_and_applies_sync_delta() -> None:
     assert "saved:105" in out["calls"]
     assert "cold" not in out["calls"]
     assert "/history/sync?" in out["urls"][0]
-    assert "epoch=ep1" in out["urls"][0] and "since_seq=100" in out["urls"][0]
+    assert "thread_epoch=1%3Aep1" in out["urls"][0] and "since_seq=100" in out["urls"][0] and "since_task_rev=3" in out["urls"][0]
     assert len(out["sseUrls"]) == 1
 
 
@@ -280,7 +280,7 @@ def test_sync_epoch_mismatch_applies_reset_without_refetch_loop() -> None:
         f"import {{ SessionSnapshotCache }} from '{_STATIC}session_cache.js';\n"
         "const cache = new SessionSnapshotCache({ idbFactory: null });\n"
         "cache.putMemory('web:a', {\n"
-        "  threadKey: 'web:a', epoch: 'old-ep', latestSeq: 900,\n"
+        "  threadKey: 'web:a', threadEpoch: '1:old-ep', latestSeq: 900, taskRev: 1,\n"
         "  turns: [], events: [], oldestOrdinal: 0, totalTurns: 0,\n"
         "});\n"
         "const urls = [];\n"
@@ -291,7 +291,7 @@ def test_sync_epoch_mismatch_applies_reset_without_refetch_loop() -> None:
         "    urls.push(url);\n"
         "    return { ok: true, json: async () => ({\n"
         "      epoch_mismatch: true, reset: true, unchanged: false,\n"
-        "      epoch: 'new-ep', latest_seq: 12, last_read_seq: 0,\n"
+        "      epoch: 'db-ep', thread_epoch: '2:new-ep', task_rev: 2, latest_seq: 12, last_read_seq: 0,\n"
         "      turns: [{ task_id: 't1', prompt: 'fresh', status: 'done' }],\n"
         "      events: [], total_turns: 1, has_more_turns: false, oldest_ordinal: 0,\n"
         "    }) };\n"
@@ -300,13 +300,13 @@ def test_sync_epoch_mismatch_applies_reset_without_refetch_loop() -> None:
         "});\n"
         "await session.open('web:a', {\n"
         "  onSnapshot: () => calls.push('snap'),\n"
-        "  onHistory: (d) => calls.push('reset:' + d.epoch),\n"
+        "  onHistory: (d) => calls.push('reset:' + d.thread_epoch),\n"
         "  onConnState: () => {}, onEvent: () => {},\n"
         "});\n"
         "await new Promise((r) => setTimeout(r, 30));\n"
         "process.stdout.write(JSON.stringify({ calls, fetchCount: urls.length }));"
     )
-    assert "reset:new-ep" in out["calls"]
+    assert "reset:2:new-ep" in out["calls"]
     assert out["fetchCount"] == 1
 
 
@@ -396,11 +396,68 @@ threadStore.bindRows([{ thread_key: 'web:a', title: 'A' }]);
 const w = makeWorld({ persistedFocus: 'main' });
 w.nav.curThread = 'web:a';
 w.nav.sessionHandlers().onHistory({
-  epoch: 'thread-uuid-a', db_epoch: 'global-db-epoch', latest_seq: 5,
+  epoch: 'global-db-epoch', thread_epoch: '2:thread-uuid-a', latest_seq: 5,
   turns: [], events: [],
 });
-process.stdout.write(JSON.stringify({ epoch: threadStore.epoch, kept: threadStore.entries.size }));
+process.stdout.write(JSON.stringify({
+  epoch: threadStore.epoch, kept: threadStore.entries.size,
+  retired: threadStore.retiredEpochs.size,
+}));
 """
     )
     assert out["epoch"] == "global-db-epoch"
     assert out["kept"] >= 1
+    assert out["retired"] == 0
+
+
+def test_sync_delta_prunes_deleted_task_ids_from_cache_and_feed() -> None:
+    out = _run_node(
+        f"import {{ mergeSyncIntoSnapshot }} from '{_STATIC}session_cache.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const prev = {\n"
+        "  threadKey: 'web:a', threadEpoch: '1:ep', latestSeq: 10, taskRev: 2,\n"
+        "  turns: [\n"
+        "    { task_id: 't1', kind: 'ingress', specialist: 'main', status: 'done', prompt: 'keep', first_seq: 1, last_seq: 5 },\n"
+        "    { task_id: 't2', kind: 'ingress', specialist: 'main', status: 'queued', prompt: 'drop', first_seq: 6, last_seq: 10 },\n"
+        "  ],\n"
+        "  events: [{ seq: 5, task_id: 't1', kind: 'final', payload: { text: 'ok' } }],\n"
+        "};\n"
+        "const delta = { thread_epoch: '1:ep', task_rev: 3, latest_seq: 10, deleted_task_ids: ['t2'], turns: [], events: [] };\n"
+        "const next = mergeSyncIntoSnapshot(prev, delta);\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.applyHistory(prev.turns, prev.events, {});\n"
+        "feed.applySyncDelta(delta, { baseSeq: 10, appliedFloor: 10 });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cacheTurns: next.turns.map((t) => t.task_id),\n"
+        "  feedHasT2: feed.turns.has('t2'),\n"
+        "  feedHasT1: feed.turns.has('t1'),\n"
+        "}));"
+    )
+    assert out["cacheTurns"] == ["t1"]
+    assert out["feedHasT2"] is False
+    assert out["feedHasT1"] is True
+
+
+def test_nav_drops_stale_panels_from_superseded_open_generation() -> None:
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld({ persistedFocus: 'main' });
+await w.openAndSettle('web:a');
+// Re-open A (reqGen=2), then before its panels resolve, open B and re-open A (reqGen=3).
+const p1 = w.nav.reloadCurrent();
+await Promise.resolve();
+w.pendingHistory.get('web:a')?.shift()?.resolve('main');
+const stalePanels = w.pendingAgents.splice(0);
+await w.openAndSettle('web:b');
+await w.openAndSettle('web:a');
+const applied = [];
+const origRefresh = w.agentBar.refreshAgents.bind(w.agentBar);
+w.agentBar.refreshAgents = (agents, seq) => { applied.push(seq); return origRefresh(agents, seq); };
+for (const p of stalePanels) p.resolve('main', { activity_seq: 99999 });
+await new Promise((r) => setTimeout(r, 5));
+await p1;
+process.stdout.write(JSON.stringify({ applied }));
+"""
+    )
+    assert 99999 not in out["applied"]

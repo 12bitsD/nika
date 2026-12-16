@@ -1167,6 +1167,18 @@ export class FeedView {
       ? data.replace_events
       : {};
     const replacedIds = new Set(Object.keys(replace));
+    for (const tid of data?.deleted_task_ids || []) {
+      const view = this.turns.get(String(tid));
+      if (view) {
+        this.turns.delete(String(tid));
+        view.root?.remove?.();
+        view.dispose?.();
+      }
+      this.taskProgress.delete(String(tid));
+      this.activeTasks.delete(String(tid));
+      this.waitingTasks.delete(String(tid));
+      this.retiredQueueTasks.add(String(tid));
+    }
     for (const turn of data?.turns || []) {
       if (!turn?.task_id) continue;
       this.loadHistoryTurn(turn);

@@ -11,7 +11,8 @@ export function snapshotFromHistory(threadKey, data, scrollTop = 0) {
   const events = Array.isArray(data?.events) ? data.events.slice(-MAX_CACHED_EVENTS) : [];
   return {
     threadKey,
-    epoch: String(data?.epoch || ''),
+    threadEpoch: String(data?.thread_epoch || ''),
+    taskRev: Number(data?.task_rev) || 0,
     latestSeq: Number(data?.latest_seq) || 0,
     lastReadSeq: Number(data?.last_read_seq) || 0,
     turns: Array.isArray(data?.turns) ? data.turns : [],
@@ -42,10 +43,11 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
     ? data.replace_events
     : {};
   const replacedIds = new Set(Object.keys(replace));
+  const deletedIds = new Set((data?.deleted_task_ids || []).map(String));
   const seenSeq = new Set();
   const nextEvents = [];
   for (const ev of prev.events || []) {
-    if (ev && !replacedIds.has(ev.task_id) && !seenSeq.has(ev.seq)) {
+    if (ev && !replacedIds.has(ev.task_id) && !deletedIds.has(String(ev.task_id)) && !seenSeq.has(ev.seq)) {
       seenSeq.add(ev.seq);
       nextEvents.push(ev);
     }
@@ -67,10 +69,11 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
   nextEvents.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
 
   const turnIndex = new Map();
-  (prev.turns || []).forEach((t, idx) => {
+  const keptPrevTurns = (prev.turns || []).filter((t) => !deletedIds.has(String(t?.task_id || '')));
+  keptPrevTurns.forEach((t, idx) => {
     if (t?.task_id) turnIndex.set(t.task_id, idx);
   });
-  const nextTurns = (prev.turns || []).slice();
+  const nextTurns = keptPrevTurns;
   for (const turn of data?.turns || []) {
     if (!turn?.task_id) continue;
     const at = turnIndex.get(turn.task_id);
@@ -86,7 +89,8 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
   const addedTurns = Math.max(0, nextTurns.length - (prev.turns || []).length);
   return {
     ...prev,
-    epoch: String(data?.epoch || prev.epoch || ''),
+    threadEpoch: String(data?.thread_epoch || prev.threadEpoch || ''),
+    taskRev: Math.max(prev.taskRev || 0, Number(data?.task_rev) || 0),
     latestSeq: nextSeq,
     lastReadSeq: Math.max(prev.lastReadSeq || 0, Number(data?.last_read_seq) || 0),
     turns: nextTurns,
