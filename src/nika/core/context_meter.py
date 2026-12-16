@@ -207,13 +207,15 @@ class SessionContextMeter:
         self.last_attempt_seq = event.seq
 
     def _consume_compaction(self, event: Event) -> None:
-        if event.seq > self.last_compaction_seq:
-            self.compactions += 1
-            self.last_compaction_seq = event.seq
+        is_clear = event.payload.get("trigger") == "clear"
+        if not is_clear:
+            if event.seq > self.last_compaction_seq:
+                self.compactions += 1
+                self.last_compaction_seq = event.seq
+            coord = (event.turn, event.step)
+            if coord >= self._latest_compaction_coord:
+                self._latest_compaction_coord = coord
         self.epoch_seq = max(self.epoch_seq, event.seq)
-        coord = (event.turn, event.step)
-        if coord >= self._latest_compaction_coord:
-            self._latest_compaction_coord = coord
         summary = str(event.payload.get("summary") or "")
         content = compaction_message(event.payload).content
         self.surface_bytes = 96 + len(content.encode("utf-8"))
