@@ -370,7 +370,8 @@ a:hover { border-bottom-color: var(--accent); }
 }
 .turn:hover .turn-actions, .turn-actions:focus-within { opacity: 1; }
 .turn-actions button {
-  padding: 1px 7px;
+  min-height: 26px;
+  padding: 2px 8px;
   border: 1px solid var(--line);
   border-radius: 5px;
   background: transparent;
@@ -4304,7 +4305,7 @@ mark.find-hit.active,
 }
 
 .agent-bar-more {
-  flex-shrink: 0; align-self: center; width: 28px; height: 28px; padding: 0;
+  flex-shrink: 0; align-self: center; width: 32px; height: 32px; padding: 0;
   border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
   color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer;
 }
@@ -4345,6 +4346,11 @@ mark.find-hit.active,
   .studio-topbar .thread-crumb { min-width: 64px; max-width: 140px; }
   kbd { display: none !important; }
   .agent-bar-more { width: 44px; height: 44px; }
+  #mCtxHudBtn {
+    min-width: 44px; min-height: 44px; height: 44px; padding: 0 8px;
+    display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+  }
+  #mCtxHudBtn #mCtxHudLabel { font-size: 11px; line-height: 1; }
   .composer-box { flex-wrap: wrap; gap: 12px; padding: 6px 8px; }
   .composer-input-wrap { flex: 1 1 200px; min-width: 200px; }
   .composer-box #pickFileBtn { width: 44px; height: 44px; min-height: 44px; margin: 0; }
@@ -4373,3 +4379,8 @@ mark.find-hit.active,
   color: var(--muted);
 }
 .dispatch-board-row.status-failed .dispatch-board-badge { color: var(--danger); }
+
+/* Round 2.2: touch target floor for turn action buttons on coarse/mobile pointers */
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .turn-actions button { min-height: 32px; min-width: 32px; padding: 3px 8px; }
+}

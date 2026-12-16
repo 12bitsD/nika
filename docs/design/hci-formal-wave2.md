@@ -12,7 +12,7 @@
 |---|---|---:|---:|---|---:|---|
 | N5 全局概览、视角过滤、状态文案、分级通知 | `orchestration_state.js` + `dispatch_board.js` | 50,176（编排）+ 28（重试/空 tab/旧快照） | 903,168 + 168 | INV-N5-1～9 + B1～B3（进度守恒含 failed/stopped 独立分桶、跨视角看板与空 tab 保留全卡汇总、直白中文标签、受阻/待拍板/失败强提醒、并发待拍板独立 tag、待拍板优先级高于迟到 done、同 task_id 重试激活且旧事件不复活） | 0 | 8 个编排变异体全部捕获 |
 | N6 连接徽标、URL 方位一致性 | `connection_state.js` | 208 | 4,160 | INV-N6-1～5（移动端 >2s 断线可见、边沿时间戳防闪断误报、中文运行态与无裸 JSON、`#hash`/`?thread=` 统一校验存在性并显式提示） | 0 | 5 个变异体全部捕获 |
-| N7 触屏示能与防误触 | `orchestration_state.js`（`stepTouchPicker`）+ CSS/DOM | 4（状态机）+ CDP 几何探针 | 12 | INV-N7-1～5（隐形热区=0、热区≥44px、停止间距≥12px、对比度≥4.5:1、横向溢出时「＋」吸附在 390px 首屏内 ≤2 次点击直达） | 0 | 隐藏「＋」入口后不可达 |
+| N7 触屏示能与防误触 | `orchestration_state.js`（`stepTouchPicker`）+ CSS/DOM | 4（状态机）+ CDP 几何探针 | 12 | - **INV-N7-1～5（隐形热区=0、主热区≥44px、`#mCtxHudBtn` 移动端≥44×44px、`.turn-actions` 按钮移动端≥32px 高/桌面≥26px、桌面「＋」≥32×32px/移动端≥44×44px、停止间距≥12px、对比度≥4.5:1、横向溢出时「＋」吸附在 390px 首屏内 ≤2 次点击直达）** | 0 | 隐藏「＋」入口后不可达 |
 | **合计** | — | **50,416** | **907,508** | **全部收敛（`truncated=false`）** | **0** | **14 个变异体全部捕获** |
 
 ---
@@ -39,7 +39,7 @@
 - **INV-N5-6（失败/停止不冒充完成）**：`counts.failed` 与 `counts.stopped` 精确等于实际失败与停止/中断任务数。
 - **INV-N5-7（失败强提醒）**：后台任务跃迁到 `failed` 必产生 `urgent` 级 `failed` 通知。
 - **INV-N5-8（并发待拍板防吞防覆盖）**：每个待拍板通知的 tag 为 `decision:<threadKey>:<taskId>`，同卡多分身并发待拍板各自独立保留。
-- **INV-N5-9（待拍板优先级）**：同分身存在 `need_decision` 时，迟到的 `done` 不会把分身 tab 状态降级为 `done`。
+- **INV-N5-9（待拍板/受阻优先级，冷加载与实时一致）**：后端 `storage/db.py` `_read_card_agents_sync` 按状态优先级（`need_decision` > `blocked` > `running` > `queued` > `failed/interrupted` > `done`，同级取最新 `rowid`）聚合同分身在该卡下的所有任务；前端 `agent_bar.js` 在冷加载 `/history` 与后续 `task_started` / `state_sync` / `final` 合并时同样保证未结算的待拍板不会被新派单（`queued`/`running`）或迟到的 `done` 掩盖。
 - **INV-B1～B3（看板空态/重试/防复活）**：全卡有任务时汇总头恒可见（含空任务分身 tab）；`blocked/done → applyTasks(running@newer)` 正常激活重试；`done@10 → upsert(running@5)` 不会复活旧状态。
 
 ### N6：连接状态与 URL 方位一致性
