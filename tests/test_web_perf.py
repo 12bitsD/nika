@@ -387,3 +387,43 @@ def test_chat_math_lazy_loads_once_and_reuses_settled_blocks() -> None:
     assert out["lexedChars"] < out["fullLen"] * 8
     assert out["keptSettledDom"] is True
     assert out["extraSettledSanitize"] <= 2
+
+
+def test_chat_math_unclosed_delimiters_scale_linearly_and_no_stack_overflow() -> None:
+    for name in ("math_render.js", "markdown.js", "stream_markdown.js"):
+        src = (
+            REPO_ROOT / "src/nika/web/static" / name
+        ).read_text(encoding="utf-8")
+        for line in src.splitlines():
+            if line.strip().startswith("import "):
+                assert "katex" not in line, f"eager KaTeX import in {name}: {line}"
+    out = _run_node(
+        f"import {{ performance }} from 'node:perf_hooks';\n"
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ stepDisplayMathFence }} from '{_STATIC}math_render.js';\n"
+        "const timeIt = (fn) => { const t0 = performance.now(); fn(); return performance.now() - t0; };\n"
+        "renderMarkdown('warmup $x$ \\\\(y\\\\)');\n"
+        "const t2000 = timeIt(() => renderMarkdown('\\\\(x '.repeat(2000)));\n"
+        "const t6000 = timeIt(() => renderMarkdown('\\\\(x '.repeat(6000)));\n"
+        "const tBracket = timeIt(() => renderMarkdown('\\\\[x '.repeat(3000)));\n"
+        "let fenceError = '';\n"
+        "let longLineMs = 0;\n"
+        "try {\n"
+        "  const longDollars = '$'.repeat(100000);\n"
+        "  longLineMs = timeIt(() => {\n"
+        "    stepDisplayMathFence({}, longDollars);\n"
+        "    const host = new FakeEl('div');\n"
+        "    const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "    view.update(longDollars.slice(0, 50000), true);\n"
+        "    view.finish(longDollars);\n"
+        "    view.dispose();\n"
+        "  });\n"
+        "} catch (e) { fenceError = String(e && e.message || e); }\n"
+        "process.stdout.write(JSON.stringify({ t2000, t6000, tBracket, fenceError, longLineMs }));"
+    )
+    assert out["fenceError"] == "", out
+    assert out["t6000"] < 150, out
+    assert out["t6000"] < out["t2000"] * 4.5 + 15, out
+    assert out["tBracket"] < 150, out
+    assert out["longLineMs"] < 300, out

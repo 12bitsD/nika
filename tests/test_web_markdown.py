@@ -758,3 +758,58 @@ def test_hydrate_math_elements_self_completes_after_lazy_load() -> None:
     assert out["before"] is False
     assert out["cls"] == "md-math"
     assert 'class="katex"' in out["html"]
+
+
+def test_chat_math_allows_leading_digits_but_keeps_currency_literal() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const mathCases = ['$1+1=2$', '$2^n$', '$0.5$', '$2$ 倍与 $N$ 个'];\n"
+        "const currencyCases = [\n"
+        "  '$5 and $10', '$5, $10', '$5 $10', '单件 $100',\n"
+        "  '价格 $100 和 $200', '价格 $100和$200',\n"
+        "];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  math: mathCases.map((s) => renderMarkdown(s)),\n"
+        "  currency: currencyCases.map((s) => renderMarkdown(s)),\n"
+        "}));"
+    )
+    for html in out["math"]:
+        assert 'data-md-math="inline"' in html, html
+    assert 'data-md-math="inline">$2^n$</span>' in out["math"][1]
+    assert 'data-md-math="inline">$0.5$</span>' in out["math"][2]
+    for html in out["currency"]:
+        assert "data-md-math" not in html, html
+
+
+def test_chat_math_frontier_container_and_codespan_consistency() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const cases = {\n"
+        "  multilineCode: '`code\\n$$\\nstill code`\\n\\npara two $a$\\n\\npara three',\n"
+        "  backtickInMath: '$$\\n\\\\text{`$$`}\\n\\n后续段落 $x$\\n\\n结尾',\n"
+        "  quoteMath: '> $$\\n> a = 1\\n>\\n> b = 2\\n> $$\\n\\n后文 $z$',\n"
+        "  listMath: '- $$\\n  a = 1\\n\\n  b = 2\\n  $$\\n\\n后文 $z$',\n"
+        "  orderedListMath: '1.  $$\\n    a = 1\\n\\n    b = 2\\n    $$\\n\\n后文',\n"
+        "};\n"
+        "const res = {};\n"
+        "for (const [k, full] of Object.entries(cases)) {\n"
+        "  const host = new FakeEl('div');\n"
+        "  const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "  for (let p = 0; p < full.length; p += 3) view.update(full.slice(0, p + 3), true);\n"
+        "  view.finish(full);\n"
+        "  const got = host.children.map((c) => c.innerHTML).join('');\n"
+        "  const want = renderMarkdown(full);\n"
+        "  const settledBeforeEnd = view.stream.settledEntries.length;\n"
+        "  res[k] = { equal: got === want, got, want, settledBeforeEnd };\n"
+        "  view.dispose();\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify(res));"
+    )
+    for key, item in out.items():
+        assert item["equal"] is True, (key, item)
+    assert out["quoteMath"]["got"].count('data-md-math="block"') == 1, out["quoteMath"]
+    assert out["listMath"]["got"].count('data-md-math="block"') == 1, out["listMath"]
+    assert out["orderedListMath"]["got"].count('data-md-math="block"') == 1, out["orderedListMath"]
+    assert out["multilineCode"]["settledBeforeEnd"] >= 1, out["multilineCode"]
+    assert out["backtickInMath"]["settledBeforeEnd"] >= 1, out["backtickInMath"]
