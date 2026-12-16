@@ -16,7 +16,9 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from nextloop import (
@@ -221,7 +223,11 @@ async def _execute_clear(
         turn = (history[-1].turn if history else 0) + 1
         markers = _orphan_input_markers(orphan_inputs, turn=turn)
         # Empty surface tuple prevents nextloop from re-appending WorkingContext.
-        epoch_events = compaction_events(CLEAR_SUMMARY, (), turn=turn, step=1)
+        # Tag trigger="clear" so ContextMeter does not count this as a compaction.
+        epoch_events = tuple(
+            replace(ev, payload={**ev.payload, "trigger": "clear"})
+            for ev in compaction_events(CLEAR_SUMMARY, (), turn=turn, step=1)
+        )
         batch = [
             NewEvent(
                 EventType.TURN_START, turn, 0, payload={"trigger": "clear"}
@@ -291,10 +297,19 @@ async def _execute_clear(
     }
 
 
-async def clear_for_session(
-    scheduler: NikaScheduler, *, thread_key: str, specialist: str = ""
-) -> dict[str, Any]:
-    """Validate the target resident session and commit an in-place clear EPOCH."""
+@asynccontextmanager
+async def clear_resident_session(
+    scheduler: NikaScheduler,
+    *,
+    thread_key: str,
+    specialist: str = "",
+    allow_empty: bool = False,
+) -> AsyncIterator[dict[str, Any]]:
+    """Clear the target resident session while holding its maintenance lock.
+
+    Callers such as `message_peer(clear_context=True)` keep the lock across the
+    subsequent task enqueue so no competing message can slip in between.
+    """
     ledger = scheduler._deps.ledger
     role = (
         specialist.strip()
@@ -306,30 +321,63 @@ async def clear_for_session(
     if _lookup_pack(
         scheduler._deps.packs, role
     ) is None or is_hidden_specialist(scheduler._deps.packs, role):
-        return _fail("unknown_specialist", specialist=role)
+        yield _fail("unknown_specialist", specialist=role)
+        return
     thread = await ledger.get_thread(thread_key)
     if thread is None:
-        return _fail("thread_not_found", specialist=role)
+        yield _fail("thread_not_found", specialist=role)
+        return
     if thread.archived_at:
-        return _fail("archived", specialist=role)
+        yield _fail("archived", specialist=role)
+        return
     agent_task = await ledger.get_latest_card_agent(thread_key, role)
     if agent_task is None or not agent_task.session_id:
-        return _fail("empty_session", specialist=role)
+        if allow_empty:
+            yield {
+                "ok": True,
+                "action": "clear",
+                "specialist": role,
+                "already_empty": True,
+                "before_tokens": 0,
+                "after_tokens": 0,
+            }
+            return
+        yield _fail("empty_session", specialist=role)
+        return
     sid = agent_task.session_id
     existing = _CLEAR_LOCKS.get(sid)
     if existing is not None and existing.locked():
-        return _fail("clear_in_progress", specialist=role)
+        yield _fail("clear_in_progress", specialist=role)
+        return
     compact_lock = compact_lock_for(sid)
     if compact_lock is not None and compact_lock.locked():
-        return _fail("compact_in_progress", specialist=role)
+        yield _fail("compact_in_progress", specialist=role)
+        return
     lock = asyncio.Lock()
     _CLEAR_LOCKS[sid] = lock
     await lock.acquire()
     try:
-        return await _execute_clear(
+        yield await _execute_clear(
             scheduler, thread_key=thread_key, specialist=role, sid=sid
         )
     finally:
         lock.release()
         if _CLEAR_LOCKS.get(sid) is lock:
             _CLEAR_LOCKS.pop(sid, None)
+
+
+async def clear_for_session(
+    scheduler: NikaScheduler,
+    *,
+    thread_key: str,
+    specialist: str = "",
+    allow_empty: bool = False,
+) -> dict[str, Any]:
+    """Validate the target resident session and commit an in-place clear EPOCH."""
+    async with clear_resident_session(
+        scheduler,
+        thread_key=thread_key,
+        specialist=specialist,
+        allow_empty=allow_empty,
+    ) as res:
+        return res

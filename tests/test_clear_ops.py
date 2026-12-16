@@ -46,7 +46,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.core.tools import NikaToolRuntime
-from nika.runtime.clear_ops import clear_for_session
+from nika.runtime.clear_ops import clear_for_session, clear_lock_for
 from nika.runtime.feishu_commands import handle_feishu_slash_command
 from nika.runtime.scheduler import NikaScheduler
 from nika.storage.db import ChildTaskSpec
@@ -1407,6 +1407,325 @@ async def test_clear_write_path_skips_full_projection_and_tool_specs(
         assert res["ok"] is True, res
         assert res["before_tokens"] >= prior["used_tokens"] * 0.9
         assert 0 < res["after_tokens"] < res["before_tokens"]
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_cleans_orphan_approval_after_stop_on_need_decision(
+    tmp_path: Path,
+) -> None:
+    """eval P1-1: NEED_DECISION task stopped via /stop leaves a closed-turn orphan approval."""
+    from nextloop import (
+        AgentLoop,
+        CandidateRequest,
+        FinishReason,
+        ModelResponse,
+        ToolRegistry,
+        TurnContext,
+    )
+    from nextloop.events.approval import pending_approval
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_nd_stop"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        await _seed_done_specialist(sched, tk, "coder")
+        task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_nd",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="needs approval",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        sid = task.session_id
+        await sched._deps.ledger.mark_task_running(task.task_id)
+        await sched._deps.ledger.set_task_status(task.task_id, TaskStatus.NEED_DECISION)
+        spec = ToolSpec(
+            name="bash",
+            description="run",
+            parameters={"type": "object", "properties": {}},
+            effect=ToolEffect.NON_IDEMPOTENT,
+            approval=ApprovalPolicy(version="1"),
+        )
+        call = ToolCall(
+            call_id="c_nd", name="bash", arguments='{"command":"ls"}', operation_id="op_nd"
+        )
+        req = make_approval_request(
+            [ValidatedCall(call=call, spec=spec, arguments={"command": "ls"})],
+            turn=2,
+            step=1,
+        )
+        assert req is not None
+        await _write_events(
+            storage.store,
+            sid,
+            [
+                NewEvent(EventType.TURN_START, 2, 0),
+                NewEvent(EventType.STEP_START, 2, 1),
+                approval_requested_event(req),
+                NewEvent(EventType.STEP_END, 2, 1, payload={"status": "approval_pending"}),
+                NewEvent(EventType.TURN_END, 2, 1, payload={"status": "approval_pending"}),
+            ],
+        )
+        stopped = await sched.stop(tk)
+        assert stopped is True
+        stopped_task = await sched._deps.ledger.get_task(task.task_id)
+        assert stopped_task is not None and stopped_task.status == TaskStatus.FAILED
+        hist = tuple(await storage.store.load_recovery(sid))
+        assert repair_events(hist).interrupted_turns == ()
+        assert pending_approval(hist) is not None
+
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is True, res
+        hist2 = tuple(await storage.store.load_recovery(sid))
+        assert pending_approval(hist2) is None
+        assert len(await storage.store.load_surface(sid)) == 1
+
+        # Subsequent turn on the same session must not hit "Approval pending; use resume".
+        class _P:
+            async def complete(
+                self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event
+            ) -> ModelResponse:
+                return ModelResponse(content="recovered", finish_reason=FinishReason.STOP)
+
+        from nika.runtime.scheduler import _NoopDeliveryOwner
+
+        outcome = await AgentLoop().run(
+            TurnContext(
+                session_id=sid,
+                input_id="after_stop_clear",
+                initial_input="hello after clear",
+                config=LoopConfig(system_prompt="coder"),
+                provider=_P(),
+                store=storage.store,
+                tools=ToolRegistry(),
+                delivery=_NoopDeliveryOwner(),
+            )
+        )
+        assert outcome.content == "recovered"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_message_peer_clear_context_allows_empty_resident_session(
+    tmp_path: Path,
+) -> None:
+    """P2-1: message_peer(clear_context=True) on a fresh card must dispatch, not fail."""
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider("review done"), runtime, packs=_packs()
+        )
+    )
+    tk = "web:clear_empty_peer"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        main_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_m_empty",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="orchestrate",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.set_task_status(main_task.task_id, TaskStatus.DONE)
+
+        # Slash/Web /clear still reports empty_session for a never-started peer.
+        slash_res = await clear_for_session(sched, thread_key=tk, specialist="eval")
+        assert slash_res["ok"] is False and slash_res["code"] == "empty_session"
+
+        ident = SessionIdentity(
+            session_id=main_task.session_id,
+            task_id=main_task.task_id,
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+        scoped = runtime.scope(ident, frozenset({"message_peer"}))
+        out = await scoped.execute(
+            ToolCall(
+                "tc_empty",
+                "message_peer",
+                '{"specialist":"eval","message":"blind review","clear_context":true}',
+            ),
+            {"specialist": "eval", "message": "blind review", "clear_context": True},
+            session_id=main_task.session_id,
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        text = str(getattr(out, "content", ""))
+        assert getattr(out, "is_error", False) is False, text
+        assert "already empty" in text
+        assert "task_id=" in text
+        peer_task = await sched._deps.ledger.get_latest_card_agent(tk, "eval")
+        assert peer_task is not None
+        await sched.drain()
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_message_peer_clear_holds_maintenance_lock_until_enqueue(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """P2-2: hold the session maintenance lock from clear commit until child enqueue."""
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), runtime, packs=_packs())
+    )
+    tk = "web:clear_toctou_enqueue"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        await _seed_done_specialist(sched, tk, "coder")
+        main_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_m_toctou",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="orchestrate",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.set_task_status(main_task.task_id, TaskStatus.DONE)
+
+        cleared_committed = asyncio.Event()
+        allow_enqueue = asyncio.Event()
+        real_create = sched._deps.ledger.create_card_agent_task
+
+        async def _paused_create(spec: ChildTaskSpec) -> Any:
+            if spec.prompt == "zero context review":
+                cleared_committed.set()
+                await allow_enqueue.wait()
+            return await real_create(spec)
+
+        monkeypatch.setattr(
+            sched._deps.ledger, "create_card_agent_task", _paused_create
+        )
+        ident = SessionIdentity(
+            session_id=main_task.session_id,
+            task_id=main_task.task_id,
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+        scoped = runtime.scope(ident, frozenset({"message_peer"}))
+        review_call = asyncio.create_task(
+            scoped.execute(
+                ToolCall(
+                    "tc_toctou",
+                    "message_peer",
+                    '{"specialist":"coder","message":"zero context review","clear_context":true}',
+                ),
+                {
+                    "specialist": "coder",
+                    "message": "zero context review",
+                    "clear_context": True,
+                },
+                session_id=main_task.session_id,
+                turn=1,
+                step=1,
+                cancel=asyncio.Event(),
+            )
+        )
+        await asyncio.wait_for(cleared_committed.wait(), timeout=5)
+        coder_sid = (
+            await sched._deps.ledger.get_latest_card_agent(tk, "coder")
+        ).session_id  # type: ignore[union-attr]
+        seq_after_clear = (await storage.store.load_recovery(coder_sid))[-1].seq
+        # EPOCH is committed, review task not yet enqueued. Another /clear must
+        # see the maintenance lock still held, and any turn starting on this
+        # session must not attach writer until the review task is enqueued.
+        competing_clear = await clear_for_session(
+            sched, thread_key=tk, specialist="coder"
+        )
+        assert competing_clear["ok"] is False
+        assert competing_clear["code"] == "clear_in_progress"
+        assert clear_lock_for(coder_sid) is not None
+
+        allow_enqueue.set()
+        await asyncio.wait_for(review_call, timeout=5)
+        assert clear_lock_for(coder_sid) is None
+        tasks = [
+            t
+            for t in await sched._deps.ledger.list_tasks_for_thread(tk)
+            if t.specialist == "coder" and t.prompt == "zero context review"
+        ]
+        assert len(tasks) == 1 and tasks[0].session_id == coder_sid
+        assert (await storage.store.load_recovery(coder_sid))[-1].seq == seq_after_clear
+    finally:
+        allow_enqueue.set()
+        if not review_call.done():
+            review_call.cancel()
+            await asyncio.gather(review_call, return_exceptions=True)
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_epoch_marks_trigger_and_does_not_increment_hud_compactions(
+    tmp_path: Path,
+) -> None:
+    """P2-3: /clear must not be counted or toasted as a context compaction."""
+    from nika.core.context_meter import CONTEXT_METERS
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_hud_count"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk, "coder")
+        CONTEXT_METERS.evict(sid)
+        before = await CONTEXT_METERS.snapshot_for(
+            storage.store,
+            sid,
+            specialist="coder",
+            context_window=128_000,
+            output_reserve=4096,
+        )
+        assert before["totals"]["compactions"] == 0
+
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is True
+        surface = tuple(await storage.store.load_surface(sid))
+        assert surface[0].payload.get("trigger") == "clear"
+        assert res["context"]["totals"]["compactions"] == 0
+
+        snap = await CONTEXT_METERS.snapshot_for(
+            storage.store,
+            sid,
+            specialist="coder",
+            context_window=128_000,
+            output_reserve=4096,
+        )
+        assert snap["totals"]["compactions"] == 0
     finally:
         await sched.close()
         await storage.close()
