@@ -59,6 +59,7 @@ export class SlashCommandRouter {
       '/ws': () => this.workspace(arg),
       '/model': () => this.model(arg),
       '/compact': () => this.hooks.compactContext?.(),
+      '/clear': () => this.hooks.clearContext?.(arg),
     };
     if (handlers[name]) {
       handlers[name]();
