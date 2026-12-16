@@ -596,6 +596,7 @@ async def serve_async(
                     ),
                     worktrees=getattr(runtime, "worktree_manager", None),
                     task_memory=task_memory,
+                    skill_routing=cfg.skill_routing,
                 )
             )
             from nika.watch.watches import WatchRunner
@@ -841,6 +842,7 @@ async def serve_async(
                     )
                     deps.task_memory = next_tm
                     sched._task_memory = next_tm
+                    deps.skill_routing = next_cfg.skill_routing
                     _apply_boot_grants(deps.runtime, next_cfg)
                     deps.skill_roots = (
                         spec.repo / "skills",

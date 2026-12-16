@@ -170,6 +170,7 @@ class PeerMessageRequest:
     acceptance: str = ""
     wait: bool = False
     cancel_task_id: str = ""
+    scene_skills: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         message = self.message.strip()
