@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -36,7 +37,24 @@ class BoundedProcessResult:
     stderr_spill_path: str | None = None
 
 
+_SPILL_LOCK = threading.Lock()
+_REGISTERED_SPILL_FILES: set[Path] = set()
+
+
+def _register_spill_file(path_str: str) -> None:
+    with _SPILL_LOCK:
+        _REGISTERED_SPILL_FILES.add(Path(path_str).resolve())
+
+
+def is_registered_spill_file(path: Path) -> bool:
+    """Return True only for spill files created by this process and not yet cleaned."""
+    with _SPILL_LOCK:
+        return path in _REGISTERED_SPILL_FILES
+
+
 def _unlink_quiet(path_str: str) -> None:
+    with _SPILL_LOCK:
+        _REGISTERED_SPILL_FILES.discard(Path(path_str).resolve())
     with suppress(OSError):
         os.unlink(path_str)
 
@@ -102,6 +120,7 @@ async def _read_capped(
                 suffix=".log",
                 dir=bash_spill_dir(),
             )
+            _register_spill_file(spill_path)
             spill_fh = os.fdopen(fd, "wb")
             spill_fh.write(data)
             spill_fh.write(chunk[remaining:])

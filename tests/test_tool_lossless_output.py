@@ -201,7 +201,7 @@ async def test_grep_context_ignore_case_glob_and_out_of_range(
     past = await runtime.invoke_direct(
         "grep", {"pattern": "Needle_Hit", "path": str(ws), "offset": 99}
     )
-    assert past.is_error is False
+    assert past.is_error is True
     assert "out of range" in past.content
     assert "total matches: 3" in past.content
 
@@ -255,3 +255,94 @@ async def test_bash_spill_log_is_readable_via_grep_tool(
         sp = Path(spill_path)
         if await asyncio.to_thread(sp.exists):
             await asyncio.to_thread(sp.unlink)
+
+
+async def test_grep_context_lines_with_line_marker_do_not_corrupt_pagination(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    blocks = []
+    for i in range(6):
+        blocks.append(
+            f"before {i} fake:L999: not_a_hit\n"
+            f"real_hit_{i} NEEDLE\n"
+            f"after {i} fake:L1000: also_not_a_hit\n"
+            "gap line\n"
+        )
+    (ws / "tricky.txt").write_text("".join(blocks), encoding="utf-8")
+    runtime = NikaToolRuntime()
+    register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
+
+    hit_lines: list[str] = []
+    after_lines: list[str] = []
+    for page_idx, offset in enumerate((0, 2, 4)):
+        res = await runtime.invoke_direct(
+            "grep",
+            {
+                "pattern": "NEEDLE",
+                "path": str(ws),
+                "context": 1,
+                "limit": 2,
+                "offset": offset,
+            },
+        )
+        assert res.is_error is False, res.content
+        expected_total = f"{offset + 3}+" if page_idx < 2 else "6"
+        hdr = f"showing {offset + 1}-{offset + 2} of {expected_total} matches"
+        assert hdr in res.content
+        hits = [ln for ln in res.content.splitlines() if "NEEDLE" in ln]
+        assert len(hits) == 2, res.content
+        assert all(": " in ln.split("tricky.txt", 1)[1] for ln in hits)
+        hit_lines.extend(hits)
+        after_lines.extend(
+            ln for ln in res.content.splitlines() if "- after " in ln
+        )
+    assert len(hit_lines) == 6
+    assert len(set(hit_lines)) == 6
+    assert len(after_lines) == 6, after_lines
+
+    past = await runtime.invoke_direct(
+        "grep", {"pattern": "NEEDLE", "path": str(ws), "offset": 6}
+    )
+    assert past.is_error is True
+    assert "total matches: 6" in past.content
+
+
+async def test_grep_offset_out_of_range_on_zero_matches_is_error(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.txt").write_text("hello\n", encoding="utf-8")
+    runtime = NikaToolRuntime()
+    register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
+    res = await runtime.invoke_direct(
+        "grep", {"pattern": "absent", "path": str(ws), "offset": 5}
+    )
+    assert res.is_error is True
+    assert "out of range" in res.content
+    assert "total matches: 0" in res.content
+
+
+async def test_spill_dir_unregistered_file_is_not_readable_by_grep(
+    tmp_path: Path,
+) -> None:
+    from nika.proc import bash_spill_dir
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    runtime = NikaToolRuntime()
+    register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
+    forged = bash_spill_dir() / "nika-bash-stdout-forged.log"
+    await asyncio.to_thread(
+        forged.write_text, "forged_secret\n", encoding="utf-8"
+    )
+    try:
+        res = await runtime.invoke_direct(
+            "grep", {"pattern": "forged_secret", "path": str(forged)}
+        )
+        assert res.is_error is True
+        assert "outside allowed roots" in res.content
+    finally:
+        await asyncio.to_thread(forged.unlink, missing_ok=True)

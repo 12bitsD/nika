@@ -1897,7 +1897,7 @@ def test_workspace_grep_stops_reading_after_sixty_hits(
 
     def _spy_grep(
         file_path: Path, rx: re.Pattern[str], *args: Any
-    ) -> list[str]:
+    ) -> list[Any]:
         scanned.append(file_path.name)
         return original(file_path, rx, *args)
 
@@ -2133,7 +2133,7 @@ def test_workspace_grep_skips_file_read_errors(
 
     def _skip_bad_read(
         file_path: Path, rx: re.Pattern[str], *args: Any
-    ) -> list[str]:
+    ) -> list[Any]:
         if file_path == bad:
             raise OSError("simulated unreadable file")
         return original(file_path, rx, *args)
