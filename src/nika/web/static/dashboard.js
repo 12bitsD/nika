@@ -292,6 +292,7 @@ export class DashboardController {
       return;
     }
     this.opened = false;
+    this._cancelFilterInput();
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
@@ -669,6 +670,7 @@ export class DashboardController {
       }
       this.notifyCardEl.remove();
     }
+    this._cancelFilterInput();
     body.replaceChildren();
     if (focusState) {
       const { el, start, end } = focusState;
@@ -731,10 +733,20 @@ export class DashboardController {
 
   restoreBodyFocus(root, focusKey) {
     const pool = root.querySelectorAll('[data-focus-key]') || [];
-    const target = pool.find(
-      (n) => n.dataset?.focusKey === focusKey && !n.disabled,
-    );
-    target?.focus?.();
+    for (const n of pool) {
+      if (n.dataset?.focusKey === focusKey && !n.disabled) {
+        n.focus?.();
+        return;
+      }
+    }
+  }
+
+  _cancelFilterInput() {
+    if (this.filterSearchTimer) {
+      clearTimeout(this.filterSearchTimer);
+      this.filterSearchTimer = null;
+    }
+    this.filterComposing = false;
   }
 
   kpiCard(label, value, sub, iconSvg) {
@@ -1327,6 +1339,8 @@ export class DashboardController {
     sel.onchange = () => {
       this.automationFilters = { ...this.automationFilters, [key]: sel.value };
       this._saveAutomationFilters();
+      this.lastRenderedView = this.viewKey();
+      this.syncWatchesFilterChrome();
       if (this.watchListEl) {
         this.renderWatchList(this.watchListEl);
       }
@@ -1398,10 +1412,14 @@ export class DashboardController {
     search.setAttribute('aria-label', '搜索自动化任务');
     search.dataset.filterKey = 'q';
     search.dataset.focusKey = 'watch-filter:q';
+    this.filterSearchEl = search;
     search.value = f.q;
     search.addEventListener('compositionstart', () => { this.filterComposing = true; });
     search.addEventListener('compositionend', () => {
       this.filterComposing = false;
+      if (!search.isConnected) {
+        return;
+      }
       this.automationFilters = { ...this.automationFilters, q: search.value };
       this.syncWatchesFilterChrome();
       if (this.watchListEl) {
@@ -1414,6 +1432,10 @@ export class DashboardController {
       }
       clearTimeout(this.filterSearchTimer);
       this.filterSearchTimer = setTimeout(() => {
+        this.filterSearchTimer = null;
+        if (!search.isConnected) {
+          return;
+        }
         this.automationFilters = { ...this.automationFilters, q: search.value };
         this.syncWatchesFilterChrome();
         if (this.watchListEl) {
@@ -1426,6 +1448,7 @@ export class DashboardController {
     const clear = this.el('button', `btn sm subtle${isFiltered ? '' : ' hidden'}`, '清空筛选');
     clear.type = 'button';
     clear.onclick = () => {
+      this._cancelFilterInput();
       this.watchFilter = 'all';
       this.automationFilters = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
       this._saveAutomationFilters();
@@ -1475,6 +1498,14 @@ export class DashboardController {
         }
         btn.classList.toggle('active', f.kind === id);
       }
+    }
+    if (
+      this.filterSearchEl &&
+      !this.filterComposing &&
+      !this.filterSearchTimer &&
+      this.filterSearchEl.value !== (f.q || '')
+    ) {
+      this.filterSearchEl.value = f.q || '';
     }
     if (this.clearFiltersBtn) {
       const isFiltered =
@@ -1649,6 +1680,7 @@ export class DashboardController {
         eff === 'need_decision' ? '去拍板' : '查看会话',
       );
       jump.type = 'button';
+      jump.dataset.focusKey = `watch-action:${wid}:open`;
       jump.onclick = () => {
         this.close();
         this.hooks.onNavigateThread?.(w.owner_thread_key);
@@ -1678,6 +1710,7 @@ export class DashboardController {
     } else if (!isOpenLive) {
       const delBtn = this.el('button', 'btn sm subtle danger', '删除');
       delBtn.type = 'button';
+      delBtn.dataset.focusKey = `watch-action:${wid}:delete`;
       delBtn.onclick = async () => {
         const confirmFn = this.doc.defaultView?.confirm || globalThis.confirm;
         if (typeof confirmFn === 'function' && !confirmFn(`确认删除「${w.name || wid}」？历史会话仍会保留。`)) {

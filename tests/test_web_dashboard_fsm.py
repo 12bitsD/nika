@@ -19,8 +19,14 @@ import {{ DashboardController }} from '{STATIC_URI}dashboard.js';
 
 let timers = [];
 let nextTimerId = 1;
+let activeDash = null;
 globalThis.setTimeout = (fn, ms) => {{
   const id = nextTimerId++;
+  if (activeDash && ms === 200) {{
+    const s = searchBox();
+    const val = s ? s.value : null;
+    activeDash._lastSearchDebounce = {{ value: val, connected: s ? s.isConnected : false }};
+  }}
   timers.push({{ id, fn, ms }});
   return id;
 }};
@@ -38,19 +44,43 @@ function walk(el, pred, out = []) {{
   return out;
 }}
 const proto = Object.getPrototypeOf(fakeDoc.createElement('div'));
+Object.defineProperty(proto, 'isConnected', {{
+  configurable: true,
+  get() {{
+    let cur = this;
+    while (cur) {{
+      if (cur === fakeDoc.body || cur.tagName === 'BODY') return true;
+      if (!cur.parentNode) return Boolean(cur.id && fakeDoc.getElementById(cur.id) === cur);
+      cur = cur.parentNode;
+    }}
+    return false;
+  }},
+}});
 const origReplaceChildren = proto.replaceChildren;
 proto.replaceChildren = function (...nodes) {{
   let cur = fakeDoc.activeElement, inside = false;
   while (cur) {{ if (cur === this) {{ inside = true; break; }} cur = cur.parentNode; }}
+  for (const c of this.children || []) {{ if (c && typeof c === 'object') c.parentNode = null; }}
   origReplaceChildren.call(this, ...nodes);
   if (inside) fakeDoc.activeElement = {{ tagName: 'BODY' }};
 }};
+// Real browsers return a NodeList (iterable, forEach, item, length — NO .find).
+function asNodeList(arr) {{
+  const list = {{
+    length: arr.length,
+    item: (i) => arr[i] ?? null,
+    forEach: (cb, thisArg) => arr.forEach(cb, thisArg),
+    [Symbol.iterator]: () => arr[Symbol.iterator](),
+  }};
+  arr.forEach((el, i) => {{ list[i] = el; }});
+  return list;
+}}
 const origQsa = proto.querySelectorAll;
 proto.querySelectorAll = function (sel) {{
   if (sel === '.dash-hit') {{
-    return walk(this, (e) => e.classList?.contains('dash-hit'));
+    return asNodeList(walk(this, (e) => e.classList?.contains('dash-hit')));
   }}
-  return origQsa.call(this, sel);
+  return asNodeList(Array.from(origQsa.call(this, sel)));
 }};
 // Mirror SVG <rect class="dash-hit" data-focus-key=...> emitted via innerHTML
 // into focusable stub nodes so restoreBodyFocus runs through the real poll path.
@@ -198,12 +228,12 @@ const dash = makeDash(srv);
 dash.open('overview');
 await new Promise((r) => setImmediate(r));
 const body = fakeDoc.getElementById('dashboardBody');
-const upcomingWake = body.querySelectorAll('[data-wake-watch]')
+const upcomingWake = Array.from(body.querySelectorAll('[data-wake-watch]'))
   .find((e) => e.dataset.wakeWatch === 'w1');
 const upcomingBefore = upcomingWake ? upcomingWake.textContent : null;
 now += 70000;
 await dash.refresh(true);
-const upcomingAfter = body.querySelectorAll('[data-wake-watch]')
+const upcomingAfter = Array.from(body.querySelectorAll('[data-wake-watch]'))
   .find((e) => e.dataset.wakeWatch === 'w1')?.textContent || null;
 
 // Focus a chart hit rect, then change chart data on poll; production
@@ -242,6 +272,7 @@ function restore(L) {
   timers = [];
   const srv = baseServer(L.serverVer);
   const dash = makeDash(srv);
+  activeDash = dash;
   dash.tab = L.tab;
   dash.data = clone(L.data);
   dash.watches = clone(L.watches);
@@ -259,13 +290,30 @@ function restore(L) {
     const search = searchBox();
     if (search) {
       search.value = L.searchDomValue;
-      if (L.pendingDebounceValue !== null) {
-        search.listeners.input({ target: search });
-      }
       if (L.composing) {
         search.listeners.compositionstart();
       }
+      if (L.pendingDebounceValue !== null) {
+        search.value = L.pendingDebounceValue;
+        search.listeners.input({ target: search });
+        if (!L.pendingDebounceConnected) {
+          const host = fakeDoc.getElementById('dashboardBody');
+          for (const c of host.children || []) { c.parentNode = null; }
+        }
+      }
     }
+  } else if (L.pendingDebounceValue !== null || L.composing) {
+    const detachedHost = fakeDoc.createElement('div');
+    dash.renderWatchesTab(detachedHost);
+    const staleSearch = walk(detachedHost, (e) => e.dataset?.focusKey === 'watch-filter:q')[0];
+    if (staleSearch) {
+      if (L.composing) staleSearch.listeners.compositionstart();
+      if (L.pendingDebounceValue !== null) {
+        staleSearch.value = L.pendingDebounceValue;
+        staleSearch.listeners.input({ target: staleSearch });
+      }
+    }
+    dash.watchListEl = null;
   }
   if (L.focusKey === 'tab:1') {
     fakeDoc.getElementById('dashTabs').children[1]?.focus();
@@ -296,7 +344,8 @@ function extract(st) {
     detailsOpen: Boolean(body.querySelectorAll('details')[0]?.open),
     scrollTop: body.scrollTop,
     searchDomValue: search ? search.value : '',
-    pendingDebounceValue: timers.length ? 'Al' : null,
+    pendingDebounceValue: dash._lastSearchDebounce?.value ?? null,
+    pendingDebounceConnected: dash._lastSearchDebounce?.connected ?? null,
     composing: Boolean(dash.filterComposing),
     focusKey,
     clearHidden: dash.clearFiltersBtn ? dash.clearFiltersBtn.classList.contains('hidden') : null,
@@ -307,7 +356,7 @@ function extract(st) {
 function keyOf(L) {
   return JSON.stringify([
     L.tab, L.lastRenderedView, L.lastDataSig, L.serverVer, L.watches,
-    L.filters, L.searchDomValue, L.pendingDebounceValue, L.composing,
+    L.filters, L.searchDomValue, L.pendingDebounceValue, L.pendingDebounceConnected, L.composing,
     L.detailsOpen, L.scrollTop, L.focusKey, L.clearHidden,
   ]);
 }
@@ -328,7 +377,14 @@ function check(prev, next, action, searchSurvived, trace) {
     }
   }
   if (action === 'poll_changed' && next.serverVer === 99 && next.tab === 'watches') {
-    const alphaFilteredOut = next.tab === 'watches' && next.filters.q && !'alpha'.includes(next.filters.q.toLowerCase());
+    const f = next.filters;
+    const alphaFilteredOut = next.tab === 'watches' && (
+      (f.q && !'alpha'.includes(f.q.toLowerCase())) ||
+      f.kind === 'schedule' ||
+      ['paused', 'failed', 'done', 'sleeping', 'need_decision'].includes(f.status) ||
+      f.target === 'feishu_dm' ||
+      Boolean(f.group)
+    );
     if (!alphaFilteredOut && !next.renderedWake99) record('I2_STALE_AFTER_CHANGE', trace, 'wake_count=99 not rendered');
     if (next.watches[0].wake_count !== 99) record('I2_MODEL_NOT_UPDATED', trace, 'watches state not updated');
     if (prev.detailsOpen !== next.detailsOpen || prev.scrollTop !== next.scrollTop) {
@@ -336,7 +392,7 @@ function check(prev, next, action, searchSurvived, trace) {
     }
     if (prev.focusKey !== next.focusKey) record('I2_CHANGED_LOST_FOCUS', trace, 'focus lost');
   }
-  if (next.tab === 'watches' && next.pendingDebounceValue === null && !next.composing) {
+  if (next.tab === 'watches' && (next.pendingDebounceValue === null || !next.pendingDebounceConnected) && !next.composing) {
     if (next.searchDomValue !== next.filters.q) {
       record('I3_SEARCH_DIVERGES_FROM_FILTER', trace, `input=${JSON.stringify(next.searchDomValue)} vs q=${JSON.stringify(next.filters.q)}`);
     }
@@ -353,6 +409,7 @@ function check(prev, next, action, searchSurvived, trace) {
 
 const initSrv = baseServer(2);
 const baseDash = makeDash(initSrv);
+activeDash = baseDash;
 baseDash.tab = 'watches';
 baseDash.data = clone(initSrv.dashData);
 baseDash.watches = clone(initSrv.watches);
@@ -420,6 +477,25 @@ while (queue.length) {
         searchBox().listeners.compositionend();
       });
     }
+    await step('click_kind_seg', async (st) => {
+      st.dash.filterKindBtns[st.dash.automationFilters.kind === 'schedule' ? 'all' : 'schedule'].onclick();
+    });
+    await step('click_clear_filters', async (st) => {
+      st.dash.clearFiltersBtn.onclick();
+    });
+    for (const [key, val, alt] of [['status', 'paused', 'active'], ['target', 'web', 'all'], ['group', 'ungrouped', '']]) {
+      await step(`change_${key}_select`, async () => {
+        const sel = walk(fakeDoc.getElementById('dashboardBody'), (e) => e.dataset?.filterKey === key)[0];
+        sel.value = sel.value === val ? alt : val;
+        sel.onchange();
+      });
+    }
+  }
+  if (L.composing) {
+    await step('ime_switch_away_back', async (st) => {
+      st.dash.switchTab('overview');
+      st.dash.switchTab('watches');
+    });
   }
   if (L.pendingDebounceValue !== null) {
     await step('debounce_fire', async () => { fireTimers(); });
@@ -430,3 +506,86 @@ process.stdout.write(JSON.stringify({ states, edges, violations, traces }));
     )
     assert out["violations"] == {}, out
     assert out["states"] >= 100, out
+
+
+def test_dashboard_debounce_and_ime_reset_on_clear_kind_tab_and_close() -> None:
+    out = run_web_module(
+        _DOM_FIDELITY
+        + """
+const srv = baseServer(2);
+const dash = makeDash(srv);
+dash.open('watches');
+await new Promise((r) => setImmediate(r));
+
+// 1. Type then click clear filters before 200ms debounce fires.
+let s = searchBox();
+s.focus();
+s.value = 'Al';
+s.listeners.input({ target: s });
+dash.clearFiltersBtn.onclick();
+fireTimers();
+const qAfterClear = dash.automationFilters.q;
+const domAfterClear = searchBox()?.value;
+
+// 2. Type then click a type segment button.
+s = searchBox();
+s.focus();
+s.value = 'Be';
+s.listeners.input({ target: s });
+dash.filterKindBtns.schedule.onclick();
+fireTimers();
+const qAfterKind = dash.automationFilters.q;
+const kindAfterKind = dash.automationFilters.kind;
+
+// 3. Type then switch tab away and back.
+s = searchBox();
+s.focus();
+s.value = 'Zz';
+s.listeners.input({ target: s });
+dash.switchTab('overview');
+fireTimers();
+const qAfterSwitch = dash.automationFilters.q;
+
+// 4. IME composition interrupted by tab switch must not wedge filterComposing.
+dash.switchTab('watches');
+s = searchBox();
+s.focus();
+s.listeners.compositionstart();
+s.value = 'zh';
+s.listeners.input({ target: s });
+dash.switchTab('overview');
+dash.switchTab('watches');
+s = searchBox();
+s.focus();
+s.value = 'Al';
+s.listeners.input({ target: s });
+fireTimers();
+const qAfterImeInterrupted = dash.automationFilters.q;
+const composingAfter = dash.filterComposing;
+
+// 5. Select onchange must sync lastRenderedView + chrome so next quiet poll
+//    does not take the full-rebuild path.
+const body = fakeDoc.getElementById('dashboardBody');
+const statusSel = walk(body, (e) => e.dataset?.filterKey === 'status')[0];
+statusSel.value = 'running';
+statusSel.onchange();
+const sigSyncedAfterSelect = dash.lastRenderedView === dash.viewKey();
+const firstBefore = body.children[0];
+await dash.refresh(true);
+const skippedFullRebuild = body.children[0] === firstBefore;
+dash.close();
+process.stdout.write(JSON.stringify({
+  qAfterClear, domAfterClear, qAfterKind, kindAfterKind, qAfterSwitch,
+  qAfterImeInterrupted, composingAfter, sigSyncedAfterSelect, skippedFullRebuild,
+}));
+"""
+    )
+    assert out["qAfterClear"] == "", out
+    assert out["domAfterClear"] == "", out
+    assert out["qAfterKind"] == "", out
+    assert out["kindAfterKind"] == "schedule", out
+    assert out["qAfterSwitch"] == "", out
+    assert out["qAfterImeInterrupted"] == "Al", out
+    assert out["composingAfter"] is False, out
+    assert out["sigSyncedAfterSelect"] is True, out
+    assert out["skippedFullRebuild"] is True, out
