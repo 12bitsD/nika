@@ -1,7 +1,7 @@
 // Rich rendering for sent-message '@' reference chips and chat Markdown images.
 // Leaf-level module: no imports from composer, turns, or app (zero cycles).
 
-import { isImagePath, isPreviewablePath } from './file_kinds.js';
+import { extOf, isImagePath, isPreviewablePath } from './file_kinds.js';
 import {
   parseMentionTokens,
   sanitizeMentionLabel,
@@ -12,7 +12,19 @@ const ATTACHMENT_SRC_RE = /^\/api\/attachments\/([A-Za-z0-9_-]{1,128})$/;
 const WORKSPACE_RAW_RE = /^\/api\/threads\/([^/?#]+)\/workspace\/raw\?(.+)$/;
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HTTP_RE = /^https?:\/\//i;
-const CTRL_RE = /[\u0000-\u001f\u007f]+/g;
+const CTRL_STRIP_RE = /[\u0000-\u001f\u007f]+/g;
+const CTRL_TEST_RE = /[\u0000-\u001f\u007f]/;
+const IMAGE_MIME_BY_EXT = Object.freeze({
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+});
+
+function inferImageMime(name) {
+  return IMAGE_MIME_BY_EXT[extOf(name)] || '';
+}
 
 function blockedImage() {
   return { kind: 'blocked', src: '' };
@@ -26,7 +38,7 @@ export function resolveChatImageSource(
   if (!raw || raw.length > 2048) {
     return blockedImage();
   }
-  const compact = raw.replace(CTRL_RE, '');
+  const compact = raw.replace(CTRL_STRIP_RE, '');
   if (SCHEME_RE.test(compact) && !HTTP_RE.test(compact)) {
     return blockedImage();
   }
@@ -43,7 +55,7 @@ export function resolveChatImageSource(
     if (!parsed || parsed.path !== rel || !isImagePath(rel)) {
       return blockedImage();
     }
-    if (target && (target.includes('..') || CTRL_RE.test(target))) {
+    if (target && (target.includes('..') || CTRL_TEST_RE.test(target))) {
       return blockedImage();
     }
     return { kind: 'workspace', src: raw, path: rel, target };
@@ -112,6 +124,7 @@ export function createChatImageLazyLoader() {
           threshold: 0.01,
         });
       }
+      img._chatUnobserve = () => io?.unobserve?.(img);
       io.observe(img);
     },
     disconnect() {
@@ -154,11 +167,12 @@ function wireChatImage(img, resolved, alt, opts) {
     'error',
     () => {
       img.classList.add('hidden');
-      if (img.parentNode && !img.parentNode.querySelector?.('.chat-img-error')) {
+      if (img.parentNode && !img._chatHelper) {
         const note = opts.doc.createElement('span');
         note.className = 'chat-img-note chat-img-error';
         note.setAttribute('role', 'note');
         note.textContent = '图片无法加载：' + alt;
+        img._chatHelper = note;
         img.parentNode.insertBefore(note, img);
       }
     },
@@ -171,10 +185,11 @@ function wireChatImage(img, resolved, alt, opts) {
       onPreviewPath(resolved.path, resolved.target ? { target: resolved.target } : {});
       return;
     }
+    const name = alt || 'image';
     onOpenAttachment?.({
       url: resolved.src,
-      name: alt || 'image.png',
-      mime: 'image/png',
+      name,
+      mime: inferImageMime(resolved.path || name),
     });
   };
   img.addEventListener?.('click', open);
@@ -186,6 +201,14 @@ function wireChatImage(img, resolved, alt, opts) {
 }
 
 function hardenChatImage(img, doc, opts) {
+  if (
+    img?.dataset?.chatHardened === '1' ||
+    img?.getAttribute?.('data-chat-hardened') === '1'
+  ) {
+    return 0;
+  }
+  img.dataset.chatHardened = '1';
+  img.setAttribute('data-chat-hardened', '1');
   const raw = String(img.getAttribute?.('src') || '').trim();
   const alt = sanitizeMentionLabel(img.getAttribute?.('alt') || '') || '图片';
   removeSrc(img);
@@ -214,6 +237,7 @@ function hardenChatImage(img, doc, opts) {
       ev?.preventDefault?.();
       ev?.stopPropagation?.();
       btn.remove();
+      img._chatHelper = null;
       img.classList.remove('hidden');
       wireChatImage(img, resolved, alt, opts);
       if (opts.lazyLoader?.load) {
@@ -222,6 +246,7 @@ function hardenChatImage(img, doc, opts) {
         img.setAttribute('src', resolved.src);
       }
     });
+    img._chatHelper = btn;
     img.parentNode?.insertBefore(btn, img);
     return 0;
   }
@@ -247,7 +272,7 @@ export function mountChatImages(root, doc, opts = {}) {
   return count;
 }
 
-function buildMentionChip(tok, doc, { onSelectThread, onSwitchAgent } = {}) {
+function buildMentionChip(tok, doc, { onSelectThread } = {}) {
   const clickable = tok.kind === 'file' || tok.kind === 'thread';
   const chip = doc.createElement(clickable ? 'button' : 'span');
   if (clickable) {
@@ -279,8 +304,6 @@ function buildMentionChip(tok, doc, { onSelectThread, onSwitchAgent } = {}) {
       ev?.stopPropagation?.();
       onSelectThread?.(tok.threadKey);
     });
-  } else if (onSwitchAgent) {
-    chip.addEventListener?.('click', () => onSwitchAgent(tok.agent));
   }
   return chip;
 }

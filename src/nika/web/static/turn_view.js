@@ -1000,7 +1000,6 @@ export class TurnView {
     content.className = 'user-line-text';
     renderUserMessageText(content, text, this.doc, {
       onSelectThread: (tk) => this.onSelectThread?.(tk),
-      onSwitchAgent: (spec) => this.onSwitchAgent?.(spec),
     });
     el.append(sign, content);
     const entry = {
@@ -1012,6 +1011,23 @@ export class TurnView {
       explicitSource: Boolean(opts.source),
     };
     this.userLines.push({ el, raw: entry.text, copyBtn: null });
+    el.addEventListener?.('copy', (ev) => {
+      const sel = this.doc.getSelection?.();
+      if (sel && sel.isCollapsed) {
+        return;
+      }
+      if (
+        sel &&
+        ((sel.anchorNode && !nodeContains(el, sel.anchorNode)) ||
+          (sel.focusNode && !nodeContains(el, sel.focusNode)))
+      ) {
+        return;
+      }
+      if (ev?.clipboardData?.setData) {
+        ev.preventDefault?.();
+        ev.clipboardData.setData('text/plain', entry.text);
+      }
+    });
     if (!isSteer && this.isTopLevel) {
       const copyBtn = this.doc.createElement('button');
       copyBtn.type = 'button';
