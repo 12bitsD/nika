@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import re
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_markdown_escapes_fenced_code_and_renders_blocks() -> None:
@@ -2304,9 +2304,9 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
     import re
     from html.parser import HTMLParser
 
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    static_dir = REPO_ROOT / "src" / "nika" / "static"
+    static_dir = REPO_ROOT / "src" / "nika" / "web" / "static"
 
     class _Tree(HTMLParser):
         def __init__(self) -> None:
@@ -2371,9 +2371,9 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
 
 def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
     """网关模型下拉挂在输入框下方（不用原生 datalist），支持过滤与键盘。"""
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    index_path = REPO_ROOT / "src/nika/static/index.html"
+    index_path = REPO_ROOT / "src/nika/web/static/index.html"
     html = index_path.read_text(encoding="utf-8")
     assert "<datalist" not in html and 'list="remoteModelList"' not in html
     assert 'id="modelCfgSuggest"' in html
@@ -2440,9 +2440,9 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     """拉取后展示常驻网关模型列表，一键填入，保存后保留且不挡提示。"""
     import re
 
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    index_path = REPO_ROOT / "src/nika/static/index.html"
+    index_path = REPO_ROOT / "src/nika/web/static/index.html"
     html = index_path.read_text(encoding="utf-8")
     status_pos = html.index('id="modelCfgStatus"')
     grid_pos = html.index('class="model-cfg-grid"')
@@ -2493,7 +2493,7 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
 
 
 def test_web_im_settings_scoped_panel_moved_out_of_global_modal() -> None:
-    html = (REPO_ROOT / "src/nika/static/index.html").read_text(encoding="utf-8")
+    html = (REPO_ROOT / "src/nika/web/static/index.html").read_text(encoding="utf-8")
     assert 'id="imBtn"' not in html
     assert 'id="settingsTabIm"' not in html
     assert 'id="imCfgPanel"' not in html
@@ -2852,7 +2852,7 @@ def test_peer_origin_sign_uses_pill_class_not_fixed_avatar() -> None:
         "}));"
     )
     assert blank == {"text": "你", "isOrigin": False}
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     assert re.search(
         r"\.user-line \.prompt-sign\.prompt-sign-origin\s*\{[^}]*width:\s*auto",
         css,
@@ -2900,9 +2900,9 @@ def test_sidebar_truncates_titles_to_20_chars_and_renames_inline() -> None:
 
 
 def test_thread_list_css_prevents_horizontal_overflow() -> None:
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     list_rule = css.split(".thread-list {", 1)[1].split("}", 1)[0]
@@ -2912,7 +2912,7 @@ def test_thread_list_css_prevents_horizontal_overflow() -> None:
 
 
 def test_styles_css_braces_are_balanced_outside_comments_and_strings() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     stripped = re.sub(
         r'/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
         "",

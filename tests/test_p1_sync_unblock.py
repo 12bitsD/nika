@@ -19,15 +19,15 @@ from nextloop import (
     Message,
     NewEvent,
 )
-from support import (
+
+import nika.storage.search_index as search_index
+from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.models.models import VisionModelProvider
+from tests.support import (
     StaticModelProvider,
     build_ledger_store,
     chat_message_payload,
 )
-
-import nika.search_index as search_index
-from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.models import VisionModelProvider
 
 _PNG_1X1 = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMC"
@@ -343,7 +343,7 @@ async def test_t11_search_index_offloads_cleaning_and_batches_prior_selects(
 
 
 async def test_t11b_concurrent_watermark_recheck_prevents_duplicate_work(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     storage = build_ledger_store(tmp_path / "race.db")
     ledger = storage.ledger
@@ -355,7 +355,7 @@ async def test_t11b_concurrent_watermark_recheck_prevents_duplicate_work(
     async def _gated_to_thread(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         nonlocal prepared_count
         result = await real_to_thread(fn, *args, **kwargs)
-        if getattr(fn, "__module__", "") == "nika.search_index":
+        if getattr(fn, "__module__", "") == "nika.storage.search_index":
             prepared_count += 1
             if prepared_count >= 2:
                 both_prepared.set()
@@ -364,14 +364,13 @@ async def test_t11b_concurrent_watermark_recheck_prevents_duplicate_work(
 
     if not hasattr(search_index, "index_search_backlog"):
         pytest.fail("search_index.index_search_backlog missing")
-    orig_asyncio = search_index.asyncio
 
     class _AsyncioProxy:
         @staticmethod
         def to_thread(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
             return _gated_to_thread(fn, *args, **kwargs)
 
-    search_index.asyncio = _AsyncioProxy()  # type: ignore[assignment]
+    monkeypatch.setattr(search_index, "asyncio", _AsyncioProxy())
     try:
         r1, r2 = await asyncio.gather(
             ledger.index_search_backlog(max_rows=500),
@@ -389,7 +388,6 @@ async def test_t11b_concurrent_watermark_recheck_prevents_duplicate_work(
 
         assert await ledger._submit(_doc_count) == 25
     finally:
-        search_index.asyncio = orig_asyncio  # type: ignore[assignment]
         await storage.close()
 
 

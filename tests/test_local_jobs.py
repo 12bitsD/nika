@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 from nextloop import utc_now
-from support import assert_process_died, wait_for_condition
 
 from nika.contracts import (
     CONSULT_FORBIDDEN_TOOLS,
@@ -20,16 +19,17 @@ from nika.contracts import (
     SpecialistId,
     TaskKind,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.db import NikaLedger
-from nika.local_jobs import (
+from nika.storage.db import NikaLedger
+from nika.workspace.local_jobs import (
     MAX_LOCAL_JOB_LOG_BYTES,
     LocalJobManager,
     _clamp_timeout,
     register_local_job_tools,
 )
-from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import assert_process_died, wait_for_condition
 
 
 def _job_env() -> dict[str, str]:
@@ -81,7 +81,7 @@ async def _wait_terminal(
 async def test_local_detach_runs_and_job_ctl_reads_status_and_logs(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     runtime, manager = _job_runtime(tmp_path, ledger)
     try:
         res = await runtime.invoke_direct(
@@ -94,7 +94,7 @@ async def test_local_detach_runs_and_job_ctl_reads_status_and_logs(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         info = await _wait_terminal(manager, job_id)
         assert info["status"] == "exited"
         assert info["exit_code"] == 3
@@ -123,7 +123,7 @@ async def test_local_detach_runs_and_job_ctl_reads_status_and_logs(
 async def test_local_detach_large_output_trims_log_without_pipe_deadlock(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     runtime, manager = _job_runtime(tmp_path, ledger)
     try:
         script = (
@@ -139,7 +139,7 @@ async def test_local_detach_large_output_trims_log_without_pipe_deadlock(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         info = await asyncio.wait_for(_wait_terminal(manager, job_id), 15)
         assert info["status"] == "exited"
         assert info["exit_code"] == 0
@@ -155,7 +155,7 @@ async def test_local_detach_large_output_trims_log_without_pipe_deadlock(
 async def test_local_detach_timeout_kills_entire_process_group(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     runtime, manager = _job_runtime(tmp_path, ledger)
     try:
         res = await runtime.invoke_direct(
@@ -168,10 +168,10 @@ async def test_local_detach_timeout_kills_entire_process_group(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         info = await _wait_terminal(manager, job_id)
         assert info["status"] == "timeout"
-        await assert_process_died(int(info["pgid"]))
+        await assert_process_died(int(info["pgid"]))  # type: ignore[call-overload]
     finally:
         await manager.close()
         await ledger.close()
@@ -180,7 +180,7 @@ async def test_local_detach_timeout_kills_entire_process_group(
 async def test_job_ctl_kill_terminates_running_local_job_group(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     runtime, manager = _job_runtime(tmp_path, ledger)
     try:
         res = await runtime.invoke_direct(
@@ -192,7 +192,7 @@ async def test_job_ctl_kill_terminates_running_local_job_group(
             },
         )
         assert not res.is_error, res.content
-        job_id = str(res.structured["job_id"])
+        job_id = str(res.structured["job_id"])  # type: ignore[index]
         killed = await runtime.invoke_direct(
             "job_ctl", {"action": "kill", "job_id": job_id}
         )
@@ -213,7 +213,7 @@ async def test_job_ctl_kill_terminates_running_local_job_group(
 async def test_local_jobs_reconcile_marks_dead_pgid_and_kills_survivor(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     home = tmp_path / "home"
     home.mkdir()
     dead = await asyncio.create_subprocess_exec(
@@ -229,7 +229,7 @@ async def test_local_jobs_reconcile_marks_dead_pgid_and_kills_survivor(
     try:
         for jid, pid in (("job_dead", dead.pid), ("job_live", live.pid)):
             await ledger._run_write(
-                lambda conn, jid=jid, pid=pid: conn.execute(
+                lambda conn, jid=jid, pid=pid: conn.execute(  # type: ignore[misc]
                     "INSERT INTO local_jobs (job_id, pgid, status, command, "
                     "cwd, created_at, log_path) "
                     "VALUES (?, ?, 'running', 'sleep', '', ?, ?)",
@@ -256,7 +256,7 @@ async def test_local_jobs_reconcile_marks_dead_pgid_and_kills_survivor(
 def test_job_ctl_registered_in_declared_tools_and_roles(tmp_path: Path) -> None:
     assert "job_ctl" in ALL_DECLARED_TOOLS
     assert "job_ctl" in CONSULT_FORBIDDEN_TOOLS
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     runtime = NikaToolRuntime()
     runtime.bind_session(
         SessionIdentity(
@@ -314,7 +314,7 @@ async def test_reconcile_keeps_orphan_group_alive_after_leader_exits(
 async def test_close_preserves_job_and_reconcile_reattaches_exit_waiter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika import local_jobs as lj_mod
+    from nika.workspace import local_jobs as lj_mod
 
     monkeypatch.setattr(lj_mod, "_ADOPTED_POLL_SECONDS", 0.05)
     ledger = NikaLedger(tmp_path / "survive.db")
@@ -344,7 +344,7 @@ async def test_close_preserves_job_and_reconcile_reattaches_exit_waiter(
 async def test_reconcile_timeout_and_kill_guards_recycled_pgid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika import local_jobs as lj_mod
+    from nika.workspace import local_jobs as lj_mod
 
     monkeypatch.setattr(lj_mod, "_ADOPTED_POLL_SECONDS", 0.05)
     ledger = NikaLedger(tmp_path / "guard.db")

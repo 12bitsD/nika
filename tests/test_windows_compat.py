@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -14,15 +15,10 @@ from typing import Any
 import pytest
 
 from nika import proc as proc_module
-from nika import watches as watches_module
-from nika import wiki as wiki_module
-from nika import workspace_browser as wb_module
+from nika.core.tools import NikaToolRuntime
 from nika.daemon import lifecycle as lifecycle_module
-from nika.ledger_records import WatchRecord
-from nika.proc import BoundedProcessResult, run_bounded_process
-from nika.tools import NikaToolRuntime
-from nika.web_ui import _STATIC_DIR
-from nika.wiki import (
+from nika.memory import wiki as wiki_module
+from nika.memory.wiki import (
     WikiUpsertSpec,
     _atomic_write_nofollow,
     _read_file_nofollow,
@@ -30,8 +26,13 @@ from nika.wiki import (
     format_read_slice,
     register_read_tool,
 )
-from nika.workspace import WorkspaceMount, register_workspace_tools
-from nika.workspace_browser import (
+from nika.proc import BoundedProcessResult, run_bounded_process
+from nika.storage.ledger_records import WatchRecord
+from nika.watch import watches as watches_module
+from nika.web.web_ui import _STATIC_DIR
+from nika.workspace import workspace_browser as wb_module
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace.workspace_browser import (
     EffectiveRoot,
     WorkspaceFsError,
     read_raw_file,
@@ -70,7 +71,9 @@ def test_read_without_dir_fd(
     assert "L1: hello portable" in wiki_module.format_read_slice(
         tmp_path / "sample.md", None, None
     )
-    assert "sample.md" in str(wiki_module.format_read_slice(tmp_path, None, None))
+    assert "sample.md" in str(
+        wiki_module.format_read_slice(tmp_path, None, None)
+    )
 
 
 def test_wiki_upsert_without_dir_fd(
@@ -245,10 +248,10 @@ def test_no_dir_fd_workspace_browser_maps_symlink_to_403(
         return real_resolve(self, *a, **k)
 
     monkeypatch.setattr(Path, "lstat", _junction_dir_stat)
-    monkeypatch.setattr(wb_module.os, "lstat", _junction_dir_stat)
+    monkeypatch.setattr(os, "lstat", _junction_dir_stat)
     monkeypatch.setattr(Path, "resolve", _junction_resolve)
     monkeypatch.setattr(
-        wb_module.os.path, "isjunction", lambda *_a: False, raising=False
+        os.path, "isjunction", lambda *_a: False, raising=False
     )
     with pytest.raises(WorkspaceFsError) as junction_exc:
         read_raw_file(eff, "escape/secret.md")
@@ -261,11 +264,11 @@ async def test_windows_taskkill_failure_falls_back_to_proc_kill(
     caplog: pytest.LogCaptureFixture,
     mode: str,
 ) -> None:
-    monkeypatch.setattr(proc_module.os, "name", "nt")
+    monkeypatch.setattr(os, "name", "nt")
     calls: dict[str, Any] = {}
     killed: list[int] = []
 
-    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls["cmd"] = cmd
         calls["kwargs"] = kwargs
         if mode == "timeout":
@@ -284,7 +287,7 @@ async def test_windows_taskkill_failure_falls_back_to_proc_kill(
     async def _done_comm() -> tuple[bytes, bytes, int]:
         return b"", b"", 0
 
-    monkeypatch.setattr(proc_module.subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
     comm = asyncio.create_task(_done_comm())
     with caplog.at_level(logging.WARNING):
         fake_proc: Any = _FakeProc()
@@ -388,9 +391,9 @@ process.exit(0);
 async def test_windows_watch_check_prefers_sys_executable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(watches_module.os, "name", "nt")
+    monkeypatch.setattr(os, "name", "nt")
     stub = "C:/Users/u/AppData/Local/Microsoft/WindowsApps/python.exe"
-    monkeypatch.setattr(watches_module.shutil, "which", lambda *a, **k: stub)
+    monkeypatch.setattr(shutil, "which", lambda *a, **k: stub)
     seen_argv: list[list[str]] = []
 
     async def _fake_run(argv: list[str], **kwargs: Any) -> BoundedProcessResult:
@@ -451,7 +454,7 @@ async def test_wait_stop_signal_falls_back_to_signal_handler(
         captured["handler"] = handler
         return prior
 
-    monkeypatch.setattr(lifecycle_module.signal, "signal", _fake_signal)
+    monkeypatch.setattr(signal, "signal", _fake_signal)
     task = asyncio.create_task(lifecycle_module._wait_stop_signal())
     try:
         await asyncio.sleep(0)
@@ -473,8 +476,9 @@ def test_runtime_spec_and_package_data_cover_static_assets() -> None:
         (repo / "pyproject.toml").read_text(encoding="utf-8")
     )
     patterns = pyproject["tool"]["setuptools"]["package-data"]["nika"]
-    assert "static/*" in patterns
-    assert "static/vendor/*" in patterns
+    assert "web/static/*" in patterns
+    assert "web/static/vendor/*" in patterns
+    assert "web/static/vendor/fonts/*" in patterns
     for rel in (
         "index.html",
         "app.js",
@@ -482,11 +486,22 @@ def test_runtime_spec_and_package_data_cover_static_assets() -> None:
         "vendor/marked.esm.js",
         "vendor/purify.es.js",
         "vendor/hljs-core.js",
+        "vendor/katex.min.css",
+        "vendor/LICENSE-katex.txt",
+        "vendor/LICENSE-mermaid.txt",
+        "vendor/fonts/KaTeX_Main-Regular.woff2",
     ):
         asset = _STATIC_DIR / rel
         assert asset.is_file()
         # PyInstaller collect_data_files("nika") bundles all non-Python files.
         assert asset.suffix not in {".py", ".pyc", ".pyo", ".pyd", ".so"}
+    import re
+
+    css = (_STATIC_DIR / "vendor/katex.min.css").read_text(encoding="utf-8")
+    font_refs = sorted(set(re.findall(r"url\((fonts/[A-Za-z0-9_.-]+)\)", css)))
+    assert len(font_refs) >= 20
+    for rel in font_refs:
+        assert (_STATIC_DIR / "vendor" / rel).is_file(), rel
 
 
 def test_resolve_dir_nofollow_rejects_ads_and_trailing_dot_segments(
@@ -494,7 +509,7 @@ def test_resolve_dir_nofollow_rejects_ads_and_trailing_dot_segments(
 ) -> None:
     import pytest
 
-    from nika.workspace import resolve_dir_nofollow
+    from nika.workspace.workspace import resolve_dir_nofollow
 
     for bad in ("a:b", "a/b", "a\\b", "dir.", "dir ", ".. "):
         with pytest.raises(PermissionError):
