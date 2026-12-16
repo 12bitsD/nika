@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 from nextloop import EventType, Message, NewEvent, SurfaceOp
 from nextloop.events.codec import message_to_data
 
@@ -545,3 +546,262 @@ def test_compaction_daily_chart_svg_handles_empty_and_rich() -> None:
         "process.stdout.write(JSON.stringify({ emptyOk: empty.startsWith('<svg'), richOk: rich.startsWith('<svg') && !/NaN|Infinity/.test(rich), hits: (rich.match(/dash-hit/g) || []).length }));"
     )
     assert out == {"emptyOk": True, "richOk": True, "hits": 2}
+
+
+async def test_fork_inherited_compactions_deduped_by_event_id(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "fork_dedup.db"
+    cases_dir = tmp_path / "cases"
+    now = datetime.now(UTC)
+    init_ledger = NikaLedger(db_path)
+    await init_ledger.close()
+    from nextloop import SQLiteEventStore
+
+    store = SQLiteEventStore(str(db_path))
+    shared_eid = "evt_shared_pre_fork_compaction"
+    for sid, updated in (
+        ("sess_orig", (now - timedelta(hours=10)).isoformat()),
+        ("sess_fork", (now - timedelta(hours=1)).isoformat()),
+    ):
+        epoch, _, _ = await store.attach_writer(sid, force=True)
+        # fork_ops copies pre-fork events with fresh event_ids (globally UNIQUE)
+        # while preserving seq, occurred_at, and payload verbatim.
+        await store.append(
+            sid,
+            epoch,
+            1,
+            [
+                NewEvent(
+                    EventType.TURN_START,
+                    1,
+                    0,
+                    payload={},
+                    event_id=f"evt_turn_{sid}",
+                ),
+                NewEvent(
+                    EventType.ASSISTANT_ATTEMPT,
+                    1,
+                    1,
+                    attempt=1,
+                    payload={
+                        "status": "success",
+                        "purpose": "compaction",
+                        "usage": {
+                            "input_tokens": 567_438,
+                            "output_tokens": 3_466,
+                            "cached_input_tokens": 0,
+                        },
+                        "duration_ms": 40000.0,
+                    },
+                    event_id=f"evt_att_{sid}",
+                ),
+                NewEvent(
+                    EventType.COMPACTION,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={
+                        "summary": "fork 前共享的压缩摘要",
+                        "ledger": "- 不要 push",
+                        "source_seqs": [[1, 1]],
+                    },
+                    event_id=f"{shared_eid}_{sid}",
+                ),
+                NewEvent(
+                    EventType.TURN_END,
+                    1,
+                    1,
+                    payload={"status": "succeeded"},
+                    event_id=f"evt_end_{sid}",
+                ),
+            ],
+        )
+        shared_time = (now - timedelta(hours=12)).isoformat()
+        raw = sqlite3.connect(db_path)
+        raw.execute(
+            "UPDATE session_events SET occurred_at = ? WHERE session_id = ? AND turn = 1",
+            (shared_time, sid),
+        )
+        raw.execute(
+            "UPDATE session_events SET occurred_at = ? WHERE session_id = ? AND turn = 2",
+            (updated, sid),
+        )
+        raw.commit()
+        raw.close()
+
+    # Add one post-fork compaction unique to sess_fork.
+    epoch, seq, _ = await store.attach_writer("sess_fork", force=True)
+    await store.append(
+        "sess_fork",
+        epoch,
+        seq + 1,
+        [
+            NewEvent(EventType.TURN_START, 2, 0, payload={}),
+            NewEvent(
+                EventType.ASSISTANT_ATTEMPT,
+                2,
+                1,
+                attempt=1,
+                payload={
+                    "status": "success",
+                    "purpose": "compaction",
+                    "usage": {
+                        "input_tokens": 200_000,
+                        "output_tokens": 1_000,
+                        "cached_input_tokens": 0,
+                    },
+                    "duration_ms": 20000.0,
+                },
+            ),
+            NewEvent(
+                EventType.COMPACTION,
+                2,
+                1,
+                surface_op=SurfaceOp.EPOCH,
+                payload={
+                    "summary": "fork 后独立压缩摘要",
+                    "ledger": "- 不要 push",
+                    "source_seqs": [[2, 2]],
+                },
+                event_id="evt_fork_only_compaction",
+            ),
+            NewEvent(EventType.TURN_END, 2, 1, payload={"status": "succeeded"}),
+        ],
+    )
+    store.close()
+    raw = sqlite3.connect(db_path)
+    raw.executemany(
+        "INSERT INTO tasks(task_id, session_id, thread_key, kind, specialist, depth, "
+        "status, prompt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (
+                "task_orig",
+                "sess_orig",
+                "web:orig",
+                "ingress",
+                "coder",
+                0,
+                "done",
+                "orig",
+                (now - timedelta(hours=10)).isoformat(),
+                (now - timedelta(hours=10)).isoformat(),
+            ),
+            (
+                "task_fork",
+                "sess_fork",
+                "web:fork",
+                "ingress",
+                "coder",
+                0,
+                "done",
+                "fork",
+                (now - timedelta(hours=1)).isoformat(),
+                (now - timedelta(hours=1)).isoformat(),
+            ),
+        ],
+    )
+    raw.execute(
+        "UPDATE session_events SET occurred_at = ? WHERE session_id = 'sess_fork' AND turn = 2",
+        ((now - timedelta(hours=1)).isoformat(),),
+    )
+    raw.commit()
+    raw.close()
+
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            data = (
+                await client.get("/api/dashboard/compactions?days=30")
+            ).json()
+            assert data["kpi"]["total_count"] == 2
+            assert data["kpi"]["input_tokens"] == 767_438
+            shared = [
+                r
+                for r in data["recent"]
+                if r["summary_preview"] == "fork 前共享的压缩摘要"
+            ]
+            assert len(shared) == 1
+            assert shared[0]["session_id"] == "sess_fork"
+    finally:
+        await ledger.close()
+
+
+async def test_archive_body_cap_ratio_fallback_and_offloop_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import nika.web.http_compaction as hc
+
+    db_path = tmp_path / "hardening.db"
+    cases_dir = tmp_path / "cases"
+    seeded = await _seed_compaction_db(db_path)
+    sid2 = seeded["sids"]["v2"]
+    seq2 = seeded["seqs"]["v2"]
+
+    # Inject bugged pre/post tokens (post >= pre, ratio 0) like the pre-fix core.
+    raw = sqlite3.connect(db_path)
+    row = raw.execute(
+        "SELECT payload_json FROM session_events WHERE session_id = ? AND seq = ?",
+        (sid2, seq2),
+    ).fetchone()
+    bad_payload = json.loads(row[0])
+    bad_payload["pre_tokens"] = 772_562
+    bad_payload["post_tokens"] = 772_578
+    bad_payload["compression_ratio"] = 0.0
+    raw.execute(
+        "UPDATE session_events SET payload_json = ? WHERE session_id = ? AND seq = ?",
+        (json.dumps(bad_payload, ensure_ascii=False), sid2, seq2),
+    )
+    raw.commit()
+    raw.close()
+
+    thread_names: list[str] = []
+    orig_fn = hc._read_and_redact
+
+    def _spy_read_and_redact(path: Path) -> bytes:
+        thread_names.append(threading.current_thread().name)
+        return orig_fn(path)
+
+    monkeypatch.setattr(hc, "_read_and_redact", _spy_read_and_redact)
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+
+            too_big = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid2, "seq": seq2, "notes": "x" * 70_000},
+            )
+            assert too_big.status_code == 413
+            assert too_big.json()["error"] == "payload_too_large"
+
+            data = (
+                await client.get("/api/dashboard/compactions?days=30")
+            ).json()
+            rec = next(r for r in data["recent"] if r["session_id"] == sid2)
+            assert rec["tokens_estimated"] is True
+            assert rec["post_tokens"] < rec["pre_tokens"]
+            assert rec["compression_ratio"] > 0.5
+
+            arch = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid2, "seq": seq2, "notes": "ok"},
+            )
+            assert arch.status_code == 200
+            dl = await client.get(
+                f"/api/dashboard/compactions/cases/download?case_id={sid2}_{seq2}"
+            )
+            assert dl.status_code == 200
+            assert thread_names
+            assert all("MainThread" not in name for name in thread_names)
+    finally:
+        await ledger.close()

@@ -30,6 +30,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from nika.eval.compaction.cases import export_compaction_case
+from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
 from nika.redaction import redact_secrets
 
 from .http_auth import _require_web_auth
@@ -45,7 +46,8 @@ SQL_RECENT_SESSIONS = (
     "GROUP BY session_id ORDER BY last_active DESC LIMIT 300"
 )
 SQL_SESSION_EPOCHS = (
-    "SELECT seq, turn, step, occurred_at, payload_json FROM session_events "
+    "SELECT event_id, seq, turn, step, occurred_at, payload_json "
+    "FROM session_events "
     "WHERE session_id = ? AND surface_op = 'epoch' "
     "ORDER BY seq DESC LIMIT 10"
 )
@@ -66,7 +68,8 @@ SQL_RETAINED_BYTES = (
     "OR event_type IN ('input/accepted', 'tool/batch-rejected'))"
 )
 SQL_SINGLE_EPOCH = (
-    "SELECT seq, turn, step, occurred_at, payload_json FROM session_events "
+    "SELECT event_id, seq, turn, step, occurred_at, payload_json "
+    "FROM session_events "
     "WHERE session_id = ? AND seq = ? AND event_type = 'compaction' LIMIT 1"
 )
 SQL_SESSION_TASK = (
@@ -79,6 +82,12 @@ _RECENT_LIMIT = 30
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _CASE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
 _DOWNLOAD_CAP_BYTES = 64 * 1024 * 1024
+_ARCHIVE_MAX_BODY_BYTES = 64 * 1024
+
+
+def _read_and_redact(path: Path) -> bytes:
+    raw = path.read_bytes()
+    return redact_secrets(raw.decode("utf-8", errors="replace")).encode("utf-8")
 
 
 def _atomic_write_json(path: Path, data: Any, *, indent: int | None = 2) -> None:
@@ -249,19 +258,26 @@ class CompactionDashboardApi:
         ledger = redact_secrets(str(payload.get("ledger") or ""))
         raw_pre = payload.get("pre_tokens")
         raw_post = payload.get("post_tokens")
-        estimated = not (
-            isinstance(raw_pre, int)
-            and not isinstance(raw_pre, bool)
-            and raw_pre > 0
-            and isinstance(raw_post, int)
-            and not isinstance(raw_post, bool)
-            and raw_post > 0
+        pre_val = (
+            raw_pre
+            if isinstance(raw_pre, int) and not isinstance(raw_pre, bool) and raw_pre > 0
+            else None
         )
-        if not estimated:
-            pre_tokens = int(raw_pre)  # type: ignore[arg-type]
-            post_tokens = int(raw_post)  # type: ignore[arg-type]
+        post_val = (
+            raw_post
+            if isinstance(raw_post, int) and not isinstance(raw_post, bool) and raw_post > 0
+            else None
+        )
+        has_valid_pair = (
+            pre_val is not None and post_val is not None and post_val < pre_val
+        )
+        estimated = not has_valid_pair
+        if not estimated and pre_val is not None and post_val is not None:
+            pre_tokens = pre_val
+            post_tokens = post_val
         else:
-            pre_tokens = input_tokens
+            # Reject stale bugged payloads where post_tokens >= pre_tokens.
+            pre_tokens = input_tokens or pre_val or 0
             if pre_tokens <= 0:
                 src = payload.get("source_seqs")
                 pre_tokens = (
@@ -286,7 +302,12 @@ class CompactionDashboardApi:
                 // 3,
             )
         raw_ratio = payload.get("compression_ratio")
-        if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool):
+        if (
+            not estimated
+            and isinstance(raw_ratio, (int, float))
+            and not isinstance(raw_ratio, bool)
+            and 0.0 < float(raw_ratio) < 1.0
+        ):
             ratio = round(float(raw_ratio), 4)
         else:
             ratio = (
@@ -344,7 +365,12 @@ class CompactionDashboardApi:
             SQL_RECENT_SESSIONS, (session_lookback,)
         ).fetchall()
         records: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
+        # fork_ops copies pre-fork events with fresh event_ids but preserves
+        # (seq, occurred_at, payload). Fingerprint by (seq, occurred_at, summary)
+        # so inherited compactions count once. Sessions are ordered by
+        # last_active DESC, so the most recently active session claims it.
+        seen_fingerprints: set[tuple[int, str, str]] = set()
+        archived_aliases: dict[tuple[int, str, str], list[str]] = {}
         for srow in sessions:
             sid = str(srow["session_id"])
             spec = str(srow["specialist"] or "main")
@@ -353,15 +379,33 @@ class CompactionDashboardApi:
                 occurred = str(row["occurred_at"] or "")
                 if occurred < start_iso:
                     break
-                key = f"{sid}_{int(row['seq'])}"
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                records.append(
-                    self._record_from_row(
-                        conn, sid, spec, tk, row, archived_keys
-                    )
+                row_payload = _parse_json_map(row["payload_json"])
+                fingerprint = (
+                    int(row["seq"]),
+                    occurred,
+                    str(row_payload.get("summary") or ""),
                 )
+                alias_key = f"{sid}_{int(row['seq'])}"
+                if fingerprint in seen_fingerprints:
+                    if alias_key in archived_keys:
+                        archived_aliases.setdefault(fingerprint, []).append(alias_key)
+                    continue
+                seen_fingerprints.add(fingerprint)
+                if alias_key in archived_keys:
+                    archived_aliases.setdefault(fingerprint, []).append(alias_key)
+                rec = self._record_from_row(
+                    conn, sid, spec, tk, row, archived_keys
+                )
+                rec["event_id"] = str(row["event_id"] or "")
+                rec["fingerprint"] = fingerprint
+                records.append(rec)
+        for rec in records:
+            fingerprint = rec.pop("fingerprint", None)
+            if rec["archived"] or fingerprint is None:
+                continue
+            aliases = archived_aliases.get(fingerprint, ())
+            if any(a in archived_keys for a in aliases):
+                rec["archived"] = True
 
         records.sort(key=lambda r: (r["occurred_at"], r["seq"]), reverse=True)
         total = len(records)
@@ -590,12 +634,16 @@ class CompactionDashboardApi:
         db_path = self._db_path()
         if ledger is None or db_path is None:
             return JSONResponse({"error": "ledger_unavailable"}, status_code=503)
-        try:
-            body = await request.json()
-        except ValueError:
+        raw_body, within = await _read_bounded_body(
+            request, _ARCHIVE_MAX_BODY_BYTES
+        )
+        if not within:
+            return JSONResponse(
+                {"error": "payload_too_large"}, status_code=413
+            )
+        body, ok = _parse_json_object(raw_body)
+        if not ok:
             return JSONResponse({"error": "invalid_json"}, status_code=400)
-        if not isinstance(body, Mapping):
-            return JSONResponse({"error": "invalid_params"}, status_code=400)
         target = _validate_target(body.get("session_id"), body.get("seq"))
         if target is None:
             return JSONResponse({"error": "invalid_params"}, status_code=400)
@@ -700,9 +748,9 @@ class CompactionDashboardApi:
             return JSONResponse({"error": "case_not_found"}, status_code=404)
         if target.stat().st_size > _DOWNLOAD_CAP_BYTES:
             return JSONResponse({"error": "case_too_large"}, status_code=413)
-        raw = await asyncio.to_thread(target.read_bytes)
+        redacted = await asyncio.to_thread(_read_and_redact, target)
         return Response(
-            redact_secrets(raw.decode("utf-8", errors="replace")).encode("utf-8"),
+            redacted,
             media_type="application/json",
             headers={
                 "Content-Disposition": f'attachment; filename="{case_id}.json"',
