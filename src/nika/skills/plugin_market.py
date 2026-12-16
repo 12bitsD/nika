@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import io
 import json
 import tarfile
+import threading
+import time
+import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -17,7 +21,7 @@ import httpx
 from nika.workspace.workspace import write_text_atomic
 
 from .plugin_convert import ConversionManager
-from .plugin_types import PackageSnapshot
+from .plugin_types import PackageSnapshot, validate_safe_rel_path
 from .skill_install import (
     _assert_public_dns,
     _PinnedConnectProxy,
@@ -27,7 +31,13 @@ from .skill_install import (
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
 _MAX_PACKAGE_BYTES = 32 * 1024 * 1024
 _MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_MAX_TAR_STREAM_BYTES = _MAX_ARCHIVE_BYTES + 4 * 1024 * 1024
 _MAX_ARCHIVE_FILES = 2048
+_DNS_CACHE_TTL_SEC = 60.0
+_DNS_CACHE: dict[str, float] = {}
+_DNS_CACHE_LOCK = threading.Lock()
+class UpstreamNetworkError(Exception):
+    """Transient upstream HTTP/DNS failure (mapped to HTTP 502)."""
 _HTTPS = "https://"
 _PUBLIC_MARKET_HOSTS = frozenset(
     {
@@ -131,7 +141,10 @@ class PluginMarket:
         path = self._home / "plugin_sources.json"
         if not path.is_file():
             return []
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return []
         return [str(item) for item in raw] if isinstance(raw, list) else []
 
     def add_source(self, source: str) -> list[str]:
@@ -152,33 +165,42 @@ class PluginMarket:
             return await asyncio.to_thread(_read_local, source, limit)
         hostname = urlsplit(source).hostname or ""
         if hostname not in _PUBLIC_MARKET_HOSTS:
-            _assert_public_dns(hostname)
-        if self._client is not None:
-            if hasattr(self._client, "stream"):
-                async with self._client.stream(
-                    "GET", source, follow_redirects=False
-                ) as response:
-                    return await _stream_bounded(response, limit, hasher)
-            response = await self._client.get(source, follow_redirects=False)
-            if response.status_code != 200:
-                raise ValueError(f"下载失败: HTTP {response.status_code}")
-            content: bytes = response.content
-            if len(content) > limit:
-                raise ValueError("下载内容超过大小限制")
-            if hasher is not None:
-                hasher.update(content)
-            return content
-        ip = await _resolve_public_git_ip(hostname)
-        async with (
-            _PinnedConnectProxy(hostname, ip) as proxy,
-            httpx.AsyncClient(
-                proxy=f"http://127.0.0.1:{proxy.port}",
-                timeout=15.0,
-                follow_redirects=False,
-            ) as client,
-            client.stream("GET", source) as response,
-        ):
-            return await _stream_bounded(response, limit, hasher)
+            now = time.monotonic()
+            with _DNS_CACHE_LOCK:
+                cached_at = _DNS_CACHE.get(hostname)
+            if cached_at is None or now - cached_at > _DNS_CACHE_TTL_SEC:
+                await asyncio.to_thread(_assert_public_dns, hostname)
+                with _DNS_CACHE_LOCK:
+                    _DNS_CACHE[hostname] = time.monotonic()
+        try:
+            if self._client is not None:
+                if hasattr(self._client, "stream"):
+                    async with self._client.stream(
+                        "GET", source, follow_redirects=False
+                    ) as response:
+                        return await _stream_bounded(response, limit, hasher)
+                response = await self._client.get(source, follow_redirects=False)
+                if response.status_code != 200:
+                    raise ValueError(f"下载失败: HTTP {response.status_code}")
+                content: bytes = response.content
+                if len(content) > limit:
+                    raise ValueError("下载内容超过大小限制")
+                if hasher is not None:
+                    hasher.update(content)
+                return content
+            ip = await _resolve_public_git_ip(hostname)
+            async with (
+                _PinnedConnectProxy(hostname, ip) as proxy,
+                httpx.AsyncClient(
+                    proxy=f"http://127.0.0.1:{proxy.port}",
+                    timeout=15.0,
+                    follow_redirects=False,
+                ) as client,
+                client.stream("GET", source) as response,
+            ):
+                return await _stream_bounded(response, limit, hasher)
+        except httpx.HTTPError as exc:
+            raise UpstreamNetworkError(f"上游网络请求失败: {exc}") from exc
 
     async def market(self, source: str) -> dict[str, Any]:
         cleaned = _valid_source(source)
@@ -220,7 +242,7 @@ class PluginMarket:
         actual = base64.b64encode(hasher.digest()).decode()
         if actual != expected:
             raise ValueError("npm 包完整性校验失败")
-        files = _archive_files(archive)
+        files = await asyncio.to_thread(_archive_files, archive)
         manifest = json.loads(files["package.json"])
         return PackageSnapshot(name, version, manifest, files)
 
@@ -234,7 +256,11 @@ class PluginMarket:
                 override = (
                     metadata.get("nika") if isinstance(metadata, dict) else None
                 )
-                return override if isinstance(override, dict) else None
+                return (
+                    {**override, "source": market["source"]}
+                    if isinstance(override, dict)
+                    else None
+                )
         raise ValueError(f"市场条目不存在: {name}@{version}")
 
     async def inspect(
@@ -259,50 +285,65 @@ class PluginMarket:
 
 
 def _archive_key(member: tarfile.TarInfo) -> str:
-    if "\\" in member.name:
-        raise ValueError("npm 包包含不安全路径")
-    path = PurePosixPath(member.name)
-    parts = path.parts
-    if path.is_absolute() or ".." in parts:
-        raise ValueError("npm 包包含不安全路径")
+    try:
+        parts = validate_safe_rel_path(member.name)
+    except ValueError as exc:
+        raise ValueError(f"npm 包包含不安全路径: {exc}") from exc
     if member.issym() or member.islnk():
         raise ValueError("npm 包包含不允许的链接")
     if not member.isfile():
         return ""
-    relative = (
-        PurePosixPath(*parts[1:]) if parts and parts[0] == "package" else path
-    )
-    return relative.as_posix()
+    stripped = parts[1:] if parts and parts[0] == "package" else parts
+    return PurePosixPath(*stripped).as_posix() if stripped else ""
+
+
+def _bounded_gunzip(archive: bytes) -> bytes:
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(archive), mode="rb") as gz:
+            raw = gz.read(_MAX_TAR_STREAM_BYTES + 1)
+    except (tarfile.TarError, zlib.error, EOFError, OSError) as exc:
+        raise ValueError(f"无效的 npm 压缩包: {exc}") from exc
+    if len(raw) > _MAX_TAR_STREAM_BYTES:
+        raise ValueError("npm 包解压后超过大小或文件数限制")
+    return raw
 
 
 def _archive_files(archive: bytes) -> dict[str, bytes]:
+    tar_bytes = _bounded_gunzip(archive)
     files: dict[str, bytes] = {}
     total = 0
-    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as bundle:
-        for member in bundle:
-            key = _archive_key(member)
-            if not key or key in files:
-                continue
-            if len(files) >= _MAX_ARCHIVE_FILES:
-                raise ValueError("npm 包解压后超过大小或文件数限制")
-            if member.size > _MAX_ARCHIVE_BYTES - total:
-                raise ValueError("npm 包解压后超过大小或文件数限制")
-            data = bundle.extractfile(member)
-            if data is None:
-                continue
-            parts: list[bytes] = []
-            remaining = _MAX_ARCHIVE_BYTES - total
-            while True:
-                chunk = data.read(min(65_536, remaining + 1))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                if remaining < 0:
+    entries = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as bundle:
+            for member in bundle:
+                entries += 1
+                if entries > _MAX_ARCHIVE_FILES:
                     raise ValueError("npm 包解压后超过大小或文件数限制")
-                parts.append(chunk)
-            raw = b"".join(parts)
-            total += len(raw)
-            files[key] = raw
+                key = _archive_key(member)
+                if not key or key in files:
+                    continue
+                if len(files) >= _MAX_ARCHIVE_FILES:
+                    raise ValueError("npm 包解压后超过大小或文件数限制")
+                if member.size > _MAX_ARCHIVE_BYTES - total:
+                    raise ValueError("npm 包解压后超过大小或文件数限制")
+                data = bundle.extractfile(member)
+                if data is None:
+                    continue
+                parts: list[bytes] = []
+                remaining = _MAX_ARCHIVE_BYTES - total
+                while True:
+                    chunk = data.read(min(65_536, remaining + 1))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise ValueError("npm 包解压后超过大小或文件数限制")
+                    parts.append(chunk)
+                raw = b"".join(parts)
+                total += len(raw)
+                files[key] = raw
+    except (tarfile.TarError, zlib.error, EOFError) as exc:
+        raise ValueError(f"无效的 npm 压缩包: {exc}") from exc
     if "package.json" not in files:
         raise ValueError("npm 包缺少 package.json")
     return files
