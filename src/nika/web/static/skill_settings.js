@@ -42,6 +42,7 @@ export class SkillSettingsController {
     this._locked = false;
     this._focusCell = null;
     this._skillsByName = new Map();
+    this._confirmedSkills = new Map();
     this.roles = [];
     Object.entries(SKILL_IDS).forEach(([key, id]) => {
       this.els[key] = els[key] || doc.getElementById(id);
@@ -56,8 +57,13 @@ export class SkillSettingsController {
         this._focusCell = null;
       }
     };
-    this.els.panel?.addEventListener?.('mousedown', clearNonCheckboxFocus);
-    this.els.panel?.addEventListener?.('focusin', clearNonCheckboxFocus);
+    const focusRoots = new Set(
+      [this.els.panel, doc.getElementById?.('modelCfgOverlay')].filter(Boolean),
+    );
+    for (const root of focusRoots) {
+      root.addEventListener?.('mousedown', clearNonCheckboxFocus);
+      root.addEventListener?.('focusin', clearNonCheckboxFocus);
+    }
   }
 
   setStatus(msg, isError = false) {
@@ -155,30 +161,33 @@ export class SkillSettingsController {
     if (target) {
       target.disabled = true;
     }
-    let r = null;
-    let epoch = 0;
-    try {
-      const send = () => this._sendToggle(name, role, enabled);
-      const queued = this._toggleChain.then(send, send);
-      this._toggleChain = queued.then(
-        () => undefined,
-        () => undefined,
-      );
-      ({ r, epoch } = await queued);
-    } finally {
-      if (this._busySeq.get(key) === seq) {
-        this._busySeq.delete(key);
-      }
+    const send = () => this._sendToggle(name, role, enabled);
+    const queued = this._toggleChain.then(send, send);
+    this._toggleChain = queued.then(
+      () => undefined,
+      () => undefined,
+    );
+    const { r, epoch } = await queued;
+    const data = r ? await r.json().catch(() => ({})) : {};
+    const succeeded = Boolean(r && r.ok && data.ok);
+    if (succeeded) {
+      this._appliedToggleEpoch = Math.max(this._appliedToggleEpoch, epoch);
+      this._recordConfirmed(data);
     }
     if (seq !== this._cellSeq.get(key)) {
       return;
     }
-    const data = r ? await r.json().catch(() => ({})) : {};
+    if (this._busySeq.get(key) === seq) {
+      this._busySeq.delete(key);
+    }
     const liveInput =
       target && this._isConnected(target) ? target : this._findInput(name, role);
-    if (!r || !r.ok || !data.ok) {
+    if (!succeeded) {
       const reason = data.error || String(r?.status || '网络错误');
-      const rollback = !enabled;
+      const confirmed = this._confirmedSkills.get(name);
+      const rollback = confirmed
+        ? (confirmed.enabled_roles || []).includes(role)
+        : !enabled;
       if (liveInput && this._isConnected(liveInput)) {
         liveInput.checked = rollback;
         liveInput.disabled =
@@ -189,21 +198,25 @@ export class SkillSettingsController {
       void this.load({ keepStatus: true });
       return;
     }
-    this._appliedToggleEpoch = Math.max(this._appliedToggleEpoch, epoch);
     if (data.registry_error || !liveInput) {
       this.render(data);
     } else {
       this._applySnapshotInPlace(data);
     }
     this._restoreCellFocus(name, role);
-    if (seq === this._cellSeq.get(key)) {
-      this.setStatus('已更新，下一轮对话生效。');
-    }
+    this.setStatus('已更新，下一轮对话生效。');
     this.hooks.onChanged?.();
+  }
+
+  _recordConfirmed(data) {
+    for (const skill of data.skills || []) {
+      this._confirmedSkills.set(skill.name, skill);
+    }
   }
 
   _applySnapshotInPlace(data) {
     this._locked = Boolean(data.registry_error);
+    this._recordConfirmed(data);
     const byName = new Map((data.skills || []).map((s) => [s.name, s]));
     walkInputs(this.els.list, (input) => {
       const skillName = input.dataset.skill;
@@ -315,6 +328,7 @@ export class SkillSettingsController {
     this.roles = data.roles || [];
     const skills = data.skills || [];
     this._skillsByName = new Map(skills.map((s) => [s.name, s]));
+    this._recordConfirmed(data);
     if (data.registry_error) {
       box.appendChild(
         makeEl(
@@ -359,10 +373,13 @@ export class SkillSettingsController {
     if (seq !== this._loadSeq) {
       return seq;
     }
+    const data = r ? await r.json().catch(() => ({})) : {};
+    if (seq !== this._loadSeq) {
+      return seq;
+    }
     if (this._appliedToggleEpoch > appliedAtStart) {
       return this.load({ keepStatus: true });
     }
-    const data = r ? await r.json().catch(() => ({})) : {};
     if (!r || !r.ok || !data.ok) {
       const reason = data.error || String(r?.status || '网络错误');
       this.setStatus('加载失败: ' + reason, true);
