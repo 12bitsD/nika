@@ -1021,6 +1021,9 @@ export class ThreadNavigator {
   async loadEarlier(beforeTurn) {
     const { api, feed } = this.deps;
     const tk = this.curThread;
+    if (!tk || !beforeTurn) {
+      return;
+    }
     const sessionGen = this.deps.session?.generation;
     const url =
       threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
@@ -1030,12 +1033,17 @@ export class ThreadNavigator {
       return;
     }
     const data = await r.json();
+    const activeEpoch = String(
+      this.renderedEpoch || this.deps.session?.epoch || '',
+    );
+    const respEpoch = String(data?.epoch || '');
     if (
       tk !== this.curThread
       || (
         sessionGen !== undefined
         && this.deps.session?.generation !== sessionGen
       )
+      || (activeEpoch && respEpoch && respEpoch !== activeEpoch)
     ) {
       return;
     }

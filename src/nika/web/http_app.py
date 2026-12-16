@@ -24,6 +24,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import BaseRoute, Mount, Route
+from starlette.types import Receive, Scope, Send
 
 from nika.core.attachments import AttachmentStore
 from nika.im.feishu import FeishuAdapter
@@ -59,6 +60,32 @@ from .web_ui import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class _RangeAwareGZipMiddleware(GZipMiddleware):
+    """Keep 206 Partial Content byte ranges ungzipped by the outer middleware.
+
+    Starlette's GZipMiddleware compresses any body >= minimum_size regardless of
+    Content-Range, which turns a raw byte-range slice into a gzip stream and
+    breaks range clients. Dropping Accept-Encoding for Range requests lets the
+    inner app serve exact partial bytes (web_ui already skips gzip on Range).
+    """
+
+    async def __call__(
+        self, scope: Scope, receive: Receive, send: Send
+    ) -> None:
+        if scope["type"] == "http" and any(
+            k == b"range" for k, _ in scope.get("headers", ())
+        ):
+            scope = {
+                **scope,
+                "headers": [
+                    (k, v)
+                    for k, v in scope.get("headers", ())
+                    if k != b"accept-encoding"
+                ],
+            }
+        await super().__call__(scope, receive, send)
 
 
 @dataclass(frozen=True)
@@ -116,9 +143,7 @@ def _asset_response(
     }
     if _if_none_match_hit(request, etag):
         return Response(status_code=304, headers=headers)
-    if _has_accept_encoding(request.scope) and not _accepts_gzip(
-        request.scope
-    ):
+    if _has_accept_encoding(request.scope) and not _accepts_gzip(request.scope):
         headers["Content-Encoding"] = "identity"
     return response_cls(content, media_type=media_type, headers=headers)
 
@@ -180,7 +205,9 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
     return Starlette(
         routes=routes,
         middleware=[
-            Middleware(GZipMiddleware, minimum_size=500, compresslevel=5)
+            Middleware(
+                _RangeAwareGZipMiddleware, minimum_size=500, compresslevel=5
+            )
         ],
     )
 

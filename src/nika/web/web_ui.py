@@ -7,6 +7,7 @@ import gzip
 import hashlib
 import os
 import re
+import stat as stat_mod
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -92,8 +93,13 @@ async def _cached_gzip(
     return compressed
 
 
-async def _is_manifest_current(path: str, response: Response) -> bool:
-    _, stamp = _static_manifest()
+async def _is_manifest_current(
+    path: str,
+    response: Response,
+    stamp: dict[str, tuple[int, int]] | None = None,
+) -> bool:
+    if stamp is None:
+        _, stamp = _static_manifest()
     expected = stamp.get(path)
     if expected is None:
         return False
@@ -108,16 +114,19 @@ async def _is_manifest_current(path: str, response: Response) -> bool:
 
 class _NoCacheStaticFiles(StaticFiles):
     async def get_response(
-        self, path: str, scope: Scope, *, cache_control: str | None = None
+        self,
+        path: str,
+        scope: Scope,
+        *,
+        cache_control: str | None = None,
+        manifest_stamp: dict[str, tuple[int, int]] | None = None,
     ) -> Response:
         is_compressible_type = Path(path).suffix.lower() in _GZIP_EXTENSIONS
         has_range = _has_range_header(scope)
         wants_gzip = (
             is_compressible_type and not has_range and _accepts_gzip(scope)
         )
-        lookup_scope = (
-            _gzip_inm_scope(scope) if wants_gzip else scope
-        )
+        lookup_scope = _gzip_inm_scope(scope) if wants_gzip else scope
         response = await super().get_response(path, lookup_scope)
         if is_compressible_type:
             response.headers["Vary"] = "Accept-Encoding"
@@ -143,7 +152,9 @@ class _NoCacheStaticFiles(StaticFiles):
         if cache_control is not None:
             if response.status_code in (200, 304):
                 if cache_control == _CACHE_STATIC_IMMUTABLE:
-                    if not await _is_manifest_current(path, response):
+                    if not await _is_manifest_current(
+                        path, response, manifest_stamp
+                    ):
                         cache_control = CACHE_NO_CACHE
                 response.headers["Cache-Control"] = cache_control
         elif response.status_code in (200, 304) and fingerprinted:
@@ -185,10 +196,7 @@ class _NoCacheStaticFiles(StaticFiles):
     ) -> Response | None:
         if self.is_not_modified(response.headers, Headers(scope=scope)):
             return None
-        if (
-            not _accepts_gzip(scope)
-            or "content-encoding" in response.headers
-        ):
+        if not _accepts_gzip(scope) or "content-encoding" in response.headers:
             return None
         try:
             st = await asyncio.to_thread(os.stat, full_path)
@@ -229,9 +237,7 @@ def _accepts_gzip(scope: Scope) -> bool:
         if coding not in ("gzip", "*"):
             continue
         q_zero = any(
-            _q_is_zero(p)
-            for p in params
-            if p.strip().lower().startswith("q")
+            _q_is_zero(p) for p in params if p.strip().lower().startswith("q")
         )
         if coding == "gzip":
             # Explicit gzip token takes precedence over wildcard (RFC 9110).
@@ -256,17 +262,28 @@ _RENDERED_CACHE: dict[str, tuple[int, int, str, str]] = {}
 
 
 def _static_tree_signature() -> tuple[_FileStamp, ...]:
+    """Single-pass scandir signature: one cached DirEntry stat per file."""
     sig: list[_FileStamp] = []
-    for path in sorted(_STATIC_DIR.rglob("*")):
+
+    def _walk(directory: Path, prefix: str) -> None:
         try:
-            if not path.is_file():
-                continue
-            st = path.stat()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    rel = f"{prefix}{entry.name}"
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            _walk(Path(entry.path), f"{rel}/")
+                            continue
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if stat_mod.S_ISREG(st.st_mode):
+                        sig.append((rel, st.st_mtime_ns, st.st_size))
         except OSError:
-            continue
-        sig.append(
-            (path.relative_to(_STATIC_DIR).as_posix(), st.st_mtime_ns, st.st_size)
-        )
+            return
+
+    _walk(_STATIC_DIR, "")
+    sig.sort(key=lambda item: item[0])
     return tuple(sig)
 
 
@@ -364,22 +381,25 @@ def web_asset_etag(filename: str, content: bytes | str) -> str:
     return '"' + hashlib.sha256(raw).hexdigest()[:20] + '"'
 
 
-def create_versioned_static_endpoint() -> (
-    Callable[[Request], Awaitable[Response]]
-):
+def create_versioned_static_endpoint() -> Callable[
+    [Request], Awaitable[Response]
+]:
     """Serve /static/_v/<rev>/<path> with immutable caching on current rev."""
     static_files = _NoCacheStaticFiles(directory=str(_STATIC_DIR))
 
     async def serve_versioned_static(request: Request) -> Response:
         rev = str(request.path_params["rev"])
         logical_path = str(request.path_params["path"])
+        current_rev, stamp = _static_manifest()
+        is_current = rev == current_rev
         cache_control = (
-            _CACHE_STATIC_IMMUTABLE
-            if rev == static_asset_rev()
-            else CACHE_NO_CACHE
+            _CACHE_STATIC_IMMUTABLE if is_current else CACHE_NO_CACHE
         )
         return await static_files.get_response(
-            logical_path, request.scope, cache_control=cache_control
+            logical_path,
+            request.scope,
+            cache_control=cache_control,
+            manifest_stamp=stamp if is_current else None,
         )
 
     return serve_versioned_static
