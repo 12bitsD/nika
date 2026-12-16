@@ -610,7 +610,14 @@ export class TurnView {
     if (!this.onFetchThreadTimeline) {
       return;
     }
-    const threadData = await this.onFetchThreadTimeline();
+    let threadData;
+    try {
+      threadData = await this.onFetchThreadTimeline();
+    } catch (_err) {
+      host.classList.add('tl-loading');
+      host.textContent = '时间线暂不可用';
+      return;
+    }
     if (!threadData || !this.timelinePanel) {
       return;
     }
