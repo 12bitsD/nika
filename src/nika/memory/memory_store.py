@@ -34,7 +34,7 @@ L0_MAX_LINES = 200
 MAX_PREFERENCES_PER_DOMAIN = 32
 MAX_L0_PREFERENCES = 40
 _L0_RENDER_SHA_FILE = ".l0_render.sha256"
-_AUTO_BLOCK_START = "<!-- auto:start -->"
+_AUTO_BLOCK_START = "<!-- auto:start (machine-managed; write manual notes outside this block) -->"
 _AUTO_BLOCK_END = "<!-- auto:end -->"
 
 CANONICAL_DOMAINS: dict[str, str] = {
@@ -993,25 +993,17 @@ def split_memory_manual_section(actual: str) -> tuple[str, str | None]:
     return "\n".join(stripped_lines).strip(), None
 
 
-def disk_auto_block_was_edited(memory_dir: Path) -> tuple[str, str, bool]:
-    """Return (manual_text, disk_inner_text, inner_was_edited)."""
-    root = Path(memory_dir)
-    mem = root / "MEMORY.md"
+def read_memory_manual_text(memory_dir: Path) -> str:
+    """Return only manual notes outside the machine-managed auto block."""
+    mem = Path(memory_dir) / "MEMORY.md"
     if mem.is_symlink() or not mem.is_file():
-        return "", "", False
+        return ""
     try:
         actual = mem.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        return "", "", False
-    outside, inner = split_memory_manual_section(actual)
-    if inner is None:
-        return outside, "", True
-    _mode, _recorded, inner_sha = _read_sha_record(root)
-    edited = bool(
-        inner_sha
-        and hashlib.sha256(inner.encode("utf-8")).hexdigest() != inner_sha
-    )
-    return outside, inner, edited
+        return ""
+    outside, _inner = split_memory_manual_section(actual)
+    return outside
 
 
 def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
@@ -1116,10 +1108,7 @@ def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
         _backup_legacy_memory(root, raw)
     atomic_write_text(mem, new_text)
     new_sha = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
-    inner_sha = hashlib.sha256(rendered.strip().encode("utf-8")).hexdigest()
-    atomic_write_text(
-        root / _L0_RENDER_SHA_FILE, f"{new_mode} {new_sha} {inner_sha}\n"
-    )
+    atomic_write_text(root / _L0_RENDER_SHA_FILE, f"{new_mode} {new_sha}\n")
 
 
 def _l0_atom_visible(atom: Atom, role: str) -> bool:

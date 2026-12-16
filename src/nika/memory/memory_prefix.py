@@ -20,9 +20,9 @@ from typing import Any
 
 from .memory_store import (
     SCOPE_TAG_RE,
-    disk_auto_block_was_edited,
     list_all_atoms,
     memory_md_is_hand_edited,
+    read_memory_manual_text,
     render_l0,
     sanitize_l0_text,
     scope_visible,
@@ -91,7 +91,10 @@ def _filter_scoped_lines(
     for raw_line in raw_lines:
         if len(out) >= max_lines:
             break
-        if raw_line.strip() in _AUTO_MARKER_LINES:
+        stripped = raw_line.strip()
+        if stripped in _AUTO_MARKER_LINES or stripped.startswith(
+            "<!-- auto:start"
+        ):
             continue
         match = SCOPE_TAG_RE.search(raw_line)
         scope = match.group(1) if match else "global"
@@ -232,7 +235,7 @@ class FrozenPrefixAssembler:
 
 
 def _compose_manual_and_role_l0(root: Path, role: str) -> str:
-    manual_raw, disk_inner, inner_edited = disk_auto_block_was_edited(root)
+    manual_raw = read_memory_manual_text(root)
     manual = (
         _filter_scoped_lines(
             manual_raw.splitlines(),
@@ -247,24 +250,16 @@ def _compose_manual_and_role_l0(root: Path, role: str) -> str:
     manual_lines = len(manual.splitlines())
     auto_bytes = max(1000, MAX_MEMORY_MD_BYTES - manual_bytes - 2)
     auto_lines = max(30, MAX_MEMORY_MD_LINES - manual_lines - 1)
-    if inner_edited and disk_inner:
-        auto_part = _filter_scoped_lines(
-            disk_inner.splitlines(),
-            specialist=role,
-            max_lines=auto_lines,
-            max_bytes=auto_bytes,
-        )
-    else:
-        rendered = render_l0(
-            root,
-            specialist=role,
-            write=False,
-            max_bytes=auto_bytes,
-            max_lines=auto_lines,
-        )
-        auto_part = "\n".join(
-            SCOPE_TAG_RE.sub("", ln).rstrip() for ln in rendered.splitlines()
-        ).strip()
+    rendered = render_l0(
+        root,
+        specialist=role,
+        write=False,
+        max_bytes=auto_bytes,
+        max_lines=auto_lines,
+    )
+    auto_part = "\n".join(
+        SCOPE_TAG_RE.sub("", ln).rstrip() for ln in rendered.splitlines()
+    ).strip()
     return "\n\n".join(part for part in (manual, auto_part) if part)
 
 
