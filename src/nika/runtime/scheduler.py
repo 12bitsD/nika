@@ -3212,6 +3212,54 @@ class NikaScheduler:
             )
         return {"ok": stopped, "action": "stop"}
 
+    async def _control_stop_task(self, action: ControlAction) -> dict[str, Any]:
+        task_id = action.target.strip()
+        if not task_id:
+            return {"ok": False, "action": "stop_task", "error": "missing_task_id"}
+        prior, tree = await self._deps.ledger.cancel_task_tree(
+            task_id, thread_key=action.thread_key, stop_reason=STOP_REASON_USER
+        )
+        if prior is None:
+            return {
+                "ok": False,
+                "action": "stop_task",
+                "error": "task_not_found",
+                "task_id": task_id,
+            }
+
+        async def _cancel_one(task: Any) -> None:
+            if task.granted_approval_scope:
+                self._deps.runtime.revoke_task_grant(
+                    task.session_id, task.granted_approval_scope
+                )
+            await self._runs.cancel_task(
+                task.task_id, session_id=task.session_id
+            )
+
+        try:
+            await asyncio.gather(
+                *(_cancel_one(task) for task in tree),
+                return_exceptions=True,
+            )
+        finally:
+            self._runs.wake_all()
+            await self._emit_state_sync(
+                thread_key=action.thread_key,
+                task=prior,
+                state=StateSyncState.STOPPED,
+                source=action.source,
+            )
+        for spec in {str(t.specialist) for t in tree}:
+            await self._emit_dispatch_boards_for_specialist(
+                spec, extra_thread=action.thread_key
+            )
+        return {
+            "ok": True,
+            "action": "stop_task",
+            "task_id": task_id,
+            "cancelled": len(tree),
+        }
+
     async def _control_archive(self, action: ControlAction) -> dict[str, Any]:
         thread = await self._deps.ledger.get_thread(action.thread_key)
         archived = await self._deps.ledger.archive_thread(action.thread_key)
@@ -4093,6 +4141,7 @@ class NikaScheduler:
         else:
             handlers = {
                 ControlActionKind.STOP: self._control_stop,
+                ControlActionKind.STOP_TASK: self._control_stop_task,
                 ControlActionKind.ARCHIVE: self._control_archive,
                 ControlActionKind.UNARCHIVE: self._control_unarchive,
                 ControlActionKind.STEER: self._control_steer,
