@@ -1247,7 +1247,10 @@ class NikaScheduler:
             task=task,
             state=StateSyncState.STEERED,
             source=envelope.source,
-            detail={"text": redact_display_text(envelope.prompt)},
+            detail={
+                "text": redact_display_text(envelope.prompt),
+                "origin_event_id": envelope.event_id or "",
+            },
         )
         return IngestOutcome(task.task_id, steered=True)
 
@@ -3033,7 +3036,7 @@ class NikaScheduler:
             task=active,
             state=StateSyncState.STEERED,
             source=action.source,
-            detail={"text": action.text},
+            detail={"text": action.text, "origin_event_id": action.event_id or ""},
         )
         return {"ok": True, "action": "steer", "task_id": active.task_id}
 
@@ -3814,7 +3817,10 @@ class NikaScheduler:
             task=active,
             state=StateSyncState.STEERED,
             source=action.source,
-            detail={"text": redact_display_text(claimed.prompt)},
+            detail={
+                "text": redact_display_text(claimed.prompt),
+                "origin_event_id": claimed.origin_event_id or action.event_id or "",
+            },
         )
         await self._emit_queue_updated(
             action,

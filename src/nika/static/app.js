@@ -147,7 +147,11 @@ class NikaApp {
         onToggle: () => this.wsDrawer?.toggle('prompts'),
         onCloseOverlay: () => this.wsDrawer?.closeOverlay(),
         isWide: () => this.wsDrawer?.isWide?.(),
-        isOverlayOpen: () => this.wsDrawer?.isOverlayOpen?.(),
+        isOverlayOpen: () =>
+          Boolean(
+            this.wsDrawer?.isOverlayOpen?.() &&
+              !this.wsDrawer?.isSplitOpen?.(),
+          ),
       },
     );
     this.feed.hooks.onPromptIndex = () => this.promptNav.sync(this.feed);

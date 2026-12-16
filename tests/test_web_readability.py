@@ -325,7 +325,8 @@ def test_prompt_nav_review_fixes_anchor_sources_split_and_empty_state() -> None:
     peer_rule = css.split(".prompt-nav-peer {", 1)[1].split("}", 1)[0]
     list_rule = css.split(".prompt-nav-list {", 1)[1].split("}", 1)[0]
     assert "max-height:" in peer_rule
-    assert "flex-shrink: 0" not in peer_rule
+    assert "flex: 0 0 auto;" in peer_rule
+    assert "flex: 1 1 0;" in list_rule
     assert "min-height: 0" in list_rule
 
     out = _run_node(
@@ -520,3 +521,86 @@ def test_prompt_nav_cv_skipped_rects_alt_keys_and_machine_ingress() -> None:
         "textarea": False,
         "plainKey": False,
     }
+
+
+def test_prompt_nav_split_pin_top_restore_focus_and_watch_steer() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        f"import {{ WorkspaceDrawerController }} from '{_STATIC}workspace_drawer.js';\n"
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        "const body = fakeDoc.createElement('div');\n"
+        "body.className = 'studio-body';\n"
+        "fakeDoc.querySelector = (sel) => sel === '.studio-body' ? body : null;\n"
+        "fakeDoc.getElementById('wsRollbackOverlay').classList.add('hidden');\n"
+        "const win = { innerWidth: 1400, addEventListener() {}, matchMedia: () => ({ matches: false }) };\n"
+        "const api = { threadKey: 'web:t', setThread() {}, invalidate() {}, gitStatus: async () => ({ available: false }), touched: async () => ({ files: [] }), gitLog: async () => ({ commits: [] }), meta: async () => ({ available: false }) };\n"
+        "const composer = makeComposer(ComposerController);\n"
+        "const drawer = new WorkspaceDrawerController(fakeDoc, win, { api, composer });\n"
+        "drawer.openTab('prompts');\n"
+        "drawer._splitPinned = true;\n"
+        "body.classList.add('ws-drawer-open', 'ws-drawer-split');\n"
+        "const root = fakeDoc.getElementById('feed');\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root, fakeDoc.getElementById('promptNav'), {\n"
+        "  onToggle: () => drawer.toggle('prompts'),\n"
+        "  onCloseOverlay: () => drawer.closeOverlay(),\n"
+        "  isWide: () => drawer.isWide(),\n"
+        "  isOverlayOpen: () => Boolean(drawer.isOverlayOpen() && !drawer.isSplitOpen()),\n"
+        "});\n"
+        "const turns = Array.from({ length: 24 }, (_, i) => ({\n"
+        "  task_id: 'u' + i, kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm',\n"
+        "  status: 'done', prompt: '问题 ' + i, first_seq: i + 1, last_seq: i + 1,\n"
+        "}));\n"
+        "feed.applyHistory(turns, []);\n"
+        "nav.sync(feed);\n"
+        "const splitStaysOpenOnJump = () => {\n"
+        "  nav.items[0].flashEl.scrollIntoView = () => {};\n"
+        "  nav.jumpTo(0);\n"
+        "  return body.classList.contains('ws-drawer-open') && drawer.isSplitOpen();\n"
+        "};\n"
+        "const splitOpenAfterClick = splitStaysOpenOnJump();\n"
+        "// Simulate switching back to a >=20-turn thread parked at scrollTop=0:\n"
+        "// restore(0) emits no scroll event, and the second sync() sees same sig.\n"
+        "nav.setActive(23);\n"
+        "for (const view of new Set(feed.turns.values())) {\n"
+        "  const seq = view.firstSeq;\n"
+        "  view.root.getBoundingClientRect = () => ({ top: seq <= 3 ? seq * 20 : 500 + seq * 100 });\n"
+        "}\n"
+        "feed.scroller.restore(0);\n"
+        "nav.sync(feed);\n"
+        "const activeAtTopAfterRestore = nav.activeIdx;\n"
+        "// FindBar highlight on another node must survive PromptNavigator.flash().\n"
+        "const findNode = nav.items[5].flashEl;\n"
+        "findNode.classList.add('is-anchor-target');\n"
+        "nav.flash(nav.items[0].flashEl);\n"
+        "const findHighlightKept = findNode.classList.contains('is-anchor-target');\n"
+        "// Prepend older turns while a button is focused: keep focus & scrollTop.\n"
+        "nav.list.scrollTop = 180;\n"
+        "const targetBtn = nav.list.children[10];\n"
+        "targetBtn.focus();\n"
+        "const focusedTaskKey = nav.items[10].view.key;\n"
+        "feed.applyHistory([{ task_id: 'old0', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '更早的问题', first_seq: 0, last_seq: 0 }], [], { historicalOnly: true, preserveScroll: true });\n"
+        "feed.placeTurn(feed.turns.get('old0'), 0);\n"
+        "nav.sync(feed);\n"
+        "const focusedAfterPrepend = fakeDoc.activeElement?.textContent || '';\n"
+        "const expectedSnippet = nav.items.find((e) => e.view.key === focusedTaskKey)?.input.text || '';\n"
+        "const scrollKept = nav.list.scrollTop;\n"
+        "// Watch steer arrives as source='web' + origin_event_id='watch_notify:...'.\n"
+        "feed.handleSteerSync({ task_id: 'u23', specialist: 'main' }, { state: 'steered', source: 'web', origin_event_id: 'watch_notify:w3:1', text: 'Watch 唤醒插话' }, 'u23', 'sm');\n"
+        "nav.sync(feed);\n"
+        "const watchSteerRole = nav.peerItems.some((e) => e.input.text === 'Watch 唤醒插话');\n"
+        "const watchSteerNotUser = !nav.items.some((e) => e.input.text === 'Watch 唤醒插话');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  splitOpenAfterClick, activeAtTopAfterRestore, findHighlightKept,\n"
+        "  focusedAfterPrepend, expectedSnippet, scrollKept, watchSteerRole, watchSteerNotUser,\n"
+        "}));"
+    )
+    assert out["splitOpenAfterClick"] is True
+    assert out["activeAtTopAfterRestore"] == 2
+    assert out["findHighlightKept"] is True
+    assert out["expectedSnippet"] in out["focusedAfterPrepend"]
+    assert out["scrollKept"] == 180
+    assert out["watchSteerRole"] is True
+    assert out["watchSteerNotUser"] is True
