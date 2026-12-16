@@ -42,6 +42,7 @@ from .http_dashboard import DashboardApi
 from .http_errors import CACHE_NO_CACHE
 from .http_im_api import ImSettingsApi
 from .http_model_api import ModelCatalogApi
+from .http_plugin_api import PluginSettingsApi
 from .http_skill_api import SkillSettingsApi
 from .http_skill_proposals import SkillProposalApi
 from .http_sse import _sse_event_stream as _sse_event_stream
@@ -77,6 +78,7 @@ class HttpDaemonDeps:
     status_provider: Callable[[], dict[str, Any]] | None = None
     skill_admin: Any | None = None
     workspace_roots: tuple[Path, ...] = ()
+    plugin_market: Any | None = None
     worktree_root: Path | None = None
     scratch_root: Path | None = None
     home_dir: Path | None = None
@@ -129,6 +131,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *ChatGPTAuthApi(deps).routes(),
         *ImSettingsApi(deps).routes(),
         *SkillSettingsApi(deps).routes(),
+        *PluginSettingsApi(deps).routes(),
         *SkillProposalApi(deps).routes(),
         *WatchApi(deps).routes(),
         *DashboardApi(deps).routes(),
