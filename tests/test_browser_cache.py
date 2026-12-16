@@ -1888,3 +1888,22 @@ def test_history_cache_avoids_full_stringify_and_debounces_idb_persist() -> None
     assert out["txAfterFlush"] == 1, out
     assert out["hasPagehide"] is True, out
     assert out["earlierCount"] == 30, out
+
+
+def test_sse_merged_delta_run_includes_first_seq_for_overlap_trimming() -> None:
+    from dataclasses import replace
+
+    from nika.contracts import OutputEvent
+    from nika.web.http_sse import _merge_delta_run
+
+    ev14 = OutputEvent(
+        seq=14, thread_key="web:a", task_id="t1", session_id="s1",
+        specialist="main", kind="text_delta",
+        payload={"step": 1, "delta": "Hi "},
+        created_at="2026-05-06T00:00:00+00:00",
+    )
+    ev15 = replace(ev14, seq=15, payload={"step": 1, "delta": "world"})
+    merged = _merge_delta_run([ev14, ev15])
+    assert merged.seq == 15
+    assert merged.payload["delta"] == "Hi world"
+    assert merged.payload.get("first_seq") == 14, dict(merged.payload)

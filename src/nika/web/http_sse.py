@@ -61,7 +61,7 @@ def _merge_delta_run(run: Sequence[OutputEvent]) -> OutputEvent:
         first,
         seq=last.seq,
         created_at=last.created_at,
-        payload={**first.payload, "delta": delta},
+        payload={**first.payload, "delta": delta, "first_seq": first.seq},
     )
 
 

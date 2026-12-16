@@ -120,6 +120,8 @@ export class TurnView {
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.lastSeq = 0;
     this.historyAppliedSeq = 0;
+    this.appliedDeltaSeq = 0;
+    this.appliedDeltaByStep = new Map();
     this.placed = false;
     this.promptRendered = false;
     this.terminal = false;
