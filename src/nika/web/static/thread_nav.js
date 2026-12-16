@@ -1113,9 +1113,10 @@ export class ThreadNavigator {
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
-        if (hasNewerLive) {
-          // Optimistic send or live SSE arrived while /history was in flight:
-          // backfill older turns without wiping optimistic/live state.
+        if (hasNewerLive || feed.domReady) {
+          // Background refresh/revalidation (domReady=true) or live SSE arrived
+          // while /history was in flight: backfill in place without resetting
+          // domReady, scroller READING/PINNED mode, or PromptNavigator DOM refs.
           if (agentBar) {
             if (agentBar.threadKey !== tk) {
               if (agentBar.threadKey) {
@@ -1141,8 +1142,6 @@ export class ThreadNavigator {
           });
           return;
         }
-        const preserveScroll = Boolean(feed.domReady);
-        const savedTop = preserveScroll ? feed.feedEl?.scrollTop || 0 : 0;
         feed.reset();
         if (agentBar) {
           if (agentBar.threadKey && agentBar.threadKey !== tk) {
@@ -1155,13 +1154,7 @@ export class ThreadNavigator {
           hasMoreTurns: Boolean(data.has_more_turns),
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
-          preserveScroll,
         });
-        if (preserveScroll && feed.feedEl) {
-          feed.scroller?.runProgrammatic?.(() => {
-            feed.feedEl.scrollTop = savedTop;
-          });
-        }
       },
       onEvent: (ev) => {
         const evTk = ev.thread_key || this.curThread;

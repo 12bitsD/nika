@@ -753,3 +753,271 @@ process.stdout.write(JSON.stringify({
     assert out["hiddenBefore"] is False
     assert out["visible"] is False
     assert out["domHidden"] is True
+
+
+def test_background_revalidation_keeps_reading_mode_and_dom_ready() -> None:
+    """Background /history revalidation must not reset() the feed: domReady
+    stays true, READING mode stays unpinned, and a later ResizeObserver height
+    change must not yank the reader to the bottom."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+w.pendingHist[0].resolve(HIST);
+await settle();
+const feedEl = w.feed.feedEl;
+feedEl.clientHeight = 400;
+feedEl.scrollHeight = 2000;
+feedEl.scrollTop = 180;
+w.feed.scroller.unpin();
+w.feed.scroller._lastClientHeight = 400;
+w.feed.scroller._lastScrollHeight = 2000;
+const viewBefore = w.feed.turns.get('task_ingress_main');
+const inputElBefore = viewBefore.userInputs[0].el;
+const domReadyBefore = w.feed.domReady;
+const pinnedBefore = w.feed.scroller.pinned;
+// Fire the scheduled retired-epoch revalidation timer.
+for (const [id, t] of [...w.timers.entries()]) {
+  w.timers.delete(id);
+  t.fn();
+}
+await settle();
+if (w.pendingHist.length > 1) {
+  w.pendingHist[1].resolve({ ...HIST, epoch: 'ep2' });
+}
+await settle();
+const domReadyAfter = w.feed.domReady;
+const pinnedAfter = w.feed.scroller.pinned;
+const sameInputEl = w.feed.turns.get('task_ingress_main').userInputs[0].el === inputElBefore;
+// Async highlight / image load grows content height -> ResizeObserver callback.
+feedEl.scrollHeight = 2600;
+w.feed.scroller.onViewportResize();
+process.stdout.write(JSON.stringify({
+  domReadyBefore,
+  pinnedBefore,
+  domReadyAfter,
+  pinnedAfter,
+  sameInputEl,
+  scrollTopAfterResize: feedEl.scrollTop,
+}));
+"""
+    )
+    assert out["domReadyBefore"] is True
+    assert out["pinnedBefore"] is False
+    assert out["domReadyAfter"] is True
+    assert out["pinnedAfter"] is False
+    assert out["sameInputEl"] is True
+    assert out["scrollTopAfterResize"] == 180
+
+
+def test_live_approval_turn_prompt_not_duplicated_by_backfill() -> None:
+    """onDecision clears view.promptRendered so the eventual decision reply can
+    render as a new user line. A historicalOnly backfill of the SAME task must
+    not mistake the approval-waiting live turn for an unhydrated shell."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running' }],
+  events: [],
+});
+await p0;
+await settle();
+// Live need_decision arrives over SSE (clears promptRendered for the reply).
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({
+    seq: 500, thread_key: TK, kind: 'need_decision',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+    payload: { approval_id: 'ap_1', text: '允许继续吗？' },
+  }),
+});
+const p = w.nav.reloadCurrent();
+threadStore.bumpLocal(TK);
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'need_decision' }],
+  events: [
+    {
+      seq: 500, thread_key: TK, kind: 'need_decision',
+      task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+      payload: { approval_id: 'ap_1', text: '允许继续吗？' },
+    },
+  ],
+});
+await p;
+await settle();
+const view = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  promptRendered: view.promptRendered,
+  hasApproval: Boolean(view.approval && view.approval.id === 'ap_1'),
+  inputCount: view.userInputs.length,
+  texts: view.userInputs.map((i) => i.text),
+  domUserLines: view.root.querySelectorAll('.user-line').length,
+  navCount: w.promptNav.count.textContent,
+}));
+"""
+    )
+    assert out["promptRendered"] is False
+    assert out["hasApproval"] is True
+    assert out["inputCount"] == 1
+    assert out["texts"] == ["我想提高一下我们 compact 现在的能力"]
+    assert out["domUserLines"] == 1
+    assert out["navCount"] == "1"
+
+
+def test_provisional_shell_backfilled_need_decision_shows_approval() -> None:
+    """A provisional shell created by an out-of-order step before task_started
+    must hydrate its prompt AND its pending approval bar from /history."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const approvals = [];
+w.feed.hooks.onApproval = (a) => approvals.push(a ? a.id : null);
+const p = w.nav.open(TK);
+// Out-of-order step creates a provisional shell before /history returns.
+w.feed.applyEvent({
+  seq: 400, thread_key: TK, kind: 'step', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, status: 'running' },
+});
+threadStore.bumpLocal(TK);
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'need_decision' }],
+  events: [
+    {
+      seq: 410, thread_key: TK, kind: 'need_decision',
+      task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+      payload: { approval_id: 'ap_shell', text: '需要拍板：继续？' },
+    },
+  ],
+});
+await p;
+await settle();
+const view = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  inputCount: view.userInputs.length,
+  approvalId: view.approval ? view.approval.id : null,
+  approvals,
+  feedApprovalId: w.feed.approvalId,
+}));
+"""
+    )
+    assert out["inputCount"] == 1
+    assert out["approvalId"] == "ap_shell"
+    assert out["feedApprovalId"] == "ap_shell"
+    assert "ap_shell" in out["approvals"]
+
+
+def test_decision_resume_renders_new_input_line_on_same_turn_view() -> None:
+    """Regression guard: after need_decision + historicalOnly backfill, the
+    resumed decision task folded onto the same TurnView must still render its
+    decision prompt as a second user line."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running' }],
+  events: [],
+});
+await p0;
+await settle();
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({
+    seq: 500, thread_key: TK, kind: 'need_decision',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+    payload: { approval_id: 'ap_1', text: '允许继续吗？' },
+  }),
+});
+const p = w.nav.reloadCurrent();
+threadStore.bumpLocal(TK);
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'need_decision' }],
+  events: [],
+});
+await p;
+await settle();
+w.feed.applyEvent({
+  seq: 501, thread_key: TK, kind: 'state_sync',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+  payload: { state: 'decided', decision: 'approve' },
+});
+w.feed.applyEvent({
+  seq: 502, thread_key: TK, kind: 'task_started',
+  task_id: 'task_decision_2', session_id: 'sess_main_1', specialist: 'main',
+  payload: {
+    kind: 'ingress', status: 'running', parent_task_id: 'task_ingress_main',
+    origin_event_id: 'decide:ap_1', prompt: '[Decision from web: approve]',
+  },
+});
+const view = w.feed.turns.get('task_decision_2');
+process.stdout.write(JSON.stringify({
+  sameView: view === w.feed.turns.get('task_ingress_main'),
+  texts: view.userInputs.map((i) => i.text),
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["texts"] == [
+        "我想提高一下我们 compact 现在的能力",
+        "[Decision from web: approve]",
+    ]
+
+
+def test_sse_error_during_revalidation_keeps_history_reload() -> None:
+    """If SSE drops while a retired-epoch revalidation timer is pending, the
+    history revalidation must still fire and converge to the current epoch."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+w.pendingHist[0].resolve(HIST); // retired ep1 -> schedules revalidation
+await settle();
+const timerBefore = w.session.reconnectTimer;
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onerror();
+const timerAfterError = w.session.reconnectTimer;
+const timerCleared = timerAfterError === null;
+const timerReplaced = timerBefore !== null && timerAfterError !== timerBefore;
+// Fire whatever timer is currently scheduled.
+for (const [id, t] of [...w.timers.entries()]) {
+  w.timers.delete(id);
+  t.fn();
+}
+await settle();
+const historyRequestedAfterError = w.pendingHist.length;
+if (w.pendingHist.length > 1) {
+  w.pendingHist[1].resolve({ ...HIST, epoch: 'ep2' });
+}
+await settle();
+process.stdout.write(JSON.stringify({
+  timerBefore: timerBefore !== null,
+  timerCleared,
+  timerReplaced,
+  historyRequestedAfterError,
+  timerPendingAtEnd: w.session.reconnectTimer !== null,
+  sseOpenAtEnd: w.sseSources.filter((s) => !s.closed).length,
+  epoch: threadStore.epoch,
+}));
+"""
+    )
+    assert out["timerBefore"] is True
+    assert out["timerReplaced"] is False
+    assert out["historyRequestedAfterError"] == 2
+    assert out["timerPendingAtEnd"] is False
+    assert out["sseOpenAtEnd"] == 1
+    assert out["epoch"] == "ep2"

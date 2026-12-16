@@ -225,7 +225,9 @@ export class ThreadSession {
 
   scheduleReconnect(ctx) {
     if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
+      // Reuse the in-flight history revalidation/retry timer: its callback
+      // reloads history and reconnects SSE (or retries via scheduleHistoryRetry).
+      return;
     }
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;

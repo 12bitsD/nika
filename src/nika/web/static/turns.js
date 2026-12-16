@@ -1034,11 +1034,17 @@ export class FeedView {
         this.board?.upsertFromCard(view.dispatchCard);
       }
     } else if (prompt && !view.promptRendered) {
-      view.addUserLine(prompt, {
-        origin: this.originForKind(meta.kind, meta),
-        source: resolveTurnSource(meta),
-      });
-      this.filterDirty = true;
+      // onDecision resets promptRendered so the resumed decision task can add
+      // its own user line on this TurnView; do not re-insert the original
+      // prompt when backfilling the same task that already rendered it.
+      const hasPrompt = view.userInputs.some((input) => !input.isSteer);
+      if (!hasPrompt || (meta.task_id && meta.task_id !== view.key)) {
+        view.addUserLine(prompt, {
+          origin: this.originForKind(meta.kind, meta),
+          source: resolveTurnSource(meta),
+        });
+        this.filterDirty = true;
+      }
     }
   }
 
@@ -1049,7 +1055,9 @@ export class FeedView {
     const existing = this.turns.get(turn.task_id);
     const prompt = String(turn.prompt || '');
     const wasShell = Boolean(
-      existing && !existing.promptRendered && !existing.dispatchCard,
+      existing
+      && !existing.userInputs.some((input) => !input.isSteer)
+      && !existing.dispatchCard,
     );
     if (
       this.historicalOnly
@@ -1192,7 +1200,7 @@ export class FeedView {
       view.promptText = String(p.prompt);
     }
     if (this.historicalOnly) {
-      this.hydrateTurnPrompt(view, p);
+      this.hydrateTurnPrompt(view, { ...p, task_id: ev.task_id });
       return;
     }
     const reopenRun = (
@@ -1401,6 +1409,15 @@ export class FeedView {
     ) {
       if (ev.kind === 'task_started') {
         // Fall through to onTaskStarted for idempotent prompt hydration.
+      } else if (
+        ev.kind === 'need_decision'
+        && !existing.decidedAt
+        && !existing.terminal
+        && existing.userInputs.length <= 1
+      ) {
+        // Provisional shell hydrated as need_decision (or a live turn still
+        // waiting on it): let onDecision build the approval bar without
+        // regressing live turns that already decided or resumed.
       } else if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
         // Thread-level specialist switch has no per-turn state to regress.
       } else if (id) {
