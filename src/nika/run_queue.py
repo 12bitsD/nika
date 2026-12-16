@@ -43,11 +43,13 @@ class RunQueue:
         run_turn: TurnRunner,
         *,
         journal: FileWriteJournal | None = None,
+        on_task_failed: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._ledger = ledger
         self._loop = loop
         self._run_turn = run_turn
         self._journal = journal
+        self._on_task_failed = on_task_failed
         self._superseded: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._failures: list[BaseException] = []
@@ -180,6 +182,12 @@ class RunQueue:
         after = await self._ledger.get_task(task.task_id)
         if after is not None and after.status == TaskStatus.QUEUED:
             await asyncio.sleep(0.001)
+        if (
+            after is not None
+            and after.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+            and self._on_task_failed is not None
+        ):
+            await self._on_task_failed(task.task_id)
 
     async def _drain_ready(
         self, fetch_next: NextTask, errors: list[Exception]

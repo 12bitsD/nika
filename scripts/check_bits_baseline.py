@@ -213,6 +213,15 @@ def main(argv: list[str] | None = None) -> int:
         for err in scan_errors:
             sys.stderr.write(f"  {err}\n")
         return proc.returncode if proc.returncode > 1 else 1
+    summary = scan.get("summary")
+    files_scanned = (
+        summary.get("files_scanned") if isinstance(summary, dict) else None
+    )
+    if not isinstance(files_scanned, int) or files_scanned <= 0:
+        sys.stderr.write(
+            "BITS_ZERO_FILES_SCANNED: summary.files_scanned must be > 0\n"
+        )
+        return proc.returncode if proc.returncode > 1 else 1
     results = scan["results"]
 
     baseline_path = (

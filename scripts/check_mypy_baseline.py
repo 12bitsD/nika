@@ -27,6 +27,10 @@ _LINELESS_ERR_RE = re.compile(
     r"(?:\s+\[(?P<code>[a-z0-9-]+)\])?$"
 )
 _SUMMARY_RE = re.compile(r"^Found (\d+) error")
+_COMPLETION_RE = re.compile(
+    r"(?m)^(?:Found \d+ errors? in \d+ files?|"
+    r"Success: no issues found in \d+ source files?)"
+)
 
 
 def _rel_file(raw_file: str, root: Path) -> str:
@@ -172,6 +176,17 @@ def main(argv: list[str] | None = None) -> int:
     if proc.stderr:
         sys.stderr.write(proc.stderr)
     sys.stdout.flush()
+    if (
+        "Traceback (most recent call last)" in proc.stderr
+        or "INTERNAL ERROR" in proc.stderr
+    ):
+        sys.stderr.write("MYPY_INTERNAL_CRASH: mypy crashed during analysis\n")
+        return proc.returncode if proc.returncode > 1 else 1
+    if not _COMPLETION_RE.search(proc.stdout):
+        sys.stderr.write(
+            "MYPY_INCOMPLETE_RUN: missing mypy completion summary\n"
+        )
+        return proc.returncode if proc.returncode > 1 else 1
     current, total = parse_diagnostics(proc.stdout, root, proc.stderr)
     return _report(
         current, _load_baseline(baseline_path), total, proc.returncode

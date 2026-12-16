@@ -432,11 +432,13 @@ class NikaScheduler:
             provider_resolver=self._resolve_btw_provider,
         )
         self.watch_runner: Any | None = None
+        self._closing = False
         self._runs = RunQueue(
             deps.ledger,
             self._loop,
             self._run_task,
             journal=deps.runtime.write_journal,
+            on_task_failed=self._schedule_wake_retry_or_report,
         )
         self._bridges: dict[
             str, PreviewProgressBridge | UnifiedPreviewBridge
@@ -487,6 +489,8 @@ class NikaScheduler:
 
     def _kick_wake_retry(self) -> None:
         """Start the singleton in-process async-wake backoff rescanner."""
+        if self._closing:
+            return
         existing = self._wake_retry_task
         if existing is not None and not existing.done():
             return
@@ -2150,6 +2154,8 @@ class NikaScheduler:
             )
 
     async def _schedule_wake_retry_or_report(self, task_id: str) -> None:
+        if self._closing:
+            return
         latest = await self._deps.ledger.get_task(task_id)
         if (
             latest is None
@@ -3987,6 +3993,7 @@ class NikaScheduler:
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
+        self._closing = True
         if self._search_index_task is not None:
             self._search_index_task.cancel()
             await asyncio.gather(
