@@ -760,7 +760,7 @@ def migrate_v19(
 
 
 def _copy_orphan_outbox_v20(conn: sqlite3.Connection) -> None:
-    """Recover rows from delivery_outbox_v20 left by an interrupted copy."""
+    """Recover rows from delivery_outbox_v19 left by an interrupted copy."""
     cols = [
         str(r["name"])
         for r in conn.execute("PRAGMA table_info(delivery_outbox)")
@@ -768,9 +768,9 @@ def _copy_orphan_outbox_v20(conn: sqlite3.Connection) -> None:
     col_list = ", ".join(cols)
     conn.execute(
         f"INSERT OR IGNORE INTO delivery_outbox ({col_list}) "
-        f"SELECT {col_list} FROM delivery_outbox_v20"
+        f"SELECT {col_list} FROM delivery_outbox_v19"
     )
-    conn.execute("DROP TABLE delivery_outbox_v20")
+    conn.execute("DROP TABLE delivery_outbox_v19")
 
 
 def migrate_v20(conn: sqlite3.Connection) -> None:
@@ -789,7 +789,7 @@ def migrate_v20(conn: sqlite3.Connection) -> None:
     ).fetchone()
     orphan = conn.execute(
         "SELECT 1 FROM sqlite_master "
-        "WHERE type = 'table' AND name = 'delivery_outbox_v20'"
+        "WHERE type = 'table' AND name = 'delivery_outbox_v19'"
     ).fetchone()
     if row is None or "'failed'" in str(row[0]):
         if orphan is not None and row is not None:
@@ -802,7 +802,7 @@ def migrate_v20(conn: sqlite3.Connection) -> None:
     ):
         conn.execute(f"DROP INDEX IF EXISTS {idx}")
     conn.execute(
-        "ALTER TABLE delivery_outbox RENAME TO delivery_outbox_v20"
+        "ALTER TABLE delivery_outbox RENAME TO delivery_outbox_v19"
     )
     for stmt in _OUTBOX_TABLE_SQL.split(";"):
         if stmt.strip():
