@@ -738,7 +738,7 @@ async def test_recover_then_manual_resume_wake_keeps_prompt_and_repeats(
         # requeue again instead of returning a stale resume latch.
         await ledger2._run_write(
             lambda c: c.execute(
-                "UPDATE tasks SET status = 'running', wake_retries = 2 "
+                "UPDATE tasks SET status = 'running', wake_retries = 1 "
                 "WHERE task_id = ?",
                 (tid1,),
             )
