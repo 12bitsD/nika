@@ -753,3 +753,121 @@ async def test_vision_run_relocates_late_tools_and_keeps_image_on_user(
         "c1",
         "c2",
     ]
+
+
+def test_dual_interrupted_same_call_id_recovered_in_turn_order() -> None:
+    """Two interrupted turns both using call_0, recovered in turn order."""
+    msgs = (
+        Message(role="user", content="read a.py"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"path":"a.py"}'),),
+        ),
+        Message(role="user", content="run ls"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "bash", '{"command":"ls"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="contents of a.py",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="bash",
+            content="a.py\nb.py",
+        ),
+        Message(role="user", content="what did you see?"),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    assistants = [m for m in out if m.role == "assistant"]
+    assert assistants[0].tool_calls[0].name == "read"
+    assert assistants[1].tool_calls[0].name == "bash"
+    idx_read = out.index(assistants[0])
+    idx_bash = out.index(assistants[1])
+    assert out[idx_read + 1].name == "read"
+    assert out[idx_read + 1].content == "contents of a.py"
+    assert out[idx_bash + 1].name == "bash"
+    assert out[idx_bash + 1].content == "a.py\nb.py"
+
+    # Separated by a user message: late Turn 1 result + Turn 2 adjacent result.
+    separated = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(role="user", content="steer"),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="late t1",
+        ),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "bash", "{}"),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="bash",
+            content="adjacent t2",
+        ),
+    )
+    out_sep = _ensure_tool_response_pairing(separated)
+    _validate_all_protocols(out_sep)
+    a_list = [m for m in out_sep if m.role == "assistant"]
+    assert out_sep[out_sep.index(a_list[0]) + 1].content == "late t1"
+    assert out_sep[out_sep.index(a_list[1]) + 1].content == "adjacent t2"
+
+
+def test_pairing_scales_linearly_on_long_reused_call_id_history() -> None:
+    import time
+
+    msgs: list[Message] = []
+    for turn in range(400):
+        msgs.append(Message(role="user", content=f"turn {turn}"))
+        msgs.append(
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", "{}"),),
+            )
+        )
+        if turn % 5 != 0:
+            msgs.append(
+                Message(
+                    role="tool",
+                    tool_call_id="call_0",
+                    name="read",
+                    content=f"out {turn}",
+                )
+            )
+        msgs.append(Message(role="user", content=f"ctx {turn}"))
+    # Late recovered results appended at the end for the interrupted turns.
+    for turn in range(0, 400, 5):
+        msgs.append(
+            Message(
+                role="tool",
+                tool_call_id="call_0",
+                name="read",
+                content=f"recovered {turn}",
+            )
+        )
+    # 400*3 + 320 + 80 = 1600 messages.
+    assert len(msgs) == 1600
+    started = time.perf_counter()
+    out = _ensure_tool_response_pairing(tuple(msgs))
+    elapsed = time.perf_counter() - started
+    _validate_all_protocols(out)
+    tool_contents = [m.content for m in out if m.role == "tool"]
+    for turn in range(400):
+        expected = (
+            f"recovered {turn}" if turn % 5 == 0 else f"out {turn}"
+        )
+        assert tool_contents[turn] == expected
+    assert elapsed < 0.5, f"pairing took {elapsed:.3f}s for 1600 messages"
