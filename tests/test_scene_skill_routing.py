@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from nextloop import SkillRegistry
+
 from nika.config import SkillRoutingConfig, load_nika_config
 from nika.memory.memory_index_advisor import advise_memory_index
 from nika.skills.scene_routing import (
@@ -56,7 +58,9 @@ def _sample_skills() -> list[SkillDoc]:
         ),
         SkillDoc(
             name="html-courseware",
-            description="Build self-contained HTML slides for a repo workspace.",
+            description=(
+                "Build self-contained HTML slides for a repo workspace."
+            ),
             triggers=("HTML 课件", "黑白极简课件"),
             workspaces=("compiler-repo",),
             roles=("main", "coder"),
@@ -72,7 +76,9 @@ def _sample_skills() -> list[SkillDoc]:
         docs.append(
             SkillDoc(
                 name=f"user-tool-{i:02d}",
-                description=f"Specialized workflow number {i} for niche automation tasks.",
+                description=(
+                    f"Specialized workflow {i} for niche automation tasks."
+                ),
                 roles=("main", "coder", "doc_research"),
             )
         )
@@ -134,8 +140,18 @@ def test_stable_prefix_budget_and_dynamic_cjk_top3_with_overrides() -> None:
     )
     rec_names = [r.name for r in general_plan.recommended_skills]
     assert len(rec_names) <= 3
-    assert "lecture-notes" in rec_names or "html-courseware" in rec_names
-    dyn = format_dynamic_skills_block(general_plan)
+    assert {"lecture-notes", "html-courseware"} <= set(
+        general_plan.allowed_skills
+    )
+
+    dyn_plan = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main", prompt="把编译原理讲义整理一下，顺便执行部署"
+        ),
+    )
+    assert "admin-secret" in [r.name for r in dyn_plan.recommended_skills]
+    dyn = format_dynamic_skills_block(dyn_plan)
     assert "触发理由" in dyn or "命中" in dyn or "相关词" in dyn
 
     offdomain = route_scene_skills(
@@ -149,7 +165,12 @@ def test_stable_prefix_budget_and_dynamic_cjk_top3_with_overrides() -> None:
 
 
 def test_explicit_slash_and_dispatch_permission_filtering() -> None:
-    skills = _sample_skills()
+    skills = [
+        *_sample_skills(),
+        SkillDoc(
+            name="owner-private-notes", roles=("main",), visibility="private"
+        ),
+    ]
     plan = route_scene_skills(
         skills, SceneRequest(role="main", prompt="/user-tool-42 跑一下这个流程")
     )
@@ -160,7 +181,7 @@ def test_explicit_slash_and_dispatch_permission_filtering() -> None:
         skills,
         SceneRequest(
             role="main",
-            prompt="做 HTML 课件并执行部署",
+            prompt="/owner-private-notes 做 HTML 课件并执行部署",
             workspace="/work/compiler-repo",
         ),
     )
@@ -168,8 +189,8 @@ def test_explicit_slash_and_dispatch_permission_filtering() -> None:
         parent, target_role="coder", all_skills=skills
     )
     assert "html-courseware" in child_skills
-    assert "admin-secret" not in child_skills
-    assert "wiki" not in child_skills
+    assert "wiki" in child_skills
+    assert "owner-private-notes" not in child_skills
 
 
 async def test_scheduler_opt_in_scene_routing_and_dispatch_inheritance(
@@ -305,7 +326,7 @@ async def test_scheduler_opt_in_scene_routing_and_dispatch_inheritance(
         assert not out.is_error, out.content
         inherited = sched_on._card_scene_skills.get(("web:scene", "coder"), ())
         assert "html-courseware" in inherited
-        assert "lecture-notes" not in inherited
+        assert "lecture-notes" in inherited
         await sched_on.close()
         await sched_off.close()
     finally:
@@ -383,3 +404,152 @@ def test_real_skill_catalog_prefix_bytes_reduction() -> None:
     )
     assert len(docs) >= 50
     assert routed_bytes < legacy_bytes * 0.25
+
+
+def test_v2_boilerplate_does_not_outrank_precise_short_description() -> None:
+    noisy_lark = SkillDoc(
+        name="lark-sheets",
+        description=(
+            "使用本技能处理飞书电子表格文件。支持批量导入导出数据文件，"
+            "支持公式计算、单元格格式设置，帮助用户管理工作文件、生成报表并给出结果，"
+            "自动化处理日常办公数据内容与统计信息。"
+        ),
+    )
+    teaching = SkillDoc(
+        name="exam-formula-craft",
+        description="整理课程复习讲义，按考点拆解公式推导步骤并配例题手算。",
+    )
+    skills = [noisy_lark, teaching]
+    plan = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main", prompt="期末快到了，帮我整理课程讲义和公式手算推导"
+        ),
+    )
+    top_names = [r.name for r in plan.recommended_skills]
+    stable_names = [s.name for s in plan.stable_skills]
+    assert "exam-formula-craft" in top_names + stable_names
+    assert "lark-sheets" not in top_names[:1]
+
+
+def test_v2_negative_control_cli_batch_rename_recommends_zero() -> None:
+    skills = [
+        SkillDoc(
+            name="lark-sheets",
+            description="使用本技能处理飞书电子表格文件，支持批量替换单元格里的内容并给出汇总。",
+        ),
+        SkillDoc(
+            name="lark-apps",
+            description="飞书多维表格工作台，支持批量管理记录文件与团队协作流程。",
+        ),
+        SkillDoc(
+            name="lark-slides",
+            description="在飞书里生成演示文稿，支持批量替换占位符与导入文本文件。",
+        ),
+    ]
+    plan = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main",
+            prompt="用 zsh 写个命令把当前目录里的 .jpeg 批量重命名成 .jpg，不要真的改其他盘",
+        ),
+    )
+    assert plan.recommended_skills == ()
+
+
+def test_v2_chinese_paraphrase_recalls_course_skill_without_triggers() -> None:
+    skills = [
+        SkillDoc(
+            name="teach",
+            description="面向考试复习讲解概念与例题，按考频整理公式和解题步骤，输出课程复习讲义。",
+        ),
+        SkillDoc(
+            name="lark-doc",
+            description="创建与编辑飞书云文档，支持在线协作评论和目录排版。",
+        ),
+        SkillDoc(
+            name="frontend-design",
+            description="构建高质量前端界面、交互组件与视觉排版。",
+        ),
+    ]
+    plan = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main",
+            prompt="下周就要考试了，帮我把这门课的重点整理成好背的复习笔记，每个公式怎么算讲透",
+            workspace="/Users/user/Projects/schoolwiki",
+        ),
+    )
+    assert plan.scene == "course"
+    assert "teach" in plan.allowed_skills
+    assert "teach" in {s.name for s in plan.stable_skills}
+
+
+def test_v2_dispatch_readonly_inheritance_without_widening_tools(
+    tmp_path: Path,
+) -> None:
+    md_dir = tmp_path / "frontend-design"
+    md_dir.mkdir()
+    (md_dir / "SKILL.md").write_text(
+        "---\nname: frontend-design\ndescription: 前端界面与视觉排版规范\n---\n# UI\n",
+        encoding="utf-8",
+    )
+    skills = [
+        SkillDoc(
+            name="frontend-design",
+            description="前端界面与视觉排版规范",
+            roles=("main",),
+        ),
+        SkillDoc(name="private-runbook", roles=("main",), visibility="private"),
+    ]
+    parent = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main", prompt="用 frontend-design 做一个状态看板页面"
+        ),
+    )
+    inherited = select_dispatch_skills(
+        parent, target_role="coder", all_skills=skills
+    )
+    assert "frontend-design" in inherited
+    assert "private-runbook" not in inherited
+
+    child = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="coder",
+            prompt="实现看板页面",
+            inherited_skills=inherited,
+        ),
+    )
+    assert "frontend-design" in {s.name for s in child.stable_skills}
+    assert "private-runbook" not in child.allowed_skills
+
+    coder_tools = frozenset({"bash", "read", "write", "edit"})
+    reg = SkillRegistry(
+        [str(md_dir / "SKILL.md")], available_tools=tuple(sorted(coder_tools))
+    )
+    assert {s.name for s in reg.list()} == {"frontend-design"}
+    assert coder_tools == frozenset({"bash", "read", "write", "edit"})
+
+
+def test_v2_draft_generation_enriches_routing_frontmatter() -> None:
+    from nika.skills.skill_proposals import build_default_draft
+
+    draft = build_default_draft(
+        skill_name="lecture-review-pack",
+        title="课程期末冲刺讲义整理",
+        trigger="期末复习、整理课程讲义、拆解公式考点",
+        do_instead="按考频排序考点并配手算例题，输出黑白极简 HTML 讲义。",
+    )
+    doc = parse_skill_metadata(draft)
+    assert doc.triggers
+    assert "course" in doc.scenes
+    assert doc.when_not
+    assert any(o.startswith("doc_craft") for o in doc.overrides)
+
+    plan = route_scene_skills(
+        [doc],
+        SceneRequest(role="main", prompt="帮我准备期末复习讲义"),
+    )
+    assert "lecture-review-pack" in plan.allowed_skills

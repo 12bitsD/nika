@@ -807,6 +807,18 @@ class SkillAdmin:
                 )
             return tuple(out)
 
+    def skill_paths(self, names: Sequence[str]) -> list[str]:
+        """Resolve SKILL.md paths for valid catalog skills (read-only view)."""
+        with self._lock:
+            out: list[str] = []
+            for name in names:
+                entry = self._catalog.get(name)
+                if entry is not None and entry.status == "ok":
+                    path = str(entry.path / "SKILL.md")
+                    if path not in out:
+                        out.append(path)
+            return out
+
     def _require_store(self) -> SkillConfigStore:
         if self._store is None:
             raise ValueError("User skill home_dir is not configured")

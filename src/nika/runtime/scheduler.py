@@ -1132,21 +1132,7 @@ class NikaScheduler:
         parent = await self._deps.ledger.get_task(identity.task_id)
         if parent is None:
             raise LookupError("Parent task not found")
-        cfg = self._routing_cfg()
-        if cfg is not None and getattr(cfg, "inherit_on_dispatch", True) and req.message:
-            from nika.skills.scene_routing import select_dispatch_skills
-
-            thread = await self._deps.ledger.get_thread(parent.thread_key)
-            plan = self._task_scene_plans.get(parent.task_id) or self._plan_turn_skills(
-                parent, thread
-            )
-            if plan is not None:
-                inherited = select_dispatch_skills(
-                    plan,
-                    target_role=str(req.specialist),
-                    all_skills=self._all_skill_docs(),
-                )
-                req = replace(req, scene_skills=inherited)
+        req = await self._inherit_peer_scene_skills(parent, req)
         cancel_note = await self._cancel_peer_task(
             parent.thread_key, req.cancel_task_id
         )
@@ -1387,13 +1373,12 @@ class NikaScheduler:
             replace(pack.loop_config, system_prompt=frozen_sys),
             self._provider_for(task),
         )
-        if pack.skill_registry is not None:
+        registry = self._skill_registry_for_task(task, pack)
+        if registry is not None:
             skill_reg = ToolRegistry()
             skill_reg.register(
                 SKILL_VIEW_SPEC,
-                safe_skill_view(
-                    pack.skill_registry, allowed_roots=self._deps.skill_roots
-                ),
+                safe_skill_view(registry, allowed_roots=self._deps.skill_roots),
             )
             scoped = CompositeToolRuntime([scoped, skill_reg])
         wrapped = with_result_reads(
@@ -1428,9 +1413,58 @@ class NikaScheduler:
         )
         return f"Available Skills:\n{meta}\n\n" if meta else ""
 
+    async def _inherit_peer_scene_skills(
+        self, parent: TaskRecord, req: Any
+    ) -> Any:
+        from nika.skills.scene_routing import select_dispatch_skills
+
+        cfg = self._routing_cfg()
+        if (
+            cfg is None
+            or not getattr(cfg, "inherit_on_dispatch", True)
+            or not req.message
+        ):
+            return req
+        thread = await self._deps.ledger.get_thread(parent.thread_key)
+        plan = self._task_scene_plans.get(
+            parent.task_id
+        ) or self._plan_turn_skills(parent, thread)
+        if plan is None:
+            return req
+        inherited = select_dispatch_skills(
+            plan,
+            target_role=str(req.specialist),
+            all_skills=self._all_skill_docs(),
+        )
+        return replace(req, scene_skills=inherited)
+
+    def _skill_registry_for_task(
+        self, task: TaskRecord, pack: SpecialistPack
+    ) -> Any | None:
+        from nextloop import SkillRegistry
+
+        if self._routing_cfg() is None:
+            return pack.skill_registry
+        key = (task.thread_key, str(task.specialist))
+        inherited = self._card_scene_skills.get(key, ())
+        admin = self._deps.skill_admin
+        if not inherited or admin is None:
+            return pack.skill_registry
+        extra_paths = admin.skill_paths(inherited)
+        if not extra_paths:
+            return pack.skill_registry
+        own = pack.skill_registry
+        own_paths = [str(s.path) for s in own.list()] if own is not None else []
+        merged = list(dict.fromkeys([*own_paths, *extra_paths]))
+        role_tools = tuple(
+            sorted(pack.tools | {"skill_view", "read_tool_result"})
+        )
+        return SkillRegistry(merged, available_tools=role_tools)
+
     def _routing_cfg(self) -> Any | None:
         cfg = getattr(self._deps, "skill_routing", None)
-        return cfg if cfg is not None and getattr(cfg, "enabled", False) else None
+        enabled = cfg is not None and getattr(cfg, "enabled", False)
+        return cfg if enabled else None
 
     def _all_skill_docs(self) -> tuple[Any, ...]:
         from nika.skills.scene_routing import SkillDoc
@@ -1495,7 +1529,9 @@ class NikaScheduler:
         if len(self._task_scene_plans) >= 256:
             self._task_scene_plans.pop(next(iter(self._task_scene_plans)))
         self._task_scene_plans[task.task_id] = plan
-        return format_stable_skills_block(plan) + format_dynamic_skills_block(plan)
+        return format_stable_skills_block(plan) + format_dynamic_skills_block(
+            plan
+        )
 
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
         pack = _lookup_pack(self._deps.packs, task.specialist)
@@ -1504,7 +1540,9 @@ class NikaScheduler:
             latest = await self._deps.ledger.get_task(task.task_id)
             if latest is not None:
                 raw_prompt = latest.prompt
-        base = _expand_mention_prompt(_expand_skill_slash_prompt(raw_prompt, pack))
+        base = _expand_mention_prompt(
+            _expand_skill_slash_prompt(raw_prompt, pack)
+        )
         queued = self._runs.pop_steers(task.task_id)
         body = (
             "\n\n".join([base, *(text for _, text in queued)])

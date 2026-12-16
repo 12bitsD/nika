@@ -161,9 +161,11 @@ def scan_existing_skills(
 def build_default_draft(
     *, skill_name: str, title: str, trigger: str, do_instead: str
 ) -> str:
+    from .scene_routing import enrich_skill_draft_metadata
+
     steps = do_instead.strip() or title.strip()
     desc = (trigger.strip() or title.strip()).replace("\n", " ")[:160]
-    return (
+    raw = (
         "---\n"
         f"name: {skill_name}\n"
         f"description: {desc}\n"
@@ -172,6 +174,9 @@ def build_default_draft(
         f"# {title.strip() or skill_name}\n\n"
         f"## 触发条件\n{trigger.strip() or desc}\n\n"
         f"## 执行步骤\n1. {steps}\n"
+    )
+    return enrich_skill_draft_metadata(
+        raw, title=title, trigger=trigger, do_instead=do_instead
     )
 
 
@@ -638,13 +643,22 @@ def _merge_sources_into(
 def _validated_prop_draft(
     prop: Any, *, route: str, fallback_name: str
 ) -> tuple[str, str]:
+    from .scene_routing import enrich_skill_draft_metadata
+
     draft = str(getattr(prop, "draft_skill_md", "") or "").strip()
     if route != "procedure" or not draft:
         return fallback_name, ""
     try:
-        return validate_draft_text(draft), draft
+        canonical = validate_draft_text(draft)
     except ValueError:
         return fallback_name, ""
+    enriched = enrich_skill_draft_metadata(
+        draft,
+        title=str(getattr(prop, "title", "") or ""),
+        trigger=str(getattr(prop, "trigger", "") or ""),
+        do_instead=str(getattr(prop, "do_instead", "") or ""),
+    )
+    return canonical, enriched
 
 
 def _proposal_to_record(
