@@ -464,3 +464,44 @@ def test_hand_edited_memory_md_served_per_role_scope_and_never_overwritten(
             if other != role:
                 assert f"manual_for_{other}" not in sp
         assert "auto:start" not in sp and "auto:end" not in sp
+
+
+def test_security_redlines_of_any_kind_outrank_workflow_core_prefs_4500b(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    for i in range(20):
+        ms.apply_ops(
+            mem,
+            "collab_workflow",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "preference",
+                    "scope": "global",
+                    "text": (
+                        f"工作流偏好 {i:02d}：换卡后等待 20 秒，cron 保留配置，Draft PR 标题遵循模板，"
+                        + "补充流程说明文字与操作细节要求" * 5
+                    ),
+                }
+            ],
+        )
+    redlines: list[str] = []
+    for i in range(10):
+        kind = "preference" if i % 2 == 0 else "lesson"
+        text = (
+            f"安全红线条目 {i:02d}：严禁未授权删除生产数据或泄漏密钥 token，"
+            f"禁止破坏用户配置 {i}，操作前必须只读核实影响。"
+        )
+        redlines.append(text)
+        ms.apply_ops(
+            mem,
+            "security_redlines",
+            [{"op": "ADD", "kind": kind, "scope": "global", "text": text}],
+        )
+    l0 = ms.render_l0(mem, specialist="main", max_bytes=4500, write=False)
+    assert len(l0.encode("utf-8")) <= 4500
+    for i in range(10):
+        assert f"安全红线条目 {i:02d}" in l0, (
+            f"redline {i} evicted by workflow prefs"
+        )

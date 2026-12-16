@@ -953,6 +953,22 @@ def _is_security_redline(text: str) -> bool:
     return bool(NEGATION_RE.search(text) and _SECURITY_TOPIC_RE.search(text))
 
 
+def _top_security_redlines(candidates: Sequence[Atom]) -> list[Atom]:
+    """Deduplicated top-20 security redlines across preferences and lessons."""
+    out: list[Atom] = []
+    seen: set[str] = set()
+    for atom in candidates:
+        if len(out) >= 20:
+            break
+        if not _is_security_redline(atom.text):
+            continue
+        norm = normalize_atom_text(atom.text).lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(atom)
+    return out
+
+
 def _has_manual_markers(text: str) -> bool:
     return any(m in text for m in ("## 人工", "## 手写", "<!-- manual"))
 
@@ -1178,8 +1194,10 @@ def render_l0(
     core_line_budget = max(0, max_lines - fixed_lines)
     core_byte_budget = max(0, max_bytes - fixed_bytes)
 
-    redline_lessons = [a for a in lessons if _is_security_redline(a.text)][:20]
-    redline_ids = {a.id for a in redline_lessons}
+    top_redlines = _top_security_redlines(
+        [*high_prefs, *normal_prefs, *lessons]
+    )
+    redline_ids = {a.id for a in top_redlines}
     other_lessons = [a for a in lessons if a.id not in redline_ids]
     if prefs_all or other_lessons:
         lesson_quota = other_lessons[:L0_MAX_LESSONS]
@@ -1187,14 +1205,21 @@ def render_l0(
     else:
         lesson_quota = other_lessons
         fact_quota = facts
-    core_prefs = [a for a in high_prefs if _pref_tier(a.text) >= 60][:20]
+    core_prefs = [
+        a
+        for a in high_prefs
+        if _pref_tier(a.text) >= 60 and a.id not in redline_ids
+    ][:20]
     remaining_prefs = [
         *(a for a in high_prefs if _pref_tier(a.text) < 60),
         *normal_prefs,
-    ][:MAX_L0_PREFERENCES]
+    ]
+    remaining_prefs = [a for a in remaining_prefs if a.id not in redline_ids][
+        :MAX_L0_PREFERENCES
+    ]
     primary = [
+        *top_redlines,
         *core_prefs,
-        *redline_lessons,
         *remaining_prefs,
         *lesson_quota,
         *fact_quota,
@@ -1207,7 +1232,7 @@ def render_l0(
     kept_core = _pack_l0_lines(
         [*primary, *overflow],
         primary_count=len(primary),
-        protected_ids={a.id for a in (*core_prefs, *redline_lessons)},
+        protected_ids={a.id for a in (*top_redlines, *core_prefs)},
         byte_budget=core_byte_budget,
         line_budget=core_line_budget,
     )
