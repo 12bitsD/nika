@@ -949,7 +949,7 @@ async def test_schema_v12_migration_drops_legacy_fts_without_sync_backfill(
     try:
         assert migrate_ms < 200
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert int(ver) == SCHEMA_VERSION == 18
+        assert int(ver) == SCHEMA_VERSION == 19
         old = ledger._conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='trace_search_fts'"
         ).fetchone()
@@ -1326,6 +1326,32 @@ async def test_snippet_utf16_offsets_unicode_in_session_and_purged_filter(
         await ledger.mark_thread_purged(tk)
         purged_hits, _ = await ledger.search_messages("build")
         assert purged_hits == []
+    finally:
+        store.close()
+        await ledger.close()
+
+
+async def test_watermark_advances_when_only_framework_events_exist(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wm_framework_only.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    try:
+        await record_session_turn(
+            store,
+            "sess_framework_only",
+            1,
+            [
+                (
+                    EventType.ASSISTANT_ATTEMPT,
+                    1,
+                    {"kind": "framework_only"},
+                )
+            ],
+        )
+        assert await ledger.index_search_backlog() >= 0
+        assert await ledger.search_backlog_size() == 0
     finally:
         store.close()
         await ledger.close()

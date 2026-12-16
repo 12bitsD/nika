@@ -79,6 +79,8 @@ export function transitionScroll(state, action) {
         : { ...state, pillVisible: true };
     case 'pin':
       return { ...state, mode: PINNED, pillVisible: false };
+    case 'unpin':
+      return { ...state, mode: READING, pillVisible: true, lastGesture: 'NONE' };
     case 'restore':
       return action.mode === READING
         ? { ...state, mode: READING, pillVisible: true }
@@ -134,4 +136,46 @@ export function resolveRestoredScroll(saved) {
     return { mode: READING, top: Math.max(0, Number(saved.top) || 0) };
   }
   return { mode: PINNED, top: null };
+}
+
+const BOTTOM_SETTLE_MAX_MS = 2500;
+const BOTTOM_SETTLE_QUIET_MS = 220;
+
+/**
+ * Bounded post-click settle window for long conversations: content-visibility
+ * placeholders, async syntax highlighting, images, and fonts can change
+ * scrollHeight over several frames after the initial jump to the bottom.
+ */
+export function initialBottomSettle(now = 0) {
+  return {
+    active: true,
+    startedAt: now,
+    lastHeight: -1,
+    lastChangeAt: now,
+  };
+}
+
+export function stepBottomSettle(
+  settle,
+  { now, height, distance, following = true },
+) {
+  if (!settle?.active || !following) {
+    return null;
+  }
+  const changed = height !== settle.lastHeight;
+  const follow = distance > 2;
+  const next = {
+    active: true,
+    startedAt: settle.startedAt,
+    lastHeight: height,
+    lastChangeAt: changed ? now : settle.lastChangeAt,
+    follow,
+  };
+  if (now - next.startedAt >= BOTTOM_SETTLE_MAX_MS) {
+    return follow ? { ...next, active: false } : null;
+  }
+  if (!follow && now - next.lastChangeAt >= BOTTOM_SETTLE_QUIET_MS) {
+    return null;
+  }
+  return next;
 }
