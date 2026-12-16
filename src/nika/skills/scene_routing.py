@@ -884,18 +884,20 @@ def route_scene_skills(
 
 def format_stable_skills_block(plan: SceneSkillPlan) -> str:
     """Render the deterministic per-scene Available Skills catalog."""
-    if not plan.stable_skills:
-        return ""
-    meta = "\n".join(f"- {s.name}: {s.description}" for s in plan.stable_skills)
-    return f"Available Skills:\n{meta}\n\n"
+    from .catalog import render_compact_skills_block
+
+    return render_compact_skills_block(plan.stable_skills, budget_chars=0)
 
 
 def format_dynamic_skills_block(plan: SceneSkillPlan) -> str:
     """Render per-turn dynamic recommendations and scoped skill overrides."""
     parts: list[str] = []
     if plan.recommended_skills:
+        from .catalog import compact_skill_description
+
         lines = [
-            f"- {r.name}: {r.description}（{r.reason}）"
+            f"- {r.name}: {compact_skill_description(r.description, 140)}"
+            f"（{r.reason}）"
             for r in plan.recommended_skills
         ]
         parts.append(
