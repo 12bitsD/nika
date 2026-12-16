@@ -340,7 +340,8 @@ def test_legacy_memory_md_migrates_with_backup_and_keeps_updating(
     assert bak.read_text(encoding="utf-8") == legacy
     migrated = (mem / "MEMORY.md").read_text(encoding="utf-8")
     assert "用户旧手写条目：保留原始习惯" in migrated
-    assert "<!-- auto:start -->" in migrated and "<!-- auto:end -->" in migrated
+    assert "<!-- auto:start (machine-managed;" in migrated
+    assert "<!-- auto:end -->" in migrated
     assert "第一条自动偏好" in migrated
 
     ms.apply_ops(
@@ -465,3 +466,54 @@ def test_migrated_manual_memory_composes_with_per_role_l0(
                 assert f"lesson_for_{other}" not in sp
         memory_part = sp.split("BASE\n\n", 1)[1]
         assert len(memory_part.encode("utf-8")) <= 6000
+
+
+def test_auto_block_is_machine_managed_and_outer_notes_persist(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "机器托管偏好甲",
+            }
+        ],
+    )
+    ms.render_l0(mem, write=True)
+    mem_md = mem / "MEMORY.md"
+    content = mem_md.read_text(encoding="utf-8")
+    edited = (
+        content.replace("机器托管偏好甲", "写在 auto 块内的临时文字")
+        + "\n## 块外人工笔记\n- 永久保留的人工备注\n"
+    )
+    mem_md.write_text(edited, encoding="utf-8")
+
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "机器托管偏好乙",
+            }
+        ],
+    )
+    ms.render_l0(mem, write=True)
+    after = mem_md.read_text(encoding="utf-8")
+    assert "机器托管偏好乙" in after
+    assert "写在 auto 块内的临时文字" not in after
+    assert "永久保留的人工备注" in after
+
+    sp = FrozenPrefixAssembler(mem).assemble(
+        session_id="s_contract", base_system_prompt="B", specialist="coder"
+    )
+    assert "永久保留的人工备注" in sp
+    assert "机器托管偏好乙" in sp
+    assert "auto:start" not in sp and "auto:end" not in sp
