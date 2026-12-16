@@ -2839,6 +2839,16 @@ class NikaLedger:
             _ACTIVE_SESSION_TASK_SQL, (session_id,)
         )
 
+    async def get_waiting_session_task(
+        self, session_id: str
+    ) -> TaskRecord | None:
+        """Return a need_decision task occupying session_id, if any."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ? AND kind != 'consult' "
+            "AND status = 'need_decision' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            (session_id,),
+        )
+
     async def get_next_queued_session_task(
         self, session_id: str
     ) -> TaskRecord | None:
