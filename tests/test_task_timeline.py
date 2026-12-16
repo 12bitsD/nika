@@ -1465,3 +1465,161 @@ async def test_running_task_over_4000_events_keeps_queued_and_open_tool_phases(
     finally:
         await sched.close()
         await storage.close()
+
+
+async def test_real_queued_send_and_queue_cancel_show_queued_not_measured(
+    tmp_path: Path,
+) -> None:
+    """Real scheduler.ingest(..., send_mode='queue') writes task_started at
+    enqueue time (still QUEUED); timeline must attribute the wait to queued
+    (not unobserved) and report task_row_only until execution starts."""
+    storage = build_ledger_store(tmp_path / "real_queue_tl.db")
+    provider = _GatedStreamProvider()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, provider, NikaToolRuntime())
+    )
+    try:
+        tk = "web:real_queue_tl"
+        await sched.ingest(
+            IngressEnvelope(
+                "ev_rq1", "web", tk, "first", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        await asyncio.wait_for(provider.entered.wait(), timeout=2.0)
+        t2 = await sched.ingest(
+            IngressEnvelope(
+                "ev_rq2",
+                "web",
+                tk,
+                "queued second",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+                send_mode="queue",
+            )
+        )
+        t3 = await sched.ingest(
+            IngressEnvelope(
+                "ev_rq3",
+                "web",
+                tk,
+                "queued third",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+                send_mode="queue",
+            )
+        )
+        await asyncio.sleep(0.08)
+        app = _app(storage, sched)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            q_live = (
+                await client.get(f"/api/threads/{tk}/tasks/{t2}/timeline")
+            ).json()
+            assert await storage.ledger.cancel_task_if_open(t3)
+            provider.release.set()
+            await sched.drain()
+            q_cancel = (
+                await client.get(f"/api/threads/{tk}/tasks/{t3}/timeline")
+            ).json()
+        for label, body in (
+            ("live_queued", q_live),
+            ("cancelled_queued", q_cancel),
+        ):
+            assert (
+                body["explanation"]["coverage"]["level"] == "task_row_only"
+            ), (
+                label,
+                body["explanation"],
+            )
+            assert body["phases"]["queued"]["wall_ms"] >= 40.0, (
+                label,
+                body["phases"]["queued"],
+            )
+            assert body["phases"]["unobserved"]["wall_ms"] == 0, (
+                label,
+                body["phases"]["unobserved"],
+            )
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def test_unfinished_async_child_peer_wait_extends_to_live_parent_window() -> (
+    None
+):
+    """A running/queued async child whose updated_at sits at startup must not
+    truncate the parent's peer_wait while the parent is still alive."""
+    from dataclasses import replace
+
+    from test_task_timeline_properties import _iso_ms, _model_trace, _task
+
+    from nika.timeline import build_task_timeline, parse_ts_ms
+
+    t0 = 1_700_000_000_000.0
+    now5 = parse_ts_ms(_iso_ms(t0 + 5000.0))
+    parent = replace(
+        _task("p_live", t0, t0 + 5000.0), status=TaskStatus.RUNNING
+    )
+    child = replace(
+        _task("c_async", t0 + 1000.0, t0 + 1100.0, TaskStatus.QUEUED),
+        async_wait=True,
+    )
+    trace = _model_trace(
+        "sess_p_live", step=1, attempt=1, s=t0, e=t0 + 100.0, ttft=20.0
+    )
+    tl = build_task_timeline(
+        parent, traces=[trace], children=[child], now_ms=now5
+    )
+    assert tl["phases"]["peer_wait"]["wall_ms"] >= 3500.0, tl["phases"][
+        "peer_wait"
+    ]
+    assert tl["phases"]["unobserved"]["wall_ms"] <= 1000.0, tl["phases"][
+        "unobserved"
+    ]
+
+
+def test_interrupted_task_open_tool_call_does_not_fill_post_crash_gap() -> None:
+    """For INTERRUPTED (terminal) tasks, an unclosed tool/call must not stretch
+    across the post-crash gap; for running tasks build_task_timeline forwards
+    raw_events so in-flight tools extend to now."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from test_task_timeline_properties import _iso_ms, _task
+
+    from nika.timeline import build_task_timeline, parse_ts_ms
+
+    t0 = 1_700_000_000_000.0
+    raw = [
+        SimpleNamespace(
+            event_type="turn/start",
+            occurred_at=_iso_ms(t0 + 1000.0),
+            turn=1,
+            step=0,
+            payload={},
+        ),
+        SimpleNamespace(
+            event_type="tool/call",
+            occurred_at=_iso_ms(t0 + 5000.0),
+            turn=1,
+            step=1,
+            payload={"call_id": "c1", "name": "bash", "arguments": "{}"},
+        ),
+    ]
+    crashed = _task("t_crash", t0, t0 + 600_000.0, TaskStatus.INTERRUPTED)
+    tl_crash = build_task_timeline(crashed, raw_events=raw)
+    assert tl_crash["phases"]["tool_exec"]["wall_ms"] <= 5000.0, tl_crash[
+        "phases"
+    ]["tool_exec"]
+    assert tl_crash["phases"]["unobserved"]["wall_ms"] >= 590_000.0, tl_crash[
+        "phases"
+    ]["unobserved"]
+
+    running = replace(
+        _task("t_run", t0, t0 + 10_000.0), status=TaskStatus.RUNNING
+    )
+    now10 = parse_ts_ms(_iso_ms(t0 + 10_000.0))
+    tl_run = build_task_timeline(running, raw_events=raw, now_ms=now10)
+    assert tl_run["phases"]["tool_exec"]["wall_ms"] >= 4900.0, tl_run["phases"][
+        "tool_exec"
+    ]
