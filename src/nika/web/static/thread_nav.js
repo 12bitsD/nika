@@ -1042,14 +1042,21 @@ export class ThreadNavigator {
   async loadEarlier(beforeTurn) {
     const { api, feed } = this.deps;
     const tk = this.curThread;
+    // feed.inner is replaced on feed.reset() (thread switch / cold reload), but
+    // kept across in-place background refresh (reloadCurrent / revalidation).
+    const feedInner = feed.inner;
     const url =
       threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
       encodeURIComponent(beforeTurn);
+    const stale = () => tk !== this.curThread || feed.inner !== feedInner;
     const r = await api(url);
-    if (!r.ok || tk !== this.curThread) {
+    if (!r.ok || stale()) {
       return;
     }
     const data = await r.json();
+    if (stale()) {
+      return;
+    }
     const feedEl = byId(this.deps.doc, 'feed');
     const scroller = feed.scroller;
     const snap = scroller?.captureAnchor?.();
@@ -1169,7 +1176,6 @@ export class ThreadNavigator {
             historicalOnly: true,
             backfillOpen: true,
             epoch: data.epoch || '',
-            epochChanged: epChanged,
             latestSeq: Number(data.latest_seq) || 0,
           });
           return;
@@ -1187,7 +1193,6 @@ export class ThreadNavigator {
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
           epoch: data.epoch || '',
-          epochChanged: epChanged,
           latestSeq: Number(data.latest_seq) || 0,
         });
       },

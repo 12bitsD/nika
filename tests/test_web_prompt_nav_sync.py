@@ -1025,7 +1025,9 @@ process.stdout.write(JSON.stringify({
     assert out["epoch"] == "ep2"
 
 
-def test_open_running_turns_converge_to_terminal_on_background_history() -> None:
+def test_open_running_turns_converge_to_terminal_on_background_history() -> (
+    None
+):
     """Bug A: hydrated running turns that missed their terminal SSE events must
     converge (body, card status/summary, activeTasks) when a background
     /history refresh delivers the terminal snapshot."""
@@ -1214,7 +1216,9 @@ process.stdout.write(JSON.stringify({
     assert out["activeSize"] == 1  # only task_disp_eval remains running
 
 
-def test_revalidation_survives_sse_error_while_history_fetch_in_flight() -> None:
+def test_revalidation_survives_sse_error_while_history_fetch_in_flight() -> (
+    None
+):
     """Bug C (race B): SSE drops while revalidation openHistory is in flight;
     scheduleReconnect grabs the timer slot before onHistory runs. When history
     returns retired ep1, the pending timer must still revalidate /history."""
@@ -1379,3 +1383,473 @@ process.stdout.write(JSON.stringify({
     assert out["cardStatus"] == "done"
     assert out["d1Active"] is False
 
+
+def test_steered_turn_still_hydrates_approval_from_background_history() -> None:
+    """R2-1a: a turn with a prompt + steer (userInputs.length > 1) must still
+    establish its approval bar when background /history delivers need_decision."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running' }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+w.feed.appendUserMessage('插话补充一句', 'task_ingress_main', { isSteer: true, specialist: 'main' });
+const inputsBefore = w.feed.turns.get('task_ingress_main').userInputs.length;
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 250,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 245 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 245, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'ap_steer', text: '继续？' } },
+  ],
+});
+await p1;
+await settle();
+const view = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  inputsBefore,
+  inputsAfter: view.userInputs.length,
+  approvalId: view.approval?.id || null,
+  feedApprovalId: w.feed.approvalId,
+}));
+"""
+    )
+    assert out["inputsBefore"] == 2
+    assert out["inputsAfter"] == 2
+    assert out["approvalId"] == "ap_steer"
+    assert out["feedApprovalId"] == "ap_steer"
+
+
+def test_replayed_same_approval_does_not_bump_approval_seq() -> None:
+    """R2-1b: replaying the same approval_id during historicalOnly must not
+    bump approvalSeq or replace view.approval (ThreadActions.decide compares seq)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running' }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({
+    seq: 500, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main',
+    session_id: 'sess_main_1', specialist: 'main',
+    payload: { approval_id: 'ap_same', text: '继续？' },
+  }),
+});
+const seqBefore = w.feed.approvalSeq;
+const approvalObjBefore = w.feed.turns.get('task_ingress_main').approval;
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 500,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 500 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 500, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'ap_same', text: '继续？' } },
+  ],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  seqBefore,
+  seqAfter: w.feed.approvalSeq,
+  sameApprovalObj: w.feed.turns.get('task_ingress_main').approval === approvalObjBefore,
+}));
+"""
+    )
+    assert out["seqAfter"] == out["seqBefore"]
+    assert out["sameApprovalObj"] is True
+
+
+def test_decided_turn_not_regressed_by_stale_need_decision_history() -> None:
+    """R2-1c: after the user approves (state_sync decided at seq 503), a stale
+    background /history (need_decision at seq 502) must not resurrect approval."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 140 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+const send = (ev) => w.sseSources.filter((s) => !s.closed).at(-1).onmessage({ data: JSON.stringify(ev) });
+send({ seq: 502, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'AP2', text: '继续？' } });
+send({ seq: 503, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'decided', decision: 'approve' } });
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 502,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 502 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 502, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'AP2', text: '继续？' } },
+  ],
+});
+await p1;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  approval: v.approval,
+  waiting: w.feed.waitingTasks.has('task_ingress_main'),
+  feedApprovalId: w.feed.approvalId,
+}));
+"""
+    )
+    assert out["approval"] is None
+    assert out["waiting"] is False
+    assert out["feedApprovalId"] == ""
+
+
+def test_epoch_switch_refresh_keeps_newer_live_and_earlier_paginated_turns() -> (
+    None
+):
+    """R2-2a: a normal daemon restart (new epoch, same DB with continuous seq)
+    must not prune turns loaded via loadEarlier or live turns newer than the
+    snapshot cursor."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+w.nav.deps.api = async () => ({
+  ok: true,
+  json: async () => ({
+    ...HIST,
+    turns: [{ ...HIST.turns[0], task_id: 'task_old_page', created_at: '2026-12-16T15:00:00+00:00', first_seq: 2, last_seq: 3 }],
+    events: [],
+    has_more_turns: false,
+  }),
+});
+await w.nav.loadEarlier('task_ingress_main');
+w.feed.applyEvent({
+  seq: 500, thread_key: TK, kind: 'task_started', task_id: 'task_live_new',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { status: 'running', kind: 'ingress', prompt: '重启前刚发出', created_at: '2026-12-16T16:45:00+00:00' },
+});
+const p = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  epoch: 'ep2',
+  latest_seq: 300,
+  has_more_turns: true,
+});
+await p;
+await settle();
+process.stdout.write(JSON.stringify({
+  keptOld: w.feed.turns.has('task_old_page'),
+  keptLiveNew: w.feed.turns.has('task_live_new'),
+  epoch: threadStore.epoch,
+}));
+"""
+    )
+    assert out["keptOld"] is True
+    assert out["keptLiveNew"] is True
+    assert out["epoch"] == "ep2"
+
+
+def test_prune_uses_created_at_window_not_first_seq() -> None:
+    """R2-2b: /history tails 40 turns by created_at ASC. An early-created queued
+    task whose events have a recent seq is outside the created_at tail window
+    and must not be pruned just because its firstSeq >= minSnapFirstSeq."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+// Early-created task whose run happened recently (high seq, old created_at).
+const early = w.feed.ensureTurn('task_early_queued', 'main', 'sess_early');
+early.addUserLine('很早创建后来才运行的任务');
+early.setCreatedAt('2026-12-16T10:00:00+00:00');
+w.feed.placeTurn(early, 180);
+early.firstSeq = 180;
+early.lastSeq = 190;
+// Build a tail snapshot of 40 turns all created AFTER early.createdAt.
+const tailTurns = Array.from({ length: 40 }, (_, i) => ({
+  ...HIST.turns[0],
+  task_id: 'tail_' + i,
+  created_at: '2026-12-16T16:00:00+00:00',
+  first_seq: 20 + i,
+  last_seq: 20 + i,
+}));
+const p = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  latest_seq: 200,
+  turns: tailTurns,
+  events: [],
+  has_more_turns: true,
+});
+await p;
+await settle();
+process.stdout.write(JSON.stringify({ keptEarly: w.feed.turns.has('task_early_queued') }));
+"""
+    )
+    assert out["keptEarly"] is True
+
+
+def test_queue_deleted_turn_not_resurrected_as_failed_zombie() -> None:
+    """R2-2c: a queued task deleted by the user must not be resurrected as a
+    failed zombie turn by a subsequent /history containing queue_deleted."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+w.feed.applyEvent({
+  seq: 300, thread_key: TK, kind: 'task_started', task_id: 'q_cancelled',
+  session_id: 'sess_tt_1', specialist: 'top_talent',
+  payload: { kind: 'dispatch', sender_specialist: 'main', status: 'queued', prompt: '排队任务', dispatch: { goal: '排队任务', mode: 'async' } },
+});
+w.feed.applyEvent({
+  seq: 301, thread_key: TK, kind: 'state_sync', task_id: '', specialist: 'top_talent',
+  payload: { state: 'queue_updated', op: 'deleted', task_id: 'q_cancelled' },
+});
+const removedLive = !w.feed.turns.has('q_cancelled');
+const p = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  latest_seq: 310,
+  turns: [
+    ...HIST.turns,
+    { ...HIST.turns[1], task_id: 'q_cancelled', status: 'failed', queue_state: 'queue_deleted', first_seq: 300, last_seq: 305 },
+  ],
+  events: [
+    ...HIST.events,
+    { seq: 305, thread_key: TK, kind: 'error', task_id: 'q_cancelled', session_id: 'sess_tt_1', specialist: 'top_talent', payload: { error: 'cancelled' } },
+  ],
+});
+await p;
+await settle();
+process.stdout.write(JSON.stringify({
+  removedLive,
+  hasZombie: w.feed.turns.has('q_cancelled'),
+}));
+"""
+    )
+    assert out["removedLive"] is True
+    assert out["hasZombie"] is False
+
+
+def test_exhausted_revalidation_recovers_on_next_sse_reconnect() -> None:
+    """R2-3: after 5 bounded retries on a stuck retired epoch, a later SSE
+    reconnect cycle starts a fresh bounded revalidation and converges."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+let served = 0;
+for (let round = 0; round < 10; round++) {
+  while (served < w.pendingHist.length) {
+    w.pendingHist[served].resolve(HIST); // stuck ep1
+    served += 1;
+    await settle();
+  }
+  const id = w.session.reconnectTimer;
+  const t = id !== null ? w.timers.get(id) : null;
+  if (!t) break;
+  w.timers.delete(id);
+  t.fn();
+  await settle();
+}
+const requestsBeforeRecovery = w.pendingHist.length;
+const retryBeforeRecovery = w.session.retryFailures;
+// Server recovers to ep2; now SSE drops and reconnects.
+w.sseSources.filter((s) => !s.closed).at(-1).onerror();
+await settle();
+const id2 = w.session.reconnectTimer;
+const t2 = id2 !== null ? w.timers.get(id2) : null;
+if (t2) { w.timers.delete(id2); t2.fn(); }
+await settle();
+while (served < w.pendingHist.length) {
+  w.pendingHist[served].resolve({ ...HIST, epoch: 'ep2', latest_seq: 260 });
+  served += 1;
+  await settle();
+}
+process.stdout.write(JSON.stringify({
+  requestsBeforeRecovery,
+  retryBeforeRecovery,
+  requestsAfter: w.pendingHist.length,
+  histEpoch: w.feed.historyMeta?.epoch,
+  retryEnd: w.session.retryFailures,
+}));
+"""
+    )
+    assert out["requestsBeforeRecovery"] == 6
+    assert out["retryBeforeRecovery"] > 5
+    assert out["requestsAfter"] == 7
+    assert out["histEpoch"] == "ep2"
+    assert out["retryEnd"] == 0
+
+
+def test_load_earlier_json_resolving_after_thread_switch_is_ignored() -> None:
+    """R2-4a: loadEarlier checks curThread/generation again after await r.json()
+    so switching threads while json() is pending never mixes turns across threads."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+let releaseJson;
+const origApi = w.nav.deps.api;
+w.nav.deps.api = async (url, opts) => {
+  if (!String(url).includes('before_turn=')) return origApi(url, opts);
+  return {
+    ok: true,
+    json: async () => {
+      await new Promise((r) => { releaseJson = r; });
+      return {
+        ...HIST,
+        turns: [{ ...HIST.turns[0], task_id: 'older_from_A', prompt: 'A 的更早消息' }],
+        events: [],
+        has_more_turns: false,
+      };
+    },
+  };
+};
+void w.nav.loadEarlier('task_ingress_main');
+await settle();
+const pOther = w.nav.open('web:other');
+w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, turns: [], events: [], agents: [] });
+await pOther;
+await settle();
+releaseJson();
+await settle();
+process.stdout.write(JSON.stringify({
+  cur: w.nav.curThread,
+  contaminated: w.feed.turns.has('older_from_A'),
+  turnCount: w.feed.turns.size,
+}));
+"""
+    )
+    assert out["cur"] == "web:other"
+    assert out["contaminated"] is False
+    assert out["turnCount"] == 0
+
+
+def test_background_tail_refresh_preserves_exhausted_pagination_button() -> (
+    None
+):
+    """R2-4b: after loadEarlier reaches the beginning (has_more_turns=false,
+    button removed), a background tail-only /history refresh (has_more_turns=true)
+    must not re-insert the load-earlier button above the oldest turn."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[1], created_at: '2026-12-16T16:41:38+00:00', first_seq: 160 }],
+  events: [],
+  has_more_turns: true,
+});
+await p0;
+await settle();
+const hadBtnInitially = Boolean(w.feed.loadMoreBtn);
+w.nav.deps.api = async () => ({
+  ok: true,
+  json: async () => ({
+    ...HIST,
+    turns: [HIST.turns[0]],
+    events: [],
+    has_more_turns: false,
+  }),
+});
+await w.nav.loadEarlier('task_disp_tt');
+await settle();
+const btnAfterEarlier = Boolean(w.feed.loadMoreBtn);
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  turns: [HIST.turns[1]],
+  events: [],
+  has_more_turns: true,
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  hadBtnInitially,
+  btnAfterEarlier,
+  btnAfterTailRefresh: Boolean(w.feed.loadMoreBtn),
+  hasMoreMeta: w.feed.historyMeta?.hasMoreTurns,
+  oldest: w.feed.oldestTurnId(),
+}));
+"""
+    )
+    assert out["hadBtnInitially"] is True
+    assert out["btnAfterEarlier"] is False
+    assert out["btnAfterTailRefresh"] is False
+    assert out["hasMoreMeta"] is False
+    assert out["oldest"] == "task_ingress_main"
+
+
+def test_load_earlier_survives_concurrent_same_thread_background_refresh() -> (
+    None
+):
+    """R2-4 (T5): loadEarlier started just before reloadCurrent() on the SAME
+    thread must still prepend its older turns after the tail refresh resolves."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+let releaseEarlier;
+const origApi = w.nav.deps.api;
+w.nav.deps.api = async (url, opts) => {
+  if (!String(url).includes('before_turn=')) return origApi(url, opts);
+  return {
+    ok: true,
+    json: async () => {
+      await new Promise((r) => { releaseEarlier = r; });
+      return {
+        ...HIST,
+        turns: [{ ...HIST.turns[0], task_id: 'older_same_thread', prompt: '更早的同会话消息', first_seq: 10, last_seq: 12 }],
+        events: [],
+        has_more_turns: false,
+      };
+    },
+  };
+};
+void w.nav.loadEarlier('task_ingress_main');
+const pReload = w.nav.reloadCurrent();
+await settle();
+w.pendingHist[w.pendingHist.length - 1].resolve(HIST);
+await settle();
+await pReload;
+await settle();
+releaseEarlier();
+await settle();
+process.stdout.write(JSON.stringify({
+  hasOlder: w.feed.turns.has('older_same_thread'),
+  hasIngress: w.feed.turns.has('task_ingress_main'),
+  navCount: w.promptNav.count.textContent,
+}));
+"""
+    )
+    assert out["hasOlder"] is True
+    assert out["hasIngress"] is True
+    assert out["navCount"] == "2"

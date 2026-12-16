@@ -43,6 +43,14 @@ Invariants checked on every reachable state:
       either a pending /history request or an armed revalidation timer.
   I13 (No ghost turns): a full current-epoch /history refresh prunes turns
       forked/rolled back on the server while keeping older/optimistic/live turns.
+  I14 (No approval resurrection): a locally decided turn never regresses to
+      need_decision/waitingTasks when a stale pre-decision snapshot replays.
+  I15 (Cross-thread isolation): a slow loadEarlier response never injects turns
+      from thread A into thread B's feed.
+  I16 (Approval replay idempotency): replaying an already-displayed approval_id
+      never bumps approvalSeq or replaces the approval object.
+  I17 (Pagination frontier preserved): once loadEarlier reaches the start of the
+      thread, a background tail refresh never re-inserts the load-earlier button.
 
 Mutation tests re-run the exact same BFS against minimally mutated copies of the
 production modules and require a shortest counterexample for each mutant.
@@ -83,7 +91,7 @@ async function runVariant(label, staticDir) {
   let nextTimerId = 1;
   globalThis.setTimeout = (fn, ms = 0) => {
     const id = nextTimerId++;
-    timers.set(id, { fn, ms });
+    timers.set(id, { fn, ms, stack: new Error().stack || '' });
     return id;
   };
   globalThis.clearTimeout = (id) => { timers.delete(id); };
@@ -104,7 +112,7 @@ async function runVariant(label, staticDir) {
       status: finished ? 'done' : 'running', prompt: 'hi from user', sender: 'user', sender_specialist: '',
       created_at: '2026-12-16T16:39:31Z', updated_at: '2026-12-16T16:42:17Z',
       completed_at: finished ? '2026-12-16T16:42:17Z' : undefined,
-      parent_task_id: '', first_seq: 11, last_seq: finished ? 80 : 30,
+      parent_task_id: '', first_seq: 501, last_seq: finished ? 530 : 505,
     };
     const d1 = {
       task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'dispatch',
@@ -112,14 +120,14 @@ async function runVariant(label, staticDir) {
       summary_preview: finished ? 'd1 report summary' : '',
       prompt: 'task top_talent', sender: 'agent', sender_specialist: 'main',
       created_at: '2026-12-16T16:41:38Z', updated_at: '2026-12-16T16:41:38Z',
-      parent_task_id: 'U', first_seq: 50, last_seq: finished ? 85 : 60,
+      parent_task_id: 'U', first_seq: 30, last_seq: finished ? 551 : 35,
       dispatch: { goal: 'task top_talent', mode: 'async' },
     };
     const d2 = {
       task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'dispatch',
       status: 'running', prompt: 'task eval', sender: 'agent', sender_specialist: 'main',
       created_at: '2026-12-16T16:41:39Z', updated_at: '2026-12-16T16:41:39Z',
-      parent_task_id: 'U', first_seq: 55, last_seq: 65,
+      parent_task_id: 'U', first_seq: 32, last_seq: 36,
       dispatch: { goal: 'task eval', mode: 'async' },
     };
     const agents = [
@@ -134,31 +142,31 @@ async function runVariant(label, staticDir) {
       status: finished ? 'done' : 'need_decision', prompt: 'second user question', sender: 'user', sender_specialist: '',
       created_at: '2026-12-16T16:42:18Z', updated_at: '2026-12-16T16:42:19Z',
       completed_at: finished ? '2026-12-16T16:42:25Z' : undefined,
-      parent_task_id: '', first_seq: 41, last_seq: finished ? 82 : 42,
+      parent_task_id: '', first_seq: 531, last_seq: finished ? 540 : 534,
     };
     const events = [
-      { seq: 60, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
+      { seq: 35, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
     ];
     if (!forked) {
-      events.push({ seq: 65, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } });
+      events.push({ seq: 36, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } });
     }
     if (full) {
       if (finished) {
         events.unshift(
-          { seq: 80, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:17Z', payload: { text: 'final answer from main' } },
-          { seq: 82, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:25Z', payload: { text: 'u2 decided answer' } },
+          { seq: 530, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:17Z', payload: { text: 'final answer from main' } },
+          { seq: 540, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:25Z', payload: { text: 'u2 decided answer' } },
         );
       } else {
         events.unshift(
-          { seq: 30, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, status: 'running' } },
-          { seq: 42, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:19Z', payload: { approval_id: 'AP2', text: 'continue?' } },
+          { seq: 505, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, status: 'running' } },
+          { seq: 534, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:19Z', payload: { approval_id: 'AP2', text: 'continue?' } },
         );
       }
     }
     const turns = full ? [u, u2, d1] : [d1];
     if (!forked) turns.push(d2);
     return {
-      epoch: 'E0', activity_seq: 100, latest_seq: forked ? 95 : (finished ? 90 : 72), last_read_seq: 0,
+      epoch: 'E0', activity_seq: 100, latest_seq: !full ? 45 : (forked ? 560 : (finished ? 555 : 534)), last_read_seq: 0,
       has_more_turns: !full, total_turns: 42, execution_mode: 'normal',
       focus_specialist: 'main',
       thread: { thread_key: 'web:A', title: 'A', updated_at: '2026-12-16T16:42:20Z' },
@@ -190,17 +198,26 @@ async function runVariant(label, staticDir) {
     let d1SettledLive = false;
     let d1LiveSeq = 0;
     let d2LiveSeq = 0;
+    let u2DecidedLive = false;
+    let u2LiveApprovalSeq = -1;
+    let u2LiveDecisionSeen = false;
+    let paginationReachedStart = false;
+    let sseErrors = 0;
+    let exhaustedStaleSeen = false;
+    let stuckAfterRecoverySse = false;
     let clientEpoch = 'E0';
     let coldWindowPending = false;
     let historyRequests = 0;
-    let liveSeq = 500;
     let explicitGen = 0;
     let seqFloor = 0;
     let seqFloorGen = 0;
     let nav = null;
     const model = new ThreadListModel();
     model.setThreads(
-      [{ thread_key: 'web:A', title: 'A', updated_at: '2026-12-16T16:42:20Z' }],
+      [
+        { thread_key: 'web:A', title: 'A', updated_at: '2026-12-16T16:42:20Z' },
+        { thread_key: 'web:B', title: 'B', updated_at: '2026-12-16T16:42:21Z' },
+      ],
       '', [], {},
     );
     const agentBar = new AgentBar(fakeDoc, new FakeEl(), {
@@ -209,23 +226,31 @@ async function runVariant(label, staticDir) {
     });
     const api = (url, opts = {}) => new Promise((resolve) => {
       const isHistory = String(url).endsWith('/history');
+      const isEarlier = String(url).includes('before_turn=');
       const full = isHistory ? !coldWindowPending : true;
       if (isHistory) {
         coldWindowPending = false;
         historyRequests += 1;
       }
-      fetches.push({
+      const entry = {
         url: String(url), opts, resolve, done: false, full,
         finished: serverFinished, forked: serverForked,
         // Stuck retired-epoch server: keeps serving E0 until server_catchup.
         epoch: serverCaughtUp ? 'E1' : 'E0',
-      });
+        releaseJson: null,
+      };
+      if (isEarlier) {
+        // Headers arrive immediately; body json() streams until 'resolve earlier'.
+        const gate = new Promise((r) => { entry.releaseJson = r; });
+        resolve({ ok: true, status: 200, json: () => gate });
+      }
+      fetches.push(entry);
     });
     globalThis.fetch = (url, opts) => api(url, opts);
     const feed = makeFeedView(FeedView, {
       activeAgent: () => agentBar.focus,
       activeSession: () => agentBar.activeSessionId(),
-      currentThread: () => 'web:A',
+      currentThread: () => (nav ? nav.curThread : 'web:A'),
       api,
       onSwitchSpecialist: (sp) => agentBar.switchTo(sp),
     }, new FakeEl('main'));
@@ -278,7 +303,7 @@ async function runVariant(label, staticDir) {
       const domReadyBefore = feed.domReady;
       const readingBefore = feed.domReady && !feed.scroller.pinned;
       const timerBefore = session.reconnectTimer;
-      if (type === 'open') {
+      const resetViewOracle = () => {
         uInHistory = false;
         u2ApprovalExpected = false;
         uTerminalServed = false;
@@ -287,9 +312,24 @@ async function runVariant(label, staticDir) {
         d2ForkServed = false;
         d1SettledLive = false;
         d2LiveSeq = 0;
-        coldWindowPending = true;
-        void nav.open('web:A');
+        u2DecidedLive = false;
+        u2LiveApprovalSeq = -1;
+        u2LiveDecisionSeen = false;
+        paginationReachedStart = false;
+      };
+      const sendLive = (seq, ev) => {
+        const es = esList.filter((e) => !e.closed).at(-1);
+        if (!es || !es.onmessage || seq <= session.lastSeq) return false;
+        es.onmessage({ data: JSON.stringify(ev) });
+        return true;
+      };
+      if (type === 'open' || type === 'switch_back' || type === 'switch_other') {
+        resetViewOracle();
+        const target = type === 'switch_other' ? 'web:B' : 'web:A';
+        coldWindowPending = target === 'web:A';
+        void nav.open(target);
         explicitGen = session.generation;
+        seqFloor = 0;
       } else if (type === 'read') {
         if (feed.domReady) feed.scroller.unpin();
       } else if (type === 'server_catchup') {
@@ -307,16 +347,28 @@ async function runVariant(label, staticDir) {
       } else if (type === 'sse_error') {
         const es = esList.filter((e) => !e.closed).at(-1);
         if (!es || !es.onerror) return;
+        const staleBefore = Boolean(
+          feed.historyMeta?.epoch && threadStore.epoch
+          && feed.historyMeta.epoch !== threadStore.epoch,
+        );
+        const wasExhausted = staleBefore && session.retryFailures > 5;
         es.onerror();
+        sseErrors += 1;
+        if (wasExhausted) {
+          // Recovery window: once serverCaughtUp, this reconnect cycle must
+          // eventually clear histStale (otherwise revalidation is stuck).
+          stuckAfterRecoverySse = serverCaughtUp;
+        }
         if (timerBefore !== null && session.reconnectTimer !== timerBefore) {
           sseCancelledTimer = true;
         }
-      } else if (type === 'reload') {
-        uInHistory = false;
-        coldWindowPending = false;
+      } else if (type === 'reload' || type === 'tail_refresh') {
+        if (type === 'reload') uInHistory = false;
+        coldWindowPending = type === 'tail_refresh';
         threadStore.noteLifecycle('web:A', 200);
         void nav.reloadCurrent();
         explicitGen = session.generation;
+        seqFloor = 0;
       } else if (type === 'load_earlier') {
         const oldest = feed.oldestTurnId();
         if (oldest) void nav.loadEarlier(oldest);
@@ -327,65 +379,65 @@ async function runVariant(label, staticDir) {
         // the server keeps serving retired E0 /history snapshots (worst case).
         clientEpoch = 'E1';
         threadStore.applyGlobalSnapshot({
-          epoch: 'E1', cursor: 300,
+          epoch: 'E1', cursor: 600,
           tasks: [{ thread_key: 'web:A', task_id: 'U', specialist: 'main', status: 'done' }],
         });
       } else if (type === 'live_u') {
-        const es = esList.filter((e) => !e.closed).at(-1);
-        if (!es || !es.onmessage) return;
-        const seq = ++liveSeq;
-        const ev = arg === 'step'
-          ? { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:32Z', payload: { step: 1, status: 'running' } }
-          : { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, delta: 'thinking' } };
-        es.onmessage({ data: JSON.stringify(ev) });
+        const seq = arg === 'step' ? 502 : 503;
+        sendLive(
+          seq,
+          arg === 'step'
+            ? { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:32Z', payload: { step: 1, status: 'running' } }
+            : { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, delta: 'thinking' } },
+        );
       } else if (type === 'live_decision') {
-        const es = esList.filter((e) => !e.closed).at(-1);
-        if (!es || !es.onmessage) return;
-        const seq = ++liveSeq;
-        es.onmessage({
-          data: JSON.stringify({
-            seq, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
-            specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:19Z',
-            payload: { approval_id: 'AP2', text: 'continue?' },
-          }),
-        });
-        u2ApprovalExpected = true;
+        if (sendLive(534, {
+          seq: 534, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
+          specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:19Z',
+          payload: { approval_id: 'AP2', text: 'continue?' },
+        })) {
+          u2ApprovalExpected = true;
+          u2LiveApprovalSeq = feed.approvalSeq;
+          u2LiveDecisionSeen = true;
+        }
+      } else if (type === 'live_steer_u2') {
+        if (532 > session.lastSeq) {
+          feed.onSteerEcho('U2', 'main', 'S_main', 'steer note', {});
+          const v = feed.turns.get('U2');
+          if (v) feed.placeTurn(v, 532);
+        }
+      } else if (type === 'decide_u2') {
+        if (sendLive(535, {
+          seq: 535, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
+          specialist: 'main', kind: 'state_sync', created_at: '2026-12-16T16:42:21Z',
+          payload: { state: 'decided', decision: 'approve' },
+        })) {
+          u2DecidedLive = true;
+          u2ApprovalExpected = false;
+        }
       } else if (type === 'live_u2') {
-        const es = esList.filter((e) => !e.closed).at(-1);
-        if (!es || !es.onmessage) return;
-        const seq = ++liveSeq;
-        es.onmessage({
-          data: JSON.stringify({
-            seq, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
-            specialist: 'main', kind: 'step', created_at: '2026-12-16T16:42:18Z',
-            payload: { step: 1, status: 'running' },
-          }),
+        sendLive(531, {
+          seq: 531, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
+          specialist: 'main', kind: 'step', created_at: '2026-12-16T16:42:18Z',
+          payload: { step: 1, status: 'running' },
         });
       } else if (type === 'live_final_d1') {
-        const es = esList.filter((e) => !e.closed).at(-1);
-        if (!es || !es.onmessage) return;
-        const seq = ++liveSeq;
-        es.onmessage({
-          data: JSON.stringify({
-            seq, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
-            specialist: 'top_talent', kind: 'final', created_at: '2026-12-16T16:43:00Z',
-            payload: { text: 'd1 live final' },
-          }),
-        });
-        d1SettledLive = true;
-        d1LiveSeq = seq;
+        if (sendLive(551, {
+          seq: 551, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
+          specialist: 'top_talent', kind: 'final', created_at: '2026-12-16T16:43:00Z',
+          payload: { text: 'd1 live final' },
+        })) {
+          d1SettledLive = true;
+          d1LiveSeq = 551;
+        }
       } else if (type === 'live_d2') {
-        const es = esList.filter((e) => !e.closed).at(-1);
-        if (!es || !es.onmessage) return;
-        const seq = ++liveSeq;
-        es.onmessage({
-          data: JSON.stringify({
-            seq, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
-            specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:43:01Z',
-            payload: { step: 2, status: 'running' },
-          }),
-        });
-        d2LiveSeq = seq;
+        if (sendLive(561, {
+          seq: 561, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
+          specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:43:01Z',
+          payload: { step: 2, status: 'running' },
+        })) {
+          d2LiveSeq = 561;
+        }
       } else if (type === 'timer') {
         const id = session.reconnectTimer;
         const t = id !== null ? timers.get(id) : null;
@@ -398,36 +450,43 @@ async function runVariant(label, staticDir) {
         const f = fetches[idx];
         f.done = true;
         if (arg === 'history') {
+          const isB = f.url.includes('/web%3AB/') || f.url.includes('/web:B/');
           const wasDomReady = feed.domReady;
-          const d = threadData(f.full, { finished: f.finished, forked: f.forked });
+          const d = isB
+            ? { ...threadData(true), turns: [{ ...threadData(true).turns[0], task_id: 'B_U', prompt: 'b question', first_seq: 5, last_seq: 10 }], events: [], latest_seq: 10, has_more_turns: false }
+            : threadData(f.full, { finished: f.finished, forked: f.forked });
           d.epoch = f.epoch || clientEpoch;
           f.resolve({ ok: true, status: 200, json: async () => d });
-          for (let k = 0; k < 8; k++) await Promise.resolve();
-          if (!f.full && !wasDomReady && !feed.turns.has('U')) {
-            uInHistory = false;
-            u2ApprovalExpected = false;
-            uTerminalServed = false;
-            u2ClearedServed = false;
-            d1DoneServed = false;
-            d2ForkServed = false;
-          }
-          if (f.full) {
-            uInHistory = true;
-            u2ApprovalExpected = !f.finished;
-            if (f.finished) {
-              uTerminalServed = true;
-              u2ClearedServed = true;
-              if (!d1SettledLive || d1LiveSeq < 90) d1DoneServed = true;
+          for (let k = 0; k < 3; k++) await Promise.resolve();
+          if (!isB) {
+            if (!f.full && !wasDomReady && !feed.turns.has('U')) {
+              uInHistory = false;
+              u2ApprovalExpected = false;
+              uTerminalServed = false;
+              u2ClearedServed = false;
+              d1DoneServed = false;
+              d2ForkServed = false;
+              paginationReachedStart = false;
             }
-            if (f.forked && d.epoch === threadStore.epoch && d2LiveSeq < d.latest_seq) {
-              d2ForkServed = true;
+            if (f.full) {
+              uInHistory = true;
+              u2ApprovalExpected = !f.finished && !u2DecidedLive;
+              if (f.finished) {
+                uTerminalServed = true;
+                u2ClearedServed = true;
+                if (!d1SettledLive || d1LiveSeq < 551) d1DoneServed = true;
+              }
+              if (f.forked && d.epoch === threadStore.epoch && d2LiveSeq < d.latest_seq) {
+                d2ForkServed = true;
+              }
             }
-          }
-          if (session.generation === explicitGen) {
-            seqFloor = Math.max(seqFloor, d.latest_seq);
-            seqFloorGen = session.generation;
+            if (session.generation === explicitGen) {
+              seqFloor = Math.max(seqFloor, d.latest_seq);
+              seqFloorGen = session.generation;
+            }
           }
         } else if (arg === 'earlier') {
+          const onA = nav.curThread === 'web:A';
           const uBefore = feed.turns.get('U');
           const u2Before = feed.turns.get('U2');
           const uWasShell = Boolean(
@@ -437,23 +496,24 @@ async function runVariant(label, staticDir) {
             u2Before && !u2Before.userInputs.some((i) => !i.isSteer),
           );
           const d = threadData(true, { finished: serverFinished, forked: false });
-          const staleD1 = { ...d.turns.find((t) => t.task_id === 'D1'), status: 'running', report_status: '', last_seq: 60 };
-          f.resolve({
-            ok: true, status: 200,
-            json: async () => ({
-              ...d,
-              turns: [d.turns[0], d.turns[1], staleD1],
-              events: d.events.filter((e) => e.task_id === 'U' || e.task_id === 'U2'),
-              has_more_turns: false,
-            }),
+          const staleD1 = { ...d.turns.find((t) => t.task_id === 'D1'), status: 'running', report_status: '', last_seq: 35 };
+          f.done = true;
+          f.releaseJson({
+            ...d,
+            turns: [d.turns[0], d.turns[1], staleD1],
+            events: d.events.filter((e) => e.task_id === 'U' || e.task_id === 'U2'),
+            has_more_turns: false,
           });
-          for (let k = 0; k < 8; k++) await Promise.resolve();
-          uInHistory = true;
-          if (serverFinished && uWasShell) {
-            uTerminalServed = true;
-          }
-          if (serverFinished && u2WasShell) {
-            u2ApprovalExpected = false;
+          for (let k = 0; k < 3; k++) await Promise.resolve();
+          if (onA && feed.turns.has('U')) {
+            uInHistory = true;
+            paginationReachedStart = true;
+            if (serverFinished && uWasShell) {
+              uTerminalServed = true;
+            }
+            if (serverFinished && u2WasShell) {
+              u2ApprovalExpected = false;
+            }
           }
         } else if (arg === 'agents') {
           const d = threadData(true);
@@ -471,8 +531,8 @@ async function runVariant(label, staticDir) {
         rafs.clear();
         for (const fn of list) fn();
       }
-      for (let k = 0; k < 8; k++) await Promise.resolve();
-      if (type !== 'open') {
+      for (let k = 0; k < 3; k++) await Promise.resolve();
+      if (type !== 'open' && type !== 'switch_other' && type !== 'switch_back') {
         if (domReadyBefore && !feed.domReady && !readingViolation) {
           readingViolation = 'I7_dom_ready_lost';
         } else if (readingBefore && feed.scroller.pinned && !readingViolation) {
@@ -510,43 +570,57 @@ async function runVariant(label, staticDir) {
         && feed.historyMeta.epoch !== threadStore.epoch,
       );
       const d1 = feed.turns.get('D1');
+      const onB = nav.curThread === 'web:B';
       let violation = null;
-      if (session.generation !== explicitGen || historyRequests > 9) {
+      if (session.generation !== explicitGen || historyRequests > 9 + 6 * sseErrors) {
         violation = 'I4_revalidation_unbounded_or_reset';
       } else if (session.generation === seqFloorGen && session.lastSeq < seqFloor) {
         violation = 'I5_cursor_regressed';
       } else if (epochRegressed) {
         violation = 'I3_epoch_regressed';
-      } else if (uInHistory && !hasPrompt) {
+      } else if (onB && (u || u2 || d1 || feed.turns.has('D2'))) {
+        violation = 'I15_cross_thread_contaminated';
+      } else if (!onB && uInHistory && !hasPrompt) {
         violation = 'I1_prompt_lost';
-      } else if (uTerminalServed && !settled) {
+      } else if (!onB && uTerminalServed && !settled) {
         violation = 'I6_shell_not_settled';
       } else if (readingViolation) {
         violation = readingViolation;
       } else if (sseCancelledTimer) {
         violation = 'I9_revalidation_cancelled_by_sse_error';
-      } else if (uInHistory && u2Prompts !== 1) {
+      } else if (!onB && uInHistory && u2Prompts !== 1) {
         violation = 'I8_approval_turn_prompt_duplicated_or_lost';
-      } else if (u2ApprovalExpected && u2Approval !== 'AP2') {
+      } else if (!onB && u2ApprovalExpected && u2Approval !== 'AP2') {
         violation = 'I8_shell_approval_missing';
       } else if (
-        (uTerminalServed && (!u?.terminal || feed.activeTasks.has('U')))
-        || (u2ClearedServed && (u2Approval || !u2?.terminal || feed.waitingTasks.has('U2')))
-        || (d1DoneServed && (d1?.dispatchCard?.state?.status !== 'done' || feed.activeTasks.has('D1')))
+        !onB && (
+          (uTerminalServed && (!u?.terminal || feed.activeTasks.has('U')))
+          || (u2ClearedServed && (u2Approval || !u2?.terminal || feed.waitingTasks.has('U2')))
+          || (d1DoneServed && (d1?.dispatchCard?.state?.status !== 'done' || feed.activeTasks.has('D1')))
+        )
       ) {
         violation = 'I10_open_turn_converges';
-      } else if (d1SettledLive && feed.activeTasks.has('D1')) {
+      } else if (!onB && d1SettledLive && feed.activeTasks.has('D1')) {
         violation = 'I11_zombie_active_after_earlier';
       } else if (
         histStale && session.retryFailures >= 1 && session.retryFailures <= 5
         && !pendH && session.reconnectTimer === null
       ) {
         violation = 'I12_revalidation_stalled';
-      } else if (d2ForkServed && d2LiveSeq < 95 && feed.turns.has('D2')) {
+      } else if (!onB && d2ForkServed && d2LiveSeq < 560 && feed.turns.has('D2')) {
         violation = 'I13_ghost_turn_retained';
+      } else if (!onB && u2DecidedLive && !u2ClearedServed && (u2Approval || feed.waitingTasks.has('U2'))) {
+        violation = 'I14_approval_resurrected_after_decide';
       } else if (
-        quiescent && uInHistory && agentBar.focus === 'main'
-        && (!vis || !inNav || cnt !== '2')
+        !onB && u2LiveDecisionSeen && u2Approval === 'AP2'
+        && feed.approvalSeq !== u2LiveApprovalSeq
+      ) {
+        violation = 'I16_approval_seq_bumped_on_replay';
+      } else if (!onB && paginationReachedStart && Boolean(feed.loadMoreBtn)) {
+        violation = 'I17_pagination_clobbered_by_tail_refresh';
+      } else if (
+        !onB && quiescent && uInHistory && agentBar.focus === 'main'
+        && (!vis || !inNav || cnt !== (u2?.userInputs.some((i) => i.isSteer) ? '3' : '2'))
       ) {
         violation = 'I2_rail_inconsistent';
       }
@@ -575,28 +649,43 @@ async function runVariant(label, staticDir) {
       const pend = ['history', 'earlier', 'agents', 'threads']
         .map((k) => (pendingByKind(k) >= 0 ? k[0] : '-')).join('');
       const d1Status = feed.turns.get('D1')?.dispatchCard?.state?.status || '-';
+      const timerStack = session.reconnectTimer !== null
+        ? (timers.get(session.reconnectTimer)?.stack || '')
+        : '';
+      // Distinguish SSE-reconnect timers from history-revalidation timers:
+      // they hold different retry intents even at identical retryFailures.
+      const timerKind = !timerStack
+        ? '-'
+        : (timerStack.includes('scheduleReconnect') ? 'sse' : 'hist');
       return JSON.stringify([
+        nav.curThread,
         obs.uInHistory, obs.uState, obs.settled ? 1 : 0, obs.focus,
         obs.inNav ? 1 : 0, obs.cnt, obs.peers,
         pend, Boolean(feed.inner && feed.turns.size), rafs.size > 0 ? 1 : 0,
         u && u.isHistorical ? 1 : 0,
         u2State, u2 ? u2.userInputs.length : 0,
+        u2DecidedLive ? 1 : 0, paginationReachedStart ? 1 : 0,
         feed.domReady ? 1 : 0, feed.scroller.pinned ? 1 : 0,
         serverCaughtUp ? 1 : 0, serverFinished ? 1 : 0, serverForked ? 1 : 0,
         d1SettledLive ? 1 : 0, d1Status, feed.turns.has('D2') ? 1 : 0,
         feed.activeTasks.size > 0 ? 1 : 0,
         feed.historyMeta?.epoch || '-',
         threadStore.epoch, threadStore.threadStamp('web:A') > 0 ? 1 : 0,
-        session.reconnectTimer !== null ? 1 : 0, Math.min(session.retryFailures, 6),
-        Math.min(historyRequests, 9), session.generation,
+        timerKind, Math.min(session.retryFailures, 6),
+        Math.min(historyRequests, 2),
       ]);
     }
 
     function actions() {
       const acts = [];
+      const onA = nav.curThread === 'web:A';
       const esLive = esList.some((e) => !e.closed);
       const pendH = pendingByKind('history') >= 0;
       if (!pendH) acts.push(['open'], ['reload']);
+      if (!pendH && onA && paginationReachedStart) acts.push(['tail_refresh']);
+      // Cross-thread hazard: switching away while loadEarlier body is in flight.
+      if (onA && pendingByKind('earlier') >= 0) acts.push(['switch_other']);
+      if (!pendH && !onA) acts.push(['switch_back']);
       if (pendH) acts.push(['resolve', 'history']);
       if (pendH && clientEpoch === 'E1' && historyRequests > 1) acts.push(['http_503']);
       if (pendingByKind('earlier') >= 0) acts.push(['resolve', 'earlier']);
@@ -605,15 +694,22 @@ async function runVariant(label, staticDir) {
       if (session.reconnectTimer !== null) acts.push(['timer']);
       if (feed.domReady && feed.scroller.pinned) acts.push(['read']);
       if (esLive) acts.push(['sse_error']);
-      if (esLive && !pendH) {
+      if (onA && esLive && !pendH) {
         if (!uTerminalServed) acts.push(['live_u', 'delta'], ['live_u', 'step']);
-        if (!u2ClearedServed) acts.push(['live_decision']);
+        if (!u2ClearedServed && !u2DecidedLive) {
+          acts.push(['live_decision']);
+          if (!uInHistory) acts.push(['live_steer_u2']);
+        }
+        if (!u2ClearedServed && !u2DecidedLive && feed.turns.get('U2')?.approval?.id === 'AP2') {
+          acts.push(['decide_u2']);
+        }
         if (!uInHistory) acts.push(['live_u2']);
         if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
         if (serverForked && !d2LiveSeq) acts.push(['live_d2']);
       }
       if (
-        esLive && pendingByKind('earlier') < 0
+        onA && esLive && pendingByKind('earlier') < 0
+        && !paginationReachedStart
         && ((!d1SettledLive && !d1DoneServed) || (!uInHistory && serverFinished))
       ) {
         acts.push(['load_earlier']);
@@ -649,7 +745,7 @@ async function runVariant(label, staticDir) {
     return w;
   }
 
-  let frontier = [[]];
+  let frontier = [{ trace: [], acts: null }];
   const seen = new Set();
   {
     const w = await replay([]);
@@ -662,16 +758,20 @@ async function runVariant(label, staticDir) {
 
   for (let depth = 0; depth < MAX_DEPTH && frontier.length; depth++) {
     const next = [];
-    for (const trace of frontier) {
-      const w0 = await replay(trace);
-      const acts = w0.actions();
-      w0.cleanup();
+    for (const { trace, acts: cachedActs } of frontier) {
+      let acts = cachedActs;
+      if (!acts) {
+        const w0 = await replay(trace);
+        acts = w0.actions();
+        w0.cleanup();
+      }
       for (const a of acts) {
         const t2 = [...trace, a];
         const w = await replay(t2);
         transitions++;
         const obs = w.observe();
         const sg = w.sig();
+        const childActs = obs.violation ? null : w.actions();
         w.cleanup();
         if (obs.violation) {
           violatingStates++;
@@ -680,7 +780,7 @@ async function runVariant(label, staticDir) {
         }
         if (!seen.has(sg)) {
           seen.add(sg);
-          next.push(t2);
+          next.push({ trace: t2, acts: childActs });
         }
       }
     }
@@ -725,7 +825,7 @@ def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
         assert proc.returncode == 0, proc.stderr
         return cast(dict[str, Any], json.loads(proc.stdout)[0])
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(variants)))) as pool:
+    with ThreadPoolExecutor(max_workers=min(12, max(1, len(variants)))) as pool:
         return list(pool.map(run_one, variants))
 
 
@@ -830,6 +930,70 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
         "      clearTimeout(this.reconnectTimer);\n"
         "    }",
     )
+
+    results = _run_real_bfs(
+        [
+            ("production", STATIC_URI.rstrip("/")),
+            ("mutant_A_no_loadHistoryTurn_hydrate", mut_a.as_uri()),
+            ("mutant_B_no_finishHistory_notify", mut_b.as_uri()),
+            ("mutant_C_swallow_retired_epoch_history", mut_c.as_uri()),
+            ("mutant_D_regress_retired_epoch", mut_d.as_uri()),
+            ("mutant_E_sync_reload_on_retired_epoch", mut_e.as_uri()),
+            ("mutant_F_skip_shell_settle_events", mut_f.as_uri()),
+            ("mutant_G_reset_feed_on_background_history", mut_g.as_uri()),
+            ("mutant_H_promptRendered_prompt_dedup", mut_h.as_uri()),
+            ("mutant_I_drop_shell_need_decision", mut_i.as_uri()),
+            ("mutant_J_sse_error_cancels_revalidation", mut_j.as_uri()),
+        ]
+    )
+    by_label = {r["label"]: r for r in results}
+    prod = by_label["production"]
+    assert prod["states"] > 100
+    assert prod["violatingStates"] == 0, prod["shortestCounterexample"]
+    _assert_mutants_killed(
+        by_label,
+        (
+            ("mutant_A_no_loadHistoryTurn_hydrate", ("I1_prompt_lost",)),
+            ("mutant_B_no_finishHistory_notify", ("I2_rail_inconsistent",)),
+            (
+                "mutant_C_swallow_retired_epoch_history",
+                ("I1_prompt_lost", "I5_cursor_regressed"),
+            ),
+            ("mutant_D_regress_retired_epoch", ("I3_epoch_regressed",)),
+            (
+                "mutant_E_sync_reload_on_retired_epoch",
+                ("I4_revalidation_unbounded_or_reset",),
+            ),
+            (
+                "mutant_F_skip_shell_settle_events",
+                ("I6_shell_not_settled", "I1_prompt_lost"),
+            ),
+            (
+                "mutant_G_reset_feed_on_background_history",
+                ("I7_dom_ready_lost", "I7_reading_reset_to_pinned"),
+            ),
+            (
+                "mutant_H_promptRendered_prompt_dedup",
+                ("I8_approval_turn_prompt_duplicated_or_lost",),
+            ),
+            (
+                "mutant_I_drop_shell_need_decision",
+                (
+                    "I8_shell_approval_missing",
+                    "I16_approval_seq_bumped_on_replay",
+                ),
+            ),
+            (
+                "mutant_J_sse_error_cancels_revalidation",
+                ("I9_revalidation_cancelled_by_sse_error",),
+            ),
+        ),
+    )
+
+
+def test_real_modules_bfs_convergence_and_r2_mutants_killed(
+    tmp_path: Path,
+) -> None:
     # Mutant K: open hydrated turns never converge lifecycle from full /history.
     mut_k = _copy_static(tmp_path / "mut_k")
     _replace_once(
@@ -839,14 +1003,17 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     )
     _replace_once(
         mut_k / "turns.js",
-        "        this.backfillOpen\n        && openLive\n",
-        "        false\n        && openLive\n",
+        "        this.backfillOpen\n        && !existing.terminal\n        && existing.key === key\n",
+        "        false\n        && !existing.terminal\n        && existing.key === key\n",
     )
     # Mutant L: loadTurns re-activates turns already settled by live SSE.
     mut_l = _copy_static(tmp_path / "mut_l")
     _replace_once(
         mut_l / "turns.js",
-        "        !view\n        || view.terminal\n        || (this.historicalOnly && this.isStaleSnapshotTurn(turn))",
+        "        !view\n"
+        "        || view.terminal\n"
+        "        || (turn.status === 'need_decision' && this.hasLocalDecision(view, turn.task_id))\n"
+        "        || (this.historicalOnly && this.isStaleSnapshotTurn(turn))",
         "        !view",
     )
     # Mutant M: retry timer ignores stale epoch (SSE error / 503 drops revalidation).
@@ -864,75 +1031,116 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
         "  pruneGhostTurns(turns, meta) {\n",
         "  pruneGhostTurns(turns, meta) {\n    return;\n",
     )
+    # Mutant O: steered turns (userInputs.length > 1) skip need_decision backfill.
+    mut_o = _copy_static(tmp_path / "mut_o")
+    _replace_once(
+        mut_o / "turns.js",
+        "        && !olderThanView\n        && existing.approval?.id !== approvalId",
+        "        && !olderThanView\n        && existing.userInputs.length <= 1\n"
+        "        && existing.approval?.id !== approvalId",
+    )
+    # Mutant P: approval backfill ignores local decide & bumps approvalSeq on replay.
+    mut_p = _copy_static(tmp_path / "mut_p")
+    _replace_once(
+        mut_p / "turns.js",
+        "      if (view.terminal || this.hasLocalDecision(view, ev.task_id || view.key)) {\n"
+        "        return;\n"
+        "      }\n"
+        "      if (view.approval?.id === id) {",
+        "      if (false) {",
+    )
+    _replace_once(
+        mut_p / "turns.js",
+        "        ev.kind === 'need_decision'\n"
+        "        && !existing.terminal\n"
+        "        && !decided\n"
+        "        && !olderThanView\n"
+        "        && existing.approval?.id !== approvalId",
+        "        ev.kind === 'need_decision'\n"
+        "        && !existing.terminal\n"
+        "        && !olderThanView",
+    )
+    _replace_once(
+        mut_p / "turns.js",
+        "      !TERMINAL.has(turn.status)\n"
+        "      && (\n"
+        "        this.hasLocalDecision(view, turn.task_id)\n",
+        "      !TERMINAL.has(turn.status)\n      && (\n        false\n",
+    )
+    # Mutant S: background tail refresh overwrites pagination frontier.
+    mut_s = _copy_static(tmp_path / "mut_s")
+    _replace_once(
+        mut_s / "turns.js",
+        "    const keepPagination = !meta.prepend && this.hasEarlierThanSnapshot(turns);",
+        "    const keepPagination = false;",
+    )
+    # Mutant T: loadEarlier skips the post-json() stale thread/feed check.
+    mut_t = _copy_static(tmp_path / "mut_t")
+    _replace_once(
+        mut_t / "thread_nav.js",
+        "    const data = await r.json();\n    if (stale()) {\n      return;\n    }",
+        "    const data = await r.json();",
+    )
 
-    results = _run_real_bfs(
+    wave2 = _run_real_bfs(
         [
             ("production", STATIC_URI.rstrip("/")),
-            ("mutant_A_no_loadHistoryTurn_hydrate", mut_a.as_uri()),
-            ("mutant_B_no_finishHistory_notify", mut_b.as_uri()),
-            ("mutant_C_swallow_retired_epoch_history", mut_c.as_uri()),
-            ("mutant_D_regress_retired_epoch", mut_d.as_uri()),
-            ("mutant_E_sync_reload_on_retired_epoch", mut_e.as_uri()),
-            ("mutant_F_skip_shell_settle_events", mut_f.as_uri()),
-            ("mutant_G_reset_feed_on_background_history", mut_g.as_uri()),
-            ("mutant_H_promptRendered_prompt_dedup", mut_h.as_uri()),
-            ("mutant_I_drop_shell_need_decision", mut_i.as_uri()),
-            ("mutant_J_sse_error_cancels_revalidation", mut_j.as_uri()),
             ("mutant_K_no_open_turn_lifecycle_reconcile", mut_k.as_uri()),
             ("mutant_L_loadTurns_reactivates_terminal", mut_l.as_uri()),
             ("mutant_M_retry_timer_ignores_stale_epoch", mut_m.as_uri()),
             ("mutant_N_keep_forked_ghost_turns", mut_n.as_uri()),
+            ("mutant_O_steered_turn_skips_approval", mut_o.as_uri()),
+            ("mutant_P_decision_replay_not_idempotent", mut_p.as_uri()),
+            ("mutant_S_tail_refresh_clobbers_pagination", mut_s.as_uri()),
+            ("mutant_T_loadEarlier_cross_thread_mix", mut_t.as_uri()),
         ]
     )
-    by_label = {r["label"]: r for r in results}
+    by_label2 = {r["label"]: r for r in wave2}
+    assert by_label2["production"]["violatingStates"] == 0
+    _assert_mutants_killed(
+        by_label2,
+        (
+            (
+                "mutant_K_no_open_turn_lifecycle_reconcile",
+                ("I10_open_turn_converges", "I6_shell_not_settled"),
+            ),
+            (
+                "mutant_L_loadTurns_reactivates_terminal",
+                ("I11_zombie_active_after_earlier",),
+            ),
+            (
+                "mutant_M_retry_timer_ignores_stale_epoch",
+                ("I12_revalidation_stalled",),
+            ),
+            ("mutant_N_keep_forked_ghost_turns", ("I13_ghost_turn_retained",)),
+            (
+                "mutant_O_steered_turn_skips_approval",
+                ("I8_shell_approval_missing",),
+            ),
+            (
+                "mutant_P_decision_replay_not_idempotent",
+                (
+                    "I14_approval_resurrected_after_decide",
+                    "I16_approval_seq_bumped_on_replay",
+                ),
+            ),
+            (
+                "mutant_S_tail_refresh_clobbers_pagination",
+                ("I17_pagination_clobbered_by_tail_refresh",),
+            ),
+            (
+                "mutant_T_loadEarlier_cross_thread_mix",
+                ("I15_cross_thread_contaminated",),
+            ),
+        ),
+    )
 
-    prod = by_label["production"]
-    assert prod["states"] > 100
-    assert prod["violatingStates"] == 0, prod["shortestCounterexample"]
 
-    for label, expected_invs in (
-        ("mutant_A_no_loadHistoryTurn_hydrate", ("I1_prompt_lost",)),
-        ("mutant_B_no_finishHistory_notify", ("I2_rail_inconsistent",)),
-        (
-            "mutant_C_swallow_retired_epoch_history",
-            ("I1_prompt_lost", "I5_cursor_regressed"),
-        ),
-        ("mutant_D_regress_retired_epoch", ("I3_epoch_regressed",)),
-        (
-            "mutant_E_sync_reload_on_retired_epoch",
-            ("I4_revalidation_unbounded_or_reset",),
-        ),
-        (
-            "mutant_F_skip_shell_settle_events",
-            ("I6_shell_not_settled", "I1_prompt_lost"),
-        ),
-        (
-            "mutant_G_reset_feed_on_background_history",
-            ("I7_dom_ready_lost", "I7_reading_reset_to_pinned"),
-        ),
-        (
-            "mutant_H_promptRendered_prompt_dedup",
-            ("I8_approval_turn_prompt_duplicated_or_lost",),
-        ),
-        ("mutant_I_drop_shell_need_decision", ("I8_shell_approval_missing",)),
-        (
-            "mutant_J_sse_error_cancels_revalidation",
-            ("I9_revalidation_cancelled_by_sse_error",),
-        ),
-        (
-            "mutant_K_no_open_turn_lifecycle_reconcile",
-            ("I10_open_turn_converges",),
-        ),
-        (
-            "mutant_L_loadTurns_reactivates_terminal",
-            ("I11_zombie_active_after_earlier",),
-        ),
-        (
-            "mutant_M_retry_timer_ignores_stale_epoch",
-            ("I12_revalidation_stalled",),
-        ),
-        ("mutant_N_keep_forked_ghost_turns", ("I13_ghost_turn_retained",)),
-    ):
+def _assert_mutants_killed(
+    by_label: dict[str, dict[str, Any]],
+    expected: tuple[tuple[str, tuple[str, ...]], ...],
+) -> None:
+    for label, expected_invs in expected:
         res = by_label[label]
         ce = res["shortestCounterexample"]
         assert res["violatingStates"] > 0, f"{label} survived BFS"
@@ -1089,3 +1297,174 @@ process.stdout.write(JSON.stringify({
     assert out["timerPending"] is False
     assert out["sseOpen"] == 1
     assert out["epoch"] == "ep_new"
+
+
+def test_exhausted_revalidation_self_heals_on_sse_reconnect_mutant_killed(
+    tmp_path: Path,
+) -> None:
+    """Bounded per cycle, self-healing across cycles: after 5 retries on a stuck
+    retired epoch the session goes idle (no busy loop); once the server catches
+    up, the next SSE reconnect cycle opens one fresh bounded window and
+    converges. Mutant R (never resetting the exhausted counter on SSE reconnect)
+    stays permanently stuck on the retired epoch."""
+    mut_r = _copy_static(tmp_path / "mut_r")
+    _replace_once(
+        mut_r / "session.js",
+        "    if (this._isHistoryStale(ctx) && this.retryFailures > MAX_HISTORY_RETRIES) {\n"
+        "      this.retryFailures = 0;\n"
+        "    }\n",
+        "",
+    )
+
+    def run(static_dir: str) -> dict[str, Any]:
+        return cast(
+            dict[str, Any],
+            _run_node(
+                f"import {{ ThreadSession }} from '{static_dir}/session.js';\n"
+                f"import {{ threadStore }} from '{static_dir}/thread_store.js';\n"
+                """
+const timers = new Map();
+let nextId = 1;
+globalThis.setTimeout = (fn, ms = 0) => { const id = nextId++; timers.set(id, { fn, ms }); return id; };
+globalThis.clearTimeout = (id) => { timers.delete(id); };
+threadStore.reset();
+threadStore.adoptEpoch('ep_old');
+threadStore.adoptEpoch('ep_new');
+const requests = [];
+const sources = [];
+let serverEpoch = 'ep_old';
+let histEpoch = 'ep_old';
+const session = new ThreadSession({
+  fetchImpl: async (url) => new Promise((resolve) => requests.push({ url, resolve })),
+  eventSourceFactory: () => {
+    const s = { closed: false, close() { this.closed = true; }, onopen: null, onerror: null };
+    sources.push(s);
+    queueMicrotask(() => s.onopen?.());
+    return s;
+  },
+});
+const handlers = {
+  onConnState() {},
+  isHistoryStale: () => histEpoch !== threadStore.epoch,
+  onHistory(data, ctx) {
+    histEpoch = data.epoch;
+    const merged = threadStore.mergeHistoryActivity('web:t', data, {});
+    session.noteSeq(data.latest_seq || 0);
+    if (merged.dropped) session.revalidateHistory(ctx);
+  },
+};
+const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+const drain = async () => {
+  let served = 0;
+  for (let i = 0; i < 30; i++) {
+    while (served < requests.length) {
+      requests[served].resolve({ ok: true, json: async () => ({ epoch: serverEpoch, latest_seq: 42, turns: [], events: [] }) });
+      served += 1;
+      await settle();
+    }
+    const id = session.reconnectTimer;
+    const t = id !== null ? timers.get(id) : null;
+    if (!t) break;
+    timers.delete(id);
+    t.fn();
+    await settle();
+  }
+};
+void session.open('web:t', handlers);
+await drain();
+const idleRequests = requests.length;
+const idleRetry = session.retryFailures;
+const idleTimer = session.reconnectTimer !== null;
+// Server finally catches up; SSE drops and reconnects.
+serverEpoch = 'ep_new';
+sources.filter((s) => !s.closed).at(-1).onerror();
+await drain();
+process.stdout.write(JSON.stringify({
+  idleRequests, idleRetry, idleTimer,
+  totalRequests: requests.length,
+  histEpoch,
+  retryEnd: session.retryFailures,
+}));
+""",
+            ),
+        )
+
+    prod = run(STATIC_URI.rstrip("/"))
+    assert prod["idleRequests"] == 6
+    assert prod["idleRetry"] == 6
+    assert prod["idleTimer"] is False
+    assert prod["totalRequests"] == 7
+    assert prod["histEpoch"] == "ep_new"
+    assert prod["retryEnd"] == 0
+
+    mutant = run(mut_r.as_uri().rstrip("/"))
+    assert mutant["idleRequests"] == 6
+    assert mutant["totalRequests"] == 6  # stuck: never revalidates again
+    assert mutant["histEpoch"] == "ep_old"
+
+
+def test_epoch_flip_keeps_older_and_newer_live_turns_mutant_killed(
+    tmp_path: Path,
+) -> None:
+    """Deep-latency pruning proof (epoch flip + older loadEarlier page + newer
+    live turn): ordinary daemon restarts share one DB with continuous seq, so
+    epoch flips must never bypass the created_at-window / snapshot-cursor
+    protections. Mutant Q (bypassing them on E1) wrongly deletes both."""
+    mut_q = _copy_static(tmp_path / "mut_q")
+    _replace_once(
+        mut_q / "turns.js",
+        "      if (\n        (snapLatest > 0 && view.lastSeq > snapLatest)\n"
+        "        || this.isBeforeSnapshotWindow(view, snapCreated, snapFirst)\n"
+        "      ) {",
+        "      if (\n        meta.epoch !== 'E1' && (\n"
+        "          (snapLatest > 0 && view.lastSeq > snapLatest)\n"
+        "          || this.isBeforeSnapshotWindow(view, snapCreated, snapFirst)\n"
+        "        )\n      ) {",
+    )
+
+    def run(static_dir: str) -> dict[str, Any]:
+        return cast(
+            dict[str, Any],
+            _run_node(
+                f"import {{ FeedView }} from '{static_dir}/turns.js';\n"
+                f"import {{ threadStore }} from '{static_dir}/thread_store.js';\n"
+                """
+threadStore.reset();
+threadStore.adoptEpoch('E0');
+const feed = makeFeedView(FeedView);
+feed.applyHistory([{
+  task_id: 'T_TAIL', session_id: 'S', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'tail', sender: 'user', created_at: '2026-12-16T16:40:00Z',
+  first_seq: 50, last_seq: 55,
+}], [], { epoch: 'E0', latestSeq: 60, hasMoreTurns: true });
+feed.applyHistory([{
+  task_id: 'T_OLD', session_id: 'S', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'older page', sender: 'user', created_at: '2026-12-16T15:00:00Z',
+  first_seq: 5, last_seq: 8,
+}], [], { epoch: 'E0', prepend: true, historicalOnly: true, preserveScroll: true, hasMoreTurns: false });
+feed.applyEvent({
+  seq: 500, thread_key: '', task_id: 'T_LIVE', session_id: 'S', specialist: 'main',
+  kind: 'task_started', created_at: '2026-12-16T16:45:00Z',
+  payload: { status: 'running', kind: 'ingress', prompt: 'live before restart', created_at: '2026-12-16T16:45:00Z' },
+});
+threadStore.adoptEpoch('E1');
+feed.applyHistory([{
+  task_id: 'T_TAIL', session_id: 'S', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'tail', sender: 'user', created_at: '2026-12-16T16:40:00Z',
+  first_seq: 50, last_seq: 55,
+}], [], { epoch: 'E1', latestSeq: 300, historicalOnly: true, backfillOpen: true, preserveScroll: true, hasMoreTurns: true });
+process.stdout.write(JSON.stringify({
+  keptOld: feed.turns.has('T_OLD'),
+  keptLive: feed.turns.has('T_LIVE'),
+  loadMoreHidden: !feed.loadMoreBtn,
+}));
+""",
+            ),
+        )
+
+    prod = run(STATIC_URI.rstrip("/"))
+    assert prod == {"keptOld": True, "keptLive": True, "loadMoreHidden": True}
+
+    mutant = run(mut_q.as_uri().rstrip("/"))
+    assert mutant["keptOld"] is False
+    assert mutant["keptLive"] is False

@@ -237,6 +237,12 @@ export class ThreadSession {
       // Reuse the in-flight history revalidation/retry timer.
       return;
     }
+    // A fresh SSE reconnect cycle opens one new bounded revalidation window
+    // when the last applied /history epoch is still behind, so slow rolling
+    // restarts (>35s) still self-heal once the server catches up.
+    if (this._isHistoryStale(ctx) && this.retryFailures > MAX_HISTORY_RETRIES) {
+      this.retryFailures = 0;
+    }
     this._scheduleRetry(ctx, RECONNECT_MS);
   }
 }
