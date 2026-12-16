@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import replace
@@ -26,6 +27,7 @@ from nextloop import (
     InvariantViolation,
     Message,
     NewEvent,
+    SurfaceOp,
     ToolSpec,
 )
 from nextloop.adapters.capabilities import attach_writer_with_check
@@ -44,6 +46,16 @@ from nextloop.events.project import (
 from nextloop.events.repair import repair_events
 from nextloop.execute.model import ModelCaller
 
+from nika.core.compaction_v2 import (
+    COMPACTION_V2_PROFILE,
+    CompactionRunResult,
+    count_ledger_items,
+    request_token_estimate,
+    resolve_compaction_profile,
+    run_compaction_v2,
+    surface_token_estimate,
+    usage_dict,
+)
 from nika.core.context_meter import (
     CONTEXT_METERS,
     DEFAULT_OVERHEAD_BYTES,
@@ -72,6 +84,7 @@ COMPACT_ERROR_TEXT: dict[str, str] = {
     "compact_in_progress": "正在整理上下文，请稍候",
     "not_shrinking": "整理失败：摘要为空或未能缩短上下文，已保留原文",
     "provider_error": "整理失败：模型调用出错，已保留原文",
+    "gate_failed": "整理失败：压缩输出未通过完整性校验（截断或缺少关键约束/在途句柄），已保留原文",
     "concurrent_update": "会话已有新进展，已取消本次整理",
 }
 
@@ -87,13 +100,16 @@ _SUBSTANTIVE_TYPES = frozenset(
 )
 
 
-def _fail(code: str, *, specialist: str = "") -> dict[str, Any]:
+def _fail(
+    code: str, *, specialist: str = "", **extra: Any
+) -> dict[str, Any]:
     return {
         "ok": False,
         "action": "compact",
         "code": code,
         "specialist": specialist,
         "error": COMPACT_ERROR_TEXT[code],
+        **extra,
     }
 
 
@@ -308,6 +324,75 @@ async def _call_compact_with_cancel(
         cancel_task.cancel()
 
 
+async def _call_v2_with_cancel(
+    provider: Any,
+    surface: Sequence[Event],
+    loop_cfg: Any,
+    cancel_ev: asyncio.Event,
+    *,
+    sid: str,
+    turn: int,
+    prior_ledger: str | None,
+) -> CompactionRunResult | None:
+    caller = ModelCaller(
+        provider, loop_cfg, has_steer=_never_steer, preview=None
+    )
+    call_task = asyncio.create_task(
+        run_compaction_v2(
+            caller,
+            surface,
+            loop_cfg,
+            session_id=sid,
+            turn=turn,
+            prior_ledger=prior_ledger,
+            cancel=cancel_ev,
+        )
+    )
+    cancel_task = asyncio.create_task(cancel_ev.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            (call_task, cancel_task),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if call_task in done:
+            return call_task.result()
+        call_task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await call_task
+        return None
+    finally:
+        cancel_task.cancel()
+
+
+def _prev_compaction_seq(surface: Sequence[Event]) -> int | None:
+    for ev in reversed(surface):
+        if (
+            ev.event_type == EventType.COMPACTION
+            and ev.surface_op == SurfaceOp.EPOCH
+        ):
+            return ev.seq
+    return None
+
+
+def _v2_failure_telemetry(
+    outcome: CompactionRunResult, profile: str
+) -> dict[str, Any]:
+    return {
+        "trigger": "manual",
+        "profile": profile,
+        "pre_tokens": outcome.pre_tokens,
+        "post_tokens": outcome.pre_tokens,
+        "compression_ratio": 0.0,
+        "usage": outcome.usage,
+        "duration_ms": outcome.duration_ms,
+        "finish_reason": outcome.finish_reason,
+        "retry_count": outcome.retry_count,
+        "ledger_item_count": 0,
+        "prev_compaction_seq": outcome.prev_compaction_seq,
+        "detail": outcome.error,
+    }
+
+
 async def _execute_compact(
     scheduler: NikaScheduler, *, thread_key: str, specialist: str, sid: str
 ) -> dict[str, Any]:
@@ -363,6 +448,8 @@ async def _execute_compact(
 
     from nika.models.models import USAGE_LINEAGE
 
+    profile = resolve_compaction_profile()
+    prev_compaction_seq = _prev_compaction_seq(surface)
     cancel_ev = _COMPACT_CANCELS.get(sid) or asyncio.Event()
     lineage = USAGE_LINEAGE.set((thread_key, "", ""))
     prior_ledger = (
@@ -370,28 +457,64 @@ async def _execute_compact(
         if loop_cfg.compaction_ledger_enabled
         else None
     )
+    v2_outcome: CompactionRunResult | None = None
+    result: Any = None
+    started = time.monotonic()
     try:
-        result = await _call_compact_with_cancel(
-            provider,
-            loop_cfg,
-            projection,
-            cancel_ev,
-            prior_ledger=prior_ledger,
-        )
+        if profile == COMPACTION_V2_PROFILE:
+            v2_outcome = await _call_v2_with_cancel(
+                provider,
+                surface,
+                loop_cfg,
+                cancel_ev,
+                sid=sid,
+                turn=turn,
+                prior_ledger=prior_ledger,
+            )
+        else:
+            result = await _call_compact_with_cancel(
+                provider,
+                loop_cfg,
+                projection,
+                cancel_ev,
+                prior_ledger=prior_ledger,
+            )
     except Exception:  # noqa: BLE001
         return _fail("provider_error", specialist=specialist)
     finally:
         USAGE_LINEAGE.reset(lineage)
-    if result is None or result.cancelled or cancel_ev.is_set():
-        return _fail("cancelled", specialist=specialist)
-    if result.error is not None or result.response is None:
-        return _fail("provider_error", specialist=specialist)
-    summary = result.response.content or ""
-    ledger: str | None = None
-    if loop_cfg.compaction_ledger_enabled:
-        summary, ledger = parse_compaction_output(
-            summary, prior_ledger=prior_ledger
-        )
+    wall_duration_ms = round((time.monotonic() - started) * 1000, 3)
+
+    if profile == COMPACTION_V2_PROFILE:
+        if v2_outcome is None or cancel_ev.is_set():
+            return _fail("cancelled", specialist=specialist)
+        if not v2_outcome.ok:
+            code = (
+                "gate_failed"
+                if v2_outcome.gate.issues
+                else "provider_error"
+            )
+            return _fail(
+                code,
+                specialist=specialist,
+                **_v2_failure_telemetry(v2_outcome, profile),
+            )
+        summary = v2_outcome.summary
+        ledger: str | None = v2_outcome.ledger
+        attempt_events = v2_outcome.attempt_events
+    else:
+        if result is None or result.cancelled or cancel_ev.is_set():
+            return _fail("cancelled", specialist=specialist)
+        if result.error is not None or result.response is None:
+            return _fail("provider_error", specialist=specialist)
+        summary = result.response.content or ""
+        ledger = None
+        if loop_cfg.compaction_ledger_enabled:
+            summary, ledger = parse_compaction_output(
+                summary, prior_ledger=prior_ledger
+            )
+        attempt_events = result.events
+
     if not valid_compaction(
         summary,
         projection,
@@ -407,11 +530,78 @@ async def _execute_compact(
         return _fail(busy, specialist=specialist)
 
     try:
-        epoch_events = compaction_events(
+        raw_epoch_events = compaction_events(
             summary, surface, turn=turn, step=1, ledger=ledger
         )
     except InvariantViolation:
         return _fail("unresolved_tools", specialist=specialist)
+
+    pre_tokens = (
+        v2_outcome.pre_tokens
+        if v2_outcome is not None
+        else request_token_estimate(projection.request)
+    )
+    retained_from = raw_epoch_events[0].payload.get("retained_from_seq")
+    epoch_seq = preflight_seq + len(attempt_events) + 3
+    base_payload = dict(raw_epoch_events[0].payload)
+    post_surface = (
+        Event(
+            session_id=sid,
+            seq=epoch_seq,
+            turn=turn,
+            step=1,
+            attempt=0,
+            writer_epoch=0,
+            event_id=raw_epoch_events[0].event_id,
+            event_type=raw_epoch_events[0].event_type,
+            surface_op=raw_epoch_events[0].surface_op,
+            payload=base_payload,
+            occurred_at="",
+        ),
+        *(
+            e
+            for e in surface
+            if not isinstance(retained_from, int) or e.seq >= retained_from
+        ),
+    )
+    post_tokens = surface_token_estimate(
+        post_surface, loop_cfg, session_id=sid, turn=turn, step=1
+    )
+    compression_ratio = (
+        round(max(0.0, (pre_tokens - post_tokens) / pre_tokens), 4)
+        if pre_tokens > 0
+        else 0.0
+    )
+    if v2_outcome is not None:
+        usage = v2_outcome.usage
+        duration_ms = v2_outcome.duration_ms
+        finish_reason = v2_outcome.finish_reason
+        retry_count = v2_outcome.retry_count
+    else:
+        usage = usage_dict(result.response.usage)
+        duration_ms = wall_duration_ms
+        finish_reason = str(result.response.finish_reason.value)
+        retry_count = 0
+    telemetry: dict[str, Any] = {
+        "trigger": "manual",
+        "profile": profile,
+        "pre_tokens": pre_tokens,
+        "post_tokens": post_tokens,
+        "compression_ratio": compression_ratio,
+        "usage": usage,
+        "duration_ms": duration_ms,
+        "finish_reason": finish_reason,
+        "retry_count": retry_count,
+        "ledger_item_count": count_ledger_items(ledger or ""),
+        "prev_compaction_seq": prev_compaction_seq,
+    }
+    epoch_events = (
+        replace(
+            raw_epoch_events[0],
+            payload={**base_payload, **telemetry},
+        ),
+        *raw_epoch_events[1:],
+    )
 
     batch = [
         NewEvent(
@@ -421,7 +611,7 @@ async def _execute_compact(
             payload={"trigger": "manual_compact"},
         ),
         NewEvent(EventType.STEP_START, turn, 1),
-        *result.events,
+        *attempt_events,
         *epoch_events,
         NewEvent(
             EventType.STEP_END, turn, 1, payload={"status": "compacted"}
@@ -488,6 +678,7 @@ async def _execute_compact(
         "after_tokens": after_tokens,
         "compactions": snapshot["totals"]["compactions"],
         "context": snapshot,
+        **telemetry,
     }
 
 

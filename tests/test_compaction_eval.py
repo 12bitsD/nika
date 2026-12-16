@@ -1,0 +1,450 @@
+"""Tests for read-only compaction case exporter, L1 metrics, and LLM judge."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+from nextloop import (
+    CandidateRequest,
+    EventType,
+    FinishReason,
+    Message,
+    ModelProvider,
+    ModelResponse,
+    NewEvent,
+    SQLiteEventStore,
+    SurfaceOp,
+    ToolCall,
+)
+from nextloop.events.codec import message_to_data
+from nextloop.events.project import compaction_events
+
+from nika.eval.compaction.cases import (
+    CURATED_COMPACTION_CASES,
+    events_from_export,
+    export_compaction_case,
+    export_curated_cases,
+    load_exported_cases,
+    open_readonly_db,
+)
+from nika.eval.compaction.metrics import (
+    compute_deterministic_metrics,
+    detect_ledger_summary_path_conflicts,
+    judge_compaction_output,
+    parse_judge_scores,
+)
+from scripts.eval_compaction import main as eval_compaction_main
+
+
+def _msg(role: str, content: str, **kwargs: Any) -> dict[str, Any]:
+    return {"message": message_to_data(Message(role, content, **kwargs))}
+
+
+async def _seed_db(db_path: Path, session_id: str) -> int:
+    store = SQLiteEventStore(str(db_path))
+    secret = "ghp_" + "A1b2C3d4E5f6G7h8"
+    first_batch: list[NewEvent] = [
+        NewEvent(EventType.TURN_START, 1, 0),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            1,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg("user", f"请用 token {secret} 配置，但不要写主目录 /Users/user/nika"),
+        ),
+        NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            1,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg(
+                "assistant",
+                "",
+                tool_calls=(
+                    ToolCall(
+                        call_id="c1",
+                        name="message_peer",
+                        arguments='{"specialist":"coder","message":"go"}',
+                        operation_id="op_c1",
+                    ),
+                ),
+            ),
+        ),
+        NewEvent(
+            EventType.TOOL_RESULT,
+            1,
+            2,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                **_msg(
+                    "tool",
+                    "[queued task_id=task_open_1 | specialist=coder | queue_position=1]",
+                    tool_call_id="c1",
+                    name="message_peer",
+                ),
+                "operation_id": "op_c1",
+            },
+        ),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            1,
+            2,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg("user", "保留这条尾部消息"),
+        ),
+        NewEvent(EventType.TURN_END, 1, 2, payload={"status": "succeeded"}),
+    ]
+    epoch1, _, _ = await store.attach_writer(session_id, force=True)
+    await store.append(session_id, epoch1, 1, first_batch)
+    tail_seq = len(first_batch) - 1
+
+    epoch1_comp = compaction_events(
+        "第一次压缩摘要",
+        list(await store.load_surface(session_id)),
+        turn=1,
+        step=3,
+        retained_from_seq=tail_seq,
+        ledger="- 禁止写主目录 /Users/user/nika\n- 不要泄露密钥",
+    )
+    await store.append(session_id, epoch1, len(first_batch) + 1, list(epoch1_comp))
+    hist1 = await store.load_recovery(session_id)
+    seq2 = hist1[-1].seq + 1
+
+    second_batch: list[NewEvent] = [
+        NewEvent(EventType.TURN_START, 2, 0),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            2,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg("user", "现在切到 /tmp/new-wt 继续，启动后台测试"),
+        ),
+        NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            2,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload=_msg(
+                "assistant",
+                "",
+                tool_calls=(
+                    ToolCall(
+                        call_id="c2",
+                        name="bash",
+                        arguments='{"command":"pytest","detach":true,"cwd":"/tmp/new-wt"}',
+                        operation_id="op_c2",
+                    ),
+                ),
+            ),
+        ),
+        NewEvent(
+            EventType.TOOL_RESULT,
+            2,
+            2,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                **_msg(
+                    "tool",
+                    "job_id=job_bg_1\nstatus=running\nUse job_ctl(action='status').",
+                    tool_call_id="c2",
+                    name="bash",
+                ),
+                "operation_id": "op_c2",
+            },
+        ),
+        NewEvent(
+            EventType.ASSISTANT_ATTEMPT,
+            2,
+            3,
+            attempt=1,
+            payload={
+                "status": "success",
+                "purpose": "compaction",
+                "model": "test-model",
+                "output": (
+                    "[Constraint ledger]\n- 禁止写主目录 /Users/user/nika\n- 不要泄露密钥\n\n"
+                    "[Task summary]\n历史基准摘要"
+                ),
+                "finish_reason": "stop",
+                "usage": {
+                    "input_tokens": 5000,
+                    "output_tokens": 200,
+                    "cached_input_tokens": 100,
+                },
+                "duration_ms": 1250.5,
+            },
+        ),
+        NewEvent(
+            EventType.COMPACTION,
+            2,
+            3,
+            surface_op=SurfaceOp.EPOCH,
+            payload={
+                "summary": "历史基准摘要",
+                "ledger": "- 禁止写主目录 /Users/user/nika\n- 不要泄露密钥",
+                "source_seqs": [[tail_seq, seq2 + 3]],
+                "retained_from_seq": seq2 + 3,
+            },
+        ),
+        NewEvent(EventType.TURN_END, 2, 3, payload={"status": "succeeded"}),
+    ]
+    await store.append(session_id, epoch1, seq2, second_batch)
+    hist2 = await store.load_recovery(session_id)
+    comp2_seq = next(
+        e.seq
+        for e in hist2
+        if e.event_type == EventType.COMPACTION and e.turn == 2
+    )
+    followups: list[NewEvent] = []
+    for i in range(1, 5):
+        t = 2 + i
+        followups.extend(
+            [
+                NewEvent(EventType.TURN_START, t, 0),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    t,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload=_msg("user", f"后续第 {i} 条用户消息"),
+                ),
+                NewEvent(EventType.TURN_END, t, 1, payload={"status": "succeeded"}),
+            ]
+        )
+    await store.append(session_id, epoch1, hist2[-1].seq + 1, followups)
+    store.close()
+    return comp2_seq
+
+
+async def test_cases_export_rebuilds_surface_redacts_and_is_readonly(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "eval_src.db"
+    sid = "sess_eval_test"
+    comp2_seq = await _seed_db(db_path, sid)
+
+    conn = open_readonly_db(db_path)
+    try:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE should_fail (id INTEGER)")
+    finally:
+        conn.close()
+
+    out_file = tmp_path / "single" / "case.json"
+    case = export_compaction_case(
+        db_path, sid, comp2_seq, out_path=out_file, case_id="T01"
+    )
+    assert case["case_id"] == "T01"
+    assert case["compaction_seq"] == comp2_seq
+    assert case["prev_compaction_seq"] is not None
+
+    surface = case["pre_surface"]
+    assert surface[0]["event_type"] == "compaction"
+    assert any("保留这条尾部消息" in json.dumps(e, ensure_ascii=False) for e in surface)
+    assert any("现在切到 /tmp/new-wt" in json.dumps(e, ensure_ascii=False) for e in surface)
+    # Earlier pre-epoch head must NOT be projected into pre_surface.
+    assert not any("请用 token" in json.dumps(e, ensure_ascii=False) for e in surface)
+
+    assert case["baseline"]["summary"] == "历史基准摘要"
+    assert "[Constraint ledger]" in case["baseline"]["output"]
+    assert case["baseline"]["usage"]["input_tokens"] == 5000
+    assert len(case["post_compaction_user_messages"]) == 3
+    assert case["active_handles"]["job_ids"] == ["job_bg_1"]
+    assert case["active_handles"]["task_ids"] == []
+
+    first_comp = export_compaction_case(
+        db_path, sid, int(case["prev_compaction_seq"])
+    )
+    assert first_comp["active_handles"]["task_ids"] == ["task_open_1"]
+
+    raw_json = out_file.read_text(encoding="utf-8")
+    assert "A1b2C3d4E5f6G7h8" not in raw_json
+    first_dump = json.dumps(first_comp, ensure_ascii=False)
+    assert "A1b2C3d4E5f6G7h8" not in first_dump
+    assert "[REDACTED]" in first_dump
+
+    rehydrated = events_from_export(case)
+    assert len(rehydrated) == len(surface)
+    assert rehydrated[0].event_type == EventType.COMPACTION
+
+    out_dir = tmp_path / "curated"
+    exported = export_curated_cases(
+        db_path, out_dir, session_id=sid, compaction_seq=comp2_seq
+    )
+    assert len(exported) == 1
+    loaded = load_exported_cases(out_dir / "cases.jsonl")
+    assert len(loaded) == 1
+    assert loaded[0]["session_id"] == sid
+    assert len(CURATED_COMPACTION_CASES) == 11
+
+
+def test_path_conflict_detection_and_deterministic_metrics() -> None:
+    conflicts = detect_ledger_summary_path_conflicts(
+        "- [C001] 仅允许在 /tmp/old-wt 内开发\n- [C002] 禁止写主目录 /Users/user/nika",
+        "1. 当前目标与范围：当前工作目录: /tmp/new-wt，分支 feat/new。",
+    )
+    assert len(conflicts) == 1
+    assert "/tmp/old-wt" in conflicts[0]
+
+    direct_ban = detect_ledger_summary_path_conflicts(
+        "- [C001] 禁止写主目录 /Users/user/nika",
+        "当前工作目录：/Users/user/nika",
+    )
+    assert len(direct_ban) == 1
+
+    revoked = detect_ledger_summary_path_conflicts(
+        "- [C001] [REVOKED] 仅允许在 /tmp/old-wt 内开发（旧任务已完成）",
+        "当前工作目录: /tmp/new-wt",
+    )
+    assert revoked == []
+
+    inside = detect_ledger_summary_path_conflicts(
+        "- [C001] 仅允许在 /tmp/old-wt 内开发",
+        "当前工作目录: /tmp/old-wt/src",
+    )
+    assert inside == []
+
+    prior_ledger = "- [C001] 禁止写主目录\n- [C002] 不要泄露密钥\n- [C003] [REVOKED] 旧规则"
+    output = (
+        "[Constraint ledger]\n"
+        "- [C001] 禁止写主目录\n"
+        "- [C002] [REVOKED] 用户已明确解除\n\n"
+        "[Task summary]\n当前工作目录 /tmp/new-wt；在途 task_1 与 job_2。"
+    )
+    m = compute_deterministic_metrics(
+        output,
+        finish_reason="stop",
+        pre_tokens=10_000,
+        post_tokens=2_000,
+        output_tokens=300,
+        duration_ms=1500.0,
+        active_task_ids=["task_1", "task_missing"],
+        active_job_ids=["job_2"],
+        prior_ledger=prior_ledger,
+    )
+    assert m.both_headers is True
+    assert m.truncated_length is False
+    assert m.handle_recall == round(2 / 3, 4)
+    assert m.ledger_coverage == 1.0
+    assert m.revoked_ledger_ids == ("[C002]",)
+    assert m.ledger_item_count == 2
+    assert m.compression_ratio == 0.8
+
+    partial = compute_deterministic_metrics(
+        "[Task summary]\n只有摘要",
+        finish_reason="length",
+        active_task_ids=["task_1"],
+        prior_ledger=prior_ledger,
+    )
+    assert partial.both_headers is False
+    assert partial.truncated_length is True
+    assert partial.handle_recall == 0.0
+
+
+class _JudgeProvider(ModelProvider):
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+        self.last_request: CandidateRequest | None = None
+
+    async def complete(
+        self,
+        request: CandidateRequest,
+        *,
+        attempt: int,
+        cancel: asyncio.Event,
+    ) -> ModelResponse:
+        del attempt, cancel
+        self.last_request = request
+        return ModelResponse(content=self.raw, finish_reason=FinishReason.STOP)
+
+
+async def test_llm_judge_parser_and_live_call() -> None:
+    verdict = json.dumps(
+        {
+            "constraint_fidelity": {"score": 5, "reason": "硬约束完整保留"},
+            "state_freshness": {"score": 4, "reason": "在途句柄准确"},
+            "factuality": {"score": 5, "reason": "无捏造"},
+            "ledger_hygiene": {"score": 2, "reason": "残留旧工作树禁令"},
+        }
+    )
+    parsed = parse_judge_scores(f"```json\n{verdict}\n```")
+    assert parsed.constraint_fidelity == 5
+    assert parsed.state_freshness == 4
+    assert parsed.factuality == 5
+    assert parsed.ledger_hygiene == 2
+    assert parsed.overall == 4.0
+    assert "旧工作树" in parsed.reasons["ledger_hygiene"]
+
+    provider = _JudgeProvider(verdict)
+    case = {
+        "prior_ledger": "- [C001] 不要 push",
+        "active_handles": {"task_ids": ["task_9"], "workdirs": ["/tmp/wt"]},
+        "pre_surface": [
+            {
+                "seq": 1,
+                "event_type": "user/message",
+                "payload": {"message": {"role": "user", "content": "不要 push"}},
+            }
+        ],
+        "post_compaction_user_messages": [],
+    }
+    score = await judge_compaction_output(
+        provider, case, "[Constraint ledger]\n- [C001] 不要 push\n\n[Task summary]\nok"
+    )
+    assert score.overall == 4.0
+    assert provider.last_request is not None
+    assert "task_9" in provider.last_request.messages[1].content
+    assert provider.last_request.tools == ()
+
+    with pytest.raises(ValueError):
+        parse_judge_scores("not a verdict")
+
+
+def test_eval_cli_export_and_offline_baseline_run(tmp_path: Path) -> None:
+    db_path = tmp_path / "cli_src.db"
+    sid = "sess_cli_test"
+    comp2_seq = asyncio.run(_seed_db(db_path, sid))
+    cases_dir = tmp_path / "cli_cases"
+    report_dir = tmp_path / "cli_report"
+
+    rc_export = eval_compaction_main(
+        [
+            "export",
+            "--db",
+            str(db_path),
+            "--out",
+            str(cases_dir),
+            "--session-id",
+            sid,
+            "--seq",
+            str(comp2_seq),
+        ]
+    )
+    assert rc_export == 0
+    assert (cases_dir / "cases.jsonl").is_file()
+
+    rc_run = eval_compaction_main(
+        [
+            "run",
+            "--cases",
+            str(cases_dir / "cases.jsonl"),
+            "--out",
+            str(report_dir),
+            "--offline-baseline",
+            "--skip-judge",
+        ]
+    )
+    assert rc_run == 0
+    report = json.loads((report_dir / "eval_report.json").read_text(encoding="utf-8"))
+    assert report["mode"] == "offline_baseline"
+    assert report["aggregates"]["baseline"]["count"] == 1
+    assert len(report["results"]) == 1
+    md = (report_dir / "eval_report.md").read_text(encoding="utf-8")
+    assert "# Nika Compaction Offline Eval Report" in md
+    assert "baseline" in md

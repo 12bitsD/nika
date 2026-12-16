@@ -1,0 +1,921 @@
+"""Compaction v2: deterministic index, unfolded projection, gate, and fallback.
+
+Spec / Ownership:
+- Deterministic pre/post processing for compaction (`NIKA_COMPACTION_PROFILE=v2`):
+  unfolds tool outputs in the compaction projection only, strips tool schemas,
+  injects a numbered prior ledger plus still-open peer/background handles, and
+  validates model output before any event is committed.
+- LLM owns semantics; this module owns structure, hard gates, telemetry, and a
+  non-destructive deterministic fallback snapshot.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
+
+from nextloop import (
+    CandidateRequest,
+    Event,
+    EventType,
+    FinishReason,
+    HarnessError,
+    LoopConfig,
+    Message,
+    ModelUsage,
+    NewEvent,
+    SurfaceOp,
+)
+from nextloop.contracts import merge_parameters
+from nextloop.events.project import (
+    make_compaction_request,
+    project_events,
+)
+from nextloop.execute.model import ModelCaller
+
+from nika.models.models import compaction_request_scope
+
+COMPACTION_PROFILE_ENV = "NIKA_COMPACTION_PROFILE"
+COMPACTION_V2_PROFILE = "v2"
+COMPACTION_V2_MAX_TOKENS = 16_384
+COMPACTION_V2_RETRY_MAX_TOKENS = 32_768
+
+
+def resolve_compaction_profile(raw: str | None = None) -> str:
+    """Normalize `NIKA_COMPACTION_PROFILE` to `improved` (v1), `v2`, or `legacy`."""
+    value = (
+        os.environ.get(COMPACTION_PROFILE_ENV, "improved") if raw is None else raw
+    ).strip().lower()
+    if value in ("", "improved", "v1"):
+        return "improved"
+    if value in (COMPACTION_V2_PROFILE, "legacy"):
+        return value
+    raise HarnessError(
+        f"{COMPACTION_PROFILE_ENV} must be 'improved', 'v2', or 'legacy'"
+    )
+
+COMPACTION_V2_SYSTEM_PROMPT = """你负责将当前会话压缩为供后续轮次直接接续的上下文。只依据对话与下方确定性索引中已发生的事实，不编造 SHA、路径、测试结果，不复制明文密钥或 Token。严禁调用任何工具（包括 read_tool_result），直接输出纯文本。
+
+严格按以下两个标题顺序输出（保留英文方括号标题，正文用简洁中文短句）：
+
+[Constraint ledger]
+「当前生效约束台账」：只收**当前仍生效**的任务硬约束、安全红线、负向约束与尚未兑现的用户纠偏。
+- 每条以稳定编号开头，格式为 `- [C001] 约束内容`。下方注入的旧台账已带编号：仍生效的条目保留原编号与原意（可补充精确路径），不得静默丢弃或弱化。
+- 若某条旧约束仅适用于**已完成的历史任务、旧工作树或已合并/关闭的 PR**，不得让它继续限制当前工作目录：标注 `- [C001] [REVOKED] <一句失效原因>`（如 `PR #3 已合并，原工作树禁令解除`），或明确限定其作用域。若用户已明确解除或推翻某条约束，同样标注 `[REVOKED]` 并注明依据。
+- 安全红线（如不泄露密钥、未经批准不删库/强推）保持生效。
+- 易变的长期表达偏好、考试座位、历史分数、已完成任务的过程记录**不要**写进台账，按需放入 Task summary。
+- 若确实没有任何仍生效的硬约束，在标题下只写一行 `- (none)`。
+
+[Task summary]
+「任务状态快照」：
+1. 当前目标与范围：写明当前活跃工作目录/worktree 绝对路径、当前分支与相关 PR 号。
+2. 已验证进展与关键坐标：commit、测试命令与退出码、关键文件路径与结论。
+3. 活跃外部句柄与待决事项：逐条列出下方索引中仍未闭合的 `task_id` / `job_id`（含一句该句柄在做什么、当前状态与下一步是等回包还是收割）；已回包或已取消的句柄不要列为在途。
+4. 下一步动作与按需恢复入口：重要工具输出保留 event_id（后续轮次可用 read_tool_result 取回原文），关键产物写明文件路径。"""
+
+_LEDGER_HEADING_RE = re.compile(r"^\s*\[Constraint ledger\]\s*$", re.I | re.M)
+_SUMMARY_HEADING_RE = re.compile(r"^\s*\[Task summary\]\s*$", re.I | re.M)
+_ANY_HEADING_RE = re.compile(r"^\s*\[[A-Za-z][^\]\n]{0,60}\]\s*$", re.M)
+_CID_RE = re.compile(r"\[C(\d{1,5})\]")
+_REVOKED_RE = re.compile(r"\[REVOKED\]", re.I)
+_NONE_LEDGER_RE = re.compile(r"^(?:[-*•]\s*)?(?:\((?:none|empty)\)|none|无|暂无|N/?A)[.。]?\s*$", re.I)
+
+_ASYNC_TASK_OPEN_RES = (
+    re.compile(r"\[queued task_id=([A-Za-z0-9_-]+)"),
+    re.compile(
+        r"\[execution_receipt: task_id=([A-Za-z0-9_-]+)[^\]]*?"
+        r"(?:async_wait=true|status=(?:queued|running_async|queued_async))"
+    ),
+)
+_ASYNC_TASK_CLOSE_RES = (
+    re.compile(r"\[cancelled task_id=([A-Za-z0-9_-]+)"),
+    re.compile(r"peer_reply_([A-Za-z0-9_-]+)"),
+    re.compile(
+        r"task_id=([A-Za-z0-9_-]+)\s*(?:已完成|已回包|异常中断|已取消|completed)"
+    ),
+)
+_JOB_OPEN_RE = re.compile(r"\bjob_id=([A-Za-z0-9_-]+)")
+_JOB_JSON_RE = re.compile(r'"job_id"\s*:\s*"([A-Za-z0-9_-]+)"')
+_TERMINAL_JOB_STATUSES = frozenset(
+    {"exited", "killed", "timeout", "completed", "failed"}
+)
+_BRANCH_RES = (
+    re.compile(r"\bworktree\s+add\s+(?:[^\n;]*?\s)?-b\s+([A-Za-z0-9_./-]+)"),
+    re.compile(r"\bgit\s+(?:checkout|switch)\s+(?:-[bc]\s+)([A-Za-z0-9_./-]+)"),
+    re.compile(r"(?:当前分支|分支|branch)\s*[:：是为]?\s*[`'\"]*([A-Za-z0-9_./-]+)"),
+)
+_PR_RES = (
+    re.compile(r"/pull/(\d+)\b"),
+    re.compile(r"\bPR\s*#?(\d+)\b", re.I),
+)
+
+
+def compaction_v2_parameters(
+    *, max_tokens: int = COMPACTION_V2_MAX_TOKENS
+) -> dict[str, Any]:
+    """Explicit wire parameters for v2 compaction calls."""
+    return {
+        "max_tokens": max_tokens,
+        "thinking": {"type": "disabled"},
+        "reasoning_effort": "low",
+    }
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    cid: str
+    text: str
+    revoked: bool
+
+
+@dataclass(frozen=True)
+class ActiveHandles:
+    task_ids: tuple[str, ...] = ()
+    job_ids: tuple[str, ...] = ()
+    workdirs: tuple[str, ...] = ()
+    branches: tuple[str, ...] = ()
+    prs: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CompactionIndex:
+    numbered_prior_ledger: str
+    prior_entries: tuple[LedgerEntry, ...]
+    handles: ActiveHandles
+    context_block: str
+
+
+@dataclass(frozen=True)
+class ParsedCompaction:
+    summary: str
+    ledger: str
+    has_ledger_header: bool
+    has_summary_header: bool
+    ledger_explicitly_empty: bool
+
+
+@dataclass(frozen=True)
+class CompactionGateReport:
+    ok: bool
+    issues: tuple[str, ...]
+    retry_hint: str
+    parsed: ParsedCompaction
+    ledger_coverage: float
+    handle_recall: float
+    missing_handles: tuple[str, ...] = ()
+    missing_ledger_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CompactionRunResult:
+    ok: bool
+    summary: str
+    ledger: str
+    raw_output: str
+    finish_reason: str
+    usage: dict[str, int]
+    duration_ms: float
+    retry_count: int
+    pre_tokens: int
+    ledger_item_count: int
+    prev_compaction_seq: int | None
+    gate: CompactionGateReport
+    index: CompactionIndex
+    request: CandidateRequest
+    attempt_events: tuple[NewEvent, ...] = ()
+    error: str | None = None
+
+
+def _is_none_ledger_body(body: str) -> bool:
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return True
+    return all(_NONE_LEDGER_RE.match(line) is not None for line in lines)
+
+
+def _is_revoked_text(text: str) -> bool:
+    return _REVOKED_RE.search(text) is not None
+
+
+def number_ledger(
+    prior_ledger: str | None,
+) -> tuple[str, tuple[LedgerEntry, ...]]:
+    """Assign stable `[Cxxx]` IDs to prior ledger lines, preserving existing IDs."""
+    if not prior_ledger or not prior_ledger.strip():
+        return "", ()
+    raw_lines = [line.strip() for line in prior_ledger.splitlines() if line.strip()]
+    if _is_none_ledger_body(prior_ledger):
+        return "", ()
+    used_nums: set[int] = set()
+    for line in raw_lines:
+        match = _CID_RE.search(line)
+        if match is not None:
+            used_nums.add(int(match.group(1)))
+    next_num = 1
+    numbered: list[str] = []
+    entries: list[LedgerEntry] = []
+    for line in raw_lines:
+        bullet = ""
+        body = line
+        bullet_match = re.match(r"^([-*•]\s+|\d+\.\s+)(.*)$", line)
+        if bullet_match is not None:
+            bullet = "- "
+            body = bullet_match.group(2).strip()
+        match = _CID_RE.search(body)
+        if match is not None:
+            cid = f"[C{int(match.group(1)):03d}]"
+            numbered_line = f"{bullet}{body}"
+        else:
+            while next_num in used_nums:
+                next_num += 1
+            used_nums.add(next_num)
+            cid = f"[C{next_num:03d}]"
+            numbered_line = f"- {cid} {body}"
+            next_num += 1
+        numbered.append(numbered_line)
+        entries.append(
+            LedgerEntry(cid=cid, text=body, revoked=_is_revoked_text(body))
+        )
+    return "\n".join(numbered), tuple(entries)
+
+
+def _message_payload(event: Event) -> Mapping[str, Any]:
+    msg = event.payload.get("message")
+    if isinstance(msg, Mapping):
+        return msg
+    return event.payload
+
+
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, Mapping) and isinstance(block.get("text"), str):
+                parts.append(str(block["text"]))
+        return "\n".join(parts)
+    return ""
+
+
+def _event_text(event: Event) -> str:
+    if event.event_type == EventType.INPUT_ACCEPTED:
+        for key in ("prompt", "text", "message"):
+            val = event.payload.get(key)
+            if isinstance(val, str) and val:
+                return val
+    msg = _message_payload(event)
+    return _content_text(msg.get("content"))
+
+
+def _iter_tool_calls(event: Event) -> list[tuple[str, str, dict[str, Any]]]:
+    if event.event_type not in (EventType.ASSISTANT_MESSAGE, EventType.TOOL_CALL):
+        return []
+    msg = _message_payload(event)
+    raw_calls = msg.get("tool_calls")
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+    if isinstance(raw_calls, list):
+        for item in raw_calls:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "")
+            call_id = str(item.get("call_id") or "")
+            args = _parse_json_args(item.get("arguments"))
+            calls.append((call_id, name, args))
+    elif event.event_type == EventType.TOOL_CALL:
+        name = str(event.payload.get("name") or "")
+        call_id = str(event.payload.get("call_id") or "")
+        calls.append((call_id, name, _parse_json_args(event.payload.get("arguments"))))
+    return calls
+
+
+def _parse_json_args(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _append_unique(items: list[str], seen: set[str], value: str) -> None:
+    cleaned = value.strip().rstrip("`'\"，。；、）)")
+    if cleaned and cleaned not in seen:
+        seen.add(cleaned)
+        items.append(cleaned)
+
+
+def extract_active_handles(events: Sequence[Event]) -> ActiveHandles:
+    """Scan events for still-open peer `task_id`s, detached `job_id`s, and coords."""
+    open_tasks: dict[str, int] = {}
+    closed_tasks: set[str] = set()
+    open_jobs: dict[str, int] = {}
+    closed_jobs: set[str] = set()
+    call_names: dict[str, tuple[str, dict[str, Any]]] = {}
+    workdirs: list[str] = []
+    seen_dirs: set[str] = set()
+    branches: list[str] = []
+    seen_branches: set[str] = set()
+    prs: list[str] = []
+    seen_prs: set[str] = set()
+
+    for event in events:
+        for call_id, name, args in _iter_tool_calls(event):
+            if call_id:
+                call_names[call_id] = (name, args)
+            if name == "message_peer":
+                cancel_id = str(args.get("cancel_task_id") or "").strip()
+                if cancel_id:
+                    closed_tasks.add(cancel_id)
+            cwd = args.get("cwd")
+            if isinstance(cwd, str) and cwd.startswith("/"):
+                _append_unique(workdirs, seen_dirs, cwd)
+            cmd = args.get("command")
+            if isinstance(cmd, str):
+                for regex in _BRANCH_RES:
+                    for m in regex.finditer(cmd):
+                        _append_unique(branches, seen_branches, m.group(1))
+                for m in re.finditer(r"(?:^|\s)cd\s+(/[^\s;&|]+)", cmd):
+                    _append_unique(workdirs, seen_dirs, m.group(1))
+                for m in re.finditer(r"\bworktree\s+add\s+[^\n;]*?(/[^\s;&|]+)", cmd):
+                    _append_unique(workdirs, seen_dirs, m.group(1))
+
+        if event.event_type == EventType.TOOL_RESULT:
+            msg = _message_payload(event)
+            text = _event_text(event)
+            call_id = str(msg.get("tool_call_id") or event.payload.get("tool_call_id") or "")
+            name, args = call_names.get(
+                call_id, (str(msg.get("name") or event.payload.get("name") or ""), {})
+            )
+            for regex in _ASYNC_TASK_OPEN_RES:
+                for m in regex.finditer(text):
+                    open_tasks[m.group(1)] = event.seq
+            for regex in _ASYNC_TASK_CLOSE_RES:
+                for m in regex.finditer(text):
+                    closed_tasks.add(m.group(1))
+
+            job_matches = [m.group(1) for m in _JOB_OPEN_RE.finditer(text)]
+            if not job_matches:
+                job_matches = [m.group(1) for m in _JOB_JSON_RE.finditer(text)]
+            if name == "job_ctl":
+                jid = str(args.get("job_id") or "").strip()
+                action = str(args.get("action") or "").strip()
+                is_error = bool(event.payload.get("is_error")) or "not found" in text.lower()
+                if jid and action == "kill" and not is_error:
+                    closed_jobs.add(jid)
+                elif jid and action in ("status", "logs"):
+                    parsed = _parse_json_args(text)
+                    status = str(parsed.get("status") or "").lower()
+                    if status in _TERMINAL_JOB_STATUSES:
+                        closed_jobs.add(jid)
+            elif name == "bash" or "Use job_ctl(" in text:
+                for jid in job_matches:
+                    if jid not in open_jobs:
+                        open_jobs[jid] = event.seq
+
+        if event.event_type in (
+            EventType.USER_MESSAGE,
+            EventType.INPUT_ACCEPTED,
+            EventType.RECONCILIATION_RESULT,
+        ):
+            text = _event_text(event)
+            for regex in _ASYNC_TASK_CLOSE_RES:
+                for m in regex.finditer(text):
+                    closed_tasks.add(m.group(1))
+            for m in _PR_RES[0].finditer(text):
+                _append_unique(prs, seen_prs, m.group(1))
+            for m in _PR_RES[1].finditer(text):
+                _append_unique(prs, seen_prs, m.group(1))
+            for regex in _BRANCH_RES[2:]:
+                for m in regex.finditer(text):
+                    _append_unique(branches, seen_branches, m.group(1))
+
+    if workdirs:
+        # Most recently referenced directory is the current working location.
+        latest = workdirs.pop()
+        workdirs.insert(0, latest)
+
+    return ActiveHandles(
+        task_ids=tuple(t for t in open_tasks if t not in closed_tasks),
+        job_ids=tuple(j for j in open_jobs if j not in closed_jobs),
+        workdirs=tuple(workdirs[-4:]) if len(workdirs) <= 4 else (workdirs[0], *workdirs[-3:]),
+        branches=tuple(branches[-4:]),
+        prs=tuple(prs[-4:]),
+    )
+
+
+def build_compaction_index(
+    events: Sequence[Event],
+    prior_ledger: str | None,
+    *,
+    current_workdir: str | None = None,
+) -> CompactionIndex:
+    """Build deterministic ledger numbering + active handle context block."""
+    numbered, entries = number_ledger(prior_ledger)
+    handles = extract_active_handles(events)
+    workdirs = handles.workdirs
+    if current_workdir and current_workdir.strip():
+        cw = current_workdir.strip()
+        workdirs = (cw, *(d for d in workdirs if d != cw))
+        handles = replace(handles, workdirs=workdirs)
+
+    lines: list[str] = [
+        "",
+        "---",
+        "[Deterministic pre-compaction index — 由代码扫描生成，必须显式处理]",
+    ]
+    if workdirs:
+        lines.append(f"当前活跃工作目录（最新优先）: {', '.join(workdirs)}")
+    if handles.branches:
+        lines.append(f"近期分支: {', '.join(handles.branches)}")
+    if handles.prs:
+        lines.append(f"相关 PR: {', '.join('#' + p for p in handles.prs)}")
+    if handles.task_ids:
+        lines.append(
+            "仍在途的分身 task_id（未收到回包/未取消，必须在 [Task summary] 中列出并说明下一步）: "
+            + ", ".join(handles.task_ids)
+        )
+    else:
+        lines.append("仍在途的分身 task_id: 无")
+    if handles.job_ids:
+        lines.append(
+            "仍在途的后台 job_id（未退出/未 kill，必须在 [Task summary] 中列出并说明下一步）: "
+            + ", ".join(handles.job_ids)
+        )
+    else:
+        lines.append("仍在途的后台 job_id: 无")
+    if numbered:
+        lines.append("")
+        lines.append(
+            "上一轮约束台账（已补稳定编号；仍生效的保留编号，已完成/已解除的标注 [REVOKED]，"
+            "不要让旧工作树禁令限制当前工作目录）:"
+        )
+        lines.append(numbered)
+    else:
+        lines.append("上一轮约束台账: 无（若当前仍无生效硬约束，[Constraint ledger] 下写 `- (none)`）")
+    return CompactionIndex(
+        numbered_prior_ledger=numbered,
+        prior_entries=entries,
+        handles=handles,
+        context_block="\n".join(lines),
+    )
+
+
+def _strip_epoch_fold_for_projection(events: Sequence[Event]) -> list[Event]:
+    out: list[Event] = []
+    for ev in events:
+        if ev.event_type == EventType.COMPACTION and "fold_before_seq" in ev.payload:
+            payload = {k: v for k, v in ev.payload.items() if k != "fold_before_seq"}
+            out.append(replace(ev, payload=payload))
+        else:
+            out.append(ev)
+    return out
+
+
+def request_token_estimate(request: CandidateRequest) -> int:
+    """Estimate request tokens with the same bytes/3 ratio as the model router."""
+    return max(1, len(request.canonical_bytes()) // 3)
+
+
+def surface_token_estimate(
+    events: Sequence[Event],
+    loop_cfg: LoopConfig,
+    *,
+    session_id: str,
+    turn: int,
+    step: int,
+) -> int:
+    """Estimate projected surface tokens after committing compaction events."""
+    projection = project_events(
+        events,
+        session_id=session_id,
+        turn=turn,
+        step=step,
+        config=loop_cfg,
+        tools=(),
+    )
+    return request_token_estimate(projection.request)
+
+
+def build_unfolded_compaction_request(
+    events: Sequence[Event],
+    loop_cfg: LoopConfig,
+    *,
+    session_id: str = "compaction",
+    turn: int | None = None,
+    step: int = 1,
+    prior_ledger: str | None = None,
+    system_prompt: str | None = None,
+    current_workdir: str | None = None,
+    extra_instruction: str = "",
+    max_tokens: int = COMPACTION_V2_MAX_TOKENS,
+) -> tuple[CandidateRequest, CompactionIndex]:
+    """Build a tool-free compaction request over unfolded tool outputs."""
+    index = build_compaction_index(
+        events, prior_ledger, current_workdir=current_workdir
+    )
+    comp_cfg = replace(
+        loop_cfg,
+        system_prompt=(
+            system_prompt if system_prompt is not None else loop_cfg.system_prompt
+        ),
+        tool_result_fold_bytes=0,
+        compaction_prompt=COMPACTION_V2_SYSTEM_PROMPT,
+        compaction_ledger_enabled=False,
+        compaction_parameters=compaction_v2_parameters(max_tokens=max_tokens),
+    )
+    projection_events = _strip_epoch_fold_for_projection(events)
+    projection = project_events(
+        projection_events,
+        session_id=session_id,
+        turn=turn if turn is not None else (events[-1].turn if events else 1),
+        step=step,
+        config=comp_cfg,
+        tools=(),
+    )
+    base_request = make_compaction_request(
+        projection, comp_cfg, prior_ledger=None
+    )
+    prompt_msg = base_request.messages[-1]
+    instruction = prompt_msg.content + index.context_block
+    if extra_instruction.strip():
+        instruction += (
+            "\n\n[上一次压缩输出未通过确定性校验，请修正以下问题后重新完整输出两个标题]\n"
+            + extra_instruction.strip()
+        )
+    messages = (
+        *base_request.messages[:-1],
+        Message(role="user", content=instruction),
+    )
+    request = replace(
+        base_request,
+        messages=messages,
+        tools=(),
+        parameters=merge_parameters(
+            base_request.parameters,
+            compaction_v2_parameters(max_tokens=max_tokens),
+        ),
+    )
+    return request, index
+
+
+def parse_compaction_output_v2(text: str) -> ParsedCompaction:
+    """Parse v2 output, distinguishing missing ledger header from explicit empty."""
+    cleaned = text.strip()
+    ledger_match = _LEDGER_HEADING_RE.search(cleaned)
+    summary_match = _SUMMARY_HEADING_RE.search(cleaned)
+    summary = ""
+    ledger = ""
+    explicitly_empty = False
+
+    if summary_match is not None:
+        tail = cleaned[summary_match.end() :]
+        next_heading = _ANY_HEADING_RE.search(tail)
+        summary = (tail[: next_heading.start()] if next_heading else tail).strip()
+
+    if ledger_match is not None:
+        end = (
+            summary_match.start()
+            if summary_match is not None and summary_match.start() > ledger_match.end()
+            else len(cleaned)
+        )
+        body = cleaned[ledger_match.end() : end].strip()
+        if _is_none_ledger_body(body):
+            ledger = ""
+            explicitly_empty = True
+        else:
+            ledger = body
+
+    return ParsedCompaction(
+        summary=summary,
+        ledger=ledger,
+        has_ledger_header=ledger_match is not None,
+        has_summary_header=summary_match is not None,
+        ledger_explicitly_empty=explicitly_empty,
+    )
+
+
+def count_ledger_items(ledger: str) -> int:
+    if not ledger or not ledger.strip() or _is_none_ledger_body(ledger):
+        return 0
+    return sum(1 for line in ledger.splitlines() if line.strip())
+
+
+def _finish_reason_name(reason: FinishReason | str | None) -> str:
+    if reason is None:
+        return "unknown"
+    return str(getattr(reason, "value", reason)).strip().lower() or "unknown"
+
+
+def validate_compaction_output(
+    text: str,
+    *,
+    finish_reason: FinishReason | str | None,
+    index: CompactionIndex,
+) -> CompactionGateReport:
+    """Deterministic gate G: truncation, headers, ledger coverage, open handles."""
+    reason = _finish_reason_name(finish_reason)
+    parsed = parse_compaction_output_v2(text)
+    issues: list[str] = []
+    hints: list[str] = []
+
+    if reason == FinishReason.LENGTH.value:
+        issues.append("finish_reason=length (truncated)")
+        hints.append("上一次输出因达到 token 上限被截断；请精简措辞但完整保留所有硬约束与在途句柄。")
+    if not parsed.has_summary_header or not parsed.summary:
+        issues.append("missing or empty [Task summary]")
+        hints.append("必须包含 `[Task summary]` 标题且正文非空。")
+    if not parsed.has_ledger_header:
+        issues.append("missing [Constraint ledger] header")
+        hints.append("必须包含 `[Constraint ledger]` 标题（若无生效约束写 `- (none)`）。")
+
+    required_handles = (*index.handles.task_ids, *index.handles.job_ids)
+    missing_handles = tuple(h for h in required_handles if h not in parsed.summary)
+    handle_recall = (
+        1.0
+        if not required_handles
+        else (len(required_handles) - len(missing_handles)) / len(required_handles)
+    )
+    if missing_handles:
+        issues.append("missing active handles: " + ", ".join(missing_handles))
+        hints.append(
+            "以下在途句柄未出现在 [Task summary] 中，请逐一列出并说明当前状态与下一步: "
+            + ", ".join(missing_handles)
+        )
+
+    active_prior = tuple(e.cid for e in index.prior_entries if not e.revoked)
+    combined_ledger = parsed.ledger
+    missing_cids: tuple[str, ...] = ()
+    if not active_prior or parsed.ledger_explicitly_empty:
+        ledger_coverage = 1.0
+    else:
+        present = {f"[C{int(m.group(1)):03d}]" for m in _CID_RE.finditer(combined_ledger)}
+        missing_cids = tuple(cid for cid in active_prior if cid not in present)
+        ledger_coverage = (len(active_prior) - len(missing_cids)) / len(active_prior)
+        if ledger_coverage < 0.5:
+            issues.append(
+                f"prior ledger coverage {ledger_coverage:.0%} < 50%; missing: "
+                + ", ".join(missing_cids)
+            )
+        if missing_cids:
+            hints.append(
+                "旧台账中的以下编号未在新台账中出现，请保留仍生效的条目，或将已失效/已完成的标注 `[REVOKED]`（"
+                "若确实全部已解除可写 `- (none)`）: " + ", ".join(missing_cids)
+            )
+
+    return CompactionGateReport(
+        ok=not issues,
+        issues=tuple(issues),
+        retry_hint="\n".join(f"- {h}" for h in hints),
+        parsed=parsed,
+        ledger_coverage=ledger_coverage,
+        handle_recall=handle_recall,
+        missing_handles=missing_handles,
+        missing_ledger_ids=missing_cids,
+    )
+
+
+def usage_dict(usage: ModelUsage | Mapping[str, Any] | None) -> dict[str, int]:
+    if usage is None:
+        return {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
+    if isinstance(usage, ModelUsage):
+        return {
+            "input_tokens": int(usage.input_tokens or 0),
+            "output_tokens": int(usage.output_tokens or 0),
+            "cached_input_tokens": int(usage.cached_input_tokens or 0),
+        }
+    return {
+        "input_tokens": int(usage.get("input_tokens") or 0),
+        "output_tokens": int(usage.get("output_tokens") or 0),
+        "cached_input_tokens": int(usage.get("cached_input_tokens") or 0),
+    }
+
+
+def _extract_attempt_telemetry(
+    events: Sequence[NewEvent],
+) -> tuple[str, FinishReason | None, dict[str, int], float]:
+    for ev in reversed(events):
+        if ev.event_type != EventType.ASSISTANT_ATTEMPT:
+            continue
+        payload = ev.payload
+        output = str(payload.get("output") or "")
+        raw_reason = payload.get("finish_reason")
+        reason = (
+            FinishReason(str(raw_reason))
+            if isinstance(raw_reason, str) and raw_reason
+            else None
+        )
+        raw_usage = payload.get("usage")
+        usage = usage_dict(raw_usage if isinstance(raw_usage, Mapping) else None)
+        duration = float(payload.get("duration_ms") or 0.0)
+        return output, reason, usage, duration
+    return "", None, usage_dict(None), 0.0
+
+
+def _previous_compaction_seq(events: Sequence[Event]) -> int | None:
+    for ev in reversed(events):
+        if ev.event_type == EventType.COMPACTION and ev.surface_op == SurfaceOp.EPOCH:
+            return ev.seq
+    return None
+
+
+def _resolve_ledger(
+    parsed: ParsedCompaction, index: CompactionIndex, prior_ledger: str | None
+) -> str:
+    if not parsed.has_ledger_header:
+        return index.numbered_prior_ledger or (prior_ledger or "").strip()
+    if parsed.ledger_explicitly_empty:
+        return ""
+    return parsed.ledger
+
+
+async def run_compaction_v2(
+    caller: ModelCaller,
+    surface: Sequence[Event],
+    loop_cfg: LoopConfig,
+    *,
+    session_id: str = "compaction",
+    turn: int | None = None,
+    prior_ledger: str | None = None,
+    current_workdir: str | None = None,
+    system_prompt: str | None = None,
+    cancel: asyncio.Event | None = None,
+) -> CompactionRunResult:
+    """Run N0 (unfolded index + request) -> LLM -> G (gate) -> 1 targeted retry."""
+    started = time.monotonic()
+    cancel_ev = cancel if cancel is not None else asyncio.Event()
+    request, index = build_unfolded_compaction_request(
+        surface,
+        loop_cfg,
+        session_id=session_id,
+        turn=turn,
+        prior_ledger=prior_ledger,
+        system_prompt=system_prompt,
+        current_workdir=current_workdir,
+    )
+    pre_tokens = request_token_estimate(request)
+    prev_seq = _previous_compaction_seq(surface)
+    last_error: str | None = None
+    retry_count = 0
+    raw_output = ""
+    finish_reason: FinishReason | None = None
+    usage = usage_dict(None)
+    attempt_events: list[NewEvent] = []
+    gate = validate_compaction_output(
+        "", finish_reason=FinishReason.ERROR, index=index
+    )
+
+    for attempt in range(2):
+        if attempt > 0:
+            retry_count = attempt
+            request, index = build_unfolded_compaction_request(
+                surface,
+                loop_cfg,
+                session_id=session_id,
+                turn=turn,
+                prior_ledger=prior_ledger,
+                system_prompt=system_prompt,
+                current_workdir=current_workdir,
+                extra_instruction=gate.retry_hint,
+                max_tokens=COMPACTION_V2_RETRY_MAX_TOKENS,
+            )
+        with compaction_request_scope():
+            result = await caller.call(
+                request,
+                cancel_ev,
+                purpose="compaction",
+            )
+        attempt_events.extend(result.events)
+        attempt_output, attempt_reason, attempt_usage, _ = _extract_attempt_telemetry(
+            result.events
+        )
+        raw_output = (
+            (result.response.content or result.response.refusal or "")
+            if result.response is not None
+            else attempt_output
+        )
+        finish_reason = (
+            result.response.finish_reason
+            if result.response is not None
+            else attempt_reason
+        )
+        usage = (
+            usage_dict(result.response.usage)
+            if result.response is not None and result.response.usage is not None
+            else attempt_usage
+        )
+        if result.error is not None:
+            last_error = str(result.error)
+        if result.cancelled or (cancel is not None and cancel.is_set()):
+            gate = validate_compaction_output(
+                raw_output, finish_reason=FinishReason.CANCELLED, index=index
+            )
+            last_error = last_error or "compaction cancelled"
+            break
+        gate = validate_compaction_output(
+            raw_output, finish_reason=finish_reason, index=index
+        )
+        if result.error is None and gate.ok:
+            last_error = None
+            break
+        if not gate.ok:
+            last_error = "; ".join(gate.issues)
+
+    duration_ms = round((time.monotonic() - started) * 1000, 3)
+    ok = last_error is None and gate.ok
+    ledger = _resolve_ledger(gate.parsed, index, prior_ledger) if ok else ""
+    summary = gate.parsed.summary if ok else ""
+    return CompactionRunResult(
+        ok=ok,
+        summary=summary,
+        ledger=ledger,
+        raw_output=raw_output,
+        finish_reason=_finish_reason_name(finish_reason),
+        usage=usage,
+        duration_ms=duration_ms,
+        retry_count=retry_count,
+        pre_tokens=pre_tokens,
+        ledger_item_count=count_ledger_items(ledger),
+        prev_compaction_seq=prev_seq,
+        gate=gate,
+        index=index,
+        request=request,
+        attempt_events=tuple(attempt_events),
+        error=last_error,
+    )
+
+
+def build_fallback_compaction_event(
+    surface: Sequence[Event],
+    *,
+    source_seqs: Sequence[int],
+    retained_from_seq: int,
+    turn: int,
+    step: int,
+    prior_ledger: str | None = None,
+    current_workdir: str | None = None,
+    index: CompactionIndex | None = None,
+) -> NewEvent:
+    """Non-destructive deterministic snapshot when the LLM gate fails."""
+    idx = index or build_compaction_index(
+        surface, prior_ledger, current_workdir=current_workdir
+    )
+    source_set = set(source_seqs)
+    user_lines: list[str] = []
+    for ev in surface:
+        if ev.seq not in source_set:
+            continue
+        if ev.event_type == EventType.USER_MESSAGE:
+            text = _event_text(ev).strip()
+            if text:
+                user_lines.append(f"[seq {ev.seq}] {text}")
+        elif ev.event_type == EventType.INPUT_ACCEPTED:
+            text = _event_text(ev).strip()
+            if text:
+                user_lines.append(f"[seq {ev.seq} input] {text}")
+
+    ledger_body = idx.numbered_prior_ledger or "- (none)"
+    coord_lines: list[str] = []
+    if idx.handles.workdirs:
+        coord_lines.append("- 当前工作目录: " + ", ".join(idx.handles.workdirs))
+    if idx.handles.task_ids:
+        coord_lines.append("- 在途分身 task_id: " + ", ".join(idx.handles.task_ids))
+    if idx.handles.job_ids:
+        coord_lines.append("- 在途后台 job_id: " + ", ".join(idx.handles.job_ids))
+    if idx.handles.branches:
+        coord_lines.append("- 分支: " + ", ".join(idx.handles.branches))
+    if idx.handles.prs:
+        coord_lines.append("- PR: " + ", ".join("#" + p for p in idx.handles.prs))
+
+    summary_parts = [
+        "（确定性降级快照：压缩模型未通过校验门，保留旧台账与本区间用户消息原文，未丢失原文事件。）",
+        *coord_lines,
+        "",
+        "本区间用户消息原文:",
+        *(user_lines or ["- (none)"]),
+    ]
+    summary = "\n".join(summary_parts)
+    return NewEvent(
+        event_type=EventType.COMPACTION,
+        turn=turn,
+        step=step,
+        surface_op=SurfaceOp.EPOCH,
+        payload={
+            "summary": summary,
+            "ledger": ledger_body if ledger_body != "- (none)" else "",
+            "source_seqs": list(source_seqs),
+            "retained_from_seq": retained_from_seq,
+            "trigger": "auto_fallback",
+            "profile": COMPACTION_V2_PROFILE,
+        },
+    )
