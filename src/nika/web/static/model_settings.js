@@ -741,9 +741,12 @@ export class ModelSettingsController {
       return;
     }
     this._planNoticeVisible = false;
-    this.setStatus('已断开 ChatGPT 连接');
+    const hint = data.revocation_confirmed === false && data.message
+      ? ' · ' + data.message
+      : '';
     this.hooks.onChanged?.('');
     await this.refresh();
+    this.setStatus('已断开 ChatGPT 连接' + hint);
   }
 
   onProviderPreset() {

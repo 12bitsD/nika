@@ -247,6 +247,17 @@ async def test_http_auth_providers_models_test_and_routes(
             return httpx.Response(
                 200, json={"data": [{"id": "gpt-4.1-mini"}]}
             )
+        if url.endswith("/.well-known/openid-configuration"):
+            return httpx.Response(
+                200,
+                json={
+                    "revocation_endpoint": (
+                        "https://auth.openai.com/api/accounts/oauth/revoke"
+                    )
+                },
+            )
+        if url == "https://auth.openai.com/api/accounts/oauth/revoke":
+            return httpx.Response(200)
         raise AssertionError(f"unexpected request: {url}")
 
     def _factory(**kwargs: Any) -> httpx.AsyncClient:
@@ -430,6 +441,7 @@ async def test_http_auth_providers_models_test_and_routes(
 
             out = await client.post("/api/auth/chatgpt/logout")
             assert out.status_code == 200
+            assert out.json()["revocation_confirmed"] is True
             assert not (tmp_path / "chatgpt_auth.json").exists()
             st3 = (await client.get("/api/auth/chatgpt")).json()
             assert st3["connected"] is False

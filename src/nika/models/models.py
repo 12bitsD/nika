@@ -37,7 +37,6 @@ from nextloop import (
     OpenAIResponsesProvider,
     ProviderError,
 )
-from nextloop.adapters._sse import data_events, read_error_text
 
 from nika.config import (
     DEFAULT_EVAL_MAX_TOKENS,
@@ -73,6 +72,8 @@ from nika.models.chatgpt_auth import (
     ChatGPTLoginManager,
     ChatGPTResponsesProvider,
     fetch_chatgpt_models,
+    stream_responses_body,
+    strip_chatgpt_forbidden_params,
     translate_chatgpt_error,
 )
 
@@ -288,6 +289,11 @@ def _is_chatgpt_provider(entry: ProviderEntry) -> bool:
     return entry.auth.strip().lower() == "chatgpt"
 
 
+def _is_chatgpt_backend(backend: ModelProvider) -> bool:
+    inner = backend._inner if isinstance(backend, VisionModelProvider) else backend
+    return isinstance(inner, ChatGPTResponsesProvider)
+
+
 def _default_provider_factory(
     entry: ProviderEntry,
     model: ModelEntry,
@@ -307,11 +313,12 @@ def _default_provider_factory(
             entry.name,
         )
     if _is_chatgpt_provider(entry):
-        params = {
-            "store": False,
-            "max_output_tokens": cap,
-            **_normalize_responses_params(entry.parameters),
-        }
+        params = strip_chatgpt_forbidden_params(
+            {
+                "store": False,
+                **_normalize_responses_params(entry.parameters),
+            }
+        )
         params["store"] = False
         return ChatGPTResponsesProvider(
             auth_store=auth_store or ChatGPTAuthStore(),
@@ -1527,12 +1534,14 @@ class RoutingModelProvider:
             raise ValueError(
                 f"模型 '{cleaned}' 所属的连接尚未配置凭证或登录"
             )
-        token_param = (
-            {"max_output_tokens": 16}
-            if self._backend_protocol(self._backends[cleaned])
-            == "openai-responses"
-            else {"max_tokens": 16}
-        )
+        token_param: dict[str, Any] = {}
+        if not _is_chatgpt_backend(self._backends[cleaned]):
+            token_param = (
+                {"max_output_tokens": 16}
+                if self._backend_protocol(self._backends[cleaned])
+                == "openai-responses"
+                else {"max_tokens": 16}
+            )
         probe = self.with_model(cleaned).with_parameters(token_param)
         req = CandidateRequest(
             session_id="model-connectivity-test",
@@ -1828,6 +1837,8 @@ class RoutingModelProvider:
         backend: ModelProvider,
         request: CandidateRequest,
     ) -> dict[str, Any]:
+        if _is_chatgpt_backend(backend):
+            return {}
         protocol = self._backend_protocol(backend)
         default_cap = model.max_output_tokens or default_max_output_tokens(
             model.context_window
@@ -2684,15 +2695,6 @@ class VisionModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
-        if isinstance(self._inner, ChatGPTResponsesProvider):
-            try:
-                token, auth_params = await self._inner.prepare_auth(request)
-            except ChatGPTAuthError as exc:
-                raise ProviderError(
-                    str(exc), retryable=False, code=str(exc.status_code)
-                ) from exc
-            headers["Authorization"] = f"Bearer {token}"
-            body = {**auth_params, **body, "store": False, "stream": True}
         client: httpx.AsyncClient
         owned = False
         if self._http is not None:
@@ -2704,122 +2706,28 @@ class VisionModelProvider:
             else:
                 client = httpx.AsyncClient(timeout=120.0)
                 owned = True
-        content_parts: list[str] = []
-        calls: dict[str, dict[str, Any]] = {}
-        index_map: dict[int, str] = {}
-        final_response: Mapping[str, Any] | None = None
         try:
-            async with client.stream(
-                "POST", url, json=body, headers=headers
-            ) as resp:
-                if resp.status_code >= 400:
-                    detail = (await read_error_text(resp))[:2048]
-                    code = resp.status_code
-                    raise ProviderError(
-                        f"Vision HTTP {code}: {detail}",
-                        retryable=code in (408, 409, 429) or code >= 500,
-                        code=str(code),
-                    )
-                ctype = resp.headers.get("content-type", "").lower()
-                if "text/event-stream" not in ctype:
-                    raw_json = json.loads((await resp.aread()).decode("utf-8"))
-                    parsed = _parse_responses_vision(raw_json)
-                    if emit is not None and parsed.content:
-                        emit({"channel": "content", "delta": parsed.content})
-                    return parsed
-                async for event, data in data_events(resp):
-                    if cancel.is_set():
-                        return ModelResponse(
-                            content="".join(content_parts),
-                            finish_reason=FinishReason.CANCELLED,
-                        )
-                    if event in ("error", "response.failed"):
-                        raise ProviderError(
-                            f"OpenAI Responses vision stream error: {data}",
-                            retryable=not content_parts,
-                            partial_output=bool(content_parts),
-                        )
-                    if data == "[DONE]" or not event.startswith("response."):
-                        continue
-                    payload = json.loads(data)
-                    if not isinstance(payload, Mapping):
-                        continue
-                    delta = str(payload.get("delta") or "")
-                    if event == "response.output_text.delta" and delta:
-                        content_parts.append(delta)
-                        if emit is not None:
-                            emit({"channel": "content", "delta": delta})
-                    elif event == "response.refusal.delta" and delta:
-                        if emit is not None:
-                            emit({"channel": "refusal", "delta": delta})
-                    elif event in (
-                        "response.reasoning_summary_text.delta",
-                        "response.reasoning_text.delta",
-                    ):
-                        if emit is not None and delta:
-                            emit({"channel": "reasoning", "delta": delta})
-                    elif event == "response.output_item.added":
-                        item = payload.get("item")
-                        if (
-                            isinstance(item, Mapping)
-                            and item.get("type") == "function_call"
-                        ):
-                            call = OpenAIResponsesProvider._ensure_call(
-                                calls,
-                                index_map,
-                                OpenAIResponsesProvider._output_index(payload),
-                                item,
-                            )
-                            if emit is not None and call["name"]:
-                                emit(
-                                    {
-                                        "channel": "tool_call",
-                                        "index": call["index"],
-                                        "call_id": call["id"],
-                                        "name_delta": call["name"],
-                                    }
-                                )
-                    elif event == "response.function_call_arguments.delta":
-                        call = OpenAIResponsesProvider._ensure_call(
-                            calls,
-                            index_map,
-                            OpenAIResponsesProvider._output_index(payload),
-                            payload,
-                        )
-                        if emit is not None:
-                            preview: dict[str, Any] = {
-                                "channel": "tool_call",
-                                "index": call["index"],
-                                "call_id": call["id"],
-                            }
-                            if delta:
-                                preview["arguments_delta"] = delta
-                            emit(preview)
-                    elif event in (
-                        "response.completed",
-                        "response.incomplete",
-                    ):
-                        candidate = payload.get("response")
-                        if isinstance(candidate, Mapping):
-                            final_response = candidate
-        except ProviderError:
-            raise
-        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
-            raise ProviderError(
-                f"OpenAI Responses vision stream failed: {exc}",
-                retryable=not content_parts,
-                partial_output=bool(content_parts),
-            ) from exc
+            if isinstance(self._inner, ChatGPTResponsesProvider):
+                return await self._inner.send_with_refresh(
+                    client,
+                    url,
+                    body,
+                    request,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            return await stream_responses_body(
+                client,
+                url,
+                body,
+                headers,
+                cancel=cancel,
+                emit=emit,
+                allow_json_fallback=True,
+            )
         finally:
             if owned:
                 await client.aclose()
-        if final_response is None:
-            raise ProviderError(
-                "OpenAI Responses vision stream ended before a terminal event",
-                retryable=not content_parts,
-                partial_output=bool(content_parts),
-            )
-        return _parse_responses_vision(dict(final_response))
 
     async def _run(
         self,

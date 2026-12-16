@@ -157,10 +157,17 @@ class ChatGPTAuthApi:
         if err is not None or router is None:
             return err or JSONResponse({"ok": False}, status_code=503)
         await router.chatgpt_login_manager().cancel()
-        router.auth_store.clear()
+        revocation = await router.auth_store.revoke_and_clear()
         self._provider_synced = False
         await router._rebuild_provider_backends("chatgpt")
-        return JSONResponse({"ok": True, "connected": False})
+        return JSONResponse(
+            {
+                "ok": True,
+                "connected": False,
+                "revocation_confirmed": revocation["revocation_confirmed"],
+                "message": revocation["message"],
+            }
+        )
 
     def routes(self) -> list[Route]:
         return [

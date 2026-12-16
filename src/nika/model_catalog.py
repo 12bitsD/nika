@@ -202,10 +202,28 @@ def validate_catalog_provider(
     )
 
 
+def _decode_catalog_param(value: Any) -> Any:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                decoded = json.loads(stripped)
+            except ValueError:
+                return value
+            if isinstance(decoded, (dict, list)):
+                return decoded
+    return value
+
+
 def _parse_catalog_provider(
     name: str, raw: Mapping[str, Any]
 ) -> CatalogProviderEntry:
-    params = raw.get("parameters", raw.get("default_parameters", {}))
+    raw_params = raw.get("parameters", raw.get("default_parameters", {}))
+    params = (
+        {str(k): _decode_catalog_param(v) for k, v in raw_params.items()}
+        if isinstance(raw_params, Mapping)
+        else {}
+    )
     return validate_catalog_provider(
         CatalogProviderEntry(
             name=name,
@@ -214,7 +232,7 @@ def _parse_catalog_provider(
             api_key_env=str(raw.get("api_key_env", "")),
             auth=str(raw.get("auth", "")),
             timeout_seconds=float(raw.get("timeout_seconds", 90.0)),
-            parameters=params if isinstance(params, Mapping) else {},
+            parameters=params,
         )
     )
 
@@ -232,8 +250,11 @@ def _serialize_provider(entry: CatalogProviderEntry) -> list[str]:
     if entry.auth:
         lines.append(f"auth = {json.dumps(entry.auth)}")
     for key, val in entry.parameters.items():
-        if isinstance(val, (str, int, float, bool)):
-            quoted = json.dumps(str(key))
+        quoted = json.dumps(str(key))
+        if isinstance(val, (dict, list)):
+            encoded = json.dumps(val, ensure_ascii=False)
+            lines.append(f"parameters.{quoted} = {json.dumps(encoded)}")
+        elif isinstance(val, (str, int, float, bool)):
             lines.append(f"parameters.{quoted} = {json.dumps(val)}")
     lines.append("")
     return lines
@@ -330,6 +351,8 @@ class ModelCatalogStore:
             os.chmod(tmp_path, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fp:
                 fp.write("\n".join(lines))
+                fp.flush()
+                os.fsync(fp.fileno())
             os.replace(tmp_path, self._path)
         finally:
             tmp_path.unlink(missing_ok=True)
