@@ -472,7 +472,7 @@ class _StorageWriteProbe:
                     yield conn
                 return
             self.counts["ledger_write_tx"] += 1
-            if not self._in_rw:
+            if self._submit_owner != "NikaLedger._run_write":
                 self.events.append(("ledger_write_tx", self._submit_owner))
             with real_tx() as conn:
                 yield conn
