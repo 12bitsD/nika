@@ -506,3 +506,163 @@ def test_memory_course_scope_aligned_with_task_context(tmp_path: Path) -> None:
         workspace="/Users/dev/webapp",
     )
     assert "No matches for query" in miss.content
+
+
+def test_memory_lookup_fail_closed_on_symlinked_tmp_and_unknown_lines(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    md = mem / "MEMORY.md"
+    md.write_text(
+        "# Memory\n\n"
+        "- <!-- scope:coder --> coder_secret_symlink_probe\n"
+        "- <!-- scope:global --> global_public_symlink_probe\n",
+        encoding="utf-8",
+    )
+    src = _memory_source_under_tmp_alias(tmp_path)
+    assert src is not None
+    out = search_knowledge(
+        WikiMount(memory_dir=tmp_path / "memory", cache_dir=tmp_path / "cache"),
+        query="symlink_probe",
+        scope="memory",
+        mode="literal",
+        role="eval",
+    )
+    assert "global_public_symlink_probe" in out.content
+    assert "coder_secret_symlink_probe" not in out.content
+    assert src.line_allowed is not None
+    assert src.line_allowed(Path("/nonexistent/unknown.md"), 1, "") is False
+    assert src.line_allowed(md.resolve(), 999, "") is False
+
+
+def _memory_source_under_tmp_alias(tmp_path: Path) -> kb.SearchSource | None:
+    from nika.memory.wiki import _memory_source
+
+    raw = os.path.join("/tmp", tmp_path.name, "memory")
+    alias = Path(raw) if Path(raw).exists() else tmp_path / "memory"
+    return _memory_source(alias, "eval", "")
+
+
+def test_unicode_line_separators_do_not_shift_memory_scope_lines(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "MEMORY.md").write_text(
+        "# Memory\n"
+        "- <!-- scope:global --> first_global_line\n"
+        "- <!-- scope:coder --> coder_line_with_sep\u2028inside_same_lf_line\x85more\vend\n"
+        "- <!-- scope:global --> second_global_line\n"
+        "- <!-- scope:coder --> trailing_coder_secret\n",
+        encoding="utf-8",
+    )
+    mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
+    mem_src = _memory_source_under_tmp_alias(tmp_path)
+    assert mem_src is not None
+    for backend in ("rg", "python"):
+        src = kb.SearchSource(
+            label="memory",
+            scope="memory",
+            root=mem.resolve(),
+            files=((mem / "MEMORY.md").resolve(),),
+            line_allowed=mem_src.line_allowed,
+        )
+        hits, _ = kb.literal_search(
+            "line", [src], kb.LiteralOptions(context=2), backend=backend
+        )
+        texts = "\n".join(h.line_text for h in hits)
+        assert "second_global_line" in texts
+        assert "coder_line_with_sep" not in texts
+        assert "trailing_coder_secret" not in texts
+    out = search_knowledge(
+        mount, query="trailing_coder_secret", scope="memory", role="eval"
+    )
+    assert "No matches for query" in out.content
+
+
+def test_memory_scope_fences_headings_and_case_variants(tmp_path: Path) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "MEMORY.md").write_text(
+        "# Shared Doc\n\n"
+        "## Coder Section <!-- Scope: coder -->\n\n"
+        "coder_heading_body_secret\n\n"
+        "```markdown\n"
+        "# fake heading inside coder fence\n"
+        "```\n"
+        "coder_after_fence_secret\n\n"
+        "## Global Section\n\n"
+        "global_intro_line\n\n"
+        "~~~markdown\n"
+        "# fake heading inside global fence\n"
+        "<!-- scope:coder -->\n"
+        "~~~\n"
+        "global_after_fence_line\n\n"
+        "<!-- scope: coder -->\n\n"
+        "coder_standalone_comment_secret\n\n"
+        "- <!-- Scope : coder --> coder_inline_variant_secret\n",
+        encoding="utf-8",
+    )
+    mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
+    out = search_knowledge(
+        mount,
+        query="line",
+        scope="memory",
+        mode="hybrid",
+        role="eval",
+        context=8,
+    )
+    assert "global_intro_line" in out.content
+    assert "global_after_fence_line" in out.content
+    for secret in (
+        "coder_heading_body_secret",
+        "coder_after_fence_secret",
+        "coder_standalone_comment_secret",
+        "coder_inline_variant_secret",
+    ):
+        assert secret not in out.content, f"leaked {secret}"
+
+
+def test_memory_cache_tag_separates_same_basename_workspaces(
+    tmp_path: Path,
+) -> None:
+    from nika.memory.wiki import _memory_source
+
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "MEMORY.md").write_text("# M\n", encoding="utf-8")
+    ws_a = tmp_path / "a" / "app"
+    ws_b = tmp_path / "b" / "app"
+    ws_a.mkdir(parents=True)
+    ws_b.mkdir(parents=True)
+    src_a = _memory_source(mem, "coder", str(ws_a))
+    src_b = _memory_source(mem, "coder", str(ws_b))
+    assert src_a is not None and src_b is not None
+    assert src_a.cache_tag != src_b.cache_tag
+    assert src_a.cache_tag.startswith("v2;")
+    ba = kb._index_bucket(tmp_path / "cache", [src_a], "coder")
+    bb = kb._index_bucket(tmp_path / "cache", [src_b], "coder")
+    assert ba != bb
+
+
+def test_rg_excludes_nested_git_and_node_modules(tmp_path: Path) -> None:
+    wiki = tmp_path / "work"
+    (wiki / "sub" / ".git").mkdir(parents=True)
+    (wiki / "sub" / "node_modules" / "pkg").mkdir(parents=True)
+    (wiki / "sub" / ".git" / "hook.md").write_text(
+        "nested_secret_token\n", encoding="utf-8"
+    )
+    (wiki / "sub" / "node_modules" / "pkg" / "README.md").write_text(
+        "nested_secret_token\n", encoding="utf-8"
+    )
+    (wiki / "ok.md").write_text("public_visible_token\n", encoding="utf-8")
+    src = kb.SearchSource(label="work", scope="wiki", root=wiki)
+    secret_hits, _ = kb.literal_search(
+        "nested_secret_token", [src], kb.LiteralOptions()
+    )
+    assert secret_hits == []
+    pub_hits, _ = kb.literal_search(
+        "public_visible_token", [src], kb.LiteralOptions()
+    )
+    assert len(pub_hits) == 1 and pub_hits[0].relpath == "ok.md"

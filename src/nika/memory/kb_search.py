@@ -40,7 +40,9 @@ SKIP_DIRS = frozenset(
 )
 _CJK_RE = re.compile(r"[一-鿿]+")
 _ASCII_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_+#.-]*")
-_SCOPE_ATOM_RE = re.compile(r"<!--[^>]*?\bscope:([a-zA-Z0-9_.:+-]+)[^>]*?-->")
+_SCOPE_ATOM_RE = re.compile(
+    r"<!--[^>]*?\bscope\s*:\s*([a-zA-Z0-9_.:+-]+)[^>]*?-->", re.IGNORECASE
+)
 _STATUS_ATOM_RE = re.compile(r"\bstatus:(active|archived|superseded|draft)\b")
 
 _STOP_ZH = frozenset("的了是在和与或及并把被让对从到为给按时呢吗啊吧")
@@ -373,7 +375,16 @@ def _rg_argv(
         if g.strip():
             cmd.extend(["--glob", g.strip()])
     for skip in SKIP_DIRS:
-        cmd.extend(["--glob", f"!{skip}/**"])
+        cmd.extend(
+            [
+                "--glob",
+                f"!{skip}/**",
+                "--glob",
+                f"!**/{skip}/**",
+                "--glob",
+                f"!**/{skip}",
+            ]
+        )
     cmd.extend(["--regexp", query, "--", *targets])
     return cmd
 
@@ -458,6 +469,14 @@ def _py_context(
     return before, after
 
 
+def _split_lf_lines(text: str) -> list[str]:
+    """Split strictly on LF (matching rg line numbers), stripping trailing CR."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ln.rstrip("\r") for ln in lines]
+
+
 def _scan_python_file(
     src: SearchSource,
     fp: Path,
@@ -471,7 +490,9 @@ def _scan_python_file(
     ):
         return []
     try:
-        lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = _split_lf_lines(
+            fp.read_text(encoding="utf-8", errors="replace")
+        )
     except OSError as exc:
         logger.debug("Skipping unreadable file %s: %s", fp, exc)
         return []
@@ -693,7 +714,7 @@ def chunk_markdown(
     src: SearchSource, fp: Path, text: str
 ) -> list[SectionChunk]:
     """Split one Markdown file into H2/H3 chunks with line ranges and state."""
-    lines = text.splitlines()
+    lines = _split_lf_lines(text)
     meta, body_start = _parse_frontmatter(lines)
     rel = _relpath(fp, src.root)
     h1 = next(
