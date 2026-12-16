@@ -46,7 +46,8 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.core.tools import NikaToolRuntime
-from nika.runtime.clear_ops import clear_for_session, clear_lock_for
+from nika.runtime.clear_ops import clear_for_session
+from nika.runtime.compact_ops import maintenance_lock_for
 from nika.runtime.feishu_commands import handle_feishu_slash_command
 from nika.runtime.scheduler import NikaScheduler
 from nika.storage.db import ChildTaskSpec
@@ -833,7 +834,7 @@ async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     import nika.runtime.clear_ops as clear_ops_mod
-    from nika.runtime.compact_ops import _COMPACT_LOCKS
+    from nika.runtime.compact_ops import _COMPACT_CANCELS
 
     storage = build_ledger_store(tmp_path / "nika.storage.db")
     sched = NikaScheduler(
@@ -870,17 +871,17 @@ async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
         await sched._deps.ledger.set_task_status(nd_task.task_id, TaskStatus.DONE)
 
         # While /compact holds the session lock, /clear backs off cleanly.
-        compact_lock = asyncio.Lock()
-        await compact_lock.acquire()
-        _COMPACT_LOCKS[sid] = compact_lock
+        maint_lock = maintenance_lock_for(sid)
+        await maint_lock.acquire()
+        _COMPACT_CANCELS[sid] = asyncio.Event()
         try:
             res_c = await clear_for_session(
                 sched, thread_key=tk, specialist="coder"
             )
             assert res_c["ok"] is False and res_c["code"] == "compact_in_progress"
         finally:
-            compact_lock.release()
-            _COMPACT_LOCKS.pop(sid, None)
+            _COMPACT_CANCELS.pop(sid, None)
+            maint_lock.release()
 
         # Two concurrent /clear calls: the second gets clear_in_progress.
         entered = asyncio.Event()
@@ -904,8 +905,7 @@ async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
         release.set()
         first_res = await first
         assert first_res["ok"] is True
-        lock_after = clear_ops_mod.clear_lock_for(sid)
-        assert lock_after is None or not lock_after.locked()
+        assert not maintenance_lock_for(sid).locked()
     finally:
         await sched.close()
         await storage.close()
@@ -1666,12 +1666,11 @@ async def test_message_peer_clear_holds_maintenance_lock_until_enqueue(
         )
         assert competing_clear["ok"] is False
         assert competing_clear["code"] == "clear_in_progress"
-        assert clear_lock_for(coder_sid) is not None
+        assert maintenance_lock_for(coder_sid).locked()
 
         allow_enqueue.set()
         await asyncio.wait_for(review_call, timeout=5)
-        lock_after = clear_lock_for(coder_sid)
-        assert lock_after is None or not lock_after.locked()
+        assert not maintenance_lock_for(coder_sid).locked()
         tasks = [
             t
             for t in await sched._deps.ledger.list_tasks_for_thread(tk)
@@ -1876,8 +1875,7 @@ async def test_clear_lock_is_resident_never_popped_while_waiters_queued(
         # Turn waiter W queues on A's lock (critical section inside the lock).
         async def _waiter() -> None:
             nonlocal overlap
-            lock = clear_lock_for(sid)
-            assert lock is not None
+            lock = maintenance_lock_for(sid)
             async with lock:
                 await asyncio.sleep(0.02)
                 if b_active:
@@ -2044,6 +2042,197 @@ async def test_clear_normal_path_single_recovery_read_and_single_write_txn(
         assert res["ok"] is True, res
         assert reads == 1, f"expected 1 load_recovery on write path, got {reads}"
         assert writes == 1, f"expected 1 write transaction, got {writes}"
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_compact_and_clear_strictly_mutually_exclusive_under_toctou(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """R3-1: /compact and /clear must never enter their critical sections concurrently."""
+    from nextloop import CandidateRequest, FinishReason, ModelResponse
+
+    import nika.runtime.clear_ops as clear_ops_mod
+    from nika.contracts import ControlAction, ControlActionKind
+
+    compact_model_entered = asyncio.Event()
+    allow_compact_model = asyncio.Event()
+    active: set[str] = set()
+    overlap = False
+
+    class _SlowCompactProvider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            nonlocal overlap
+            active.add("compact")
+            if "clear" in active:
+                overlap = True
+            compact_model_entered.set()
+            await allow_compact_model.wait()
+            active.discard("compact")
+            return ModelResponse(
+                content="summary " * 40, finish_reason=FinishReason.STOP
+            )
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, _SlowCompactProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_compact_mutex"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_mx",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="seed",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.set_task_status(task.task_id, TaskStatus.DONE)
+        sid = task.session_id
+        await _write_events(storage.store, sid, _closed_turn(text_size=12_000))
+
+        real_clear_exec = clear_ops_mod._execute_clear
+
+        async def _tracked_clear(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal overlap
+            active.add("clear")
+            if "compact" in active:
+                overlap = True
+            await asyncio.sleep(0.02)
+            active.discard("clear")
+            return await real_clear_exec(*args, **kwargs)
+
+        monkeypatch.setattr(clear_ops_mod, "_execute_clear", _tracked_clear)
+
+        # 1) Hold /clear's lock across a window, then launch /compact.
+        from nika.runtime.clear_ops import clear_resident_session
+
+        async with clear_resident_session(
+            sched, thread_key=tk, specialist="coder"
+        ):
+            compact_res = await sched.apply_control(
+                ControlAction(
+                    action=ControlActionKind.COMPACT,
+                    thread_key=tk,
+                    source="web",
+                    actor_id="tester",
+                    target="coder",
+                )
+            )
+            assert compact_res["ok"] is False
+            assert not overlap
+
+        # 2) Hold /compact's lock in flight; /clear must reject, and releasing
+        # the compact lock must keep the same resident lock object for waiters.
+        await _write_events(storage.store, sid, _closed_turn(turn=3, text_size=12_000))
+        compact_task = asyncio.create_task(
+            sched.apply_control(
+                ControlAction(
+                    action=ControlActionKind.COMPACT,
+                    thread_key=tk,
+                    source="web",
+                    actor_id="tester",
+                    target="coder",
+                )
+            )
+        )
+        await asyncio.wait_for(compact_model_entered.wait(), timeout=5)
+        from nika.runtime.compact_ops import maintenance_lock_for
+
+        lock_during_compact = maintenance_lock_for(sid)
+        assert lock_during_compact.locked()
+        clear_res = await clear_for_session(
+            sched, thread_key=tk, specialist="coder"
+        )
+        assert clear_res["ok"] is False
+        assert clear_res["code"] in ("compact_in_progress", "clear_in_progress")
+        assert not overlap
+        allow_compact_model.set()
+        c_res = await asyncio.wait_for(compact_task, timeout=5)
+        assert c_res["ok"] is True, c_res
+        assert maintenance_lock_for(sid) is lock_during_compact
+    finally:
+        allow_compact_model.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_normal_dispatch_cancelled_before_ensure_task_cleans_up_child(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """R3-2: even without clear_context, cancel before ensure_task must not strand child."""
+    from contextlib import suppress as _suppress
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), runtime, packs=_packs())
+    )
+    tk = "web:normal_dispatch_orphan"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        await _seed_done_specialist(sched, tk, "coder")
+        main_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_m_norm",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="main",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.set_task_status(main_task.task_id, TaskStatus.DONE)
+        ident = SessionIdentity(
+            session_id=main_task.session_id,
+            task_id=main_task.task_id,
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+        runtime.bind_session(ident)
+        scoped = runtime.scope(ident, frozenset({"message_peer"}))
+        coder_sid = (
+            await sched._deps.ledger.get_latest_card_agent(tk, "coder")
+        ).session_id  # type: ignore[union-attr]
+
+        async def _cancelled(*args: Any, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(sched, "_emit_task_started", _cancelled)
+        with _suppress(asyncio.CancelledError):
+            await scoped.execute(
+                ToolCall(
+                    "tc_norm",
+                    "message_peer",
+                    '{"specialist":"coder","message":"plain dispatch"}',
+                ),
+                {"specialist": "coder", "message": "plain dispatch"},
+                session_id=main_task.session_id,
+                turn=1,
+                step=1,
+                cancel=asyncio.Event(),
+            )
+        stranded = await sched._deps.ledger.get_active_session_task(coder_sid)
+        assert stranded is None, f"plain dispatch left stranded QUEUED child: {stranded}"
     finally:
         await sched.close()
         await storage.close()

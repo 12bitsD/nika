@@ -812,7 +812,7 @@ class NikaScheduler:
                     async_wait=not req.wait or detached_upfront,
                 )
             )
-        handed_to_runner = precreated_child is None
+        handed_to_runner = False
         try:
             rendered = req.render_prompt()
             mode = "async" if (not req.wait or detached_upfront) else "sync"
@@ -1808,14 +1808,10 @@ class NikaScheduler:
         )
 
     @staticmethod
-    async def _await_compact_idle(session_id: str) -> None:
-        from .clear_ops import clear_lock_for
-        from .compact_ops import compact_lock_for
+    async def _await_maintenance_idle(session_id: str) -> None:
+        from .compact_ops import wait_maintenance_idle
 
-        for lock in (compact_lock_for(session_id), clear_lock_for(session_id)):
-            if lock is not None and lock.locked():
-                async with lock:
-                    pass
+        await wait_maintenance_idle(session_id)
 
     async def _deliver_wish_usage(
         self,
@@ -2094,7 +2090,7 @@ class NikaScheduler:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         self._live_prefix_sessions.add(ctx.session_id)
         try:
-            await self._await_compact_idle(ctx.session_id)
+            await self._await_maintenance_idle(ctx.session_id)
             if await self._stopped_before_loop(task_id):
                 return self._pre_loop_cancelled(ctx.session_id)
             start_fn = getattr(ctx.tools, "start", None)
@@ -2295,7 +2291,7 @@ class NikaScheduler:
             return "failed"
         owner = TaskDeliveryOwner(task, self._deps, bridge, offline=not online)
         try:
-            await self._await_compact_idle(task.session_id)
+            await self._await_maintenance_idle(task.session_id)
             outcome = await self._loop.recover(
                 task.session_id,
                 self._deps.store,
@@ -2384,7 +2380,7 @@ class NikaScheduler:
         bridge = self._with_event_bridge(task, card_bridge)
         try:
             if pending:
-                await self._await_compact_idle(task.session_id)
+                await self._await_maintenance_idle(task.session_id)
                 outcome = await self._loop.recover(
                     task.session_id,
                     self._deps.store,
