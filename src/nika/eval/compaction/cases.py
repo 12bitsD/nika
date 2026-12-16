@@ -165,10 +165,29 @@ def export_curated_cases(
     finally:
         conn.close()
     if exported:
+        jsonl_path = target_dir / "cases.jsonl"
+        bundle: dict[str, dict[str, Any]] = {}
+        if session_id is not None or compaction_seq is not None:
+            try:
+                prior_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                prior_lines = []
+            for line in prior_lines:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                cid = str(obj.get("case_id") or "") if isinstance(obj, dict) else ""
+                if cid:
+                    bundle[cid] = obj
+        for case in exported:
+            bundle[str(case.get("case_id") or "")] = case
         _atomic_write_text(
-            target_dir / "cases.jsonl",
+            jsonl_path,
             "".join(
-                json.dumps(c, ensure_ascii=False) + "\n" for c in exported
+                json.dumps(bundle[cid], ensure_ascii=False) + "\n"
+                for cid in sorted(bundle)
+                if cid
             ),
         )
     return exported
