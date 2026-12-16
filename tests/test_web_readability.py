@@ -778,3 +778,52 @@ def test_prompt_nav_keeps_explicit_jump_anchor_at_short_tail_until_scroll() -> N
     assert out["anchorAfterManualScroll"] == "u1"
     assert out["peerClearedAfterScroll"] == -1
     assert out["bottomFallbackPeer"] == "p4"
+
+
+def test_prompt_nav_pinned_follow_clears_jump_anchor_and_peer_highlight() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        "const root = new FakeEl('main');\n"
+        "root.clientHeight = 600;\n"
+        "root.scrollHeight = 1000;\n"
+        "root.scrollTop = 400;\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'main' }, root);\n"
+        "const nav = new PromptNavigator(fakeDoc, root);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第一问', first_seq: 1, last_seq: 1 },\n"
+        "  { task_id: 'p1', kind: 'dispatch', sender: 'peer_reply', sender_specialist: 'coder', specialist: 'main', session_id: 'sm', status: 'done', prompt: '回包一', first_seq: 2, last_seq: 2 },\n"
+        "], []);\n"
+        "nav.sync(feed);\n"
+        "// Scenario 1: short thread, click #1 then user sends #2 while following.\n"
+        "feed.scroller.pinned = false;\n"
+        "nav.jumpTo(0);\n"
+        "const activeAfterClickU1 = nav.activeIdx;\n"
+        "feed.scroller.pinned = true;\n"
+        "feed.applyHistory([{ task_id: 'u2', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'done', prompt: '第二问', first_seq: 3, last_seq: 3 }], [], { historicalOnly: true });\n"
+        "nav.sync(feed);\n"
+        "const activeAfterSendU2 = nav.activeIdx;\n"
+        "const countAfterSendU2 = nav.count.textContent;\n"
+        "// Scenario 2: locate peer callback at bottom, then click the pill (re-pin).\n"
+        "feed.scroller.pinned = false;\n"
+        "nav.peerToggle.onclick();\n"
+        "nav.peerList.children[0].onclick();\n"
+        "const peerBeforePill = nav.activePeerIdx;\n"
+        "feed.scroller.pinned = true;\n"
+        "nav.updateSpy();\n"
+        "const peerAfterPill = nav.activePeerIdx;\n"
+        "const activeAfterPill = nav.activeIdx;\n"
+        "const jumpClearedAfterPill = nav._jumpAnchor === null;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  activeAfterClickU1, activeAfterSendU2, countAfterSendU2,\n"
+        "  peerBeforePill, peerAfterPill, activeAfterPill, jumpClearedAfterPill,\n"
+        "}));"
+    )
+    assert out["activeAfterClickU1"] == 0
+    assert out["activeAfterSendU2"] == 1
+    assert out["countAfterSendU2"] == "2"
+    assert out["peerBeforePill"] == 0
+    assert out["peerAfterPill"] == -1
+    assert out["activeAfterPill"] == 1
+    assert out["jumpClearedAfterPill"] is True
