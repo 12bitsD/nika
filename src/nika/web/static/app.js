@@ -164,6 +164,7 @@ class NikaApp {
       api: (url, opt) => this.api(url, opt),
       currentThread: () => this.nav.curThread,
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
+      loadEarlier: (beforeId) => this.nav?.loadEarlier(beforeId),
       onFileChip: (file) => {
         void copyText(this.doc, file);
       },
