@@ -16,7 +16,7 @@ import logging
 import re
 import ssl
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -36,6 +36,7 @@ from nextloop import (
     OpenAIProvider,
     OpenAIResponsesProvider,
     ProviderError,
+    ToolCall,
 )
 
 from nika.config import (
@@ -154,46 +155,64 @@ _INTERRUPTED_TOOL_RESULT = (
 )
 
 
-def _interrupted_tool_results(pending: Mapping[str, str]) -> list[Message]:
-    return [
-        Message(
-            role="tool",
-            content=_INTERRUPTED_TOOL_RESULT,
-            name=name,
-            tool_call_id=call_id,
-        )
-        for call_id, name in pending.items()
-    ]
+def _index_tool_positions(
+    messages: tuple[Message, ...],
+) -> dict[str, deque[int]]:
+    positions: dict[str, deque[int]] = {}
+    for idx, msg in enumerate(messages):
+        if msg.role == "tool" and msg.tool_call_id:
+            positions.setdefault(msg.tool_call_id, deque()).append(idx)
+    return positions
+
+
+def _paired_tool_block(
+    calls: Sequence[ToolCall],
+    positions: dict[str, deque[int]],
+    messages: tuple[Message, ...],
+) -> list[Message]:
+    block: list[Message] = []
+    for call in calls:
+        queue = positions.get(call.call_id)
+        if call.call_id and queue:
+            block.append(messages[queue.popleft()])
+        elif call.call_id:
+            block.append(
+                Message(
+                    role="tool",
+                    content=_INTERRUPTED_TOOL_RESULT,
+                    name=call.name,
+                    tool_call_id=call.call_id,
+                )
+            )
+    return block
 
 
 def _ensure_tool_response_pairing(
     messages: tuple[Message, ...],
 ) -> tuple[Message, ...]:
-    """Pair dangling assistant tool_calls with explicit interrupted outputs.
+    """Place every tool result immediately after its assistant tool_calls.
 
-    OpenAI Chat Completions and Responses both reject the whole request with
-    HTTP 400 when any assistant tool_call lacks a matching tool response (e.g.
-    a turn interrupted mid-tool-batch). Healthy transcripts are returned as the
-    exact same tuple so canonical bytes and KV-cache prefixes are untouched.
+    Loop.recover() can append late tool/result events after later user turns,
+    and compaction can leave dangling or orphan tool messages; OpenAI Chat,
+    Responses, and Anthropic all HTTP 400 on either direction. Real tool
+    results are relocated next to their originating assistant message in
+    tool_calls order (FIFO per call_id), missing results get an explicit
+    [interrupted] placeholder, and orphan tool messages are skipped. Healthy
+    transcripts are returned as the exact same tuple (KV cache untouched).
     """
+    positions = _index_tool_positions(messages)
     out: list[Message] = []
-    pending: dict[str, str] = {}
     for msg in messages:
         if msg.role == "tool":
-            if msg.tool_call_id:
-                pending.pop(msg.tool_call_id, None)
-        else:
-            out.extend(_interrupted_tool_results(pending))
-            pending.clear()
-            if msg.role == "assistant":
-                pending.update(
-                    (call.call_id, call.name)
-                    for call in msg.tool_calls
-                    if call.call_id
-                )
+            continue
         out.append(msg)
-    out.extend(_interrupted_tool_results(pending))
-    return tuple(out) if len(out) != len(messages) else messages
+        if msg.role == "assistant" and msg.tool_calls:
+            out.extend(_paired_tool_block(msg.tool_calls, positions, messages))
+    if len(out) == len(messages) and all(
+        a is b for a, b in zip(out, messages, strict=True)
+    ):
+        return messages
+    return tuple(out)
 
 
 def _with_paired_tool_responses(
@@ -203,11 +222,13 @@ def _with_paired_tool_responses(
     if paired is request.messages:
         return request
     logger.warning(
-        "Synthesized %d missing tool response(s) for %s in session %s turn %s",
-        len(paired) - len(request.messages),
+        "Repaired tool_call/response pairing for %s in session %s turn %s "
+        "(%d -> %d messages)",
         purpose,
         request.session_id,
         request.turn,
+        len(request.messages),
+        len(paired),
     )
     return replace(request, messages=paired)
 

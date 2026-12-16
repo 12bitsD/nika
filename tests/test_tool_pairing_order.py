@@ -1,0 +1,515 @@
+"""Regression tests for tool/result arriving after later user turns.
+
+Reproduces the production incident on session Turn 42-47: Turn N's assistant
+emitted parallel tool_calls, the process died, later turns wrote user/message
+events, and Loop.recover() appended Turn N's tool/result events at the end of
+the stream. nextloop projects in seq order, placing tool messages after user
+messages; OpenAI rejects orphan tool messages with HTTP 400.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+from nextloop import (
+    AgentLoop,
+    CandidateRequest,
+    EventType,
+    LoopConfig,
+    Message,
+    NewEvent,
+    SQLiteEventStore,
+    SurfaceOp,
+    ToolCall,
+)
+from nextloop.adapters.openai import OpenAIProvider
+from nextloop.adapters.openai_responses import OpenAIResponsesProvider
+from nextloop.events.project import ProjectionState
+
+from nika.config import ModelEntry
+from nika.models.models import (
+    RoutingModelProvider,
+    _ensure_tool_response_pairing,
+    _with_paired_tool_responses,
+)
+
+_INTERRUPTED = (
+    "[interrupted: tool result was not recorded before process restart]"
+)
+
+
+def _validate_chat_strict(messages: list[dict[str, Any]]) -> None:
+    """Enforce both OpenAI tool-pairing directions (missing and orphan)."""
+    expected: list[str] = []
+    for msg in messages:
+        role = msg.get("role")
+        if role == "assistant" and msg.get("tool_calls"):
+            if expected:
+                raise ValueError(f"unanswered tool_call_ids: {expected}")
+            expected = [str(tc["id"]) for tc in msg["tool_calls"]]
+        elif role == "tool":
+            cid = str(msg.get("tool_call_id", ""))
+            if cid not in expected:
+                raise ValueError(
+                    "Invalid request: messages with role 'tool' must be a "
+                    "response to a preceeding message with 'tool_calls'"
+                )
+            expected.remove(cid)
+        elif expected:
+            raise ValueError(f"unanswered tool_call_ids: {expected}")
+    if expected:
+        raise ValueError(f"unanswered tool_call_ids: {expected}")
+
+
+def _validate_responses_strict(items: list[dict[str, Any]]) -> None:
+    """Responses API: function_call block must be followed by its outputs."""
+    expected: list[str] = []
+    for item in items:
+        kind = item.get("type")
+        if kind == "function_call":
+            expected.append(str(item.get("call_id", "")))
+        elif kind == "function_call_output":
+            cid = str(item.get("call_id", ""))
+            if cid not in expected:
+                raise ValueError(
+                    f"function_call_output without function_call: {cid}"
+                )
+            expected.remove(cid)
+        elif expected:
+            raise ValueError(f"unanswered function_call: {expected}")
+    if expected:
+        raise ValueError(f"unanswered function_call: {expected}")
+
+
+def _chat_sse(text: str) -> bytes:
+    chunk = {
+        "choices": [{"delta": {"content": text}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+    }
+    return (f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n").encode()
+
+
+def _responses_sse(text: str) -> bytes:
+    events = [
+        ("response.output_text.delta", {"delta": text}),
+        (
+            "response.completed",
+            {
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": text}],
+                        }
+                    ],
+                }
+            },
+        ),
+    ]
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events
+    ).encode()
+
+
+async def _append_turn_user(
+    store: SQLiteEventStore, sid: str, turn: int, input_id: str, text: str
+) -> None:
+    epoch, seq, _ = await store.attach_writer(sid, force=True)
+    await store.append(
+        sid,
+        epoch,
+        seq + 1,
+        [
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                turn,
+                0,
+                payload={"input_id": input_id, "content": text},
+            ),
+            NewEvent(EventType.TURN_START, turn, 0, payload={}),
+            NewEvent(EventType.STEP_START, turn, 1, payload={}),
+            NewEvent(
+                EventType.USER_MESSAGE,
+                turn,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": input_id,
+                    "message": {"role": "user", "content": text},
+                },
+            ),
+        ],
+    )
+
+
+async def test_recovered_tools_after_later_user_turns_are_relocated(
+    tmp_path: Path,
+) -> None:
+    """Exact Turn 42->43->recover->46 event sequence via SQLite + Projection."""
+    store = SQLiteEventStore(str(tmp_path / "order.db"))
+    sid = "sess_order_repro"
+    call_ids = [
+        "consult_peer_178_8ceb4499",
+        "consult_peer_179_fc25b326",
+        "message_peer_180_4201ad28",
+    ]
+    try:
+        # Turn 1 (like Turn 42): assistant issues 3 tool_calls, process dies
+        # before any tool/result or turn/end is committed.
+        await _append_turn_user(store, sid, 1, "in_1", "turn 1 prompt")
+        epoch, seq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(EventType.STEP_START, 1, 2, payload={}),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "call_id": cid,
+                                    "name": cid.rsplit("_", 2)[0],
+                                    "arguments": "{}",
+                                }
+                                for cid in call_ids
+                            ],
+                        },
+                    },
+                ),
+                *[
+                    NewEvent(
+                        EventType.TOOL_CALL,
+                        1,
+                        2,
+                        payload={
+                            "call_id": cid,
+                            "name": cid.rsplit("_", 2)[0],
+                            "arguments": "{}",
+                        },
+                    )
+                    for cid in call_ids
+                ],
+            ],
+        )
+
+        # Turn 2 (like Turns 43-45): user messages arrive while Turn 1 is open.
+        await _append_turn_user(store, sid, 2, "in_2", "queued async reply")
+        epoch, seq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [NewEvent(EventType.TURN_END, 2, 1, payload={"status": "failed"})],
+        )
+
+        # Loop.recover() appends Turn 1's tool/result events at the END.
+        class _Owner:
+            async def deliver(self, message: Any) -> None:
+                return None
+
+        await AgentLoop().recover(sid, store, _Owner(), force=True)
+
+        # Turn 3 (like Turn 46/47): user retries.
+        await _append_turn_user(store, sid, 3, "in_3", "please continue")
+
+        projection = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=3,
+        )
+        projection.seed(await store.load_surface(sid))
+        raw_msgs = projection.project(turn=3, step=1).request.messages
+
+        # Sanity: nextloop's raw projection indeed has user messages between
+        # the assistant tool_calls and the late tool results.
+        assistant_idx = next(
+            i for i, m in enumerate(raw_msgs) if m.tool_calls
+        )
+        first_tool_idx = next(
+            i for i, m in enumerate(raw_msgs) if m.role == "tool"
+        )
+        assert any(
+            m.role == "user"
+            for m in raw_msgs[assistant_idx + 1 : first_tool_idx]
+        )
+
+        captured: list[list[dict[str, Any]]] = []
+
+        def _handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content)
+            _validate_chat_strict(body["messages"])
+            captured.append(body["messages"])
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=_chat_sse("ok"),
+            )
+
+        backend = OpenAIProvider(
+            model_id="gpt-test",
+            base_url="https://api.test/v1",
+            api_key="k",
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler)
+        ) as client:
+            backend._clients._external = client
+            router = RoutingModelProvider(
+                models={"m": ModelEntry("m", "p", "gpt-test")},
+                backends={"m": backend},
+                model_alias="m",
+            )
+            try:
+                resp = await router.complete(
+                    CandidateRequest(
+                        session_id=sid,
+                        turn=3,
+                        step=1,
+                        messages=raw_msgs,
+                        tools=(),
+                    ),
+                    attempt=1,
+                    cancel=asyncio.Event(),
+                )
+                assert resp.content == "ok"
+            finally:
+                await router.close()
+            await asyncio.sleep(0)
+
+        wire = captured[0]
+        a_idx = next(i for i, m in enumerate(wire) if m.get("tool_calls"))
+        following = wire[a_idx + 1 : a_idx + 4]
+        assert [m["role"] for m in following] == ["tool", "tool", "tool"]
+        assert [m["tool_call_id"] for m in following] == call_ids
+        # Real recovered tool contents are preserved, not replaced by stubs.
+        for m in following:
+            assert "UNCERTAIN_EFFECT_HANGING" in m["content"]
+        users = [m["content"] for m in wire if m["role"] == "user"]
+        assert users == [
+            "turn 1 prompt",
+            "queued async reply",
+            "please continue",
+        ]
+        assert len([m for m in wire if m["role"] == "tool"]) == 3
+    finally:
+        store.close()
+
+
+def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
+    # 1) Partial late results (A and C present out of order, B missing).
+    msgs = (
+        Message(role="user", content="q1"),
+        Message(
+            role="assistant",
+            tool_calls=(
+                ToolCall("A", "t", "{}"),
+                ToolCall("B", "t", "{}"),
+                ToolCall("C", "t", "{}"),
+            ),
+        ),
+        Message(role="user", content="queued"),
+        Message(role="tool", tool_call_id="C", name="t", content="real C"),
+        Message(role="tool", tool_call_id="A", name="t", content="real A"),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    assert [(m.role, m.tool_call_id or m.content) for m in out] == [
+        ("user", "q1"),
+        ("assistant", ""),
+        ("tool", "A"),
+        ("tool", "B"),
+        ("tool", "C"),
+        ("user", "queued"),
+    ]
+    assert out[2].content == "real A"
+    assert out[3].content == _INTERRUPTED
+    assert out[4].content == "real C"
+
+    # 2) Completely orphan tool message (assistant compacted away).
+    orphan = (
+        Message(role="system", content="sys"),
+        Message(role="user", content="hi"),
+        Message(role="tool", tool_call_id="GONE", content="orphan data"),
+        Message(role="user", content="next"),
+    )
+    out_orphan = _ensure_tool_response_pairing(orphan)
+    assert [m.role for m in out_orphan] == ["system", "user", "user"]
+    assert all(m.tool_call_id != "GONE" for m in out_orphan)
+
+    # 3) Same call_id reused across two turns (FIFO per call_id).
+    dup = (
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("X", "t", "{}"),),
+        ),
+        Message(role="tool", tool_call_id="X", name="t", content="first"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("X", "t", "{}"),),
+        ),
+        Message(role="user", content="between"),
+        Message(role="tool", tool_call_id="X", name="t", content="second"),
+    )
+    out_dup = _ensure_tool_response_pairing(dup)
+    tools = [m.content for m in out_dup if m.role == "tool"]
+    assert tools == ["first", "second"]
+    assert out_dup[-1].content == "between"
+    assert [m.role for m in out_dup] == [
+        "assistant",
+        "tool",
+        "assistant",
+        "tool",
+        "user",
+    ]
+
+    # 4) Interleaved parallel tool_calls across two assistant steps.
+    interleaved = (
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("A1", "t", "{}"), ToolCall("A2", "t", "{}")),
+        ),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("B1", "t", "{}"), ToolCall("B2", "t", "{}")),
+        ),
+        Message(role="tool", tool_call_id="B2", content="b2"),
+        Message(role="tool", tool_call_id="A2", content="a2"),
+        Message(role="tool", tool_call_id="B1", content="b1"),
+        Message(role="tool", tool_call_id="A1", content="a1"),
+        Message(role="user", content="done"),
+    )
+    out_int = _ensure_tool_response_pairing(interleaved)
+    assert [m.content for m in out_int if m.role == "tool"] == [
+        "a1",
+        "a2",
+        "b1",
+        "b2",
+    ]
+
+    # 5) Healthy parallel transcript is returned untouched (same tuple).
+    healthy = (
+        Message(role="system", content="sys"),
+        Message(role="user", content="q"),
+        Message(
+            role="assistant",
+            content="checking",
+            tool_calls=(ToolCall("A", "t", "{}"), ToolCall("B", "t", "{}")),
+        ),
+        Message(role="tool", tool_call_id="A", name="t", content="ra"),
+        Message(role="tool", tool_call_id="B", name="t", content="rb"),
+        Message(role="assistant", content="final"),
+        Message(role="user", content="next"),
+    )
+    assert _ensure_tool_response_pairing(healthy) is healthy
+    req = CandidateRequest(
+        session_id="s",
+        turn=1,
+        step=1,
+        messages=healthy,
+        tools=(),
+    )
+    assert _with_paired_tool_responses(req) is req
+
+    # 6) Anthropic wire shape: tool_result blocks follow their tool_use turn.
+    from nextloop.adapters.anthropic import AnthropicProvider
+
+    anthropic_msgs = AnthropicProvider._messages(out)
+    last_tool_uses: set[str] = set()
+    for item in anthropic_msgs:
+        if item["role"] == "assistant":
+            last_tool_uses = {
+                str(b["id"])
+                for b in item["content"]
+                if b.get("type") == "tool_use"
+            }
+            continue
+        if isinstance(item["content"], str):
+            continue
+        for block in item["content"]:
+            if block.get("type") == "tool_result":
+                assert block["tool_use_id"] in last_tool_uses
+
+
+async def test_responses_api_relocates_late_function_call_outputs() -> None:
+    captured: list[list[dict[str, Any]]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content)
+        _validate_responses_strict(body["input"])
+        captured.append(body["input"])
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_responses_sse("ok"),
+        )
+
+    backend = OpenAIResponsesProvider(
+        model_id="gpt-resp",
+        base_url="https://api.test/v1",
+        api_key="k",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler)
+    ) as client:
+        backend._clients._external = client
+        router = RoutingModelProvider(
+            models={"r": ModelEntry("r", "p", "gpt-resp")},
+            backends={"r": backend},
+            model_alias="r",
+        )
+        try:
+            resp = await router.complete(
+                CandidateRequest(
+                    session_id="s_resp_order",
+                    turn=3,
+                    step=1,
+                    messages=(
+                        Message(role="user", content="q1"),
+                        Message(
+                            role="assistant",
+                            tool_calls=(
+                                ToolCall("c1", "t", "{}"),
+                                ToolCall("c2", "t", "{}"),
+                            ),
+                        ),
+                        Message(role="user", content="queued"),
+                        Message(role="tool", tool_call_id="c1", content="r1"),
+                        Message(role="tool", tool_call_id="c2", content="r2"),
+                        Message(role="user", content="q3"),
+                    ),
+                    tools=(),
+                ),
+                attempt=1,
+                cancel=asyncio.Event(),
+            )
+            assert resp.content == "ok"
+        finally:
+            await router.close()
+        await asyncio.sleep(0)
+
+    kinds = [
+        item.get("type") or item.get("role") for item in captured[0]
+    ]
+    assert kinds == [
+        "user",
+        "function_call",
+        "function_call",
+        "function_call_output",
+        "function_call_output",
+        "user",
+        "user",
+    ]
