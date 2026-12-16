@@ -13,9 +13,10 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from nika.workspace.workspace import write_text_atomic
+
 from .plugin_types import ConversionPlan, PackageSnapshot
 from .skill_install import _validate_skill_md
-from .workspace import write_text_atomic
 
 _CODE_SUFFIXES = frozenset(
     {".py", ".js", ".ts", ".mjs", ".cjs", ".sh", ".ps1", ".exe", ".cmd", ".bat"}

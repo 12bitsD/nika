@@ -637,6 +637,7 @@ class NikaApp {
     if (tab === 'plugins') {
       switchSettingsTab(this.doc, 'plugins');
       this.modelSettings.els.overlay.classList.remove('hidden');
+      this.syncInert();
       void this.pluginSettings.load();
       return;
     }

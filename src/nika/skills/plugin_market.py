@@ -14,10 +14,11 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from nika.workspace.workspace import write_text_atomic
+
 from .plugin_convert import ConversionManager
 from .plugin_types import PackageSnapshot
 from .skill_install import _assert_public_dns
-from .workspace import write_text_atomic
 
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
 _MAX_PACKAGE_BYTES = 32 * 1024 * 1024

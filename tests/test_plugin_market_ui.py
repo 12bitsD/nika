@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from support import STATIC_URI, run_web_module
+from tests.support import STATIC_URI, run_web_module
 
 
 def test_plugin_market_settings_flow() -> None:
@@ -46,3 +46,36 @@ def test_plugin_market_settings_flow() -> None:
         "/api/plugins/inspect",
         "/api/plugins/install",
     ]
+
+
+def test_open_plugins_settings_tab_sets_app_inert() -> None:
+    out = run_web_module(
+        "import fs from 'node:fs';\n"
+        f"const src = fs.readFileSync(new URL('app.js', {STATIC_URI!r}), 'utf8');\n"
+        "const grab = (sig) => { const s = src.indexOf(sig); let d = 0, i = src.indexOf('{', s); for (; i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(s, i + 1); } throw new Error(sig); };\n"
+        "const IDS = { appView: 'appView' };\n"
+        "const byId = (doc, id) => doc.getElementById(id);\n"
+        "const switchSettingsTab = () => {};\n"
+        "const cls = new Function('byId', 'IDS', 'switchSettingsTab', 'return class T {' +\n"
+        "  grab('syncInert() {') + grab('openSettingsTab(tab) {') + '}');\n"
+        "const app = new (cls(byId, IDS, switchSettingsTab))();\n"
+        "app.doc = fakeDoc;\n"
+        "app.isMobile = () => false;\n"
+        "app.palette = { isOpen: () => false };\n"
+        "app.wsDrawer = { isRollbackOpen: () => false };\n"
+        "app.dashboard = { isOpen: () => false };\n"
+        "let loaded = 0;\n"
+        "app.pluginSettings = { load: async () => { loaded += 1; } };\n"
+        "app.modelSettings = { els: { overlay: fakeDoc.getElementById('modelCfgOverlay') }, open: async () => {} };\n"
+        "fakeDoc.getElementById('modelCfgOverlay').classList.add('hidden');\n"
+        "fakeDoc.getElementById('appView').inert = false;\n"
+        "fakeDoc.querySelector = () => null;\n"
+        "app.openSettingsTab('plugins');\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  overlayOpen: !fakeDoc.getElementById('modelCfgOverlay').classList.contains('hidden'),\n"
+        "  appInert: Boolean(fakeDoc.getElementById('appView').inert),\n"
+        "  loaded,\n"
+        "}));"
+    )
+    assert out == {"overlayOpen": True, "appInert": True, "loaded": 1}
