@@ -1379,6 +1379,13 @@ export class FeedView {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
       existing.setSourceMeta(turn);
+      if (
+        !existing.promptRendered
+        && turn.prompt
+        && !this.isStructuredDispatch(turn)
+      ) {
+        this.renderPromptInput(existing, turn);
+      }
       this.hydrateTurnAttachments(existing, turn.attachments);
       return existing;
     }
