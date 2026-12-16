@@ -23,8 +23,10 @@ def test_plugin_market_settings_flow() -> None:
         "const row = controller.renderPlugin(plugin);\n"
         "const inspectButton = row.children[2];\n"
         "await controller.inspect(plugin, row, inspectButton);\n"
-        "const installButton = row.children[4];\n"
-        "await controller.install('plan-1', installButton);\n"
+        "const review = row.querySelector('.plugin-review');\n"
+        "const installButton = review.querySelectorAll('button').find((b) => b.textContent === '确认安装');\n"
+        "installButton.onclick();\n"
+        "await new Promise((r) => setTimeout(r, 0));\n"
         "switchSettingsTab(fakeDoc, 'plugins');\n"
         "console.log(JSON.stringify({\n"
         "  children: row.children.length,\n"
@@ -35,7 +37,7 @@ def test_plugin_market_settings_flow() -> None:
         "  calls: calls.map((c) => c.url)\n"
         "}));\n"
     )
-    assert out["children"] == 5
+    assert out["children"] == 4
     assert out["installText"] == "已安装"
     assert out["panelHidden"] is False
     assert out["tabActive"] is True

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +24,9 @@ class ConversionPlan:
     summary: str
     warnings: tuple[str, ...]
     stage_dir: Path
+    command: tuple[str, ...] = ()
+    env_keys: tuple[str, ...] = ()
+    extra: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -34,4 +37,7 @@ class ConversionPlan:
             "version": self.version,
             "summary": self.summary,
             "warnings": list(self.warnings),
+            "command": list(self.command),
+            "env_keys": list(self.env_keys),
+            **self.extra,
         }

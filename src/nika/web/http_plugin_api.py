@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from nika.config import load_nika_config
 from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
 from nika.skills.plugin_market import PluginMarket
 
@@ -24,20 +24,23 @@ class PluginSettingsApi:
 
     def __init__(self, deps: Any) -> None:
         self._deps = deps
+        self._cached_market: PluginMarket | None = (
+            deps.plugin_market
+            if isinstance(getattr(deps, "plugin_market", None), PluginMarket)
+            else None
+        )
 
     def _market(self) -> PluginMarket | Response:
-        existing = self._deps.plugin_market
-        if isinstance(existing, PluginMarket):
-            return existing
+        if self._cached_market is not None:
+            return self._cached_market
         admin = self._deps.skill_admin
-        home = (
-            admin.home_dir
-            if admin is not None
-            else load_nika_config().runtime.home_dir
-        )
-        market = PluginMarket(home)
-        object.__setattr__(self._deps, "plugin_market", market)
-        return market
+        home = getattr(admin, "home_dir", None)
+        if home is None:
+            return JSONResponse(
+                {"ok": False, "error": "plugins_unavailable"}, status_code=503
+            )
+        self._cached_market = PluginMarket(Path(home), skill_admin=admin)
+        return self._cached_market
 
     @staticmethod
     def _error(exc: Exception) -> JSONResponse:
@@ -146,6 +149,18 @@ class PluginSettingsApi:
         except (ValueError, PermissionError, OSError) as exc:
             return self._error(exc)
 
+    async def post_discard(self, request: Request) -> Response:
+        deny = _require_web_auth(self._deps, request)
+        if deny is not None:
+            return deny
+        payload = await self._payload(request)
+        if isinstance(payload, Response):
+            return payload
+        market = self._market()
+        if isinstance(market, Response):
+            return market
+        return JSONResponse(market.discard(str(payload.get("plan_id") or "")))
+
     def routes(self) -> list[Route]:
         return [
             Route("/api/plugins/sources", self.get_sources, methods=["GET"]),
@@ -153,4 +168,5 @@ class PluginSettingsApi:
             Route("/api/plugins/market", self.get_market, methods=["GET"]),
             Route("/api/plugins/inspect", self.post_inspect, methods=["POST"]),
             Route("/api/plugins/install", self.post_install, methods=["POST"]),
+            Route("/api/plugins/discard", self.post_discard, methods=["POST"]),
         ]
