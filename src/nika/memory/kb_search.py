@@ -114,6 +114,7 @@ class SearchSource:
     root: Path
     files: tuple[Path, ...] | None = None
     line_allowed: Callable[[Path, int, str], bool] | None = None
+    cache_tag: str = ""
 
 
 @dataclass(frozen=True)
@@ -804,7 +805,10 @@ def _index_bucket(
     cache_root: Path, sources: Sequence[SearchSource], role: str
 ) -> Path:
     canonical = "|".join(
-        sorted(f"{s.scope}:{s.label}:{s.root.resolve()}" for s in sources)
+        sorted(
+            f"{s.scope}:{s.label}:{s.root.resolve()}#{s.cache_tag}"
+            for s in sources
+        )
     )
     digest = hashlib.sha256(f"{role}\n{canonical}".encode()).hexdigest()[:16]
     return cache_root.expanduser() / digest
@@ -856,7 +860,9 @@ def _load_source_entries(
         sig = _file_sig(fp)
         if sig is None:
             continue
-        key = f"{src.scope}:{src.label}:{_relpath(fp, src.root)}"
+        key = (
+            f"{src.scope}:{src.label}:{_relpath(fp, src.root)}#{src.cache_tag}"
+        )
         cached_chunks = _cached_file_chunks(old_files.get(key), sig)
         if cached_chunks is not None:
             chunks.extend(cached_chunks)
@@ -1031,25 +1037,97 @@ def _score_chunk(
     )
 
 
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    marker = "… [单行过长已截断，请用 read 查看完整行]"
+    keep = max(32, max_bytes - len(marker.encode("utf-8")))
+    return raw[:keep].decode("utf-8", errors="ignore") + marker
+
+
+def _hit_lines(
+    h: LiteralHit, *, max_line_bytes: int | None = None
+) -> list[str]:
+    prefix = f"{h.label}:{h.relpath}"
+    fmt = (
+        (lambda s: _truncate_utf8(s, max_line_bytes))
+        if max_line_bytes is not None
+        else (lambda s: s)
+    )
+    lines = [f"  {prefix}:{cno}- {fmt(ct)}" for cno, ct in h.context_before]
+    lines.append(f"  {h.locator}: {fmt(h.line_text)}")
+    lines.extend(f"  {prefix}:{cno}- {fmt(ct)}" for cno, ct in h.context_after)
+    return lines
+
+
 def _render_report_body(
-    query: str,
-    lit_slice: Sequence[LiteralHit],
-    semantic_hits: Sequence[SemanticHit],
+    lit_lines: Sequence[str],
     total: int,
     header: str,
-    mode: str,
+    semantic_block: str,
 ) -> str:
     parts = [header, f"[字面命中] 共 {total} 条"]
-    if not lit_slice:
-        parts.append("  (无字面命中)")
-    for h in lit_slice:
-        prefix = f"{h.label}:{h.relpath}"
-        parts.extend(f"  {prefix}:{cno}- {ct}" for cno, ct in h.context_before)
-        parts.append(f"  {h.locator}: {h.line_text}")
-        parts.extend(f"  {prefix}:{cno}- {ct}" for cno, ct in h.context_after)
+    parts.extend(lit_lines or ["  (无字面命中)"])
     parts.append("")
-    parts.extend(_semantic_report_lines(semantic_hits, mode))
+    parts.append(semantic_block)
     return "\n".join(parts)
+
+
+def _bounded_semantic_block(
+    semantic_hits: Sequence[SemanticHit], mode: str, budget_bytes: int
+) -> str:
+    lines = _semantic_report_lines(semantic_hits, mode)
+    text = "\n".join(lines)
+    if len(text.encode("utf-8")) <= budget_bytes:
+        return text
+    kept = [lines[0]]
+    used = len(lines[0].encode("utf-8"))
+    for ln in lines[1:]:
+        cost = len(ln.encode("utf-8")) + 1
+        if used + cost > budget_bytes:
+            kept.append(
+                "  (语义段超出单页预算已截断，剩余小节请用字面命中定位)"
+            )
+            break
+        kept.append(ln)
+        used += cost
+    if len("\n".join(kept).encode("utf-8")) > budget_bytes:
+        return "[语义相关] (语义段超出单页预算已省略，请用 mode=literal 检索)"
+    return "\n".join(kept)
+
+
+def _select_literal_page(
+    candidates: Sequence[LiteralHit], lit_budget: int
+) -> tuple[list[str], int]:
+    if not candidates:
+        return [], 0
+    selected: list[str] = []
+    used = 0
+    count = 0
+    for idx, hit in enumerate(candidates):
+        lines = _hit_lines(hit)
+        block = "\n".join(lines)
+        cost = len(block.encode("utf-8")) + 1
+        if idx == 0 and cost > lit_budget:
+            single = _hit_lines(
+                LiteralHit(
+                    label=hit.label,
+                    scope=hit.scope,
+                    relpath=hit.relpath,
+                    path=hit.path,
+                    line_number=hit.line_number,
+                    line_text=hit.line_text,
+                ),
+                max_line_bytes=max(256, lit_budget - 200),
+            )
+            return single, 1
+        if used + cost > lit_budget:
+            break
+        selected.extend(lines)
+        used += cost
+        count += 1
+    return selected, count
 
 
 def _semantic_report_lines(
@@ -1100,17 +1178,21 @@ def format_kb_report(
         semantic_available=semantic_available,
         semantic_note=semantic_note,
     )
-    end_idx = len(candidates)
-    text = _render_report_body(
-        query, candidates[:end_idx], semantic_hits, total, header, mode
+    sem_budget = max(512, min(8000, max_bytes // 4))
+    sem_block = _bounded_semantic_block(semantic_hits, mode, sem_budget)
+    reserved = (
+        len(header.encode("utf-8")) + len(sem_block.encode("utf-8")) + 360
     )
-    while end_idx > 0 and len(text.encode("utf-8")) > max_bytes:
-        end_idx = max(0, end_idx - max(1, end_idx // 4))
-        text = _render_report_body(
-            query, candidates[:end_idx], semantic_hits, total, header, mode
-        )
+    lit_budget = max(1024, max_bytes - reserved)
+    lit_lines, shown_count = _select_literal_page(candidates, lit_budget)
+    text = _render_report_body(lit_lines, total, header, sem_block)
     notice = _paging_notice(
-        query, total, start, start + end_idx, limit, has_sem=bool(semantic_hits)
+        query,
+        total,
+        start,
+        start + shown_count,
+        limit,
+        has_sem=bool(semantic_hits),
     )
     return text + ("\n" + notice if notice else "")
 

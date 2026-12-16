@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -317,3 +318,191 @@ def test_locate_sync_chinese_unspaced_bigram(tmp_path: Path) -> None:
     assert "[personal:guide.md]" in card
     assert "## 寄存器分配" in card
     assert "No Wiki matches" in reg.locate_sync("all", "zzzz_unmatched_token")
+
+
+async def test_memory_atom_block_scope_inheritance_blocks_continuation_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NIKA_KB_DISABLE_SEMANTIC", "1")
+    monkeypatch.setattr(kb.LazyEmbedder, "_instance", None)
+    wiki = _make_corpus(tmp_path)
+    mem = tmp_path / "memory"
+    (mem / "domains").mkdir(parents=True)
+    (mem / "domains" / "prefs.md").write_text(
+        "# prefs\n\n## 偏好与红线\n"
+        "- <!-- m_c1 | kind:lesson | scope:coder | status:active | updated:2026-04-01 --> coder_secret_head\n"
+        "  coder_private_continuation_alpha\n"
+        "  - coder_private_subbullet_beta\n"
+        "- <!-- m_g1 | kind:preference | scope:global | status:active | updated:2026-04-01 --> global_public_neighbor\n",
+        encoding="utf-8",
+    )
+    cache = tmp_path / "cache"
+    runtime = NikaToolRuntime()
+    register_wiki_tool(
+        runtime, WikiMount(work=wiki, memory_dir=mem, cache_dir=cache)
+    )
+    eval_ident = SessionIdentity(
+        session_id="s_eval",
+        task_id="t_eval",
+        specialist=SpecialistId.EVAL,
+        kind=TaskKind.INGRESS,
+    )
+    runtime.bind_session(eval_ident)
+    out = await runtime.invoke_direct(
+        "wiki",
+        {
+            "action": "search",
+            "scope": "memory",
+            "mode": "hybrid",
+            "query": "global_public_neighbor",
+            "context": 5,
+        },
+        session_id="s_eval",
+    )
+    assert out.is_error is False
+    assert "global_public_neighbor" in out.content
+    for secret in (
+        "coder_secret_head",
+        "coder_private_continuation_alpha",
+        "coder_private_subbullet_beta",
+    ):
+        assert secret not in out.content, f"leaked {secret} to eval"
+
+    probe = await runtime.invoke_direct(
+        "wiki",
+        {"action": "search", "scope": "memory", "query": "coder_private_"},
+        session_id="s_eval",
+    )
+    assert "No matches for query" in probe.content
+
+    for idx_file in cache.rglob("index.json"):
+        raw = idx_file.read_text(encoding="utf-8")
+        assert "coder_private_continuation_alpha" not in raw
+        assert "coder_private_subbullet_beta" not in raw
+
+    coder_ident = SessionIdentity(
+        session_id="s_coder2",
+        task_id="t_coder2",
+        specialist=SpecialistId.CODER,
+        kind=TaskKind.INGRESS,
+    )
+    runtime.bind_session(coder_ident)
+    own = await runtime.invoke_direct(
+        "wiki",
+        {
+            "action": "search",
+            "scope": "memory",
+            "query": "coder_private_continuation",
+        },
+        session_id="s_coder2",
+    )
+    assert "coder_private_continuation_alpha" in own.content
+
+
+def test_paging_strictly_advances_on_huge_line_and_huge_semantic(
+    tmp_path: Path,
+) -> None:
+    wiki = tmp_path / "work"
+    wiki.mkdir()
+    big_line = "needle " + ("X" * 45_000)
+    (wiki / "huge.md").write_text(
+        "\n".join(
+            [
+                "needle line_one",
+                "needle line_two",
+                big_line,
+                "needle line_four",
+                "needle line_five",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sem_hits = [
+        kb.SemanticHit(
+            label="work",
+            scope="wiki",
+            relpath=f"doc_{i}.md",
+            section_title="Huge Section",
+            start_line=1,
+            end_line=50,
+            score=0.8,
+            summary=("长摘要内容" * 400),
+            state="active",
+            updated="",
+            flags=(),
+        )
+        for i in range(8)
+    ]
+    mount = WikiMount(work=wiki, cache_dir=tmp_path / "cache")
+    seen_lines: set[int] = set()
+    offsets: list[int] = [0]
+    for _ in range(20):
+        offset = offsets[-1]
+        hits, eng = kb.literal_search(
+            "needle",
+            [kb.SearchSource(label="work", scope="wiki", root=wiki)],
+            kb.LiteralOptions(context=1),
+        )
+        page = kb.format_kb_report(
+            "needle",
+            hits,
+            sem_hits,
+            mode="hybrid",
+            literal_engine=eng,
+            semantic_available=False,
+            semantic_note="disabled_by_env",
+            offset=offset,
+        )
+        assert len(page.encode("utf-8")) <= 40_500
+        for m in re.finditer(r"work:huge\.md:(\d+): ", page):
+            seen_lines.add(int(m.group(1)))
+        m_next = re.search(r"offset=(\d+)", page)
+        if not m_next:
+            break
+        nxt = int(m_next.group(1))
+        assert nxt > offset, f"pagination stalled at {offset}"
+        offsets.append(nxt)
+    assert seen_lines == {1, 2, 3, 4, 5}
+    assert len(offsets) >= 2
+    assert mount.work is not None
+
+    out3 = kb.format_kb_report(
+        "needle",
+        hits,
+        sem_hits,
+        mode="hybrid",
+        literal_engine=eng,
+        semantic_available=False,
+        semantic_note="disabled_by_env",
+        offset=2,
+    )
+    assert "单行过长已截断" in out3
+
+
+def test_memory_course_scope_aligned_with_task_context(tmp_path: Path) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "MEMORY.md").write_text(
+        "# Memory\n\n- <!-- scope:course:compiler --> 编译原理重点 course_compiler_note\n",
+        encoding="utf-8",
+    )
+    mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
+    hit = search_knowledge(
+        mount,
+        query="course_compiler_note",
+        scope="memory",
+        mode="literal",
+        role="coder",
+        workspace="/Users/dev/compiler",
+    )
+    assert "course_compiler_note" in hit.content
+    miss = search_knowledge(
+        mount,
+        query="course_compiler_note",
+        scope="memory",
+        mode="literal",
+        role="coder",
+        workspace="/Users/dev/webapp",
+    )
+    assert "No matches for query" in miss.content
