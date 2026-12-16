@@ -111,7 +111,7 @@ def test_prompt_navigator_indexes_inputs_filters_agent_and_jumps() -> None:
     assert "#1" in out["mainLabels"][0]
     assert "评测环境" in out["mainLabels"][0]
     assert "#2" in out["mainLabels"][1]
-    assert out["jumped"] == ["start"]
+    assert out["jumped"] == ["start", "start"]
     assert out["activeAfterClick"] is True
     assert out["pinnedAfterJump"] is False
     assert out["activeAfterNext"] is True
@@ -280,11 +280,11 @@ def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
         "const cardEl = feed.turns.get('d1').dispatchCard.root;\n"
         "cardEl.scrollIntoView = (opts) => jumps.push('card:' + opts.block);\n"
         "nav.peerList.children[1].onclick();\n"
-        "const replyFlashed = replyEl.classList.contains('is-anchor-target');\n"
+        "const replyFlashed = replyEl.classList.contains('is-prompt-anchor-target');\n"
         "const peerActive = nav.peerList.children[1].classList.contains('active');\n"
         "nav.peerList.children[0].onclick();\n"
-        "const cardFlashed = cardEl.classList.contains('is-anchor-target');\n"
-        "const replyUnflashed = !replyEl.classList.contains('is-anchor-target');\n"
+        "const cardFlashed = cardEl.classList.contains('is-prompt-anchor-target');\n"
+        "const replyUnflashed = !replyEl.classList.contains('is-prompt-anchor-target');\n"
         "nav.setActive(-1);\n"
         "nav.step(1);\n"
         "const firstStep = nav.list.children[0].classList.contains('active');\n"
@@ -310,7 +310,7 @@ def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
     assert "检查代码仓改动" in out["peerLabels"][0]
     assert "coder" in out["peerLabels"][1]
     assert "旧版无 sender 字段的回包" in out["peerLabels"][2]
-    assert out["jumps"] == ["reply:start", "card:center"]
+    assert out["jumps"] == ["reply:start", "reply:start", "card:center", "card:center"]
     assert out["replyFlashed"] is True
     assert out["peerActive"] is True
     assert out["cardFlashed"] is True
@@ -382,7 +382,7 @@ def test_prompt_nav_review_fixes_anchor_sources_split_and_empty_state() -> None:
     assert out["peerTexts"] == ["首个派单目标", "转交的任务目标", "CI 红了请关注"]
     assert out["closedInSplit"] == 0
     assert out["anchorBeforeFirst"] == -1
-    assert out["stepAfterPeer"] == [0]
+    assert out["stepAfterPeer"] == [0, 0]
     assert out["anchorAfterCallback"] == 0
     assert out["wishRole"] == "peer"
     assert out["legacyConsultRole"] == "peer"
@@ -442,7 +442,7 @@ def test_prompt_nav_keeps_user_anchor_at_callbacks_and_rebinds_after_reload() ->
     assert out["anchorAtCallback"] == 2
     assert out["userHighlightWhileCollapsed"] == [False, False, True, False, False]
     assert out["peerStillCollapsed"] is True
-    assert out["jumps"] == [1, 3]
+    assert out["jumps"] == [1, 1, 3, 3]
     assert out["sigUnchanged"] is True
     assert out["reboundToLiveDom"] is True
     assert out["freshClicked"] is True
@@ -604,3 +604,64 @@ def test_prompt_nav_split_pin_top_restore_focus_and_watch_steer() -> None:
     assert out["scrollKept"] == 180
     assert out["watchSteerRole"] is True
     assert out["watchSteerNotUser"] is True
+
+
+def test_prompt_nav_replay_guard_modal_keys_instant_jump_and_class_isolation() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator, shouldStepPromptNav }} from '{_STATIC}prompt_nav.js';\n"
+        "const rafQueue = [];\n"
+        "const win = { requestAnimationFrame: (fn) => { rafQueue.push(fn); return rafQueue.length; } };\n"
+        "const doc = { ...fakeDoc, defaultView: win };\n"
+        "const root = new FakeEl('main');\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "let indexCalls = 0;\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  activeAgent: () => 'main',\n"
+        "  onPromptIndex: () => { indexCalls += 1; },\n"
+        "}, root);\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'main', session_id: 'sm', status: 'running', prompt: '甲', first_seq: 1, last_seq: 1 },\n"
+        "], [\n"
+        "  { kind: 'state_sync', task_id: 'u1', specialist: 'main', session_id: 'sm', seq: 2, payload: { state: 'steered', source: 'web', text: '回放插话1' } },\n"
+        "  { kind: 'state_sync', task_id: 'u1', specialist: 'main', session_id: 'sm', seq: 3, payload: { state: 'steered', source: 'web', text: '回放插话2' } },\n"
+        "]);\n"
+        "const replayIndexCalls = indexCalls;\n"
+        "feed.handleSteerSync({ task_id: 'u1', specialist: 'main' }, { state: 'steered', source: 'web', text: '实时插话' }, 'u1', 'sm');\n"
+        "const liveIndexCalls = indexCalls - replayIndexCalls;\n"
+        "const nav = new PromptNavigator(doc, root);\n"
+        "nav.sync(feed);\n"
+        "feed.scroller.state = { mode: 'PINNED', pillVisible: false, lastGesture: 'DOWN' };\n"
+        "const targetEl = nav.items[1].flashEl;\n"
+        "const behaviors = [];\n"
+        "targetEl.scrollIntoView = (opts) => {\n"
+        "  behaviors.push(opts.behavior);\n"
+        "  nav.setActive(0);\n"
+        "};\n"
+        "targetEl.classList.add('is-anchor-target');\n"
+        "nav.jumpTo(1);\n"
+        "while (rafQueue.length) rafQueue.shift()();\n"
+        "const activeAfterRaf = nav.activeIdx;\n"
+        "const lastGestureAfterJump = feed.scroller.state.lastGesture;\n"
+        "const modeAfterJump = feed.scroller.mode;\n"
+        "const findClassKept = targetEl.classList.contains('is-anchor-target');\n"
+        "const promptClassAdded = targetEl.classList.contains('is-prompt-anchor-target');\n"
+        "const cfgBtnTarget = { closest: (sel) => sel.split(',').some((s) => s.trim() === '#modelCfgOverlay') ? {} : null };\n"
+        "const modalChecks = {\n"
+        "  cfgTarget: shouldStepPromptNav({ altKey: true, key: 'ArrowDown', target: cfgBtnTarget }),\n"
+        "  modalFlag: shouldStepPromptNav({ altKey: true, key: 'ArrowDown', target: null }, { modalOpen: true }),\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  replayIndexCalls, liveIndexCalls, behaviors, activeAfterRaf,\n"
+        "  lastGestureAfterJump, modeAfterJump, findClassKept, promptClassAdded, modalChecks,\n"
+        "}));"
+    )
+    assert out["replayIndexCalls"] == 1
+    assert out["liveIndexCalls"] == 1
+    assert out["behaviors"] == ["instant", "instant"]
+    assert out["activeAfterRaf"] == 1
+    assert out["lastGestureAfterJump"] == "NONE"
+    assert out["modeAfterJump"] == "READING"
+    assert out["findClassKept"] is True
+    assert out["promptClassAdded"] is True
+    assert out["modalChecks"] == {"cfgTarget": False, "modalFlag": False}

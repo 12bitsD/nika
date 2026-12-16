@@ -1,4 +1,6 @@
-const ANCHOR_TARGET_CLASS = 'is-anchor-target';
+// Dedicated highlight class so PromptNavigator and FindBar timers never clear
+// each other's highlight on the same node.
+const ANCHOR_TARGET_CLASS = 'is-prompt-anchor-target';
 
 function compactSnippet(text, max = 56) {
   const flat = String(text || '').replace(/\s+/g, ' ').trim();
@@ -41,7 +43,12 @@ function syncListActive(list, idx, scrollList) {
 
 export function shouldStepPromptNav(
   ev,
-  { paletteOpen = false, dashboardOpen = false, rollbackOpen = false } = {},
+  {
+    paletteOpen = false,
+    dashboardOpen = false,
+    rollbackOpen = false,
+    modalOpen = false,
+  } = {},
 ) {
   if (
     !ev?.altKey ||
@@ -49,7 +56,8 @@ export function shouldStepPromptNav(
     ev.ctrlKey ||
     paletteOpen ||
     dashboardOpen ||
-    rollbackOpen
+    rollbackOpen ||
+    modalOpen
   ) {
     return false;
   }
@@ -59,7 +67,7 @@ export function shouldStepPromptNav(
   const target = ev.target;
   if (
     target?.closest?.(
-      '#dashboardSheet, #wsRollbackOverlay, input, textarea, select, [contenteditable="true"]',
+      '#dashboardSheet, #wsRollbackOverlay, #modelCfgOverlay, input, textarea, select, [contenteditable="true"]',
     )
   ) {
     return false;
@@ -70,6 +78,21 @@ export function shouldStepPromptNav(
     return false;
   }
   return true;
+}
+
+function unpinScroller(scroller) {
+  if (!scroller) {
+    return;
+  }
+  if (typeof scroller.unpin === 'function') {
+    scroller.unpin();
+    return;
+  }
+  scroller.cancelBottomSettle?.();
+  scroller.pinned = false;
+  if (scroller.state) {
+    scroller.state = { ...scroller.state, lastGesture: 'NONE' };
+  }
 }
 
 export class PromptNavigator {
@@ -159,13 +182,6 @@ export class PromptNavigator {
     return Boolean(
       win?.matchMedia?.('(min-width: 1680px)')?.matches ??
         (win?.innerWidth || 0) >= 1680,
-    );
-  }
-
-  prefersReducedMotion() {
-    const win = this.doc.defaultView || globalThis.window;
-    return Boolean(
-      win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
     );
   }
 
@@ -442,28 +458,39 @@ export class PromptNavigator {
     this.flashTimer?.unref?.();
   }
 
-  scrollToEntry(entry) {
+  scrollToEntry(entry, onPlaced = null) {
     const el = entry.flashEl;
-    if (this.feed?.scroller) {
-      this.feed.scroller.pinned = false;
-    }
-    if (typeof el.scrollIntoView === 'function') {
-      el.scrollIntoView({
-        behavior: this.prefersReducedMotion() ? 'auto' : 'smooth',
-        block: entry.input.isDispatch ? 'center' : 'start',
-      });
-    } else {
-      const top = el.offsetTop ?? el.parentNode?.offsetTop ?? 0;
-      const apply = () => {
-        this.feedEl.scrollTop = Math.max(0, top - 12);
-      };
-      if (this.feed?.scroller?.runProgrammatic) {
-        this.feed.scroller.runProgrammatic(apply);
-      } else {
-        apply();
+    const scroller = this.feed?.scroller;
+    const block = entry.input.isDispatch ? 'center' : 'start';
+    const place = () => {
+      if (el.isConnected === false) {
+        return;
       }
-    }
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'instant', block });
+      } else {
+        const top = el.offsetTop ?? el.parentNode?.offsetTop ?? 0;
+        this.feedEl.scrollTop = Math.max(0, top - 12);
+      }
+    };
+    const runPlace = () => {
+      unpinScroller(scroller);
+      if (scroller?.runProgrammatic) {
+        scroller.runProgrammatic(place);
+      } else {
+        place();
+      }
+      onPlaced?.();
+    };
+    runPlace();
     this.flash(el);
+    // Offscreen content-visibility:auto turns materialize during the jump;
+    // re-align once on the next frame and re-assert the chosen item so
+    // scroll-spy cannot overwrite the anchor with pre-materialization rects.
+    const raf =
+      this.doc.defaultView?.requestAnimationFrame ||
+      globalThis.requestAnimationFrame;
+    raf?.(runPlace);
     if (this.isOverlayMode()) {
       this.closeOverlay();
     }
@@ -474,8 +501,7 @@ export class PromptNavigator {
       return;
     }
     const clamped = Math.max(0, Math.min(this.items.length - 1, idx));
-    this.scrollToEntry(this.items[clamped]);
-    this.setActive(clamped);
+    this.scrollToEntry(this.items[clamped], () => this.setActive(clamped));
   }
 
   jumpToPeer(idx) {
@@ -484,28 +510,29 @@ export class PromptNavigator {
     }
     const clamped = Math.max(0, Math.min(this.peerItems.length - 1, idx));
     const entry = this.peerItems[clamped];
-    this.scrollToEntry(entry);
-    this.setActivePeer(clamped);
-    // Keep the user-input anchor aligned with the located callback so a
-    // follow-up Alt+↑/↓ steps relative to this spot (-1 = before #1).
-    if (this.items.length) {
-      const peerTop = entryRectTop(entry);
-      let anchor = -1;
-      for (let i = 0; i < this.items.length; i++) {
-        const item = this.items[i];
-        const itemTop = peerTop !== null ? entryRectTop(item) : null;
-        const atOrAbove =
-          peerTop !== null && itemTop !== null
-            ? itemTop <= peerTop
-            : item.view.firstSeq <= entry.view.firstSeq;
-        if (atOrAbove) {
-          anchor = i;
-        } else {
-          break;
+    this.scrollToEntry(entry, () => {
+      this.setActivePeer(clamped);
+      // Keep the user-input anchor aligned with the located callback so a
+      // follow-up Alt+↑/↓ steps relative to this spot (-1 = before #1).
+      if (this.items.length) {
+        const peerTop = entryRectTop(entry);
+        let anchor = -1;
+        for (let i = 0; i < this.items.length; i++) {
+          const item = this.items[i];
+          const itemTop = peerTop !== null ? entryRectTop(item) : null;
+          const atOrAbove =
+            peerTop !== null && itemTop !== null
+              ? itemTop <= peerTop
+              : item.view.firstSeq <= entry.view.firstSeq;
+          if (atOrAbove) {
+            anchor = i;
+          } else {
+            break;
+          }
         }
+        this.setActive(anchor);
       }
-      this.setActive(anchor);
-    }
+    });
   }
 
   step(delta) {

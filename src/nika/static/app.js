@@ -829,11 +829,17 @@ class NikaApp {
         this.dashboard.close(true);
       });
     this.doc.addEventListener('keydown', (ev) => {
+      const cfgOverlay = byId(this.doc, 'modelCfgOverlay');
       if (
         !shouldStepPromptNav(ev, {
           paletteOpen: this.palette.isOpen(),
           dashboardOpen: this.dashboard.isOpen(),
           rollbackOpen: Boolean(this.wsDrawer?.isRollbackOpen()),
+          modalOpen: Boolean(
+            this.groupMenu?.isOpen?.() ||
+              this.modelSettings?.isOpen?.() ||
+              (cfgOverlay && !cfgOverlay.classList.contains('hidden')),
+          ),
         })
       ) {
         return;
