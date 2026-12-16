@@ -46,6 +46,7 @@ from .contracts import (
     SpecialistId,
     TaskKind,
     TaskStatus,
+    UsageEvent,
     normalize_source,
     parse_specialist,
 )
@@ -138,7 +139,6 @@ from .ledger_records import (
     normalize_custom_title,
     normalize_group_name,
 )
-from .models import UsageEvent
 from .progress import (
     encode_waiting_approval,
     fallback_waiting_approval_snapshot,

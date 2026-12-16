@@ -47,6 +47,7 @@ from .config import (
     canonical_protocol as _canonical_protocol,
 )
 from .context_meter import CONTEXT_METERS
+from .contracts import UsageEvent as UsageEvent
 from .model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
     CatalogEntry,
@@ -60,22 +61,6 @@ logger = logging.getLogger(__name__)
 USAGE_LINEAGE: ContextVar[tuple[str, str, str]] = ContextVar(
     "nika_usage_lineage", default=("", "", "")
 )
-
-
-@dataclass(frozen=True)
-class UsageEvent:
-    """Recorded token usage and estimated USD cost for one model completion."""
-
-    specialist: str
-    provider_name: str
-    model_id: str
-    input_tokens: int
-    output_tokens: int
-    cached_tokens: int
-    est_cost_usd: float
-    thread_key: str = ""
-    task_id: str = ""
-    watch_id: str = ""
 
 
 UsageRecorder = Callable[[UsageEvent], Awaitable[float]]

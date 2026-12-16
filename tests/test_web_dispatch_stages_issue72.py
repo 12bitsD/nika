@@ -390,6 +390,32 @@ class _Cdp:
             ) from None
 
 
+async def _focus_coder_tab(cdp: _Cdp) -> None:
+    """Activate the coder specialist tab and wait until focus sticks on it."""
+    await cdp.wait_for(
+        "Boolean(document.querySelector('.agent-tab[data-agent=coder]'))"
+    )
+
+    async def _focused() -> bool:
+        active = await cdp.eval(
+            "document.querySelector('.agent-tab.active')?.dataset?.agent || ''"
+        )
+        if active == "coder":
+            return True
+        await cdp.eval(
+            "document.querySelector('.agent-tab[data-agent=coder]')?.click(); true"
+        )
+        return False
+
+    focused: bool = await wait_until(
+        _focused,
+        timeout_sec=30.0,
+        interval=0.05,
+        desc="coder agent tab active",
+    )
+    assert focused
+
+
 @pytest.mark.skipif(
     chromium_bin() is None, reason="chromium missing"
 )
@@ -613,12 +639,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "state_sync",
                 {"state": "switched", "specialist": "coder", "source": "dispatch"},
             )
-            await cdp.wait_for(
-                "Boolean(document.querySelector('.agent-tab[data-agent=coder]'))"
-            )
-            await cdp.eval(
-                "document.querySelector('.agent-tab[data-agent=coder]').click(); true"
-            )
+            await _focus_coder_tab(cdp)
             await cdp.wait_for(
                 "document.getElementById('runState').textContent.includes('全局排队 #2')"
             )
@@ -716,15 +737,14 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 {"state": "switched", "specialist": "coder", "source": "dispatch"},
                 task_id=cdp_child.task_id,
             )
-            await cdp.wait_for(
-                "Boolean(document.querySelector('.agent-tab[data-agent=coder]'))"
-            )
-            await cdp.eval(
-                "document.querySelector('.agent-tab[data-agent=coder]').click(); true"
-            )
+            await _focus_coder_tab(cdp)
             await emit(
                 "state_sync", {"state": "running"},
                 task_id=cdp_child.task_id,
+            )
+            await cdp.wait_for(
+                "document.querySelector('.agent-tab.active')?.dataset?.agent === 'coder'"
+                " && document.getElementById('runState').textContent.includes('coder')"
             )
             await emit(
                 "step", {"step": 1, "channel": "tool_call", "name": "bash"},

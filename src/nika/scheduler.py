@@ -51,6 +51,7 @@ from .contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from .contracts import (
     QUEUE_DELETED_MARKER,
     QUEUE_STEERED_MARKER,
+    RESERVED_SLASH_NAMES,
     TASK_EXECUTABLE_STATUSES,
     ApprovalScope,
     ControlAction,
@@ -92,7 +93,6 @@ from .feishu import (
     CardState,
     IdempotentCardTransport,
     LiveStatusCardSession,
-    PreviewProgressBridge,
 )
 from .ledger_records import (
     STOP_REASON_USER,
@@ -126,6 +126,7 @@ from .plan_mode import (
 )
 from .pocket import PocketCallbackNotice
 from .progress import (
+    PreviewProgressBridge,
     build_approval_brief,
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
@@ -232,26 +233,6 @@ def _lookup_pack(
 _SKILL_SLASH_RE = re.compile(
     r"^/([a-z0-9][a-z0-9_-]{0,62})(?:\s([\s\S]*))?$"
 )
-_RESERVED_SLASH_NAMES = frozenset({
-    "new",
-    "stop",
-    "wish",
-    "btw",
-    "agent",
-    "model",
-    "ws",
-    "rename",
-    "set-home",
-    "plan",
-    "rewind",
-    "files",
-    "search",
-    "archive",
-    "help",
-    "theme",
-    "sessions",
-    "dashboard",
-})
 _SKILL_EMPTY_ARGS = (
     "（未提供额外参数，请按技能默认流程处理，缺少必要信息时先向用户确认。）"
 )
@@ -303,7 +284,7 @@ def _expand_skill_slash_prompt(
     if match is None:
         return text
     name = match.group(1)
-    if name in _RESERVED_SLASH_NAMES:
+    if name in RESERVED_SLASH_NAMES:
         return text
     if not any(s.name == name for s in pack.skill_registry.list()):
         return text
