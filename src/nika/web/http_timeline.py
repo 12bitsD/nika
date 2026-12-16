@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from typing import Any
 
 from nextloop import project_traces
@@ -72,24 +74,15 @@ class TimelineApi:
             )
         return None
 
-    async def _build_one(
-        self,
+    @staticmethod
+    def _project_one(
         task: TaskRecord,
+        raw_events: tuple[Any, ...],
         events: tuple[OutputEvent, ...],
         children: list[TaskRecord],
-        turn_range: tuple[int, int] | None,
         hi_ms: float,
     ) -> tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]:
-        traces: tuple[Any, ...] = ()
-        raw_events: tuple[Any, ...] = ()
-        store = _resolve_store(self._deps)
-        if store is not None and turn_range is not None and task.session_id:
-            raw_events = tuple(
-                await store.load_turn_range(
-                    task.session_id, turn_range[0], turn_range[1]
-                )
-            )
-            traces = project_traces(raw_events)
+        traces = project_traces(raw_events) if raw_events else ()
         payload, parts = build_task_timeline_with_parts(
             task,
             traces=traces,
@@ -100,6 +93,44 @@ class TimelineApi:
         )
         return _redact_timeline(payload), parts
 
+    def _project_batch(
+        self,
+        tasks: list[TaskRecord],
+        raw_by_id: Sequence[tuple[Any, ...]],
+        events_by_id: dict[str, tuple[OutputEvent, ...]],
+        children_by_id: dict[str, list[TaskRecord]],
+    ) -> list[tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]]:
+        return [
+            self._project_one(
+                task,
+                raw_by_id[idx],
+                events_by_id.get(task.task_id, ()),
+                children_by_id.get(task.task_id, []),
+                self._task_hi_ms(task),
+            )
+            for idx, task in enumerate(tasks)
+        ]
+
+    async def _build_one(
+        self,
+        task: TaskRecord,
+        events: tuple[OutputEvent, ...],
+        children: list[TaskRecord],
+        turn_range: tuple[int, int] | None,
+        hi_ms: float,
+    ) -> tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]:
+        raw_events: tuple[Any, ...] = ()
+        store = _resolve_store(self._deps)
+        if store is not None and turn_range is not None and task.session_id:
+            raw_events = tuple(
+                await store.load_turn_range(
+                    task.session_id, turn_range[0], turn_range[1]
+                )
+            )
+        return await asyncio.to_thread(
+            self._project_one, task, raw_events, events, children, hi_ms
+        )
+
     @staticmethod
     def _task_hi_ms(task: TaskRecord) -> float:
         terminal = task.status in TASK_TERMINAL_STATUSES
@@ -109,22 +140,82 @@ class TimelineApi:
         return hi_ms
 
     @staticmethod
-    def _read_output_events_indexed(
-        conn: Any, tk: str, task_id: str
-    ) -> tuple[OutputEvent, ...]:
-        tail = conn.execute(
-            "SELECT * FROM output_events WHERE thread_key = ? AND task_id = ? "
-            "ORDER BY seq DESC LIMIT 4000",
-            (tk, task_id),
-        ).fetchall()
-        head = conn.execute(
-            "SELECT * FROM output_events WHERE thread_key = ? AND task_id = ? "
+    def _read_output_events_for_tasks(
+        conn: Any, tk: str, task_ids: Sequence[str]
+    ) -> dict[str, tuple[OutputEvent, ...]]:
+        """Batched head+tail output events for up to 20 tasks in two queries."""
+        if not task_ids:
+            return {}
+        ph = ",".join("?" for _ in task_ids)
+        by_seq: dict[str, dict[int, Any]] = {tid: {} for tid in task_ids}
+        cur = conn.execute(
+            f"SELECT * FROM output_events WHERE thread_key = ? AND task_id IN ({ph}) "
+            "ORDER BY seq DESC",
+            (tk, *task_ids),
+        )
+        remaining = set(task_ids)
+        try:
+            while remaining:
+                batch = cur.fetchmany(4096)
+                if not batch:
+                    break
+                for r in batch:
+                    tid = str(r["task_id"])
+                    if tid not in remaining:
+                        continue
+                    bucket = by_seq[tid]
+                    bucket[int(r["seq"])] = r
+                    if len(bucket) >= 4000:
+                        remaining.discard(tid)
+        finally:
+            cur.close()
+        head_cur = conn.execute(
+            f"SELECT * FROM output_events WHERE thread_key = ? AND task_id IN ({ph}) "
             "AND kind IN ('task_started', 'need_decision', 'text_delta') "
-            "ORDER BY seq ASC LIMIT 64",
-            (tk, task_id),
+            "ORDER BY seq ASC",
+            (tk, *task_ids),
+        )
+        head_counts = {tid: 0 for tid in task_ids}
+        head_remaining = set(task_ids)
+        try:
+            while head_remaining:
+                batch = head_cur.fetchmany(1024)
+                if not batch:
+                    break
+                for r in batch:
+                    tid = str(r["task_id"])
+                    if tid not in head_remaining:
+                        continue
+                    by_seq[tid][int(r["seq"])] = r
+                    head_counts[tid] += 1
+                    if head_counts[tid] >= 64:
+                        head_remaining.discard(tid)
+        finally:
+            head_cur.close()
+        return {
+            tid: tuple(_row_to_output(rows[s]) for s in sorted(rows))
+            for tid, rows in by_seq.items()
+        }
+
+    @staticmethod
+    def _read_children_for_tasks(
+        conn: Any, task_ids: Sequence[str]
+    ) -> dict[str, list[TaskRecord]]:
+        if not task_ids:
+            return {}
+        ph = ",".join("?" for _ in task_ids)
+        rows = conn.execute(
+            f"SELECT * FROM tasks WHERE parent_task_id IN ({ph}) "
+            "ORDER BY created_at ASC",
+            tuple(task_ids),
         ).fetchall()
-        by_seq = {int(r["seq"]): r for r in (*head, *tail)}
-        return tuple(_row_to_output(by_seq[s]) for s in sorted(by_seq))
+        grouped: dict[str, list[TaskRecord]] = {tid: [] for tid in task_ids}
+        for r in rows:
+            pid = str(r["parent_task_id"] or "")
+            bucket = grouped.get(pid)
+            if bucket is not None and len(bucket) < 128:
+                bucket.append(_row_to_task(r))
+        return grouped
 
     async def _load_one(
         self,
@@ -139,21 +230,18 @@ class TimelineApi:
         ) -> tuple[
             tuple[OutputEvent, ...], list[TaskRecord], tuple[int, int] | None
         ]:
-            events = self._read_output_events_indexed(
-                conn, task.thread_key, task.task_id
+            events = self._read_output_events_for_tasks(
+                conn, task.thread_key, (task.task_id,)
+            ).get(task.task_id, ())
+            children = self._read_children_for_tasks(conn, (task.task_id,)).get(
+                task.task_id, []
             )
-            children = [
-                _row_to_task(r)
-                for r in conn.execute(
-                    "SELECT * FROM tasks WHERE parent_task_id = ? "
-                    "ORDER BY created_at ASC LIMIT 128",
-                    (task.task_id,),
-                ).fetchall()
-            ]
             turns = (
                 turns_by_id.get(task.task_id)
                 if turns_by_id is not None
-                else find_turn_ranges_by_input_id(conn, [task]).get(task.task_id)
+                else find_turn_ranges_by_input_id(conn, [task]).get(
+                    task.task_id
+                )
             )
             return events, children, turns
 
@@ -192,7 +280,12 @@ class TimelineApi:
 
         def _snap_thread(
             conn: Any, _seq: int
-        ) -> tuple[list[TaskRecord], dict[str, tuple[int, int] | None]]:
+        ) -> tuple[
+            list[TaskRecord],
+            dict[str, tuple[int, int] | None],
+            dict[str, tuple[OutputEvent, ...]],
+            dict[str, list[TaskRecord]],
+        ]:
             tasks = [
                 _row_to_task(r)
                 for r in conn.execute(
@@ -203,13 +296,33 @@ class TimelineApi:
                     (tk, *_VISIBLE_KINDS, limit),
                 ).fetchall()
             ]
-            return tasks, find_turn_ranges_by_input_id(conn, tasks)
+            ids = [t.task_id for t in tasks]
+            turns_by_id = find_turn_ranges_by_input_id(conn, tasks)
+            events_by_id = self._read_output_events_for_tasks(conn, tk, ids)
+            children_by_id = self._read_children_for_tasks(conn, ids)
+            return tasks, turns_by_id, events_by_id, children_by_id
 
-        _, (tasks, turns_by_id) = await self._deps.ledger.read_snapshot_locked(
-            _snap_thread
+        (
+            _,
+            (tasks, turns_by_id, events_by_id, children_by_id),
+        ) = await self._deps.ledger.read_snapshot_locked(_snap_thread)
+        store = _resolve_store(self._deps)
+
+        async def _load_raw(t: TaskRecord) -> tuple[Any, ...]:
+            tr = turns_by_id.get(t.task_id)
+            if store is None or tr is None or not t.session_id:
+                return ()
+            return tuple(
+                await store.load_turn_range(t.session_id, tr[0], tr[1])
+            )
+
+        raw_by_id = await asyncio.gather(*(_load_raw(t) for t in tasks))
+        built = await asyncio.to_thread(
+            self._project_batch, tasks, raw_by_id, events_by_id, children_by_id
         )
-        built = [await self._load_one(t, turns_by_id) for t in tasks]
         timelines = [p for p, _ in built]
-        body = build_thread_timeline(timelines, task_parts=[pt for _, pt in built])
+        body = build_thread_timeline(
+            timelines, task_parts=[pt for _, pt in built]
+        )
         body["thread_key"] = tk
         return JSONResponse(body)

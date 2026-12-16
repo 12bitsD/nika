@@ -21,7 +21,9 @@ from datetime import datetime
 from typing import Any
 
 from nika.contracts import TASK_TERMINAL_STATUSES, OutputEvent, TaskStatus
-from nika.storage.ledger_records import TaskRecord
+from nika.storage.ledger_records import (
+    TaskRecord,
+)
 
 PHASE_ORDER = (
     "queued",
@@ -241,6 +243,10 @@ def _child_active_span(
 
 
 def _termination(task: TaskRecord) -> str:
+    if task.stop_reason == "parent_cancel":
+        return "parent_cancelled"
+    if task.stop_reason == "approval_reject":
+        return "approval_rejected"
     if task.stop_reason:
         return "user_stopped"
     if task.status == TaskStatus.INTERRUPTED:
@@ -521,7 +527,11 @@ def _resolve_run_start(
 
 
 def _open_tool_spans(
-    raw_events: Sequence[Any], span_end: float, *, terminal: bool
+    raw_events: Sequence[Any],
+    span_end: float,
+    *,
+    terminal: bool,
+    output_events: Sequence[OutputEvent] = (),
 ) -> list[_ToolSpan]:
     """In-flight tool/call events without a closing tool/result yet.
 
@@ -530,10 +540,25 @@ def _open_tool_spans(
     post-crash downtime is never fabricated as tool_exec.
     """
     open_tools: dict[tuple[int, int, str], _ToolSpan] = {}
-    last_ts = 0.0
+    final_ts = (
+        max(
+            max(
+                (
+                    parse_ts_ms(str(getattr(ev, "occurred_at", "") or ""))
+                    for ev in raw_events
+                ),
+                default=0.0,
+            ),
+            max(
+                (parse_ts_ms(oe.created_at) for oe in output_events),
+                default=0.0,
+            ),
+        )
+        if terminal
+        else 0.0
+    )
     for ev in raw_events:
         ts = parse_ts_ms(str(getattr(ev, "occurred_at", "") or ""))
-        last_ts = max(last_ts, ts)
         et = str(getattr(ev, "event_type", "") or "")
         if et not in ("tool/call", "tool/result", "reconciliation/result"):
             continue
@@ -547,7 +572,10 @@ def _open_tool_spans(
         )
         if et == "tool/call":
             if ts > 0:
-                end = span_end if not terminal else max(ts, min(last_ts, span_end))
+                upper = final_ts if final_ts > 0 else ts
+                end = (
+                    span_end if not terminal else max(ts, min(upper, span_end))
+                )
                 open_tools[key] = _ToolSpan(
                     name=str(payload.get("name") or ""),
                     call_id=key[2],
@@ -578,7 +606,12 @@ def build_task_timeline_with_parts(
     models, tools, turns = _extract_spans(traces)
     live_open = not terminal and task.status != TaskStatus.QUEUED
     tools.extend(
-        _open_tool_spans(raw_events, span_end, terminal=not live_open)
+        _open_tool_spans(
+            raw_events,
+            span_end,
+            terminal=not live_open,
+            output_events=output_events,
+        )
     )
     oe_start, approval_spans = _output_window(output_events, span_end)
     turn_starts = [s for s, _e, _st in turns if s > 0]
@@ -685,6 +718,12 @@ def _build_notes(
         )
     if term == "user_stopped":
         notes.append(f"Stopped by user ({task.stop_reason}).")
+    elif term == "parent_cancelled":
+        notes.append("Cancelled along with its parent task (parent_cancel).")
+    elif term == "approval_rejected":
+        notes.append(
+            "Stopped because the approval request was rejected (approval_reject)."
+        )
     elif term == "process_interrupted":
         notes.append(
             "Turn was interrupted (e.g. daemon restart or crash before final); "
@@ -698,7 +737,8 @@ def _build_notes(
 def build_thread_timeline(
     task_timelines: Sequence[Mapping[str, Any]],
     *,
-    task_parts: Sequence[Mapping[str, Sequence[tuple[float, float]]]] | None = None,
+    task_parts: Sequence[Mapping[str, Sequence[tuple[float, float]]]]
+    | None = None,
 ) -> dict[str, Any]:
     """Aggregate task timelines into a thread-level precedence union.
 
@@ -828,8 +868,10 @@ def _session_accepted_turns(
         return {}
     found: dict[str, int] = {}
     try:
-        if window is not None:
-            _scan_accepted_window(conn, session_id, wanted, found, window)
+        if window is None:
+            _scan_accepted_window(conn, session_id, wanted, found, None)
+            return found
+        _scan_accepted_window(conn, session_id, wanted, found, window)
         missing = wanted - found.keys()
         if missing:
             _scan_accepted_window(conn, session_id, missing, found, None)
@@ -863,6 +905,10 @@ def find_turn_ranges_by_input_id(
     """
     by_session: dict[str, list[TaskRecord]] = {}
     for task in tasks:
+        if task.status == TaskStatus.QUEUED:
+            # Queued tasks have not entered the agent loop yet, so there is no
+            # input/accepted event to find (avoid a full-session scan).
+            continue
         if task.session_id and _task_input_id_candidates(task):
             by_session.setdefault(task.session_id, []).append(task)
     accepted: dict[str, dict[str, int]] = {}
