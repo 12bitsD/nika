@@ -33,7 +33,7 @@ async def _run(
         build_openai_provider,
         load_provider_settings,
     )
-    from nika.skill_rsi import run_proposal_rsi_ab
+    from nika.skills.skill_rsi import run_proposal_rsi_ab
 
     settings = load_provider_settings(os.environ, cfg_path)
     http = build_http_client(settings)

@@ -26,15 +26,15 @@ from nika.contracts import (
     SpecialistId,
     TaskKind,
 )
-from nika.delivery import SchedulerDeps
-from nika.feishu import RecordedFeishuTransport
-from nika.scheduler import NikaScheduler
-from nika.team_ops import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.scheduler import NikaScheduler
+from nika.runtime.team_ops import (
     TurnTelemetry,
     extract_turn_telemetry,
     format_execution_receipt,
 )
-from nika.tools import NikaToolRuntime
 from tests.support import (
     REPO_ROOT,
     LocalPocketContractServer,
@@ -269,7 +269,7 @@ class _ParallelDispatchProvider:
 async def test_dispatch_task_parallel_fanout_structured_brief_and_receipts(
     tmp_path: Path,
 ) -> None:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     provider = _ParallelDispatchProvider()
     runtime = NikaToolRuntime()
     srv = LocalPocketContractServer(agent_token="tok")
@@ -430,7 +430,7 @@ class _TeamCtlAndReceiptProvider:
 async def test_team_ctl_roster_inspect_and_real_tool_telemetry(
     tmp_path: Path,
 ) -> None:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     ws_dir = tmp_path / "ws"
     ws_dir.mkdir(parents=True, exist_ok=True)
     sample = ws_dir / "sample.py"
@@ -494,7 +494,7 @@ async def test_team_ctl_roster_inspect_and_real_tool_telemetry(
 async def test_team_ctl_rejects_non_main_and_pack_loads_team_ops_skill(
     tmp_path: Path,
 ) -> None:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     runtime = NikaToolRuntime()
     srv = LocalPocketContractServer(agent_token="tok")
     try:
@@ -555,7 +555,7 @@ async def test_team_ctl_rejects_non_main_and_pack_loads_team_ops_skill(
 async def test_team_ctl_queue_lists_running_and_waiting_messages(
     tmp_path: Path,
 ) -> None:
-    from nika.ledger_records import ChildTaskSpec
+    from nika.storage.ledger_records import ChildTaskSpec
 
     storage = build_ledger_store(tmp_path / "tc_queue.db")
     runtime = NikaToolRuntime()

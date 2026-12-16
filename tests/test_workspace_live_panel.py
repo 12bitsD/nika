@@ -16,15 +16,15 @@ import httpx
 import pytest
 from nextloop import EventType, NewEvent
 
-from nika import workspace_browser as wb_module
-from nika.auth import SingleUserAuth, write_auth_hash
 from nika.contracts import TaskKind
-from nika.db import NikaLedger
-from nika.events import OutputEventBus, _format_step_tools
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.workspace_browser import (
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus, _format_step_tools
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace import workspace_browser as wb_module
+from nika.workspace.workspace_browser import (
     WorkspaceActivityTracker,
     WorkspaceGitReader,
     WorkspaceUnavailable,
@@ -55,7 +55,7 @@ async def _live_client(
 ) -> tuple[httpx.AsyncClient, NikaLedger, OutputEventBus]:
     db_dir = tmp_path / "db_live"
     db_dir.mkdir(exist_ok=True)
-    ledger = NikaLedger(db_dir / "nika.db")
+    ledger = NikaLedger(db_dir / "nika.storage.db")
     bus = OutputEventBus(ledger)
     auth = SingleUserAuth.from_file(
         write_auth_hash(tmp_path / "auth_live.json", "pass-123")

@@ -47,9 +47,8 @@ from nika.contracts import (
     ReplyTarget,
     SpecialistId,
 )
+from nika.core.tool_disclosure import DisclosureToolRuntime
 from nika.daemon.assembly import _assemble_serve_tool_runtime
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
@@ -60,13 +59,14 @@ from nika.eval.runner import (
     build_openai_provider,
     load_provider_settings,
 )
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import RecordedFeishuTransport
-from nika.ledger_records import TaskRecord
-from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import NikaScheduler
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import TaskRecord
 from nika.tool_compact import CompactToolRuntime
-from nika.tool_disclosure import DisclosureToolRuntime
+from nika.workspace.extensions import FilesystemExtensionEngine
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 

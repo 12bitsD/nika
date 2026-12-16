@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from nika.contracts import OutputEvent
-from nika.history_view import compact_history_events
+from nika.runtime.history_view import compact_history_events
 from tests.support import REPO_ROOT
 from tests.support import STATIC_URI as _STATIC
 from tests.support import run_web_module as _run_node
@@ -119,10 +119,10 @@ def test_prompt_navigator_indexes_inputs_filters_agent_and_jumps() -> None:
 
 
 def test_workbench_shell_has_prompt_rail_and_fluid_wide_breakpoints() -> None:
-    html = (REPO_ROOT / "src/nika/static/index.html").read_text(
+    html = (REPO_ROOT / "src/nika/web/static/index.html").read_text(
         encoding="utf-8"
     )
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     assert 'id="promptNavBtn"' in html
@@ -201,8 +201,8 @@ async def test_preview_bridge_step_advance_emits_no_unawaited_warning(
 
     from nextloop import PreviewEvent, PreviewKind
 
-    from nika.db import NikaLedger
-    from nika.events import OutputEventBus, UnifiedPreviewBridge
+    from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
+    from nika.storage.db import NikaLedger
 
     ledger = NikaLedger(tmp_path / "bridge.db")
     bridge = UnifiedPreviewBridge(
@@ -238,7 +238,7 @@ async def test_preview_bridge_step_advance_emits_no_unawaited_warning(
 
 
 def test_composer_bottom_aligns_with_feed_column_when_rail_open() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     assert ".studio-body.prompt-nav-closed ~ .studio-bottom" in css

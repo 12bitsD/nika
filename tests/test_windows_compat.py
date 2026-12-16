@@ -15,15 +15,10 @@ from typing import Any
 import pytest
 
 from nika import proc as proc_module
-from nika import watches as watches_module
-from nika import wiki as wiki_module
-from nika import workspace_browser as wb_module
+from nika.core.tools import NikaToolRuntime
 from nika.daemon import lifecycle as lifecycle_module
-from nika.ledger_records import WatchRecord
-from nika.proc import BoundedProcessResult, run_bounded_process
-from nika.tools import NikaToolRuntime
-from nika.web_ui import _STATIC_DIR
-from nika.wiki import (
+from nika.memory import wiki as wiki_module
+from nika.memory.wiki import (
     WikiUpsertSpec,
     _atomic_write_nofollow,
     _read_file_nofollow,
@@ -31,8 +26,13 @@ from nika.wiki import (
     format_read_slice,
     register_read_tool,
 )
-from nika.workspace import WorkspaceMount, register_workspace_tools
-from nika.workspace_browser import (
+from nika.proc import BoundedProcessResult, run_bounded_process
+from nika.storage.ledger_records import WatchRecord
+from nika.watch import watches as watches_module
+from nika.web.web_ui import _STATIC_DIR
+from nika.workspace import workspace_browser as wb_module
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace.workspace_browser import (
     EffectiveRoot,
     WorkspaceFsError,
     read_raw_file,
@@ -476,9 +476,9 @@ def test_runtime_spec_and_package_data_cover_static_assets() -> None:
         (repo / "pyproject.toml").read_text(encoding="utf-8")
     )
     patterns = pyproject["tool"]["setuptools"]["package-data"]["nika"]
-    assert "static/*" in patterns
-    assert "static/vendor/*" in patterns
-    assert "static/vendor/fonts/*" in patterns
+    assert "web/static/*" in patterns
+    assert "web/static/vendor/*" in patterns
+    assert "web/static/vendor/fonts/*" in patterns
     for rel in (
         "index.html",
         "app.js",
@@ -509,7 +509,7 @@ def test_resolve_dir_nofollow_rejects_ads_and_trailing_dot_segments(
 ) -> None:
     import pytest
 
-    from nika.workspace import resolve_dir_nofollow
+    from nika.workspace.workspace import resolve_dir_nofollow
 
     for bad in ("a:b", "a/b", "a\\b", "dir.", "dir ", ".. "):
         with pytest.raises(PermissionError):

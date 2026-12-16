@@ -19,10 +19,10 @@ import httpx
 import pytest
 from nextloop import EventType, NewEvent, SQLiteEventStore
 
-from nika.auth import SingleUserAuth, write_auth_hash
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import assert_process_died
 
 ROUTES = (
@@ -54,8 +54,8 @@ async def _ws_env(
         auth = SingleUserAuth.from_file(auth_file)
     db_dir = tmp_path / "db"
     db_dir.mkdir(exist_ok=True)
-    ledger = NikaLedger(db_dir / "nika.db")
-    store = SQLiteEventStore(str(db_dir / "nika.db")) if init_store else None
+    ledger = NikaLedger(db_dir / "nika.storage.db")
+    store = SQLiteEventStore(str(db_dir / "nika.storage.db")) if init_store else None
     deps = HttpDaemonDeps(
         feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         auth=auth,
@@ -329,8 +329,8 @@ async def test_32_segments_accepted(tmp_path: Path) -> None:
         "secrets.env",
         "secrets.toml",
         "credentials.json",
-        "nika.db",
-        "nika.db-wal",
+        "nika.storage.db",
+        "nika.storage.db-wal",
         ".git/config",
         ".NIKA/config.toml",
         "node_modules/x/index.js",
@@ -975,7 +975,7 @@ async def test_touched_files_from_parent_child_and_stream(
         p.write_text("x\n")
     db_dir = tmp_path / "db"
     db_dir.mkdir()
-    store = SQLiteEventStore(str(db_dir / "nika.db"))
+    store = SQLiteEventStore(str(db_dir / "nika.storage.db"))
     calls: list[tuple[str, str]] = [
         ("write", json.dumps({"path": "src/a.py", "content": "x"})),
         ("edit", json.dumps({"path": str(ws / "src/b.py")})),
@@ -1201,7 +1201,7 @@ async def test_old_git_without_attr_source_blocks_local_filters(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Git < 2.40 ignores GIT_ATTR_SOURCE; local filter drivers must degrade."""
-    from nika import workspace_browser as wb
+    from nika.workspace import workspace_browser as wb
 
     async def _fake_version(
         self: wb.WorkspaceGitReader, eff: wb.EffectiveRoot
@@ -1265,7 +1265,7 @@ async def test_empty_git_info_attributes_degrades(tmp_path: Path) -> None:
 async def test_touched_off_loop_recent_window_and_no_ledger_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika import workspace_browser as wb
+    from nika.workspace import workspace_browser as wb
 
     ws = tmp_path / "ws_busy"
     ws.mkdir()
@@ -1622,8 +1622,8 @@ async def test_raw_filename_sanitized_in_content_disposition(
 async def test_attachment_download_has_nosniff_and_sandbox_csp(
     tmp_path: Path,
 ) -> None:
-    from nika.attachments import AttachmentStore
-    from nika.http_app import NikaHttpServer
+    from nika.core.attachments import AttachmentStore
+    from nika.web.http_app import NikaHttpServer
 
     store = AttachmentStore(tmp_path / "atts")
     ref = store.save_bytes(
@@ -1853,7 +1853,7 @@ async def test_worktree_gitdir_browse_card_diff_and_anchor_clamp(
 ) -> None:
     from types import SimpleNamespace
 
-    from nika.worktrees import WorktreeManager
+    from nika.workspace.worktrees import WorktreeManager
 
     repos = tmp_path / "repos"
     repo = repos / "demo"
@@ -1874,7 +1874,7 @@ async def test_worktree_gitdir_browse_card_diff_and_anchor_clamp(
     (home / "secret.txt").write_text("TOP_SECRET\n")
 
     mgr = WorktreeManager(home, workspace_roots=(repos,))
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     await ledger.set_thread_workspace("web:wt", "demo")
     info = await mgr.ensure("web:wt", await ledger.get_thread("web:wt"))
     assert info is not None
@@ -1886,7 +1886,7 @@ async def test_worktree_gitdir_browse_card_diff_and_anchor_clamp(
 
     auth_file = write_auth_hash(tmp_path / "auth.json", "pass-123")
     auth = SingleUserAuth.from_file(auth_file)
-    from nika.events import OutputEventBus
+    from nika.runtime.events import OutputEventBus
 
     bus = OutputEventBus(ledger)
     sched = SimpleNamespace(_deps=SimpleNamespace(worktrees=mgr))
@@ -2048,7 +2048,7 @@ async def test_raw_authorizes_thread_touched_scratch_dir_and_reports_workspace_r
     (nika_home / "secrets.env").write_text("TOKEN=secret\n", encoding="utf-8")
 
     auth = SingleUserAuth.from_file(write_auth_hash(tmp_path / "auth.json", "pw"))
-    ledger = NikaLedger(tmp_path / "db" / "nika.db")
+    ledger = NikaLedger(tmp_path / "db" / "nika.storage.db")
     # Persisted step event only (no in-memory OutputEventBus emit), mimicking
     # a daemon restart after the agent wrote the HTML report.
     await ledger.append_output_event(
@@ -2160,7 +2160,7 @@ async def test_scratch_symlink_alias_authorized_and_escape_rejected(
 ) -> None:
     import sqlite3
 
-    from nika.workspace_browser import (
+    from nika.workspace.workspace_browser import (
         authorized_scratch_dirs,
         collect_thread_scratch_paths,
     )
@@ -2194,7 +2194,7 @@ async def test_scratch_symlink_alias_authorized_and_escape_rejected(
     assert authorized_scratch_dirs(real_scratch, [escape_hint]) == []
 
     auth = SingleUserAuth.from_file(write_auth_hash(tmp_path / "auth.json", "pw"))
-    ledger = NikaLedger(tmp_path / "db" / "nika.db")
+    ledger = NikaLedger(tmp_path / "db" / "nika.storage.db")
     for idx, hint in enumerate((alias_report, traversal_hint, escape_hint)):
         await ledger.append_output_event(
             thread_key="web:sym-card",
@@ -2264,7 +2264,7 @@ async def test_scratch_symlink_alias_authorized_and_escape_rejected(
 def test_browse_target_authorization_policy_scoped_to_own_card(
     tmp_path: Path,
 ) -> None:
-    from nika.workspace_browser import (
+    from nika.workspace.workspace_browser import (
         WorkspaceUnavailable,
         resolve_thread_browse_target,
     )
@@ -2280,7 +2280,7 @@ def test_browse_target_authorization_policy_scoped_to_own_card(
     sc_root = home / "scratch"
     (sc_root / "card-a" / "sub").mkdir(parents=True)
     (sc_root / "other-card").mkdir(parents=True)
-    (home / "nika.db").write_text("db", encoding="utf-8")
+    (home / "nika.storage.db").write_text("db", encoding="utf-8")
 
     def allowed(target: Path, **kw: object) -> bool:
         eff = resolve_thread_browse_target(
@@ -2316,7 +2316,7 @@ async def test_card_changes_covers_all_states_and_excludes_reverts(
 ) -> None:
     import asyncio
 
-    from nika.workspace_browser import (
+    from nika.workspace.workspace_browser import (
         WorkspaceGitReader,
         WorkspaceUnavailable,
         resolve_effective_root,

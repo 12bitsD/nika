@@ -10,13 +10,13 @@ from typing import Any, cast
 
 import httpx
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_sse import (
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_sse import (
     _DELTA_COALESCE_MAX_BYTES,
     _replay_since,
     _sse_event_stream,
@@ -328,7 +328,7 @@ async def test_live_micro_batch_coalesces_queued_deltas_without_loss(
     ledger = NikaLedger(tmp_path / "live.db")
     bus = OutputEventBus(ledger)
     try:
-        from nika.http_sse import _live_sse_event_stream
+        from nika.web.http_sse import _live_sse_event_stream
 
         async with bus.subscribe("web:coal") as queue:
             for i in range(40):
@@ -375,7 +375,7 @@ async def test_live_micro_batch_stops_on_overflow_and_drains_exactly_once(
             assert first.seq == 45
             # Drain one batch from the already-overflowed queue: must replay
             # from seq=1 rather than skip the dropped gap.
-            from nika.http_sse import _live_sse_event_stream
+            from nika.web.http_sse import _live_sse_event_stream
 
             chunks: list[bytes] = []
             async for chunk in _live_sse_event_stream(
