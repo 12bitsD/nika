@@ -19,8 +19,6 @@ import pytest
 from nextloop import SQLiteEventStore
 
 import nika.cli as nika_cli
-from nika.attachments import AttachmentStore
-from nika.auth import write_auth_hash
 from nika.config import (
     FeishuConfig,
     ModelEntry,
@@ -33,20 +31,22 @@ from nika.config import (
     load_nika_config,
 )
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind
+from nika.core.attachments import AttachmentStore
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     _assemble_serve_tool_runtime,
     _build_routing_provider_graph,
     _select_feishu_transport,
     _serve_available_tool_names,
 )
+from nika.daemon.im_runtime import FeishuBridgeSupervisor
 from nika.daemon.lifecycle import ServeSpec
-from nika.db import NikaLedger
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import LarkApiFeishuTransport
-from nika.http_app import NikaHttpServer
-from nika.im_runtime import FeishuBridgeSupervisor
-from nika.tools import NikaToolRuntime
-from nika.wiki_registry import WikiRegistry
+from nika.im.feishu import LarkApiFeishuTransport
+from nika.memory.wiki_registry import WikiRegistry
+from nika.storage.db import NikaLedger
+from nika.web.auth import write_auth_hash
+from nika.web.http_app import NikaHttpServer
+from nika.workspace.extensions import FilesystemExtensionEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -55,7 +55,7 @@ def _cfg(tmp_path: Path, **overrides: Any) -> NikaConfig:
     base = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path / "home",
-            db_path=tmp_path / "home" / "nika.db",
+            db_path=tmp_path / "home" / "nika.storage.db",
             memory_dir=tmp_path / "home" / "memory",
             extensions_dir=tmp_path / "home" / "extensions",
             attachments_dir=tmp_path / "home" / "attachments",
@@ -589,7 +589,7 @@ def test_pyproject_exposes_project_urls() -> None:
 async def test_sighup_hot_enable_refreshes_http_schedule_and_pocket(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika.schedules import ScheduleRunner
+    from nika.watch.schedules import ScheduleRunner
 
     home = tmp_path / "home"
     home.mkdir()
@@ -877,7 +877,7 @@ async def test_top_talent_repo_read_message_and_backend_hint(
     tmp_path: Path,
 ) -> None:
     from nika.daemon.assembly import _tool_backend_hint
-    from nika.wiki import register_read_tool
+    from nika.memory.wiki import register_read_tool
 
     work = tmp_path / "work"
     work.mkdir()

@@ -7,10 +7,10 @@ from typing import Any
 
 import pytest
 
-from nika.bash_guard import dangerous_bash_reason, register_bash_guard
 from nika.contracts import ApprovalScope
-from nika.ledger_records import _approval_scope_from_text
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.storage.ledger_records import _approval_scope_from_text
+from nika.workspace.bash_guard import dangerous_bash_reason, register_bash_guard
 
 
 @pytest.mark.parametrize(
@@ -48,7 +48,7 @@ def test_dangerous_bash_commands_are_flagged(cmd: str) -> None:
 
 
 def test_specialists_guard_allows_reads_and_blocks_writes(tmp_path: Path) -> None:
-    from nika.bash_guard import protected_specialists_reason
+    from nika.workspace.bash_guard import protected_specialists_reason
 
     home_spec = tmp_path / ".nika" / "specialists"
     repo_spec = tmp_path / "repo" / "specialists"
@@ -123,7 +123,7 @@ async def test_bash_guard_requires_and_consumes_one_time_approval() -> None:
             mode=ToolExecutionMode.EXCLUSIVE,
             effect=ToolEffect.NON_IDEMPOTENT,
         ),
-        _bash,
+        _bash,  # type: ignore[arg-type]
     )
     blocked = await runtime.invoke_direct(
         "bash", {"command": "git push --force"}, session_id="s_bash"
@@ -157,10 +157,9 @@ async def test_bash_guard_requires_and_consumes_one_time_approval() -> None:
 async def test_bash_denial_summary_maps_to_approval_scope_on_need_decision(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
-
     from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-    from nika.orchestration import register_specialist_orchestration
+    from nika.runtime.orchestration import register_specialist_orchestration
+    from tests.support import build_ledger_store
 
     storage = build_ledger_store(tmp_path / "approval.db")
     runtime = NikaToolRuntime()

@@ -9,19 +9,20 @@ from pathlib import Path
 
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..attachments import AttachmentStore
-from ..config import NikaConfig
-from ..db import NikaLedger
-from ..dreaming import (
+from nika.config import NikaConfig
+from nika.core.attachments import AttachmentStore
+from nika.memory.wiki_registry import WikiRegistry
+from nika.models.models import RoutingModelProvider
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import NikaLedger
+
+from .dreaming import (
     DreamingEngine,
     DreamingProposal,
     SessionDreamingEngine,
     make_model_analyzer,
     make_session_analyzer,
 )
-from ..models import RoutingModelProvider
-from ..trace_tools import purge_eligible_threads
-from ..wiki_registry import WikiRegistry
 
 
 def _build_dreaming_engine(

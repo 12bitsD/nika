@@ -15,12 +15,6 @@ from nextloop import (
     ToolCall,
     ToolContext,
 )
-from support import (
-    RecordedFeishuTransport,
-    build_ledger_store,
-    load_integration_packs,
-    make_scheduler_deps,
-)
 
 from nika.contracts import (
     IngressEnvelope,
@@ -30,15 +24,21 @@ from nika.contracts import (
     SpecialistId,
     TaskKind,
 )
-from nika.delivery import SchedulerDeps
-from nika.ledger_records import ChildTaskSpec, ThreadRecord
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.workspace import WorkspaceMount, register_workspace_tools
-from nika.worktrees import (
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec, ThreadRecord
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace.worktrees import (
     WorktreeError,
     WorktreeManager,
     register_worktree_tools,
+)
+from tests.support import (
+    RecordedFeishuTransport,
+    build_ledger_store,
+    load_integration_packs,
+    make_scheduler_deps,
 )
 
 
@@ -379,7 +379,7 @@ async def test_scheduler_injects_worktree_context_and_receipt(
         SchedulerDeps(
             ledger=storage.ledger,
             store=storage.store,
-            provider=_CoderProvider(),  # type: ignore[arg-type]
+            provider=_CoderProvider(),
             runtime=runtime,
             packs=load_integration_packs(runtime),
             feishu_transport=RecordedFeishuTransport(),

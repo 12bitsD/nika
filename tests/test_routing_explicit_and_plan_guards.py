@@ -11,9 +11,7 @@ from typing import Any, cast
 
 import httpx
 from nextloop import Completed, SQLiteEventStore, ToolCall
-from support import StaticModelProvider
 
-from nika.auth import SingleUserAuth
 from nika.config import NikaConfig, _parse_runtime, load_nika_config
 from nika.contracts import (
     IngressEnvelope,
@@ -24,14 +22,16 @@ from nika.contracts import (
 )
 from nika.daemon.assembly import build_configured_serve_runtime
 from nika.daemon.maintenance import _build_dreaming_engine
-from nika.db import NikaLedger
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.model_catalog import CatalogEntry, ModelCatalogStore
 from nika.model_routes import ModelRouteStore
-from nika.models import RoutingModelProvider
-from nika.scheduler import NikaScheduler, SchedulerDeps
+from nika.models.models import RoutingModelProvider
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.extensions import FilesystemExtensionEngine
+from tests.support import StaticModelProvider
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 

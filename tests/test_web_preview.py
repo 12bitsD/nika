@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _DRAWER_SHIM = r"""
 FakeEl.prototype.removeAttribute = function(k) { delete this.attrs[k]; delete this[k]; };
