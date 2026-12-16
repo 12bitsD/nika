@@ -225,6 +225,7 @@ function makeWorld() {{
       return new Promise((resolve) => pendingHist.push({{
         url,
         resolve: (data) => resolve({{ ok: true, json: async () => data || HIST }}),
+        resolveRaw: (resp) => resolve(resp),
       }}));
     }},
     eventSourceFactory: (url) => {{
@@ -890,7 +891,8 @@ w.feed.applyEvent({
 threadStore.bumpLocal(TK);
 w.pendingHist[w.pendingHist.length - 1].resolve({
   ...HIST,
-  turns: [{ ...HIST.turns[0], status: 'need_decision' }],
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 410 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
   events: [
     {
       seq: 410, thread_key: TK, kind: 'need_decision',
@@ -1021,3 +1023,359 @@ process.stdout.write(JSON.stringify({
     assert out["timerPendingAtEnd"] is False
     assert out["sseOpenAtEnd"] == 1
     assert out["epoch"] == "ep2"
+
+
+def test_open_running_turns_converge_to_terminal_on_background_history() -> None:
+    """Bug A: hydrated running turns that missed their terminal SSE events must
+    converge (body, card status/summary, activeTasks) when a background
+    /history refresh delivers the terminal snapshot."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running' }, HIST.turns[1]],
+  events: [HIST.events[1]],
+});
+await p0;
+await settle();
+const before = {
+  active: w.feed.activeTasks.has('task_ingress_main'),
+  cardRunning: w.feed.turns.get('task_disp_tt').dispatchCard.state.status,
+};
+// Background reload delivers both turns terminal WITH their events.
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 220,
+  activity_seq: 220,
+  turns: [
+    { ...HIST.turns[0], status: 'done', last_seq: 210, completed_at: '2026-12-16T16:44:00+00:00' },
+    { ...HIST.turns[1], status: 'done', report_status: 'done', summary_preview: '形式化报告已完成', last_seq: 215 },
+  ],
+  events: [
+    { seq: 210, thread_key: TK, kind: 'final', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { text: '最终回复已送达' } },
+    { seq: 215, thread_key: TK, kind: 'agent_report', task_id: 'task_disp_tt', session_id: 'sess_tt_1', specialist: 'top_talent', payload: { text: '形式化报告已完成', report_status: 'done', status: 'done' } },
+  ],
+});
+await p1;
+await settle();
+const uWithEv = w.feed.turns.get('task_ingress_main');
+const dWithEv = w.feed.turns.get('task_disp_tt');
+const withEvents = {
+  terminal: uWithEv.terminal,
+  active: w.feed.activeTasks.size,
+  text: uWithEv.composeText(),
+  card: dWithEv.dispatchCard.state.status,
+  summary: dWithEv.dispatchCard.state.summary,
+};
+// Second background reload has terminal turn rows WITHOUT body events.
+const p2 = w.nav.open('web:other');
+w.pendingHist[2].resolve({ ...HIST, turns: [], events: [], agents: [] });
+await p2;
+await settle();
+const p3 = w.nav.open(TK);
+w.pendingHist[3].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running' }, HIST.turns[1]],
+  events: [],
+});
+await p3;
+await settle();
+const p4 = w.nav.reloadCurrent();
+w.pendingHist[4].resolve({
+  ...HIST,
+  latest_seq: 230,
+  turns: [
+    { ...HIST.turns[0], status: 'done', last_seq: 225, completed_at: '2026-12-16T16:44:00+00:00' },
+    { ...HIST.turns[1], status: 'done', report_status: 'done', summary_preview: '仅快照摘要', last_seq: 228 },
+  ],
+  events: [],
+});
+await p4;
+await settle();
+const u1 = w.feed.turns.get('task_ingress_main');
+const d1 = w.feed.turns.get('task_disp_tt');
+process.stdout.write(JSON.stringify({
+  before,
+  withEvents,
+  noEventTerminal: u1.terminal,
+  noEventActive: w.feed.activeTasks.size,
+  noEventCard: d1.dispatchCard.state.status,
+  noEventSummary: d1.dispatchCard.state.summary,
+}));
+"""
+    )
+    assert out["before"]["active"] is True
+    assert out["before"]["cardRunning"] == "running"
+    assert out["withEvents"]["terminal"] is True
+    assert out["withEvents"]["active"] == 0
+    assert "最终回复已送达" in out["withEvents"]["text"]
+    assert out["withEvents"]["card"] == "done"
+    assert out["withEvents"]["summary"] == "形式化报告已完成"
+    assert out["noEventTerminal"] is True
+    assert out["noEventActive"] == 0
+    assert out["noEventCard"] == "done"
+    assert out["noEventSummary"] == "仅快照摘要"
+
+
+def test_open_turn_converges_with_events_and_clears_stale_approval() -> None:
+    """Bug A: a live turn waiting on approval whose decision was made in
+    another tab must clear its stale approval bar and render the final text."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const approvals = [];
+w.feed.hooks.onApproval = (a) => approvals.push(a ? a.id : null);
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 180 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 180, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'ap_cross', text: '继续？' } },
+  ],
+});
+await p0;
+await settle();
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 230,
+  turns: [{ ...HIST.turns[0], status: 'done', last_seq: 220, completed_at: '2026-12-16T16:44:00+00:00' }],
+  events: [
+    { seq: 220, thread_key: TK, kind: 'final', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { text: '拍板后已完成' } },
+  ],
+});
+await p1;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  terminal: u.terminal,
+  approvalAfter: u.approval,
+  feedApprovalId: w.feed.approvalId,
+  lastApprovalHook: approvals.at(-1),
+  active: w.feed.activeTasks.has('task_ingress_main'),
+  waiting: w.feed.waitingTasks.has('task_ingress_main'),
+  text: u.composeText(),
+}));
+"""
+    )
+    assert out["terminal"] is True
+    assert out["approvalAfter"] is None
+    assert out["feedApprovalId"] == ""
+    assert out["lastApprovalHook"] is None
+    assert out["active"] is False
+    assert out["waiting"] is False
+    assert "拍板后已完成" in out["text"]
+
+
+def test_load_earlier_does_not_reactivate_turn_settled_by_live_sse() -> None:
+    """Bug B: an older loadEarlier page showing D1=running must not re-add D1
+    to activeTasks when live SSE already settled D1 while the fetch flew."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({
+    seq: 600, thread_key: TK, kind: 'final', task_id: 'task_disp_tt',
+    session_id: 'sess_tt_1', specialist: 'top_talent',
+    payload: { text: 'done already' },
+  }),
+});
+const terminalBefore = w.feed.turns.get('task_disp_tt').terminal;
+w.nav.deps.api = async () => ({
+  ok: true,
+  json: async () => ({
+    ...HIST,
+    latest_seq: 200,
+    turns: [HIST.turns[1]], // stale running snapshot of D1
+    events: [],
+    has_more_turns: false,
+  }),
+});
+const p = w.nav.loadEarlier('task_ingress_main');
+await p;
+await settle();
+process.stdout.write(JSON.stringify({
+  terminalBefore,
+  activeAfter: w.feed.activeTasks.has('task_disp_tt'),
+  activeSize: w.feed.activeTasks.size,
+}));
+"""
+    )
+    assert out["terminalBefore"] is True
+    assert out["activeAfter"] is False
+    assert out["activeSize"] == 1  # only task_disp_eval remains running
+
+
+def test_revalidation_survives_sse_error_while_history_fetch_in_flight() -> None:
+    """Bug C (race B): SSE drops while revalidation openHistory is in flight;
+    scheduleReconnect grabs the timer slot before onHistory runs. When history
+    returns retired ep1, the pending timer must still revalidate /history."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+w.pendingHist[0].resolve(HIST); // retired ep1 -> arms revalidation timer
+await settle();
+// Fire revalidation timer -> openHistory in flight (reconnectTimer is now null).
+const id1 = w.session.reconnectTimer;
+w.timers.get(id1).fn();
+w.timers.delete(id1);
+await settle();
+// Old SSE errors while openHistory is in flight -> scheduleReconnect takes timer.
+w.sseSources.filter((s) => !s.closed).at(-1).onerror();
+// Retired ep1 history arrives while reconnectTimer is held by scheduleReconnect.
+w.pendingHist[1].resolve(HIST);
+await settle();
+// Now fire the pending timer; it must re-request /history and converge to ep2.
+const id2 = w.session.reconnectTimer;
+const t2 = id2 !== null ? w.timers.get(id2) : null;
+if (t2) { w.timers.delete(id2); t2.fn(); }
+await settle();
+const requested = w.pendingHist.length;
+if (requested > 2) {
+  w.pendingHist[2].resolve({ ...HIST, epoch: 'ep2', latest_seq: 250 });
+}
+await settle();
+process.stdout.write(JSON.stringify({
+  requested,
+  retryEnd: w.session.retryFailures,
+  timerPending: w.session.reconnectTimer !== null,
+}));
+"""
+    )
+    assert out["requested"] == 3
+    assert out["retryEnd"] == 0
+    assert out["timerPending"] is False
+
+
+def test_revalidation_survives_transient_503_on_open_session() -> None:
+    """Bug C (race A): a 503 during background revalidation on an already-open
+    session must keep revalidating /history instead of only reconnecting SSE."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+w.pendingHist[0].resolve(HIST); // retired ep1
+await settle();
+// Retry 1 -> 503
+const id1 = w.session.reconnectTimer;
+w.timers.get(id1).fn();
+w.timers.delete(id1);
+await settle();
+w.pendingHist[1].resolveRaw({ ok: false, status: 503 });
+await settle();
+// Retry 2 -> current ep2
+const id2 = w.session.reconnectTimer;
+const t2 = id2 !== null ? w.timers.get(id2) : null;
+if (t2) { w.timers.delete(id2); t2.fn(); }
+await settle();
+const requested = w.pendingHist.length;
+if (requested > 2) {
+  w.pendingHist[2].resolve({ ...HIST, epoch: 'ep2', latest_seq: 260 });
+}
+await settle();
+process.stdout.write(JSON.stringify({
+  requested,
+  retryEnd: w.session.retryFailures,
+  timerPending: w.session.reconnectTimer !== null,
+}));
+"""
+    )
+    assert out["requested"] == 3
+    assert out["retryEnd"] == 0
+    assert out["timerPending"] is False
+
+
+def test_background_refresh_prunes_forked_ghost_but_keeps_local_and_older() -> (
+    None
+):
+    """Bug D: full-window background refresh removes turns forked away on the
+    server, while keeping older loadEarlier turns and unsent optimistic turns."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+// Simulate an older prepended turn from loadEarlier.
+const older = w.feed.ensureTurn('task_older', 'main', 'sess_old');
+older.addUserLine('更早的问题');
+w.feed.placeTurn(older, 5);
+older.firstSeq = 5;
+older.lastSeq = 8;
+// Simulate an unsent optimistic turn (no server seq yet).
+w.feed.appendUserMessage('刚发出还没落库', 'pending:optimistic', { specialist: 'main' });
+// Simulate a turn whose live SSE arrived after the snapshot cursor.
+w.feed.applyEvent({
+  seq: 900, thread_key: TK, kind: 'task_started', task_id: 'task_live_new',
+  session_id: 'sess_main_2', specialist: 'main',
+  payload: { status: 'running', kind: 'ingress', prompt: '刷新期间新到的轮次' },
+});
+const p = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST,
+  latest_seq: 300,
+  turns: [HIST.turns[0]], // D1/D2 forked away on server
+  events: HIST.events.filter((e) => e.task_id === 'task_ingress_main'),
+  has_more_turns: false,
+});
+await p;
+await settle();
+const keys = [...new Set([...w.feed.turns.values()].map((v) => v.key))];
+const domIds = w.feed.inner.children.map((c) => c.dataset?.taskId).filter(Boolean);
+process.stdout.write(JSON.stringify({ keys, domIds }));
+"""
+    )
+    assert "task_ingress_main" in out["keys"]
+    assert "task_older" in out["keys"]
+    assert "pending:optimistic" in out["keys"]
+    assert "task_live_new" in out["keys"]
+    assert "task_disp_tt" not in out["keys"]
+    assert "task_disp_eval" not in out["keys"]
+    assert "task_disp_tt" not in out["domIds"]
+
+
+def test_cold_replay_step_does_not_reactivate_terminal_snapshot_turn() -> None:
+    """Bug B (cold replay): when /history marks D1=done in turns[] but its
+    agent_report fell outside the event window, replaying D1's old step event
+    must not flip the card back to running or leak activeTasks."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [
+    HIST.turns[0],
+    { ...HIST.turns[1], status: 'done', report_status: 'done', summary_preview: 'd1 done', started_at: '2026-12-16T16:41:38+00:00', last_seq: 190 },
+    HIST.turns[2],
+  ],
+  events: [HIST.events[0], HIST.events[1], HIST.events[2]],
+  agents: [HIST.agents[0], { ...HIST.agents[1], status: 'done' }, HIST.agents[2]],
+});
+await p;
+await settle();
+const d1 = w.feed.turns.get('task_disp_tt');
+process.stdout.write(JSON.stringify({
+  cardStatus: d1.dispatchCard.state.status,
+  d1Active: w.feed.activeTasks.has('task_disp_tt'),
+}));
+"""
+    )
+    assert out["cardStatus"] == "done"
+    assert out["d1Active"] is False
+

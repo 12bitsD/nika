@@ -76,6 +76,40 @@ export class ThreadSession {
     this.lastSeq = Math.max(this.lastSeq, Number(seq) || 0);
   }
 
+  _backoffDelay() {
+    const backoff = Math.min(Math.max(this.retryFailures - 1, 0), 3);
+    return Math.min(15000, RECONNECT_MS * 2 ** backoff);
+  }
+
+  _isHistoryStale(ctx) {
+    return Boolean(ctx.handlers.isHistoryStale?.());
+  }
+
+  _scheduleRetry(ctx, delay, forceHistory = false) {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+    }
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.isCurrent(ctx)) {
+        return;
+      }
+      // Re-fetch /history on cold-open/retired-epoch retries OR while the last
+      // applied /history epoch is still behind threadStore.epoch (even if a
+      // plain SSE reconnect grabbed this timer slot while openHistory flew).
+      const needHistory =
+        forceHistory
+        || this.lastSeq === 0
+        || (this.retryFailures <= MAX_HISTORY_RETRIES && this._isHistoryStale(ctx));
+      if (needHistory) {
+        void this.openHistory(ctx, true);
+      } else if (!this.source) {
+        ctx.handlers.onConnState('connecting…');
+        this.connect(ctx);
+      }
+    }, delay);
+  }
+
   scheduleHistoryRetry(ctx, message, isRetry) {
     // Keep the initial loading indicator steady across bounded retry backoff;
     // terminal failure or close() ends it and leaves the error notice visible.
@@ -90,25 +124,7 @@ export class ThreadSession {
     if (!isRetry) {
       ctx.handlers.onError(message);
     }
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-    }
-    const backoff = Math.min(this.retryFailures - 1, 3);
-    const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (!this.isCurrent(ctx)) {
-        return;
-      }
-      if (this.lastSeq > 0) {
-        ctx.handlers.onConnState('connecting…');
-        this.connect(ctx);
-        return;
-      }
-      // Internal history retry: reuse ctx so retryFailures and backoff keep
-      // advancing instead of being reset by open()/begin().
-      void this.openHistory(ctx, true);
-    }, delay);
+    this._scheduleRetry(ctx, this._backoffDelay(), this._isHistoryStale(ctx));
   }
 
   open(threadKey, handlers) {
@@ -148,7 +164,7 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      if (this.reconnectTimer === null) {
+      if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
         this.retryFailures = 0;
       }
       this.connect(ctx);
@@ -170,14 +186,7 @@ export class ThreadSession {
     if (this.retryFailures > MAX_HISTORY_RETRIES) {
       return;
     }
-    const backoff = Math.min(this.retryFailures - 1, 3);
-    const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.isCurrent(ctx)) {
-        void this.openHistory(ctx, true);
-      }
-    }, delay);
+    this._scheduleRetry(ctx, this._backoffDelay(), true);
   }
 
   connect(ctx) {
@@ -191,7 +200,7 @@ export class ThreadSession {
     this.source = source;
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
-        if (this.reconnectTimer === null) {
+        if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
           this.retryFailures = 0;
         }
         ctx.handlers.onConnState('live');
@@ -225,15 +234,9 @@ export class ThreadSession {
 
   scheduleReconnect(ctx) {
     if (this.reconnectTimer !== null) {
-      // Reuse the in-flight history revalidation/retry timer: its callback
-      // reloads history and reconnects SSE (or retries via scheduleHistoryRetry).
+      // Reuse the in-flight history revalidation/retry timer.
       return;
     }
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.isCurrent(ctx) && !this.source) {
-        this.connect(ctx);
-      }
-    }, RECONNECT_MS);
+    this._scheduleRetry(ctx, RECONNECT_MS);
   }
 }

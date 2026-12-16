@@ -33,6 +33,16 @@ Invariants checked on every reachable state:
       backfilled with need_decision exposes its pending approval.
   I9 (Revalidation survives SSE drop): an SSE error while a revalidation timer
       is pending never cancels/replaces that history revalidation timer.
+  I10 (Open-turn convergence): a hydrated running/approval turn converges to its
+      authoritative terminal/approval snapshot on full /history refresh
+      (clearing activeTasks, stale approvals, and syncing dispatch cards).
+  I11 (No zombie activeTasks): a stale loadEarlier page never re-adds a turn
+      already settled by live SSE back into activeTasks.
+  I12 (Revalidation liveness): once retired-epoch revalidation has started and
+      retries remain, a stale /history epoch never leaves the session without
+      either a pending /history request or an armed revalidation timer.
+  I13 (No ghost turns): a full current-epoch /history refresh prunes turns
+      forked/rolled back on the server while keeping older/optimistic/live turns.
 
 Mutation tests re-run the exact same BFS against minimally mutated copies of the
 production modules and require a shortest counterexample for each mutant.
@@ -44,6 +54,7 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -87,19 +98,21 @@ async function runVariant(label, staticDir) {
   globalThis.history = { replaceState() {} };
   globalThis.location = { hash: '#web:A' };
 
-  function threadData(full) {
+  function threadData(full, { finished = false, forked = false } = {}) {
     const u = {
       task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress',
-      status: 'done', prompt: 'hi from user', sender: 'user', sender_specialist: '',
+      status: finished ? 'done' : 'running', prompt: 'hi from user', sender: 'user', sender_specialist: '',
       created_at: '2026-12-16T16:39:31Z', updated_at: '2026-12-16T16:42:17Z',
-      completed_at: '2026-12-16T16:42:17Z',
-      parent_task_id: '', first_seq: 11, last_seq: 40,
+      completed_at: finished ? '2026-12-16T16:42:17Z' : undefined,
+      parent_task_id: '', first_seq: 11, last_seq: finished ? 80 : 30,
     };
     const d1 = {
       task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'dispatch',
-      status: 'running', prompt: 'task top_talent', sender: 'agent', sender_specialist: 'main',
+      status: finished ? 'done' : 'running', report_status: finished ? 'done' : '',
+      summary_preview: finished ? 'd1 report summary' : '',
+      prompt: 'task top_talent', sender: 'agent', sender_specialist: 'main',
       created_at: '2026-12-16T16:41:38Z', updated_at: '2026-12-16T16:41:38Z',
-      parent_task_id: 'U', first_seq: 50, last_seq: 60,
+      parent_task_id: 'U', first_seq: 50, last_seq: finished ? 85 : 60,
       dispatch: { goal: 'task top_talent', mode: 'async' },
     };
     const d2 = {
@@ -110,40 +123,46 @@ async function runVariant(label, staticDir) {
       dispatch: { goal: 'task eval', mode: 'async' },
     };
     const agents = [
-      { specialist: 'main', session_id: 'S_main', status: 'done', task_id: 'U' },
-      { specialist: 'top_talent', session_id: 'S_tt', status: 'running', task_id: 'D1' },
-      { specialist: 'eval', session_id: 'S_ev', status: 'running', task_id: 'D2' },
+      { specialist: 'main', session_id: 'S_main', status: finished ? 'done' : 'running', task_id: 'U' },
+      { specialist: 'top_talent', session_id: 'S_tt', status: finished ? 'done' : 'running', task_id: 'D1' },
     ];
+    if (!forked) {
+      agents.push({ specialist: 'eval', session_id: 'S_ev', status: 'running', task_id: 'D2' });
+    }
     const u2 = {
       task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
-      status: 'need_decision', prompt: 'second user question', sender: 'user', sender_specialist: '',
+      status: finished ? 'done' : 'need_decision', prompt: 'second user question', sender: 'user', sender_specialist: '',
       created_at: '2026-12-16T16:42:18Z', updated_at: '2026-12-16T16:42:19Z',
-      parent_task_id: '', first_seq: 71, last_seq: 72,
+      completed_at: finished ? '2026-12-16T16:42:25Z' : undefined,
+      parent_task_id: '', first_seq: 41, last_seq: finished ? 82 : 42,
     };
     const events = [
       { seq: 60, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
-      { seq: 65, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } },
     ];
-    if (full) {
-      events.unshift(
-        {
-          seq: 40, thread_key: 'web:A', task_id: 'U', session_id: 'S_main',
-          specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:17Z',
-          payload: { text: 'final answer from main' },
-        },
-        {
-          seq: 72, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
-          specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:19Z',
-          payload: { approval_id: 'AP2', text: 'continue?' },
-        },
-      );
+    if (!forked) {
+      events.push({ seq: 65, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:41:40Z', payload: { step: 1, status: 'running', channel: 'tool_call', name: 'bash' } });
     }
+    if (full) {
+      if (finished) {
+        events.unshift(
+          { seq: 80, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:17Z', payload: { text: 'final answer from main' } },
+          { seq: 82, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:42:25Z', payload: { text: 'u2 decided answer' } },
+        );
+      } else {
+        events.unshift(
+          { seq: 30, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, status: 'running' } },
+          { seq: 42, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:19Z', payload: { approval_id: 'AP2', text: 'continue?' } },
+        );
+      }
+    }
+    const turns = full ? [u, u2, d1] : [d1];
+    if (!forked) turns.push(d2);
     return {
-      epoch: 'E0', activity_seq: 100, latest_seq: 72, last_read_seq: 0,
+      epoch: 'E0', activity_seq: 100, latest_seq: forked ? 95 : (finished ? 90 : 72), last_read_seq: 0,
       has_more_turns: !full, total_turns: 42, execution_mode: 'normal',
       focus_specialist: 'main',
       thread: { thread_key: 'web:A', title: 'A', updated_at: '2026-12-16T16:42:20Z' },
-      turns: full ? [u, u2, d1, d2] : [d1, d2],
+      turns,
       events,
       agents,
       dispatch_tasks: [],
@@ -162,6 +181,15 @@ async function runVariant(label, staticDir) {
     let readingViolation = null;
     let sseCancelledTimer = false;
     let serverCaughtUp = false;
+    let serverFinished = false;
+    let serverForked = false;
+    let uTerminalServed = false;
+    let u2ClearedServed = false;
+    let d1DoneServed = false;
+    let d2ForkServed = false;
+    let d1SettledLive = false;
+    let d1LiveSeq = 0;
+    let d2LiveSeq = 0;
     let clientEpoch = 'E0';
     let coldWindowPending = false;
     let historyRequests = 0;
@@ -188,7 +216,9 @@ async function runVariant(label, staticDir) {
       }
       fetches.push({
         url: String(url), opts, resolve, done: false, full,
-        epoch: serverCaughtUp ? 'E1' : (threadStore.epoch || 'E0'),
+        finished: serverFinished, forked: serverForked,
+        // Stuck retired-epoch server: keeps serving E0 until server_catchup.
+        epoch: serverCaughtUp ? 'E1' : 'E0',
       });
     });
     globalThis.fetch = (url, opts) => api(url, opts);
@@ -251,7 +281,12 @@ async function runVariant(label, staticDir) {
       if (type === 'open') {
         uInHistory = false;
         u2ApprovalExpected = false;
-        serverCaughtUp = false;
+        uTerminalServed = false;
+        u2ClearedServed = false;
+        d1DoneServed = false;
+        d2ForkServed = false;
+        d1SettledLive = false;
+        d2LiveSeq = 0;
         coldWindowPending = true;
         void nav.open('web:A');
         explicitGen = session.generation;
@@ -259,6 +294,16 @@ async function runVariant(label, staticDir) {
         if (feed.domReady) feed.scroller.unpin();
       } else if (type === 'server_catchup') {
         serverCaughtUp = true;
+      } else if (type === 'server_finish') {
+        serverFinished = true;
+      } else if (type === 'server_fork') {
+        serverForked = true;
+      } else if (type === 'http_503') {
+        const idx = pendingByKind('history');
+        if (idx < 0) return;
+        const f = fetches[idx];
+        f.done = true;
+        f.resolve({ ok: false, status: 503, json: async () => ({}) });
       } else if (type === 'sse_error') {
         const es = esList.filter((e) => !e.closed).at(-1);
         if (!es || !es.onerror) return;
@@ -316,6 +361,31 @@ async function runVariant(label, staticDir) {
             payload: { step: 1, status: 'running' },
           }),
         });
+      } else if (type === 'live_final_d1') {
+        const es = esList.filter((e) => !e.closed).at(-1);
+        if (!es || !es.onmessage) return;
+        const seq = ++liveSeq;
+        es.onmessage({
+          data: JSON.stringify({
+            seq, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
+            specialist: 'top_talent', kind: 'final', created_at: '2026-12-16T16:43:00Z',
+            payload: { text: 'd1 live final' },
+          }),
+        });
+        d1SettledLive = true;
+        d1LiveSeq = seq;
+      } else if (type === 'live_d2') {
+        const es = esList.filter((e) => !e.closed).at(-1);
+        if (!es || !es.onmessage) return;
+        const seq = ++liveSeq;
+        es.onmessage({
+          data: JSON.stringify({
+            seq, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
+            specialist: 'eval', kind: 'step', created_at: '2026-12-16T16:43:01Z',
+            payload: { step: 2, status: 'running' },
+          }),
+        });
+        d2LiveSeq = seq;
       } else if (type === 'timer') {
         const id = session.reconnectTimer;
         const t = id !== null ? timers.get(id) : null;
@@ -328,31 +398,63 @@ async function runVariant(label, staticDir) {
         const f = fetches[idx];
         f.done = true;
         if (arg === 'history') {
-          const d = threadData(f.full);
+          const wasDomReady = feed.domReady;
+          const d = threadData(f.full, { finished: f.finished, forked: f.forked });
           d.epoch = f.epoch || clientEpoch;
           f.resolve({ ok: true, status: 200, json: async () => d });
           for (let k = 0; k < 8; k++) await Promise.resolve();
+          if (!f.full && !wasDomReady && !feed.turns.has('U')) {
+            uInHistory = false;
+            u2ApprovalExpected = false;
+            uTerminalServed = false;
+            u2ClearedServed = false;
+            d1DoneServed = false;
+            d2ForkServed = false;
+          }
           if (f.full) {
             uInHistory = true;
-            u2ApprovalExpected = true;
+            u2ApprovalExpected = !f.finished;
+            if (f.finished) {
+              uTerminalServed = true;
+              u2ClearedServed = true;
+              if (!d1SettledLive || d1LiveSeq < 90) d1DoneServed = true;
+            }
+            if (f.forked && d.epoch === threadStore.epoch && d2LiveSeq < d.latest_seq) {
+              d2ForkServed = true;
+            }
           }
           if (session.generation === explicitGen) {
             seqFloor = Math.max(seqFloor, d.latest_seq);
             seqFloorGen = session.generation;
           }
         } else if (arg === 'earlier') {
-          const d = threadData(true);
+          const uBefore = feed.turns.get('U');
+          const u2Before = feed.turns.get('U2');
+          const uWasShell = Boolean(
+            uBefore && !uBefore.userInputs.some((i) => !i.isSteer),
+          );
+          const u2WasShell = Boolean(
+            u2Before && !u2Before.userInputs.some((i) => !i.isSteer),
+          );
+          const d = threadData(true, { finished: serverFinished, forked: false });
+          const staleD1 = { ...d.turns.find((t) => t.task_id === 'D1'), status: 'running', report_status: '', last_seq: 60 };
           f.resolve({
             ok: true, status: 200,
             json: async () => ({
               ...d,
-              turns: d.turns.slice(0, 2),
+              turns: [d.turns[0], d.turns[1], staleD1],
               events: d.events.filter((e) => e.task_id === 'U' || e.task_id === 'U2'),
               has_more_turns: false,
             }),
           });
           for (let k = 0; k < 8; k++) await Promise.resolve();
           uInHistory = true;
+          if (serverFinished && uWasShell) {
+            uTerminalServed = true;
+          }
+          if (serverFinished && u2WasShell) {
+            u2ApprovalExpected = false;
+          }
         } else if (arg === 'agents') {
           const d = threadData(true);
           f.resolve({
@@ -403,6 +505,11 @@ async function runVariant(label, staticDir) {
         u && u.terminal && u.composeText().includes('final answer from main')
         && !feed.activeTasks.has('U'),
       );
+      const histStale = Boolean(
+        feed.historyMeta?.epoch && threadStore.epoch
+        && feed.historyMeta.epoch !== threadStore.epoch,
+      );
+      const d1 = feed.turns.get('D1');
       let violation = null;
       if (session.generation !== explicitGen || historyRequests > 9) {
         violation = 'I4_revalidation_unbounded_or_reset';
@@ -412,7 +519,7 @@ async function runVariant(label, staticDir) {
         violation = 'I3_epoch_regressed';
       } else if (uInHistory && !hasPrompt) {
         violation = 'I1_prompt_lost';
-      } else if (uInHistory && !settled) {
+      } else if (uTerminalServed && !settled) {
         violation = 'I6_shell_not_settled';
       } else if (readingViolation) {
         violation = readingViolation;
@@ -422,6 +529,21 @@ async function runVariant(label, staticDir) {
         violation = 'I8_approval_turn_prompt_duplicated_or_lost';
       } else if (u2ApprovalExpected && u2Approval !== 'AP2') {
         violation = 'I8_shell_approval_missing';
+      } else if (
+        (uTerminalServed && (!u?.terminal || feed.activeTasks.has('U')))
+        || (u2ClearedServed && (u2Approval || !u2?.terminal || feed.waitingTasks.has('U2')))
+        || (d1DoneServed && (d1?.dispatchCard?.state?.status !== 'done' || feed.activeTasks.has('D1')))
+      ) {
+        violation = 'I10_open_turn_converges';
+      } else if (d1SettledLive && feed.activeTasks.has('D1')) {
+        violation = 'I11_zombie_active_after_earlier';
+      } else if (
+        histStale && session.retryFailures >= 1 && session.retryFailures <= 5
+        && !pendH && session.reconnectTimer === null
+      ) {
+        violation = 'I12_revalidation_stalled';
+      } else if (d2ForkServed && d2LiveSeq < 95 && feed.turns.has('D2')) {
+        violation = 'I13_ghost_turn_retained';
       } else if (
         quiescent && uInHistory && agentBar.focus === 'main'
         && (!vis || !inNav || cnt !== '2')
@@ -452,6 +574,7 @@ async function runVariant(label, staticDir) {
         : (u2.approval ? 'approval' : (u2.userInputs.length ? 'prompt' : 'shell'));
       const pend = ['history', 'earlier', 'agents', 'threads']
         .map((k) => (pendingByKind(k) >= 0 ? k[0] : '-')).join('');
+      const d1Status = feed.turns.get('D1')?.dispatchCard?.state?.status || '-';
       return JSON.stringify([
         obs.uInHistory, obs.uState, obs.settled ? 1 : 0, obs.focus,
         obs.inNav ? 1 : 0, obs.cnt, obs.peers,
@@ -459,29 +582,44 @@ async function runVariant(label, staticDir) {
         u && u.isHistorical ? 1 : 0,
         u2State, u2 ? u2.userInputs.length : 0,
         feed.domReady ? 1 : 0, feed.scroller.pinned ? 1 : 0,
-        serverCaughtUp ? 1 : 0,
+        serverCaughtUp ? 1 : 0, serverFinished ? 1 : 0, serverForked ? 1 : 0,
+        d1SettledLive ? 1 : 0, d1Status, feed.turns.has('D2') ? 1 : 0,
+        feed.activeTasks.size > 0 ? 1 : 0,
+        feed.historyMeta?.epoch || '-',
         threadStore.epoch, threadStore.threadStamp('web:A') > 0 ? 1 : 0,
         session.reconnectTimer !== null ? 1 : 0, Math.min(session.retryFailures, 6),
-        historyRequests, session.generation,
+        Math.min(historyRequests, 9), session.generation,
       ]);
     }
 
     function actions() {
       const acts = [];
       const esLive = esList.some((e) => !e.closed);
-      if (pendingByKind('history') < 0) acts.push(['open'], ['reload']);
-      if (pendingByKind('history') >= 0) acts.push(['resolve', 'history']);
+      const pendH = pendingByKind('history') >= 0;
+      if (!pendH) acts.push(['open'], ['reload']);
+      if (pendH) acts.push(['resolve', 'history']);
+      if (pendH && clientEpoch === 'E1' && historyRequests > 1) acts.push(['http_503']);
       if (pendingByKind('earlier') >= 0) acts.push(['resolve', 'earlier']);
       if (pendingByKind('agents') >= 0) acts.push(['resolve', 'agents']);
       if (pendingByKind('threads') >= 0) acts.push(['resolve', 'threads']);
       if (session.reconnectTimer !== null) acts.push(['timer']);
       if (feed.domReady && feed.scroller.pinned) acts.push(['read']);
       if (esLive) acts.push(['sse_error']);
-      if (esLive && pendingByKind('history') < 0) {
-        acts.push(['live_u', 'delta'], ['live_u', 'step'], ['live_decision']);
+      if (esLive && !pendH) {
+        if (!uTerminalServed) acts.push(['live_u', 'delta'], ['live_u', 'step']);
+        if (!u2ClearedServed) acts.push(['live_decision']);
         if (!uInHistory) acts.push(['live_u2']);
-        if (!uInHistory && pendingByKind('earlier') < 0) acts.push(['load_earlier']);
+        if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
+        if (serverForked && !d2LiveSeq) acts.push(['live_d2']);
       }
+      if (
+        esLive && pendingByKind('earlier') < 0
+        && ((!d1SettledLive && !d1DoneServed) || (!uInHistory && serverFinished))
+      ) {
+        acts.push(['load_earlier']);
+      }
+      if (!pendH && !serverFinished) acts.push(['server_finish']);
+      if (uInHistory && !pendH && !serverForked) acts.push(['server_fork']);
       acts.push(['global_sse']);
       if (threadStore.epoch === 'E0') acts.push(['global_epoch']);
       if (threadStore.epoch === 'E1' && !serverCaughtUp) acts.push(['server_catchup']);
@@ -567,24 +705,28 @@ process.stdout.write(JSON.stringify(results));
 
 
 def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
-    proc = subprocess.run(
-        [
-            "node",
-            "--input-type=module",
-            "-e",
-            WEB_DOM_STUB + "\n" + _REAL_BFS_JS,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=240,
-        env={
-            **os.environ,
-            "BFS_VARIANTS": json.dumps(variants),
-            "BFS_MAX_DEPTH": str(_MAX_DEPTH),
-        },
-    )
-    assert proc.returncode == 0, proc.stderr
-    return cast(list[dict[str, Any]], json.loads(proc.stdout))
+    def run_one(variant: tuple[str, str]) -> dict[str, Any]:
+        proc = subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                WEB_DOM_STUB + "\n" + _REAL_BFS_JS,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=240,
+            env={
+                **os.environ,
+                "BFS_VARIANTS": json.dumps([variant]),
+                "BFS_MAX_DEPTH": str(_MAX_DEPTH),
+            },
+        )
+        assert proc.returncode == 0, proc.stderr
+        return cast(dict[str, Any], json.loads(proc.stdout)[0])
+
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(variants)))) as pool:
+        return list(pool.map(run_one, variants))
 
 
 def _copy_static(dst: Path) -> Path:
@@ -641,12 +783,14 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
         "          session.revalidateHistory?.(ctx);",
         "          void this.reloadCurrent();",
     )
-    # Mutant F: provisional shells never adopt the snapshot's terminal lifecycle.
+    # Mutant F: provisional shells never adopt the snapshot's historical lifecycle.
     mut_f = _copy_static(tmp_path / "mut_f")
     _replace_once(
         mut_f / "turns.js",
-        "      if (!wasShell) {",
-        "      if (true) {",
+        "      existing.isHistorical = !(\n        this.backfillOpen\n"
+        "        && ACTIVE_STATUSES.has(turn.status)\n"
+        "        && !this.isStaleSnapshotTurn(turn)\n      );",
+        "      existing.isHistorical = false;",
     )
     # Mutant G: background /history resets the feed (loses domReady, pins scroller).
     mut_g = _copy_static(tmp_path / "mut_g")
@@ -679,13 +823,46 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     _replace_once(
         mut_j / "session.js",
         "    if (this.reconnectTimer !== null) {\n"
-        "      // Reuse the in-flight history revalidation/retry timer: its callback\n"
-        "      // reloads history and reconnects SSE (or retries via scheduleHistoryRetry).\n"
+        "      // Reuse the in-flight history revalidation/retry timer.\n"
         "      return;\n"
         "    }",
         "    if (this.reconnectTimer !== null) {\n"
         "      clearTimeout(this.reconnectTimer);\n"
         "    }",
+    )
+    # Mutant K: open hydrated turns never converge lifecycle from full /history.
+    mut_k = _copy_static(tmp_path / "mut_k")
+    _replace_once(
+        mut_k / "turns.js",
+        "    if (\n      !this.backfillOpen\n      || !this._preHistoryKeys?.has(turn.task_id)",
+        "    if (\n      true\n      || !this.backfillOpen\n      || !this._preHistoryKeys?.has(turn.task_id)",
+    )
+    _replace_once(
+        mut_k / "turns.js",
+        "        this.backfillOpen\n        && openLive\n",
+        "        false\n        && openLive\n",
+    )
+    # Mutant L: loadTurns re-activates turns already settled by live SSE.
+    mut_l = _copy_static(tmp_path / "mut_l")
+    _replace_once(
+        mut_l / "turns.js",
+        "        !view\n        || view.terminal\n        || (this.historicalOnly && this.isStaleSnapshotTurn(turn))",
+        "        !view",
+    )
+    # Mutant M: retry timer ignores stale epoch (SSE error / 503 drops revalidation).
+    mut_m = _copy_static(tmp_path / "mut_m")
+    _replace_once(
+        mut_m / "session.js",
+        "        forceHistory\n        || this.lastSeq === 0\n"
+        "        || (this.retryFailures <= MAX_HISTORY_RETRIES && this._isHistoryStale(ctx));",
+        "        forceHistory\n        || this.lastSeq === 0;",
+    )
+    # Mutant N: forked-away ghost turns are never pruned on full refresh.
+    mut_n = _copy_static(tmp_path / "mut_n")
+    _replace_once(
+        mut_n / "turns.js",
+        "  pruneGhostTurns(turns, meta) {\n",
+        "  pruneGhostTurns(turns, meta) {\n    return;\n",
     )
 
     results = _run_real_bfs(
@@ -701,6 +878,10 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
             ("mutant_H_promptRendered_prompt_dedup", mut_h.as_uri()),
             ("mutant_I_drop_shell_need_decision", mut_i.as_uri()),
             ("mutant_J_sse_error_cancels_revalidation", mut_j.as_uri()),
+            ("mutant_K_no_open_turn_lifecycle_reconcile", mut_k.as_uri()),
+            ("mutant_L_loadTurns_reactivates_terminal", mut_l.as_uri()),
+            ("mutant_M_retry_timer_ignores_stale_epoch", mut_m.as_uri()),
+            ("mutant_N_keep_forked_ghost_turns", mut_n.as_uri()),
         ]
     )
     by_label = {r["label"]: r for r in results}
@@ -721,7 +902,10 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
             "mutant_E_sync_reload_on_retired_epoch",
             ("I4_revalidation_unbounded_or_reset",),
         ),
-        ("mutant_F_skip_shell_settle_events", ("I6_shell_not_settled",)),
+        (
+            "mutant_F_skip_shell_settle_events",
+            ("I6_shell_not_settled", "I1_prompt_lost"),
+        ),
         (
             "mutant_G_reset_feed_on_background_history",
             ("I7_dom_ready_lost", "I7_reading_reset_to_pinned"),
@@ -735,6 +919,19 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
             "mutant_J_sse_error_cancels_revalidation",
             ("I9_revalidation_cancelled_by_sse_error",),
         ),
+        (
+            "mutant_K_no_open_turn_lifecycle_reconcile",
+            ("I10_open_turn_converges",),
+        ),
+        (
+            "mutant_L_loadTurns_reactivates_terminal",
+            ("I11_zombie_active_after_earlier",),
+        ),
+        (
+            "mutant_M_retry_timer_ignores_stale_epoch",
+            ("I12_revalidation_stalled",),
+        ),
+        ("mutant_N_keep_forked_ghost_turns", ("I13_ghost_turn_retained",)),
     ):
         res = by_label[label]
         ce = res["shortestCounterexample"]

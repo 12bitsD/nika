@@ -1061,6 +1061,8 @@ export class ThreadNavigator {
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
       historicalOnly: true,
+      prepend: true,
+      epoch: data.epoch || '',
     });
     if (snap) {
       scroller.restoreAnchor(snap);
@@ -1084,6 +1086,11 @@ export class ThreadNavigator {
     const baseStamp = threadStore.threadStamp(tk);
     const startStamp = threadStore.stamp;
     return {
+      isHistoryStale: () => Boolean(
+        feed.historyMeta?.epoch
+        && threadStore.epoch
+        && feed.historyMeta.epoch !== threadStore.epoch
+      ),
       onHistory: (data, ctx) => {
         this.deps.onHistory?.(data);
         if (data?.thread?.thread_key) {
@@ -1161,6 +1168,9 @@ export class ThreadNavigator {
             preserveScroll: Boolean(feed.domReady),
             historicalOnly: true,
             backfillOpen: true,
+            epoch: data.epoch || '',
+            epochChanged: epChanged,
+            latestSeq: Number(data.latest_seq) || 0,
           });
           return;
         }
@@ -1176,6 +1186,9 @@ export class ThreadNavigator {
           hasMoreTurns: Boolean(data.has_more_turns),
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
+          epoch: data.epoch || '',
+          epochChanged: epChanged,
+          latestSeq: Number(data.latest_seq) || 0,
         });
       },
       onEvent: (ev) => {
