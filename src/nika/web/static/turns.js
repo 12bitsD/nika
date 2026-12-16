@@ -1384,16 +1384,36 @@ export class FeedView {
       }
     }
     const evSeq = Number(ev.seq) || 0;
-    if (
-      ev.kind === 'text_delta'
-      && !this.replaying
-      && existing
-      && evSeq > 0
-      && evSeq <= (existing.historyAppliedSeq || 0)
-    ) {
-      // Already consumed from a /history snapshot (e.g. backfillOpen during
-      // revalidation); SSE replay of the same seq must not append deltas twice.
-      return;
+    if (ev.kind === 'text_delta' && !this.replaying && existing) {
+      const histSeq = existing.historyAppliedSeq || 0;
+      const hasFirst = ev.payload?.first_seq !== undefined;
+      const firstSeq = Number(hasFirst ? ev.payload.first_seq : evSeq) || 0;
+      if (histSeq > 0 && firstSeq > 0 && evSeq <= histSeq) {
+        // Wholly covered by a /history snapshot (e.g. backfillOpen during
+        // revalidation); SSE replay must not append these deltas twice.
+        return;
+      }
+      const appliedSeq = Math.max(histSeq, existing.appliedDeltaSeq || 0);
+      if (
+        appliedSeq > 0
+        && firstSeq > 0
+        && firstSeq <= appliedSeq
+        && (hasFirst || evSeq <= histSeq)
+      ) {
+        // Merged SSE replay frame (seq = last merged seq, first_seq = first
+        // merged seq) straddles already-applied deltas: strip that prefix.
+        const step = Number(ev.payload?.step) || 0;
+        const prefix = existing.appliedDeltaByStep?.get(step) || '';
+        const raw = String(ev.payload?.delta || '');
+        if (prefix && raw.startsWith(prefix)) {
+          const rest = raw.slice(prefix.length);
+          existing.historyAppliedSeq = Math.max(histSeq, evSeq);
+          if (!rest) {
+            return;
+          }
+          ev = { ...ev, payload: { ...ev.payload, delta: rest } };
+        }
+      }
     }
     const liveBoard = this.board;
     if (this.historicalOnly) {
@@ -1816,6 +1836,15 @@ export class FeedView {
     }
     if (view.ingestDelta(ev.payload?.delta, step) !== 'stream') {
       return;
+    }
+    const deltaSeq = Number(ev.seq) || 0;
+    if (deltaSeq > 0 && deltaSeq >= (view.appliedDeltaSeq || 0)) {
+      const prior = view.appliedDeltaByStep?.get(step) || '';
+      view.appliedDeltaByStep?.set(
+        step,
+        prior + String(ev.payload?.delta || ''),
+      );
+      view.appliedDeltaSeq = deltaSeq;
     }
     view.steps.clearWaiting();
     view.stopWaiting?.();

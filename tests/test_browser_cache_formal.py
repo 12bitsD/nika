@@ -65,14 +65,18 @@ export async function runTrace(trace, staticBase) {{
   // Cache-busted imports isolate module-level singletons (threadStore) per trace
   // without spawning a child process per state.
   const tag = '?bfs=' + Math.random().toString(36).slice(2);
-  const [{{ HistoryCache }}, {{ ThreadSession }}, {{ ThreadNavigator }}, {{ ThreadListModel }}, {{ FeedView }}] =
+  const [{{ HistoryCache }}, {{ ThreadSession }}, {{ ThreadNavigator }}, {{ ThreadListModel }}, {{ FeedView }}, {{ threadStore }}] =
     await Promise.all([
       import(staticBase + 'history_cache.js' + tag),
       import(staticBase + 'session.js' + tag),
       import(staticBase + 'thread_nav.js' + tag),
       import(staticBase + 'sidebar.js' + tag),
       import(staticBase + 'turns.js' + tag),
+      import(staticBase + 'thread_store.js'),
     ]);
+  // Relative imports (./thread_store.js) resolve without the query string, so
+  // reset the shared singleton explicitly between traces.
+  threadStore.reset();
   const cache = new HistoryCache();
   cache.put('web:a', {{ epoch: 'ep1', activity_seq: 12, latest_seq: 12, last_read_seq: 5, has_more_turns: true, turns: [OLD_TURN], events: OLD_EVENTS }}, '"v1"');
   cache.put('web:b', {{ epoch: 'epB', activity_seq: 50, latest_seq: 50, last_read_seq: 50, has_more_turns: false, turns: [{{ task_id: 'tb', kind: 'ingress', specialist: 'main', session_id: 'sb', status: 'done', prompt: 'B', first_seq: 49, last_seq: 50 }}], events: [{{ seq: 50, kind: 'final', task_id: 'tb', specialist: 'main', session_id: 'sb', payload: {{ text: 'B reply' }} }}] }}, '"vB"');
@@ -111,7 +115,34 @@ export async function runTrace(trace, staticBase) {{
   const handlers = nav.sessionHandlers();
   const lastNet = () => net.pending.filter((p) => p.kind !== 'earlier' && !p.settled).pop();
   const lastEarlier = () => net.pending.filter((p) => p.kind === 'earlier').pop();
-  const sendSse = (ev) => {{ session.source?.onmessage?.({{ data: JSON.stringify(ev) }}); }};
+  const canMergeDelta = (a, b) => Boolean(
+    a && b && a.kind === 'text_delta' && b.kind === 'text_delta' &&
+    a.task_id === b.task_id && a.session_id === b.session_id &&
+    a.specialist === b.specialist &&
+    (a.payload?.step ?? null) === (b.payload?.step ?? null) &&
+    (a.payload?.channel ?? null) === (b.payload?.channel ?? null)
+  );
+  const sendSse = (events) => {{
+    const list = Array.isArray(events) ? events : [events];
+    let prev = null;
+    const emit = (ev) => session.source?.onmessage?.({{ data: JSON.stringify(ev) }});
+    for (const ev of list) {{
+      if (canMergeDelta(prev, ev)) {{
+        prev = {{
+          ...ev,
+          payload: {{
+            ...prev.payload,
+            delta: String(prev.payload?.delta || '') + String(ev.payload?.delta || ''),
+            first_seq: prev.payload?.first_seq ?? prev.seq,
+          }},
+        }};
+      }} else {{
+        if (prev) emit(prev);
+        prev = ev;
+      }}
+    }}
+    if (prev) emit(prev);
+  }};
 
   for (const step of trace) {{
     if (step === 'open_A') {{
@@ -152,6 +183,9 @@ export async function runTrace(trace, staticBase) {{
       await tick(); await tick();
     }} else if (step === 'sse_13_14') {{
       sendSse(EV_13); sendSse(EV_14);
+      await tick();
+    }} else if (step === 'sse_backlog_14_15') {{
+      sendSse([EV_14, EV_15]);
       await tick();
     }} else if (step === 'sse_15') {{
       sendSse(EV_15);
@@ -203,6 +237,8 @@ export async function runTrace(trace, staticBase) {{
     firstTurn: feed.oldestTurnId?.(),
     turnCount: turnsInDom.length,
     lastSeq: session.lastSeq,
+    pendingReqs: net.pending.filter((p) => !p.settled).map((p) => p.kind || p.url),
+    dirtyIdbKeys: [...(cache._dirtyIdb?.keys?.() || [])],
     readReports: readReports.filter((r) => r.tk === 'web:a'),
   }};
 }}
@@ -212,7 +248,7 @@ _BFS_JS = f"""
 {_TRACE_RUNNER_JS}
 const staticBase = {str(STATIC_URI)!r};
 const ACTIONS = [
-  'net_200_running', 'net_304', 'net_500', 'sse_13_14', 'sse_15',
+  'net_200_running', 'net_304', 'net_500', 'sse_13_14', 'sse_backlog_14_15', 'sse_15',
   'sse_16_final', 'load_earlier', 'earlier_body', 'user_scroll_up',
   'switch_B', 'open_A',
 ];
@@ -231,7 +267,7 @@ while (queue.length) {{
   const key = JSON.stringify([
     st.curThread, st.turnCount, st.hasNewRunning, st.tNewText,
     st.tNewFinalized, st.catchUpPending, st.scrollMode, st.firstTurn,
-    st.lastSeq, st.bHasMore,
+    st.lastSeq, st.bHasMore, st.pendingReqs, st.dirtyIdbKeys,
   ]);
   if (seen.has(key)) continue;
   seen.add(key);
@@ -241,7 +277,7 @@ while (queue.length) {{
     violations.I1_STREAM_TEXT_DUPLICATED_OR_CORRUPT ??= st.tNewText;
     traces.I1_STREAM_TEXT_DUPLICATED_OR_CORRUPT ??= trace.join(' -> ');
   }}
-  if (st.hasNewRunning && trace.includes('sse_15') && st.tNewText !== 'Hi world') {{
+  if (st.hasNewRunning && (trace.includes('sse_15') || trace.includes('sse_backlog_14_15')) && st.tNewText !== 'Hi world') {{
     violations.I1B_STREAM_LOST_OR_DUP_AFTER_SSE15 ??= st.tNewText;
     traces.I1B_STREAM_LOST_OR_DUP_AFTER_SSE15 ??= trace.join(' -> ');
   }}
@@ -264,8 +300,9 @@ while (queue.length) {{
     if (act === 'switch_B' && st.curThread === 'web:b') continue;
     if (act === 'earlier_body' && trace.lastIndexOf('earlier_body') >= trace.lastIndexOf('load_earlier')) continue;
     if (act === 'load_earlier' && trace.lastIndexOf('earlier_body') < trace.lastIndexOf('load_earlier')) continue;
-    if (st.curThread === 'web:b' && act.startsWith('sse_')) continue;
-    if (act === 'sse_15' && !trace.includes('sse_13_14')) continue;
+    if (st.curThread === 'web:b' && (act.startsWith('sse_') || act === 'load_earlier')) continue;
+    if ((act === 'sse_15' || act === 'sse_backlog_14_15') && !trace.includes('sse_13_14')) continue;
+    if (act === 'sse_backlog_14_15' && (trace.includes('sse_backlog_14_15') || !trace.includes('net_200_running'))) continue;
     if (act === 'sse_16_final' && !trace.includes('sse_15')) continue;
     if (act === 'sse_13_14' && trace.includes('sse_13_14')) continue;
     if (act === 'sse_15' && trace.includes('sse_15')) continue;
@@ -440,3 +477,61 @@ async def test_real_chromium_static_range_304_etag_and_idb_debounce(
             os.killpg(chrome.pid, signal.SIGKILL)
         await asyncio.to_thread(chrome.wait, 5)
         await ledger.close()
+
+
+def test_revalidate_then_merged_sse_delta_frame_does_not_duplicate() -> None:
+    out = run_web_module(
+        _TRACE_RUNNER_JS
+        + f"""
+const st = await runTrace(
+  ['open_A', 'net_200_running', 'sse_13_14', 'sse_backlog_14_15'],
+  {str(STATIC_URI)!r},
+);
+process.stdout.write(JSON.stringify(st));
+"""
+    )
+    assert out["tNewText"] == "Hi world", out
+
+
+def test_idb_debounced_write_does_not_resurrect_after_invalidate() -> None:
+    out = run_web_module(
+        f"""
+        import {{ HistoryCache }} from '{STATIC_URI}history_cache.js';
+        const store = new Map();
+        const req = (val) => {{
+          const r = {{ result: val, onsuccess: null, onerror: null }};
+          queueMicrotask(() => r.onsuccess?.({{ target: r }}));
+          return r;
+        }};
+        const idb = {{
+          open: () => {{
+            const r = {{ onupgradeneeded: null, onsuccess: null, result: {{
+              objectStoreNames: {{ contains: () => true }},
+              transaction: () => {{
+                const tx = {{ oncomplete: null, onabort: null, onerror: null,
+                  objectStore: () => ({{
+                    put: (v) => {{ store.set(v.threadKey, v); }},
+                    delete: (k) => {{ store.delete(k); }},
+                    get: (k) => req(store.get(k)),
+                    count: () => req(store.size),
+                    getAllKeys: () => req([...store.keys()]),
+                  }}),
+                }};
+                queueMicrotask(() => tx.oncomplete?.());
+                return tx;
+              }},
+            }} }};
+            queueMicrotask(() => r.onsuccess?.({{ target: r }}));
+            return r;
+          }},
+        }};
+        const c = new HistoryCache({{ indexedDB: idb, storage: null }});
+        c.put('web:gone', {{ epoch: 'e1', latest_seq: 3, turns: [{{ task_id: 't1' }}], events: [] }}, '"e1"');
+        c.invalidate('web:gone');
+        await new Promise((r) => setTimeout(r, 380));
+        await c.flush();
+        const fresh = await new HistoryCache({{ indexedDB: idb, storage: null }}).get('web:gone');
+        process.stdout.write(JSON.stringify({{ hasKey: store.has('web:gone'), fresh: Boolean(fresh) }}));
+        """
+    )
+    assert out == {"hasKey": False, "fresh": False}, out
