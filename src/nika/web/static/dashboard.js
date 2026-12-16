@@ -748,9 +748,10 @@ export class DashboardController {
       quiet &&
       this.tab === 'compactions' &&
       this.archiveDraftKey &&
-      focused &&
-      (focused.closest?.('.dash-comp-archive-form') ||
-        focused.classList?.contains('dash-comp-note-input'))
+      (this.archiveSubmitting ||
+        (focused &&
+          (focused.closest?.('.dash-comp-archive-form') ||
+            focused.classList?.contains('dash-comp-note-input'))))
     ) {
       return;
     }
@@ -3220,7 +3221,7 @@ export class DashboardController {
     const notes = String(input.value || '').trim();
     this.archiveSubmitting = true;
     this.archiveError = '';
-    for (const ctrl of input.parentElement?.children || []) {
+    for (const ctrl of (input.parentElement || input.parentNode)?.children || []) {
       if (ctrl && typeof ctrl.tagName === 'string') {
         ctrl.disabled = true;
       }
@@ -3262,9 +3263,13 @@ export class DashboardController {
       this.archiveSubmitting = false;
       this.archiveError = '收录失败，请重试';
       statusEl.textContent = this.archiveError;
-      for (const ctrl of input.parentElement?.children || []) {
-        if (ctrl && typeof ctrl.tagName === 'string') {
-          ctrl.disabled = false;
+      if (this.tab === 'compactions' && this.archiveDraftKey) {
+        this.renderBody({ quiet: true });
+      } else {
+        for (const ctrl of (input.parentElement || input.parentNode)?.children || []) {
+          if (ctrl && typeof ctrl.tagName === 'string') {
+            ctrl.disabled = false;
+          }
         }
       }
     }

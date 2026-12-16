@@ -1230,3 +1230,40 @@ def test_compaction_archive_draft_survives_blur_and_rerender() -> None:
         "err": "收录失败，请重试",
         "disabled": False,
     }
+
+
+
+def test_compaction_archive_inflight_rerender_then_failure_recovers_form() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let rejectPost;\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: (url, opt) => {\n"
+        "    if (url.includes('/archive')) {\n"
+        "      return new Promise((_, reject) => { rejectPost = reject; });\n"
+        "    }\n"
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({ cases: [] }) });\n"
+        "  },\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "const rec = { session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false };\n"
+        "dash.compactions = { kpi: {}, daily: [], specialists: [], recent: [rec] };\n"
+        "dash.compactionsLoadedDays = dash.days;\n"
+        "dash.archiveDraftKey = 'sess_a_7';\n"
+        "dash.archiveDraftText = 'note';\n"
+        "dash.renderBody({ quiet: true });\n"
+        "const input = fakeDoc.getElementById('dashboardBody').querySelector('.dash-comp-note-input');\n"
+        "const status = { textContent: '' };\n"
+        "const p = dash.submitCompactionArchive(rec, input, status, () => {});\n"
+        "// A NON-quiet render (e.g. tab re-entry or manual refresh) swaps the DOM mid-flight.\n"
+        "dash.renderBody({ quiet: false });\n"
+        "rejectPost(new Error('network'));\n"
+        "await p;\n"
+        "const liveInput = fakeDoc.getElementById('dashboardBody').querySelector('.dash-comp-note-input');\n"
+        "const liveFormText = liveInput.parentNode.textContent;\n"
+        "process.stdout.write(JSON.stringify({ disabled: liveInput.disabled, value: liveInput.value, hasError: liveFormText.includes('收录失败') }));"
+    )
+    assert out == {"disabled": False, "value": "note", "hasError": True}
