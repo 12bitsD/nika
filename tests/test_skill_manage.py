@@ -3261,13 +3261,41 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 s for s in admin.snapshot()["skills"] if s["name"] == "wiki"
             )
             assert "doc_research" in cur["enabled_roles"]
-            click_expr = (
-                "document.querySelector("
+            await cdp.wait_for(
+                "Boolean(document.querySelector("
                 "'#skillsCfgList input[data-skill=\"wiki\"]"
-                "[data-role=\"doc_research\"]').click()"
+                "[data-role=\"doc_research\"]'))"
+            )
+            click_expr = (
+                "(async () => {"
+                "for (let i = 0; i < 60; i++) {"
+                "  const cb = document.querySelector("
+                "  '#skillsCfgList input[data-skill=\"wiki\"]"
+                "  [data-role=\"doc_research\"]');"
+                "  if (cb && !cb.disabled) { cb.click(); return true; }"
+                "  await new Promise((r) => setTimeout(r, 25));"
+                "}"
+                "return false;"
+                "})()"
+            )
+            click_expr = (
+                "(() => {"
+                "const cb = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"]"
+                "[data-role=\"doc_research\"]');"
+                "if (!cb || cb.disabled) return false;"
+                "cb.click();"
+                "return true;"
+                "})()"
             )
             for want in (False, True):
-                await cdp.eval(click_expr)
+                await cdp.wait_for(
+                    "(() => { const cb = document.querySelector("
+                    "'#skillsCfgList input[data-skill=\"wiki\"]"
+                    "[data-role=\"doc_research\"]');"
+                    "return Boolean(cb && !cb.disabled); })()"
+                )
+                assert await cdp.eval(click_expr) is True
                 for _ in range(40):
                     cur = next(
                         s
@@ -3319,6 +3347,74 @@ async def test_web_settings_skills_tab_real_chromium_no_overflow(
                 "focusKept": True,
                 "toggled": True,
             }, kb
+            # Real pointer click on the modal title while a toggle is in flight
+            # must not steal focus back to the checkbox when it settles.
+            await cdp.eval(
+                "document.querySelector('#modelCfgOverlay .model-cfg-title')"
+                ".scrollIntoView({block: 'center'})"
+            )
+            rect = await cdp.eval(
+                "(() => {"
+                "const r = document.querySelector("
+                "'#modelCfgOverlay .model-cfg-title').getBoundingClientRect();"
+                "const hit = document.elementFromPoint(r.left + 8, r.top + 6);"
+                "return { x: r.left + 8, y: r.top + 6, hit: hit?.className };"
+                "})()"
+            )
+            assert "model-cfg-title" in str(rect["hit"]), rect
+            await cdp.eval(
+                "(async () => {"
+                "window.__releaseSkillToggle = null;"
+                "const origFetch = window.fetch;"
+                "window.fetch = (...args) => {"
+                "  if (String(args[0]).includes('/api/skills/toggle')) {"
+                "    return new Promise((res) => {"
+                "      window.__releaseSkillToggle = () => {"
+                "        window.fetch = origFetch;"
+                "        res(origFetch(...args));"
+                "      };"
+                "    });"
+                "  }"
+                "  return origFetch(...args);"
+                "};"
+                "const cb = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"]"
+                "[data-role=\"doc_research\"]');"
+                "cb.focus();"
+                "cb.click();"
+                "})()"
+            )
+            for _ in range(40):
+                held = await cdp.eval("Boolean(window.__releaseSkillToggle)")
+                if held:
+                    break
+                await asyncio.sleep(0.05)
+            assert held, "toggle POST was not intercepted"
+            for kind in ("mousePressed", "mouseReleased"):
+                await cdp.cmd(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": kind,
+                        "x": rect["x"],
+                        "y": rect["y"],
+                        "button": "left",
+                        "clickCount": 1,
+                    },
+                )
+            await cdp.eval("window.__releaseSkillToggle()")
+            settled = await cdp.eval(
+                "(async () => {"
+                "for (let i = 0; i < 40; i++) {"
+                "  const now = document.querySelector("
+                "  '#skillsCfgList input[data-skill=\"wiki\"]"
+                "  [data-role=\"doc_research\"]');"
+                "  if (now && !now.disabled) break;"
+                "  await new Promise((r) => setTimeout(r, 50));"
+                "}"
+                "return document.activeElement?.tagName;"
+                "})()"
+            )
+            assert settled == "BODY", (settled, rect)
             assert cdp.exceptions == []
             assert cdp.console_errors == []
     finally:

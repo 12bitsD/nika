@@ -148,9 +148,11 @@ function makeServer(initial) {{
     }});
     if (method === 'GET') {{
       const body = JSON.stringify(snapshot());
+      const bodyRoles = ['main', 'coder'].filter((r) => enabled.get(r));
       return await new Promise((resolve) => {{
         const entry = {{
           kind: 'load',
+          bodyRoles,
           deliver: (ok = true) => {{
             const i = pending.indexOf(entry);
             if (i >= 0) pending.splice(i, 1);
@@ -476,6 +478,7 @@ let transitions = 0;
 let quiescentChecks = 0;
 let busyChecks = 0;
 let focusChecks = 0;
+let hitStateCap = false;
 const violations = [];
 const USER_ACTIONS = [
   'space_main', 'space_coder', 'refresh', 'arrow_right', 'arrow_left', 'click_blank',
@@ -494,6 +497,19 @@ while (queue.length) {
 
   const srv = makeServer(INIT);
   const ctl = new SkillSettingsController(fakeDoc, {}, { api: srv.api });
+  // Independent test-stub oracle for in-flight toggles (does not read _busySeq).
+  const activeToggles = [];
+  const origToggle = ctl.toggle.bind(ctl);
+  ctl.toggle = (name, role, enabled, input) => {
+    for (const prev of activeToggles) {
+      if (!prev.done && prev.name === name && prev.role === role) prev.latest = false;
+    }
+    const rec = { name, role, enabled, done: false, latest: true };
+    activeToggles.push(rec);
+    const p = origToggle(name, role, enabled, input);
+    p.then(() => { rec.done = true; }, () => { rec.done = true; });
+    return p;
+  };
   let expectCheckboxFocus = false;
   let unsettled = 0;
   const track = (p) => {
@@ -555,11 +571,11 @@ while (queue.length) {
       }
     } else {
       busyChecks++;
-      for (const key of ctl._busySeq.keys()) {
-        const [skill, role] = key.split('\\n');
-        const inp = findInput(skill, role);
+      for (const t of activeToggles) {
+        if (t.done) continue;
+        const inp = findInput(t.name, t.role);
         if (inp && !inp.disabled) {
-          violations.push({ inv: 'INV-3_BUSY_CELL_ENABLED', role, trace: actions });
+          violations.push({ inv: 'INV-3_BUSY_CELL_ENABLED', role: t.role, trace: actions });
         }
       }
     }
@@ -608,14 +624,21 @@ while (queue.length) {
     tab: fakeDoc.getElementById('settingsTabSkills').getAttribute('aria-selected'),
     dom: roleInputs().map((n) => [n.dataset.role, n.checked, n.disabled]),
     focus: focusId,
+    focusCell: ctl._focusCell ? ctl._focusCell.skill + ':' + ctl._focusCell.role : null,
     server: [srv.enabled.has('main'), srv.enabled.has('coder')],
-    pending: srv.pending.map((p) => p.kind + ':' + (p.roles || []).join(',')),
-    busy: [...ctl._busySeq.keys()].sort(),
-    unsettled: unsettled > 0,
+    pending: srv.pending.map(
+      (p) => p.kind + ':' + (p.roles || p.bodyRoles || []).join(',')
+    ),
+    toggles: activeToggles
+      .filter((t) => !t.done)
+      .map((t) => [t.role, t.enabled, t.latest]),
+    epochsSynced: ctl._appliedToggleEpoch === ctl._toggleEpoch,
+    unsettled,
   });
   if (seen.has(stateKey)) continue;
   seen.add(stateKey);
-  if (seen.size > 2000 || actions.length >= 7) continue;
+  if (seen.size > 40000) { hitStateCap = true; break; }
+  if (actions.length >= 8) continue;
 
   for (const actName of USER_ACTIONS) {
     transitions++;
@@ -628,13 +651,217 @@ while (queue.length) {
   }
 }
 process.stdout.write(JSON.stringify({
-  states: seen.size, transitions, quiescentChecks, busyChecks, focusChecks, violations,
+  states: seen.size, transitions, quiescentChecks, busyChecks, focusChecks,
+  hitStateCap, violations,
 }));
 """
     )
     assert out["violations"] == [], out
+    assert out["hitStateCap"] is False, out
     assert out["states"] >= 40, out
     assert out["transitions"] > out["states"], out
     assert out["quiescentChecks"] >= 20, out
     assert out["busyChecks"] >= 10, out
     assert out["focusChecks"] >= 10, out
+
+
+def test_load_rechecks_freshness_after_json_body_read() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + """
+const srv = makeServer({ main: 'wiki' });
+let loadBodyGate = null;
+let toggleBodyGate = null;
+const realApi = srv.api;
+const ctl = new SkillSettingsController(fakeDoc, {}, {
+  api: async (url, opt) => {
+    const r = await realApi(url, opt);
+    if (!opt || !opt.method) {
+      if (srv.pending.length === 0 && loadBodyGate === null && ctl._toggleEpoch === 1) {
+        return {
+          ok: r.ok, status: r.status,
+          json: () => new Promise((resolve) => {
+            loadBodyGate = async () => resolve(await r.json());
+          }),
+        };
+      }
+      return r;
+    }
+    return {
+      ok: r.ok, status: r.status,
+      json: () => new Promise((resolve) => {
+        toggleBodyGate = async () => resolve(await r.json());
+      }),
+    };
+  },
+});
+openModal();
+const l0 = ctl.load();
+srv.pending.shift().deliver();
+await l0;
+
+// 1. Refresh GET captures old snapshot (coder=false, main=true).
+const lRefresh = ctl.load();
+await srv.tick();
+// 2. User toggles coder ON; POST commits and resolves headers, body held.
+const t1 = ctl.toggle('wiki', 'coder', true);
+await srv.tick();
+srv.pending.find((x) => x.kind === 'toggle').deliver(true);
+for (let i = 0; i < 6; i++) await Promise.resolve();
+// 3. Refresh headers arrive; load() passes epoch check and awaits r.json().
+srv.pending.find((x) => x.kind === 'load').deliver(true);
+for (let i = 0; i < 8; i++) await Promise.resolve();
+// 4. Toggle body resolves first and renders new state.
+toggleBodyGate();
+await t1;
+// 5. Stale refresh body resolves afterwards.
+loadBodyGate();
+for (let i = 0; i < 10; i++) await Promise.resolve();
+for (const p of [...srv.pending]) p.deliver(true);
+await lRefresh;
+await srv.tick();
+for (const p of [...srv.pending]) p.deliver(true);
+await srv.tick();
+process.stdout.write(JSON.stringify({
+  coderChecked: findInput('wiki', 'coder').checked,
+  mainChecked: findInput('wiki', 'main').checked,
+  serverCoder: srv.enabled.has('coder'),
+  serverMain: srv.enabled.has('main'),
+}));
+"""
+    )
+    assert out["serverCoder"] is True and out["serverMain"] is True, out
+    assert out["coderChecked"] is True, out
+    assert out["mainChecked"] is True, out
+
+
+def test_busy_cell_stays_disabled_until_toggle_body_applied() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + """
+const srv = makeServer({ main: 'wiki' });
+let toggleBodyGate = null;
+const realApi = srv.api;
+const ctl = new SkillSettingsController(fakeDoc, {}, {
+  api: async (url, opt) => {
+    const r = await realApi(url, opt);
+    if (opt && opt.method) {
+      return {
+        ok: r.ok, status: r.status,
+        json: () => new Promise((resolve) => {
+          toggleBodyGate = async () => resolve(await r.json());
+        }),
+      };
+    }
+    return r;
+  },
+});
+openModal();
+const l0 = ctl.load();
+srv.pending.shift().deliver();
+await l0;
+const p = ctl.toggle('wiki', 'coder', true);
+await srv.tick();
+srv.pending.find((x) => x.kind === 'toggle').deliver(true);
+for (let i = 0; i < 8; i++) await Promise.resolve();
+// Headers arrived, but body not yet parsed/applied: cell must remain disabled.
+const disabledBeforeBody = findInput('wiki', 'coder').disabled;
+const l1 = ctl.load();
+srv.pending.find((x) => x.kind === 'load').deliver(true);
+await l1;
+const disabledAfterConcurrentRender = findInput('wiki', 'coder').disabled;
+toggleBodyGate();
+await p;
+process.stdout.write(JSON.stringify({
+  disabledBeforeBody,
+  disabledAfterConcurrentRender,
+  disabledAfterDone: findInput('wiki', 'coder').disabled,
+}));
+"""
+    )
+    assert out["disabledBeforeBody"] is True, out
+    assert out["disabledAfterConcurrentRender"] is True, out
+    assert out["disabledAfterDone"] is False, out
+
+
+def test_superseded_toggle_updates_epoch_and_failure_rolls_back_to_confirmed() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + """
+const srv = makeServer({ main: 'wiki' });
+let failGets = false;
+const realApi = srv.api;
+const ctl = new SkillSettingsController(fakeDoc, {}, {
+  api: (url, opt) => {
+    if ((!opt || !opt.method) && failGets) {
+      return Promise.resolve({ ok: false, status: 503, json: async () => ({ ok: false, error: 'offline' }) });
+    }
+    return realApi(url, opt);
+  },
+});
+openModal();
+const l0 = ctl.load();
+srv.pending.shift().deliver();
+await l0;
+// Concurrent stale load re-renders coder=false while first toggle is busy.
+const t1 = ctl.toggle('wiki', 'coder', true);
+await srv.tick();
+const lStale = ctl.load();
+srv.pending.find((x) => x.kind === 'load').deliver(true);
+await lStale;
+// Second toggle on same cell supersedes #1.
+const t2 = ctl.toggle('wiki', 'coder', true);
+await srv.tick();
+srv.pending.find((x) => x.kind === 'toggle').deliver(true);
+await t1;
+const epochAfterFirst = ctl._appliedToggleEpoch;
+await srv.tick();
+failGets = true;
+srv.pending.find((x) => x.kind === 'toggle').deliver(false);
+await t2;
+await srv.tick();
+process.stdout.write(JSON.stringify({
+  epochAfterFirst,
+  toggleEpoch: ctl._toggleEpoch,
+  checked: findInput('wiki', 'coder').checked,
+  serverCoder: srv.enabled.has('coder'),
+}));
+"""
+    )
+    assert out["toggleEpoch"] == 2, out
+    assert out["epochAfterFirst"] >= 1, out
+    assert out["serverCoder"] is True, out
+    assert out["checked"] is True, out
+
+
+def test_click_modal_title_or_tab_bar_blank_clears_pending_focus() -> None:
+    out = run_web_module(
+        _HARNESS_PREAMBLE
+        + """
+const card = fakeDoc.createElement('div');
+card.className = 'model-cfg-card';
+const title = fakeDoc.createElement('div');
+title.className = 'model-cfg-title';
+title.textContent = '设置';
+const overlay = fakeDoc.getElementById('modelCfgOverlay');
+overlay.insertBefore ? overlay.insertBefore(title, overlay.children[0]) : overlay.appendChild(title);
+const srv = makeServer({ main: 'wiki' });
+const ctl = new SkillSettingsController(fakeDoc, {}, { api: srv.api });
+openModal();
+const l0 = ctl.load();
+srv.pending.shift().deliver();
+await l0;
+const a = findInput('wiki', 'main');
+a.focus();
+const t = ctl.toggle('wiki', 'main', false, a);
+title.dispatch('mousedown');
+fakeDoc.activeElement = bodyEl;
+await srv.tick();
+srv.pending.find((x) => x.kind === 'toggle').deliver();
+await t;
+const focusAfterTitle = fakeDoc.activeElement === bodyEl
+  ? 'BODY' : (fakeDoc.activeElement?.dataset?.role || fakeDoc.activeElement?.tagName);
+process.stdout.write(JSON.stringify({ focusAfterTitle }));
+"""
+    )
+    assert out["focusAfterTitle"] == "BODY", out
