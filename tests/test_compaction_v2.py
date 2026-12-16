@@ -632,7 +632,7 @@ async def test_model_budget_respects_explicit_max_tokens_in_compaction_scope() -
     entry = ProviderEntry(
         name="oai", protocol="openai", base_url="https://oai.example.com/v1", api_key_env="K"
     )
-    # Rough estimate (bytes//3 = ~160k) exceeds this 120k window.
+    # Near-window compaction: neither clamped to 2048 nor allowed to overflow.
     model = ModelEntry(alias="m", provider="oai", model_id="m", context_window=120_000)
     backend = _default_provider_factory(entry, model, "k")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -643,23 +643,25 @@ async def test_model_budget_respects_explicit_max_tokens_in_compaction_scope() -
             providers={"oai": entry},
             model_alias="m",
         )
-        req = CandidateRequest(
-            session_id="s",
-            turn=1,
-            step=1,
-            messages=(Message(role="user", content="x" * 480_000),),
-            tools=(),
-            parameters={"max_tokens": 16_384},
-        )
         try:
-            with compaction_request_scope():
-                await router.complete(req, attempt=1, cancel=asyncio.Event())
+            for size in (349_500, 324_000):
+                req = CandidateRequest(
+                    session_id="s",
+                    turn=1,
+                    step=1,
+                    messages=(Message(role="user", content="x" * size),),
+                    tools=(),
+                    parameters={"max_tokens": 16_384},
+                )
+                with compaction_request_scope():
+                    await router.complete(req, attempt=1, cancel=asyncio.Event())
         finally:
             await router.close_overlays()
             await router.close()
             await client.aclose()
             await asyncio.sleep(0)
-    assert bodies[0]["max_tokens"] == 16_384
+    assert 2048 < bodies[0]["max_tokens"] < 4096
+    assert bodies[1]["max_tokens"] == 10_240
 
 
 async def test_staged_reasoning_peel_preserves_reasoning_effort_when_accepted() -> None:
@@ -1252,3 +1254,106 @@ def test_request_detection_ignores_quoted_sp_and_clone_preserves_wrapper() -> No
     p = wrapped.with_parameters({"temperature": 0.6})
     assert isinstance(m, CompactionV2Provider) and isinstance(p, CompactionV2Provider)
     assert m._inner.tag == "m2" and p._inner.tag == "params"  # type: ignore[attr-defined]
+
+
+async def test_non_compaction_reasoning_400_strips_in_single_retry() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        bodies.append(body)
+        if "reasoning" in body:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "unsupported_capability",
+                        "param": "reasoning",
+                        "message": "Unsupported parameter: reasoning",
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_ok(),
+        )
+
+    entry = ProviderEntry(
+        name="oai",
+        protocol="openai",
+        base_url="https://oai.example.com/v1",
+        api_key_env="K",
+        parameters={"reasoning": {"effort": "medium"}},
+    )
+    model = ModelEntry(alias="m", provider="oai", model_id="m", context_window=64_000)
+    backend = _default_provider_factory(entry, model, "k")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        backend._clients._external = client  # type: ignore[attr-defined]
+        router = RoutingModelProvider(
+            models={"m": model},
+            backends={"m": backend},
+            providers={"oai": entry},
+            model_alias="m",
+        )
+        req = CandidateRequest(
+            session_id="s",
+            turn=1,
+            step=1,
+            messages=(Message(role="user", content="hi"),),
+            tools=(),
+        )
+        try:
+            res = await router.complete(req, attempt=1, cancel=asyncio.Event())
+            assert res.content == "ok"
+        finally:
+            await router.close_overlays()
+            await router.close()
+            await client.aclose()
+            await asyncio.sleep(0)
+    assert len(bodies) == 2
+    assert "reasoning" in bodies[0]
+    assert "reasoning" not in bodies[1]
+
+
+async def test_auto_compaction_first_attempt_max_tokens_clamped_to_window() -> None:
+    from nika.core.compaction_v2 import CompactionV2Provider
+
+    sent_max: list[int] = []
+
+    class _Provider(ModelProvider):
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            sent_max.append(int(request.parameters["max_tokens"]))
+            return ModelResponse(
+                content="[Constraint ledger]\n- (none)\n\n[Task summary]\n简短摘要。",
+                finish_reason=FinishReason.STOP,
+            )
+
+    prompt = (
+        COMPACTION_V2_SYSTEM_PROMPT
+        + "\n\nOutput exactly two sections in order:\n[Constraint ledger]\n...\n[Task summary]\n..."
+    )
+    req = CandidateRequest(
+        session_id="s",
+        turn=1,
+        step=1,
+        messages=(
+            Message("system", "sys"),
+            Message("user", "长" * 55_000),
+            Message("user", prompt),
+        ),
+        tools=(),
+        parameters=compaction_v2_parameters(),
+    )
+    # ~55k estimated tokens in a 64k window leaves ~8k for output.
+    provider = CompactionV2Provider(_Provider(), context_window=64_000)
+    res = await provider.complete(req)
+    assert "简短摘要" in res.content
+    assert 4096 <= sent_max[0] < 16_384

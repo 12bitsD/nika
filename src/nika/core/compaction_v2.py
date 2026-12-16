@@ -1241,11 +1241,11 @@ class CompactionV2Provider(ModelProvider):
             ),
         )
 
-    def _retry_budget(self, pre_tokens: int) -> int:
+    def _window_budget(self, pre_tokens: int, ceiling: int) -> int:
         if self._context_window <= 0:
-            return COMPACTION_V2_RETRY_MAX_TOKENS
+            return ceiling
         remaining = self._context_window - pre_tokens - 1024
-        return min(COMPACTION_V2_RETRY_MAX_TOKENS, max(4096, remaining))
+        return min(ceiling, max(4096, remaining))
 
     async def _dispatch(
         self,
@@ -1270,7 +1270,12 @@ class CompactionV2Provider(ModelProvider):
         )
         index = build_compaction_index_from_messages(history_msgs, prior_ledger)
         retry_count = 0
-        outgoing = self._build_auto_request(request, index)
+        base_est = request_token_estimate(request)
+        outgoing = self._build_auto_request(
+            request,
+            index,
+            max_tokens=self._window_budget(base_est, COMPACTION_V2_MAX_TOKENS),
+        )
         pre_tokens = request_token_estimate(outgoing)
 
         # Never stream internal compaction attempts (failed attempt + retry
@@ -1292,7 +1297,9 @@ class CompactionV2Provider(ModelProvider):
                 request,
                 index,
                 retry_hint=gate.retry_hint,
-                max_tokens=self._retry_budget(pre_tokens),
+                max_tokens=self._window_budget(
+                    pre_tokens, COMPACTION_V2_RETRY_MAX_TOKENS
+                ),
             )
             try:
                 with compaction_request_scope():
