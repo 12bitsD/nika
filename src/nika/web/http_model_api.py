@@ -75,11 +75,21 @@ async def _json_payload(
     return dict(payload), None
 
 
-def _float_field(payload: dict[str, Any], key: str) -> float:
+def _optional_float_field(
+    payload: dict[str, Any], key: str
+) -> float | None:
+    if key not in payload or payload[key] is None or payload[key] == "":
+        return None
+    raw = payload[key]
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid number for {key}")
     try:
-        return float(payload.get(key, 0.0) or 0.0)
+        val = float(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid number for {key}") from exc
+    if not (val == val and abs(val) != float("inf")) or val < 0.0:
+        raise ValueError(f"invalid number for {key}")
+    return val
 
 
 def _context_window_field(payload: dict[str, Any]) -> int:
@@ -171,8 +181,15 @@ class ModelCatalogApi:
                 provider=_str_field(payload, "provider"),
                 vision=bool(payload.get("vision", False)),
                 fallback=_str_field(payload, "fallback"),
-                input_cost_per_1m=_float_field(payload, "input_cost_per_1m"),
-                output_cost_per_1m=_float_field(payload, "output_cost_per_1m"),
+                input_cost_per_1m=_optional_float_field(
+                    payload, "input_cost_per_1m"
+                ),
+                output_cost_per_1m=_optional_float_field(
+                    payload, "output_cost_per_1m"
+                ),
+                cached_input_cost_per_1m=_optional_float_field(
+                    payload, "cached_input_cost_per_1m"
+                ),
                 context_window=_context_window_field(payload),
             )
         except ValueError as exc:

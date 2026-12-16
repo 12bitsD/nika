@@ -160,6 +160,7 @@ class ModelEntry:
     output_cost_per_1m: float = 0.0
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int | None = None
+    cached_input_cost_per_1m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -201,16 +202,6 @@ class SkillsConfig:
 
     catalog_budget_chars: int = 16000
     catalog_entry_chars: int = 160
-
-
-@dataclass(frozen=True)
-class SkillRoutingConfig:
-    """Opt-in scene/workspace Skill routing and lightweight recommendations."""
-
-    enabled: bool = False
-    max_stable_skills: int = 10
-    max_recommendations: int = 3
-    inherit_on_dispatch: bool = True
 
 
 @dataclass(frozen=True)
@@ -257,9 +248,6 @@ class NikaConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     dreaming: DreamingConfig = field(default_factory=DreamingConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
-    skill_routing: SkillRoutingConfig = field(
-        default_factory=SkillRoutingConfig
-    )
     wikis: Mapping[str, WikiRepoConfig] = field(default_factory=dict)
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     specialists: Mapping[str, SpecialistRouteConfig] = field(
@@ -447,6 +435,12 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
     }
 
 
+def _optional_cost_per_1m(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    return max(0.0, float(raw))
+
+
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
     d = ModelEntry(alias="", provider="", model_id="")
     return {
@@ -461,6 +455,9 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
             ),
             output_cost_per_1m=float(
                 cfg.get("output_cost_per_1m", d.output_cost_per_1m)
+            ),
+            cached_input_cost_per_1m=_optional_cost_per_1m(
+                cfg.get("cached_input_cost_per_1m")
             ),
             context_window=int(
                 cfg.get(
@@ -610,22 +607,6 @@ def _parse_skills(raw: Mapping[str, Any]) -> SkillsConfig:
     )
 
 
-def _parse_skill_routing(raw: Mapping[str, Any]) -> SkillRoutingConfig:
-    d = SkillRoutingConfig()
-    return SkillRoutingConfig(
-        enabled=bool(raw.get("enabled", d.enabled)),
-        max_stable_skills=max(
-            1, int(raw.get("max_stable_skills", d.max_stable_skills))
-        ),
-        max_recommendations=max(
-            0, int(raw.get("max_recommendations", d.max_recommendations))
-        ),
-        inherit_on_dispatch=bool(
-            raw.get("inherit_on_dispatch", d.inherit_on_dispatch)
-        ),
-    )
-
-
 def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
     d = DreamingConfig()
     return DreamingConfig(
@@ -664,6 +645,55 @@ def _reject_removed_sandbox_config(raw: Mapping[str, Any]) -> None:
             )
 
 
+_PRICING_KEYS = (
+    "input_cost_per_1m",
+    "output_cost_per_1m",
+    "cached_input_cost_per_1m",
+)
+
+
+def _read_catalog_pricing_overrides(
+    catalog_path: Path,
+) -> dict[str, Mapping[str, Any]]:
+    if catalog_path.is_symlink() or not catalog_path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    models = data.get("models")
+    if not isinstance(models, Mapping):
+        return {}
+    return {
+        str(alias): cfg
+        for alias, cfg in models.items()
+        if isinstance(cfg, Mapping)
+    }
+
+
+def _restore_unspecified_pricing(
+    raw: dict[str, Any],
+    base_models: Mapping[str, Any],
+    catalog_models: Mapping[str, Mapping[str, Any]],
+) -> None:
+    models = raw.get("models")
+    if not isinstance(models, dict):
+        return
+    for alias, target in models.items():
+        if not isinstance(target, dict):
+            continue
+        explicit = catalog_models.get(str(alias), {})
+        base = base_models.get(str(alias))
+        base_map = base if isinstance(base, Mapping) else {}
+        for key in _PRICING_KEYS:
+            if key in explicit and explicit[key] is not None:
+                target[key] = explicit[key]
+            elif key in base_map and base_map[key] is not None:
+                target[key] = base_map[key]
+            elif key == "cached_input_cost_per_1m":
+                target.pop(key, None)
+
+
 def load_nika_config(path: Path | None = None) -> NikaConfig:
     """Load ~/.nika/config.toml or return safe defaults when absent."""
     target = (path or home_layout().config_path).expanduser()
@@ -671,12 +701,16 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
+    from nika.im_settings import ImSettingsStore
     from nika.model_catalog import ModelCatalogStore
 
-    ModelCatalogStore(target.parent / "model_catalog.toml").apply_to_raw(
+    base_models = dict(_section(raw, "models"))
+    catalog_path = target.parent / "model_catalog.toml"
+    catalog_pricing = _read_catalog_pricing_overrides(catalog_path)
+    ModelCatalogStore(catalog_path).apply_to_raw(
         raw, base_default=DEFAULT_MODEL_ALIAS
     )
-    from nika.im_settings import ImSettingsStore
+    _restore_unspecified_pricing(raw, base_models, catalog_pricing)
 
     ImSettingsStore(target.parent / "im_settings.toml").apply_to_raw(raw)
     _reject_removed_sandbox_config(raw)
@@ -710,7 +744,6 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
         skills=_parse_skills(_section(raw, "skills")),
-        skill_routing=_parse_skill_routing(_section(raw, "skill_routing")),
         wikis=_parse_wikis(_section(raw, "wiki")),
         workspace=_parse_workspace(
             _section(raw, "workspace"), runtime.home_dir
