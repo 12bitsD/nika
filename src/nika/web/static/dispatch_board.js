@@ -235,7 +235,10 @@ export class DispatchBoard {
       '▸',
     );
     this.settledToggleChev.setAttribute('aria-hidden', 'true');
-    this.settledToggleEl.append(this.settledToggleLabel, this.settledToggleChev);
+    this.settledToggleEl.append(
+      this.settledToggleLabel,
+      this.settledToggleChev,
+    );
     this.settledToggleEl.onclick = () => {
       if (this.settledWrapEl.classList.contains('hidden')) {
         return;

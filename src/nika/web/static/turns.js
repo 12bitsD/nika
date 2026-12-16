@@ -581,29 +581,34 @@ export class FeedView {
       this.highlightTurn(view);
       return;
     }
-    void this.locateHistoricalTurn(taskId, seq);
+    return this.locateHistoricalTurn(taskId, seq);
   }
 
-  async locateHistoricalTurn(taskId, seq) {
+  async loadEarlierForLocate(taskId, seq) {
     const loadEarlier = this.hooks.loadEarlier;
+    if (!loadEarlier) {
+      return;
+    }
     for (let i = 0; i < MAX_LOCATE_HISTORY_PAGES; i += 1) {
-      if (this.turns.get(taskId)?.dispatchCard) {
-        break;
-      }
       const oldest = this.oldestTurnId();
-      if (!oldest || !this.loadMoreBtn || !loadEarlier) {
-        break;
+      const found = this.turns.get(taskId)?.dispatchCard;
+      if (found || !oldest || !this.loadMoreBtn) {
+        return;
       }
       announceStatus(this.doc, '正在加载更早的历史记录…');
       try {
         await loadEarlier(oldest);
       } catch {
-        break;
+        return;
       }
       if (seq !== this._locateSeq || this.oldestTurnId() === oldest) {
-        break;
+        return;
       }
     }
+  }
+
+  async locateHistoricalTurn(taskId, seq) {
+    await this.loadEarlierForLocate(taskId, seq);
     if (seq !== this._locateSeq) {
       return;
     }
