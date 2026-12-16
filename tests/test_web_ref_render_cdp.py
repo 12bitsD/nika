@@ -217,11 +217,30 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
             )
             info = json.loads(port_file.read_text(encoding="utf-8"))
             base = f"http://127.0.0.1:{info['port']}/"
-            async with httpx.AsyncClient(trust_env=False) as hc:
-                login = await hc.post(
-                    f"{base}auth/login", json={"password": PASSWORD}
-                )
-                cookie = login.cookies.get("nika_session", "")
+
+            async def _login() -> str:
+                if srv.poll() is not None:
+                    raise RuntimeError(
+                        f"server exited early (rc={srv.returncode})"
+                    )
+                try:
+                    async with httpx.AsyncClient(
+                        trust_env=False, timeout=5.0
+                    ) as hc:
+                        resp = await hc.post(
+                            f"{base}auth/login", json={"password": PASSWORD}
+                        )
+                    return resp.cookies.get("nika_session") or ""
+                except (httpx.HTTPError, ValueError):
+                    return ""
+
+            cookie: str = await wait_until(
+                _login, timeout_sec=30.0, desc="server http ready"
+            )
+            async with httpx.AsyncClient(
+                trust_env=False,
+                cookies={"nika_session": cookie},
+            ) as hc:
                 r1 = await hc.get(f"{base}api/attachments/{info['att_first']}")
                 etag = r1.headers.get("etag", "")
                 r2 = await hc.get(
@@ -232,22 +251,29 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
                 att_inline = disp.startswith("inline")
                 att_304 = r2.status_code
 
-            chrome, bws = spawn_chromium(
-                tmp_path / "profile", window_size="1440,900"
+            chrome, bws = await asyncio.to_thread(
+                spawn_chromium, tmp_path / "profile", window_size="1440,900"
             )
             http_base = bws.split("/devtools/", 1)[0].replace("ws://", "http://")
 
             async def _page() -> dict[str, Any] | None:
-                async with httpx.AsyncClient(
-                    trust_env=False, timeout=5.0
-                ) as hc:
-                    resp = await hc.get(f"{http_base}/json/list")
-                    targets = resp.json()
+                if chrome.poll() is not None:
+                    raise RuntimeError(
+                        f"Chromium exited early (rc={chrome.returncode})"
+                    )
+                try:
+                    async with httpx.AsyncClient(
+                        trust_env=False, timeout=5.0
+                    ) as hc:
+                        resp = await hc.get(f"{http_base}/json/list")
+                        targets = resp.json()
+                except (httpx.HTTPError, ValueError):
+                    return None
                 pages = [t for t in targets if t.get("type") == "page"]
                 return pages[0] if pages else None
 
             page_hit: dict[str, Any] | None = await wait_until(
-                _page, timeout_sec=20.0, desc="page target"
+                _page, timeout_sec=30.0, desc="page target"
             )
             assert page_hit is not None
             page: dict[str, Any] = page_hit
