@@ -194,9 +194,9 @@ async def test_scope_permissions_memory_skills_and_consult_readonly(
     (mem / "roles").mkdir(parents=True)
     (mem / "MEMORY.md").write_text(
         "# Memory\n\n"
-        "- <!-- scope:global --> 共享偏好 secret_global_pref\n"
-        "- <!-- scope:main --> 主线私有 secret_main_private\n"
-        "- <!-- scope:coder --> 研发私有 secret_coder_private\n",
+        "- 共享偏好 secret_global_pref <!-- scope:global -->\n"
+        "- 主线私有 secret_main_private <!-- scope:main -->\n"
+        "- 研发私有 secret_coder_private <!-- scope:coder -->\n",
         encoding="utf-8",
     )
     (mem / "domains" / "prefs.md").write_text(
@@ -484,7 +484,10 @@ def test_memory_course_scope_aligned_with_task_context(tmp_path: Path) -> None:
     mem = tmp_path / "memory"
     mem.mkdir()
     (mem / "MEMORY.md").write_text(
-        "# Memory\n\n- <!-- scope:course:compiler --> 编译原理重点 course_compiler_note\n",
+        "# Memory\n\n"
+        "- 编译原理重点 course_compiler_note <!-- scope:course:compiler -->\n"
+        "- 私有课程 course_user_secret <!-- scope:course:user -->\n"
+        "- 私有课程 course_os_secret <!-- scope:course:os -->\n",
         encoding="utf-8",
     )
     mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
@@ -506,6 +509,16 @@ def test_memory_course_scope_aligned_with_task_context(tmp_path: Path) -> None:
         workspace="/Users/dev/webapp",
     )
     assert "No matches for query" in miss.content
+    user_ws = search_knowledge(
+        mount,
+        query="course_",
+        scope="memory",
+        mode="literal",
+        role="coder",
+        workspace="/Users/user/nika",
+    )
+    assert "course_user_secret" not in user_ws.content
+    assert "course_os_secret" not in user_ws.content
 
 
 def test_memory_lookup_fail_closed_on_symlinked_tmp_and_unknown_lines(
@@ -516,8 +529,8 @@ def test_memory_lookup_fail_closed_on_symlinked_tmp_and_unknown_lines(
     md = mem / "MEMORY.md"
     md.write_text(
         "# Memory\n\n"
-        "- <!-- scope:coder --> coder_secret_symlink_probe\n"
-        "- <!-- scope:global --> global_public_symlink_probe\n",
+        "- coder_secret_symlink_probe <!-- scope:coder -->\n"
+        "- global_public_symlink_probe <!-- scope:global -->\n",
         encoding="utf-8",
     )
     src = _memory_source_under_tmp_alias(tmp_path)
@@ -551,10 +564,10 @@ def test_unicode_line_separators_do_not_shift_memory_scope_lines(
     mem.mkdir()
     (mem / "MEMORY.md").write_text(
         "# Memory\n"
-        "- <!-- scope:global --> first_global_line\n"
-        "- <!-- scope:coder --> coder_line_with_sep\u2028inside_same_lf_line\x85more\vend\n"
-        "- <!-- scope:global --> second_global_line\n"
-        "- <!-- scope:coder --> trailing_coder_secret\n",
+        "- first_global_line <!-- scope:global -->\n"
+        "- coder_line_with_sep\u2028inside_same_lf_line\x85more\vend <!-- scope:coder -->\n"
+        "- second_global_line <!-- scope:global -->\n"
+        "- trailing_coder_secret <!-- scope:coder -->\n",
         encoding="utf-8",
     )
     mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
@@ -581,27 +594,19 @@ def test_unicode_line_separators_do_not_shift_memory_scope_lines(
     assert "No matches for query" in out.content
 
 
-def test_memory_scope_fences_headings_and_case_variants(tmp_path: Path) -> None:
+def test_memory_scope_matches_real_nika_memory_format(tmp_path: Path) -> None:
     mem = tmp_path / "memory"
     mem.mkdir()
     (mem / "MEMORY.md").write_text(
         "# Shared Doc\n\n"
-        "## Coder Section <!-- Scope: coder -->\n\n"
-        "coder_heading_body_secret\n\n"
-        "```markdown\n"
-        "# fake heading inside coder fence\n"
-        "```\n"
-        "coder_after_fence_secret\n\n"
-        "## Global Section\n\n"
-        "global_intro_line\n\n"
-        "~~~markdown\n"
-        "# fake heading inside global fence\n"
-        "<!-- scope:coder -->\n"
-        "~~~\n"
-        "global_after_fence_line\n\n"
-        "<!-- scope: coder -->\n\n"
-        "coder_standalone_comment_secret\n\n"
-        "- <!-- Scope : coder --> coder_inline_variant_secret\n",
+        "- <!-- m_c1 | kind:preference | Scope : coder | status:active | updated:2026-04-01 --> coder_atom_line\n"
+        "  coder_continuation_line\n"
+        "  - coder_sub_line\n"
+        "\n"
+        "global_top_level_line\n\n"
+        "- handwritten coder note <!-- Scope:coder -->\n"
+        "- global_handwritten_line\n"
+        "- inline example `<!-- scope:coder -->` stays global_inline_code_line\n",
         encoding="utf-8",
     )
     mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
@@ -611,17 +616,27 @@ def test_memory_scope_fences_headings_and_case_variants(tmp_path: Path) -> None:
         scope="memory",
         mode="hybrid",
         role="eval",
-        context=8,
+        context=10,
     )
-    assert "global_intro_line" in out.content
-    assert "global_after_fence_line" in out.content
+    assert "global_top_level_line" in out.content
+    assert "global_handwritten_line" in out.content
+    assert "global_inline_code_line" in out.content
     for secret in (
-        "coder_heading_body_secret",
-        "coder_after_fence_secret",
-        "coder_standalone_comment_secret",
-        "coder_inline_variant_secret",
+        "coder_atom_line",
+        "coder_continuation_line",
+        "coder_sub_line",
+        "handwritten coder note",
     ):
         assert secret not in out.content, f"leaked {secret}"
+
+    own = search_knowledge(
+        mount,
+        query="coder_continuation_line",
+        scope="memory",
+        mode="literal",
+        role="coder",
+    )
+    assert "coder_continuation_line" in own.content
 
 
 def test_memory_cache_tag_separates_same_basename_workspaces(
