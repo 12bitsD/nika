@@ -147,7 +147,11 @@ def list_schedules(
     """List schedule-backed watches projected as ScheduleRecords."""
     sql = "SELECT * FROM watches WHERE schedule_id IS NOT NULL "
     if not include_disabled:
-        sql += "AND state NOT IN ('paused', 'done', 'failed') "
+        sql += (
+            "AND state NOT IN ('paused', 'done', 'failed') "
+            "AND NOT (wake_count > 0 AND next_check_at IS NULL "
+            "AND json_extract(wake_spec_json, '$.kind') = 'once') "
+        )
     rows = conn.execute(
         sql + "ORDER BY next_check_at ASC, rowid ASC"
     ).fetchall()

@@ -3020,15 +3020,37 @@ class NikaLedger:
         stop_reason: str = STOP_REASON_PARENT_CANCEL,
     ) -> tuple[TaskRecord | None, tuple[TaskRecord, ...]]:
         """Cancel a dispatch/consult task and all open descendants."""
+        return await self.cancel_task_tree(
+            task_id,
+            thread_key=thread_key,
+            stop_reason=stop_reason,
+            kinds=("dispatch", "consult"),
+        )
+
+    async def cancel_task_tree(
+        self,
+        task_id: str,
+        *,
+        thread_key: str,
+        stop_reason: str = STOP_REASON_USER,
+        kinds: tuple[str, ...] | None = None,
+    ) -> tuple[TaskRecord | None, tuple[TaskRecord, ...]]:
+        """Cancel one open task on thread_key and all its open descendants."""
+
+        kind_sql = ""
+        params: tuple[str, ...] = (task_id, thread_key)
+        if kinds is not None:
+            placeholders = ",".join("?" for _ in kinds)
+            kind_sql = f"AND kind IN ({placeholders}) "
+            params = (task_id, thread_key, *kinds)
 
         def _cancel(
             conn: sqlite3.Connection,
         ) -> tuple[TaskRecord | None, tuple[TaskRecord, ...]]:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ? AND thread_key = ? "
-                "AND kind IN ('dispatch', 'consult') AND status IN ("
-                f"{_OPEN_STATUS_IN})",
-                (task_id, thread_key),
+                f"{kind_sql}AND status IN ({_OPEN_STATUS_IN})",
+                params,
             ).fetchone()
             if row is None:
                 return None, ()
@@ -3039,10 +3061,10 @@ class NikaLedger:
                 "  UNION "
                 "  SELECT t.task_id, 0 FROM tasks t "
                 "  JOIN tree p ON t.parent_task_id = p.task_id "
-                f"  WHERE t.status IN ({_OPEN_STATUS_IN})"
+                f"  WHERE t.thread_key = ? AND t.status IN ({_OPEN_STATUS_IN})"
                 ") SELECT t.*, tree.is_root AS _is_root "
                 "FROM tasks t JOIN tree ON t.task_id = tree.task_id",
-                (task_id,),
+                (task_id, thread_key),
             ).fetchall()
             now = utc_now()
             ids = [str(r["task_id"]) for r in rows]
@@ -3097,12 +3119,23 @@ class NikaLedger:
     def _read_card_agents_sync(
         self, conn: sqlite3.Connection, thread_key: str
     ) -> list[TaskRecord]:
+        # Unresolved attention states (need_decision / blocked) must never be
+        # masked by a newer queued/running dispatch on the same specialist.
         rows = conn.execute(
             "SELECT t.* FROM tasks t JOIN ("
-            "  SELECT specialist, MAX(rowid) AS max_rowid FROM tasks "
-            "  WHERE thread_key = ? AND kind != 'consult' "
-            "  GROUP BY specialist"
-            ") latest ON t.rowid = latest.max_rowid "
+            "  SELECT rid FROM ("
+            "    SELECT rowid AS rid, ROW_NUMBER() OVER ("
+            "      PARTITION BY specialist ORDER BY CASE status "
+            "        WHEN 'need_decision' THEN 0 "
+            "        WHEN 'blocked' THEN 1 "
+            "        WHEN 'running' THEN 2 "
+            "        WHEN 'queued' THEN 3 "
+            "        WHEN 'failed' THEN 4 "
+            "        WHEN 'interrupted' THEN 4 "
+            "        ELSE 5 END, rowid DESC"
+            "    ) AS rn FROM tasks WHERE thread_key = ? AND kind != 'consult'"
+            "  ) WHERE rn = 1"
+            ") picked ON t.rowid = picked.rid "
             "ORDER BY t.created_at ASC, t.rowid ASC",
             (thread_key,),
         ).fetchall()

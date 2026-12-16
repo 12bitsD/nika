@@ -257,9 +257,30 @@ def recover_dispatch_brief(
     }
 
 
+def _strip_turn_envelope(prompt: str) -> str:
+    """Drop leading [RuntimeContext]/[MessageContext]/[QueueReminder] headers."""
+    rest = prompt.lstrip()
+    while rest.startswith("[RuntimeContext:") or rest.startswith("[MessageContext]"):
+        if rest.startswith("[RuntimeContext:"):
+            nl = rest.find("\n")
+            if nl < 0:
+                return ""
+            rest = rest[nl + 1 :].lstrip()
+            continue
+        end = rest.find("\n\n")
+        if end < 0 or "\nfrom:" not in rest[:end]:
+            break
+        rest = rest[end + 2 :].lstrip()
+        if rest.startswith("[QueueReminder]"):
+            qend = rest.find("\n\n")
+            rest = rest[qend + 2 :].lstrip() if qend >= 0 else ""
+    return rest
+
+
 def _board_title(prompt: str) -> str:
     """Flatten and redact a dispatch goal into a single-line board title."""
-    goal = parse_dispatch_prompt(prompt)["goal"] or prompt
+    cleaned_prompt = _strip_turn_envelope(prompt)
+    goal = parse_dispatch_prompt(cleaned_prompt)["goal"] or cleaned_prompt
     for marker in ("\n\n[Files]", "\n\n[Constraints]", "\n\n[Acceptance]"):
         idx = goal.find(marker)
         if idx > 0:
@@ -539,7 +560,7 @@ async def build_dispatch_board(
                     sender = str(snap.parent.specialist)
             if idx == 0 and cur.status == TaskStatus.RUNNING:
                 if cur.task_id != task.task_id:
-                    flat = " ".join(str(cur.prompt or "").split())
+                    flat = " ".join(_strip_turn_envelope(str(cur.prompt or "")).split())
                     running_preview, _ = _clip_preview(
                         flat, _BOARD_TITLE_CHARS
                     )

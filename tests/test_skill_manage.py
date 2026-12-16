@@ -10,6 +10,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import ssl
 import stat
@@ -67,6 +68,7 @@ from nika.storage.db import NikaLedger
 from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import REPO_ROOT, STATIC_URI, run_web_module
+from tests.support.browser import chromium_bin, spawn_chromium
 
 _ALL_TEST_TOOLS = (
     "wiki",
@@ -2973,3 +2975,439 @@ def test_validate_git_url_sync_dns_is_bounded(
     with pytest.raises(ValueError, match="Timed out resolving"):
         si._validate_git_url("https://example.com/repo.git")
     assert time.perf_counter() - t0 < 1.5
+
+
+def test_web_skill_settings_uses_dedicated_layout_classes() -> None:
+    from nika.web.web_ui import load_web_asset
+
+    html = load_web_asset("index.html")
+    assert 'id="skillsCfgList" class="skill-cfg-list"' in html
+    out = run_web_module(
+        "import { SkillSettingsController } from "
+        f"'{STATIC_URI}skill_settings.js';\n"
+        "const payload = {\n"
+        "  ok: true, roles: ['coder', 'doc_research', 'eval', 'main', "
+        "'top_talent'],\n"
+        "  skills: [{\n"
+        "    name: 'doc_craft', origin: 'builtin', status: 'ok',\n"
+        "    description: 'Write crisp docs',\n"
+        "    error: '', warning: '', enabled_roles: ['main'],\n"
+        "    default_roles: [], requires_tools: [],\n"
+        "    missing_tools_by_role: {}, has_scripts: false,\n"
+        "  }],\n"
+        "};\n"
+        "const ctl = new SkillSettingsController(fakeDoc, {}, { api: null });\n"
+        "ctl.render(payload);\n"
+        "const list = fakeDoc.getElementById('skillsCfgList');\n"
+        "const card = list.children[0];\n"
+        "const roles = card.children.find(\n"
+        "  (el) => el.className === 'skill-cfg-roles'\n"
+        ");\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  cardClass: card.className,\n"
+        "  roleCount: roles ? roles.children.length : 0,\n"
+        "}));"
+    )
+    assert out == {
+        "cardClass": "skill-cfg-card ok",
+        "roleCount": 5,
+    }
+
+
+_SKILLS_LAYOUT_AUDIT_JS = """(() => {
+  const modal = document.querySelector('#modelCfgOverlay .model-cfg-card');
+  const mb = modal.getBoundingClientRect();
+  const cards = [...document.querySelectorAll('#skillsCfgList > *')];
+  const spills = [];
+  let longSkillWrapped = false;
+  let longRoleWrapped = false;
+  const longRoleId = 'role_' + 'r'.repeat(59);
+  for (const el of document.querySelectorAll(
+    '#skillsCfgPanel .model-cfg-status, #skillsCfgRefreshBtn'
+  )) {
+    const rb = el.getBoundingClientRect();
+    if (rb.width === 0 && rb.height === 0) continue;
+    if (el.scrollWidth > el.clientWidth + 1 ||
+        rb.right > mb.right - 12 || rb.left < mb.left + 8) {
+      spills.push({kind: el.id || 'status', right: Math.round(rb.right),
+        modalRight: Math.round(mb.right)});
+    }
+  }
+  for (const card of cards) {
+    const cb = card.getBoundingClientRect();
+    if (card.scrollWidth > card.clientWidth + 1) {
+      spills.push({kind: 'card-overflow', w: card.clientWidth,
+        sw: card.scrollWidth});
+    }
+    if (card.scrollWidth > card.clientWidth + 1) continue;
+    const range = document.createRange();
+    range.selectNodeContents(card);
+    for (const rect of [...range.getClientRects()]) {
+      if (rect.right > cb.right - 8) {
+        spills.push({kind: 'text-or-control-rect',
+          right: Math.round(rect.right), cardRight: Math.round(cb.right)});
+      }
+    }
+    for (const el of card.querySelectorAll(
+      '.skill-cfg-head, .skill-cfg-hint, .skill-cfg-error, ' +
+      '.skill-cfg-roles label, .skill-cfg-roles input'
+    )) {
+      const rb = el.getBoundingClientRect();
+      if (rb.width === 0 && rb.height === 0) continue;
+      if (rb.right > cb.right - 8 || rb.left < cb.left ||
+          rb.right > mb.right - 12) {
+        spills.push({kind: el.className || el.tagName,
+          text: el.textContent.trim().slice(0, 24),
+          right: Math.round(rb.right), cardRight: Math.round(cb.right),
+          modalRight: Math.round(mb.right)});
+      }
+      if (el.textContent.includes('abcdefghijklmnopqrstuvwxyz0123456789') &&
+          rb.height > 24 && rb.width <= card.clientWidth - 20) {
+        longSkillWrapped = true;
+      }
+      if (el.textContent.trim().endsWith(longRoleId) &&
+          rb.height > 28 && rb.width <= card.clientWidth - 20) {
+        longRoleWrapped = true;
+      }
+    }
+  }
+  return {
+    modalOverflowX: modal.scrollWidth > modal.clientWidth + 1,
+    pageOverflowX: document.documentElement.scrollWidth > window.innerWidth + 1,
+    cardCount: cards.length,
+    roleCount: cards[0]
+      ? cards[0].querySelectorAll('input[data-role][type="checkbox"]').length
+      : 0,
+    longSkillWrapped,
+    longRoleWrapped,
+    spills,
+  };
+})()"""
+
+
+@pytest.mark.skipif(chromium_bin() is None, reason="chromium missing")
+async def test_web_settings_skills_tab_real_chromium_no_overflow(
+    tmp_path: Path,
+) -> None:
+    import uvicorn
+    import websockets
+
+    from tests.test_dashboard import _CdpClient
+
+    cfg, _, _, admin = _make_stack(
+        tmp_path / "stack",
+        skill_roles=("coder", "doc_research", "eval", "main", "top_talent"),
+    )
+    _write_skill(
+        cfg.runtime.home_dir / "skills",
+        "long_skill_name_without_any_breaks_at_all_1234567890",
+        description=(
+            "Long unbroken token abcdefghijklmnopqrstuvwxyz0123456789abcdef"
+            " and normal prose wrapping across narrow mobile viewports."
+        ),
+    )
+    admin.refresh()
+    auth = SingleUserAuth.from_plaintext("pass-123")
+    adapter = FeishuAdapter(
+        scheduler=None,  # type: ignore[arg-type]
+        allowlist=frozenset(),
+        transport=RecordedFeishuTransport(),
+    )
+    app = create_http_app(
+        HttpDaemonDeps(feishu_adapter=adapter, auth=auth, skill_admin=admin)
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    chrome, browser_ws = await asyncio.to_thread(
+        spawn_chromium, tmp_path / "chrome", window_size="1280,800"
+    )
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        ws_url = ""
+        async with httpx.AsyncClient(trust_env=False) as client:
+            targets = (await client.get(f"{dbg_http}/json/list")).json()
+            page = next(
+                (t for t in targets if t.get("type") == "page"), None
+            )
+            if page:
+                ws_url = page["webSocketDebuggerUrl"]
+        assert ws_url, f"Chromium page target missing from {dbg_http}/json/list"
+        async with websockets.connect(ws_url, max_size=16_000_000) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd("Runtime.enable")
+            base = f"http://127.0.0.1:{port}/"
+            for width, height, mobile in (
+                (1280, 800, False),
+                (768, 800, False),
+                (375, 812, True),
+                (320, 720, True),
+            ):
+                await cdp.cmd(
+                    "Emulation.setDeviceMetricsOverride",
+                    {
+                        "width": width,
+                        "height": height,
+                        "deviceScaleFactor": 1,
+                        "mobile": mobile,
+                    },
+                )
+                await cdp.cmd("Page.navigate", {"url": base})
+                await cdp.wait_for("document.readyState === 'complete'")
+                await cdp.eval(
+                    "fetch('/auth/login', {method: 'POST', "
+                    "headers: {'Content-Type': 'application/json'}, "
+                    "body: JSON.stringify({password: 'pass-123'})})"
+                    ".then((r) => r.json())"
+                )
+                await cdp.cmd("Page.reload")
+                await cdp.wait_for(
+                    "!document.getElementById('appView')"
+                    ".classList.contains('hidden')"
+                )
+                await cdp.eval(
+                    "document.getElementById('settingsTabSkills').click()"
+                )
+                await cdp.wait_for(
+                    "document.querySelectorAll('#skillsCfgList > *')"
+                    ".length >= 5"
+                )
+                layout = await cdp.eval(_SKILLS_LAYOUT_AUDIT_JS)
+                assert layout["modalOverflowX"] is False, layout
+                assert layout["pageOverflowX"] is False, layout
+                assert layout["cardCount"] >= 5, layout
+                assert layout["roleCount"] >= 5, layout
+                assert layout["spills"] == [], (width, layout)
+                assert layout["longSkillWrapped"] is True, (width, layout)
+                stress_layout = await cdp.eval(
+                    "(async () => {"
+                    "const { SkillSettingsController } ="
+                    " await import('/static/skill_settings.js');"
+                    "const ctl = new SkillSettingsController(document,"
+                    " {refreshBtn: document.createElement('button')},"
+                    " { api: null });"
+                    "const longPath = '/tmp/' + 'x'.repeat(160)"
+                    " + '/skills.toml';"
+                    "ctl.setStatus('加载失败: ' + longPath, true);"
+                    "ctl.render({ok: true,"
+                    " roles: ['main', 'coder', 'role_' + 'r'.repeat(59)],"
+                    " skills: [{name: 'wiki', origin: 'builtin', status: 'ok',"
+                    " description: 'd', enabled_roles: ['main'],"
+                    " missing_tools_by_role: {}}]});"
+                    "const out = " + _SKILLS_LAYOUT_AUDIT_JS + ";"
+                    "out.statusRight = Math.round("
+                    "document.getElementById('skillsCfgStatus')"
+                    ".getBoundingClientRect().right);"
+                    "out.modalRight = Math.round("
+                    "document.querySelector('#modelCfgOverlay .model-cfg-card')"
+                    ".getBoundingClientRect().right);"
+                    "return out;"
+                    "})()"
+                )
+                assert stress_layout["spills"] == [], (width, stress_layout)
+                assert stress_layout["modalOverflowX"] is False, (
+                    width,
+                    stress_layout,
+                )
+                assert stress_layout["pageOverflowX"] is False, (
+                    width,
+                    stress_layout,
+                )
+                if width <= 375:
+                    assert stress_layout["longRoleWrapped"] is True, (
+                        width,
+                        stress_layout,
+                    )
+                assert (
+                    stress_layout["statusRight"]
+                    <= stress_layout["modalRight"] - 12
+                ), (width, stress_layout)
+                err_layout = await cdp.eval(
+                    "(async () => {"
+                    "const { SkillSettingsController } ="
+                    " await import('/static/skill_settings.js');"
+                    "const ctl = new SkillSettingsController(document,"
+                    " {refreshBtn: document.createElement('button')},"
+                    " { api: null });"
+                    "const longPath = '/tmp/' + 'x'.repeat(160)"
+                    " + '/skills.toml';"
+                    "ctl.setStatus('', false);"
+                    "ctl.render({ok: true, roles: ['main', 'coder'],"
+                    " registry_error: longPath, scan_error: longPath,"
+                    " skills: []});"
+                    "return " + _SKILLS_LAYOUT_AUDIT_JS + ";"
+                    "})()"
+                )
+                assert err_layout["spills"] == [], (width, err_layout)
+                assert err_layout["modalOverflowX"] is False, err_layout
+                await cdp.eval(
+                    "document.getElementById('skillsCfgRefreshBtn').click()"
+                )
+                await cdp.wait_for(
+                    "document.querySelectorAll('#skillsCfgList > *')"
+                    ".length >= 5 && document.getElementById("
+                    "'skillsCfgStatus').textContent.includes('勾选后')"
+                )
+            cur = next(
+                s for s in admin.snapshot()["skills"] if s["name"] == "wiki"
+            )
+            assert "doc_research" in cur["enabled_roles"]
+            await cdp.wait_for(
+                "Boolean(document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"]"
+                "[data-role=\"doc_research\"]'))"
+            )
+            click_expr = (
+                "(() => {"
+                "const cb = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"]"
+                "[data-role=\"doc_research\"]');"
+                "if (!cb || cb.disabled) return false;"
+                "cb.click();"
+                "return true;"
+                "})()"
+            )
+            for want in (False, True):
+                await cdp.wait_for(
+                    "(() => { const cb = document.querySelector("
+                    "'#skillsCfgList input[data-skill=\"wiki\"]"
+                    "[data-role=\"doc_research\"]');"
+                    "return Boolean(cb && !cb.disabled); })()"
+                )
+                assert await cdp.eval(click_expr) is True
+                for _ in range(40):
+                    cur = next(
+                        s
+                        for s in admin.snapshot()["skills"]
+                        if s["name"] == "wiki"
+                    )
+                    if ("doc_research" in cur["enabled_roles"]) is want:
+                        break
+                    await asyncio.sleep(0.05)
+                assert ("doc_research" in cur["enabled_roles"]) is want
+            assert ("doc_research" in cur["enabled_roles"]) is True
+            kb = await cdp.eval(
+                "(async () => {"
+                "const skillsTab = document.getElementById('settingsTabSkills');"
+                "skillsTab.focus();"
+                "skillsTab.dispatchEvent(new KeyboardEvent('keydown',"
+                " {key: 'ArrowLeft', bubbles: true}));"
+                "const leftOk = document.activeElement?.id === 'settingsTabModel'"
+                " && document.getElementById('settingsTabModel')"
+                ".getAttribute('aria-selected') === 'true';"
+                "document.getElementById('settingsTabModel').dispatchEvent("
+                "new KeyboardEvent('keydown', {key: 'ArrowRight', bubbles: true}));"
+                "await new Promise((r) => setTimeout(r, 150));"
+                "const rightOk = document.activeElement?.id === 'settingsTabSkills'"
+                " && document.getElementById('settingsTabSkills')"
+                ".getAttribute('aria-selected') === 'true';"
+                "const cb = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                "const before = cb.checked;"
+                "cb.focus();"
+                "cb.click();"
+                "for (let i = 0; i < 40; i++) {"
+                "  const now = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                "  if (now && now.checked !== before && !now.disabled) break;"
+                "  await new Promise((r) => setTimeout(r, 50));"
+                "}"
+                "const after = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"][data-role=\"doc_research\"]');"
+                "return { leftOk, rightOk, sameNode: cb === after,"
+                " focusKept: document.activeElement === after,"
+                " toggled: after.checked !== before };"
+                "})()"
+            )
+            assert kb == {
+                "leftOk": True,
+                "rightOk": True,
+                "sameNode": True,
+                "focusKept": True,
+                "toggled": True,
+            }, kb
+            # Real pointer click on the modal title while a toggle is in flight
+            # must not steal focus back to the checkbox when it settles.
+            await cdp.eval(
+                "document.querySelector('#modelCfgOverlay .model-cfg-title')"
+                ".scrollIntoView({block: 'center'})"
+            )
+            rect = await cdp.eval(
+                "(() => {"
+                "const r = document.querySelector("
+                "'#modelCfgOverlay .model-cfg-title').getBoundingClientRect();"
+                "const hit = document.elementFromPoint(r.left + 8, r.top + 6);"
+                "return { x: r.left + 8, y: r.top + 6, hit: hit?.className };"
+                "})()"
+            )
+            assert "model-cfg-title" in str(rect["hit"]), rect
+            await cdp.eval(
+                "(async () => {"
+                "window.__releaseSkillToggle = null;"
+                "const origFetch = window.fetch;"
+                "window.fetch = (...args) => {"
+                "  if (String(args[0]).includes('/api/skills/toggle')) {"
+                "    return new Promise((res) => {"
+                "      window.__releaseSkillToggle = () => {"
+                "        window.fetch = origFetch;"
+                "        res(origFetch(...args));"
+                "      };"
+                "    });"
+                "  }"
+                "  return origFetch(...args);"
+                "};"
+                "const cb = document.querySelector("
+                "'#skillsCfgList input[data-skill=\"wiki\"]"
+                "[data-role=\"doc_research\"]');"
+                "cb.focus();"
+                "cb.click();"
+                "})()"
+            )
+            for _ in range(40):
+                held = await cdp.eval("Boolean(window.__releaseSkillToggle)")
+                if held:
+                    break
+                await asyncio.sleep(0.05)
+            assert held, "toggle POST was not intercepted"
+            for kind in ("mousePressed", "mouseReleased"):
+                await cdp.cmd(
+                    "Input.dispatchMouseEvent",
+                    {
+                        "type": kind,
+                        "x": rect["x"],
+                        "y": rect["y"],
+                        "button": "left",
+                        "clickCount": 1,
+                    },
+                )
+            await cdp.eval("window.__releaseSkillToggle()")
+            settled = await cdp.eval(
+                "(async () => {"
+                "for (let i = 0; i < 40; i++) {"
+                "  const now = document.querySelector("
+                "  '#skillsCfgList input[data-skill=\"wiki\"]"
+                "  [data-role=\"doc_research\"]');"
+                "  if (now && !now.disabled) break;"
+                "  await new Promise((r) => setTimeout(r, 50));"
+                "}"
+                "return document.activeElement?.tagName;"
+                "})()"
+            )
+            assert settled == "BODY", (settled, rect)
+            assert cdp.exceptions == []
+            assert cdp.console_errors == []
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(chrome.pid, signal.SIGKILL)
+        await asyncio.to_thread(chrome.wait, 5)

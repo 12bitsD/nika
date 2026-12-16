@@ -76,12 +76,12 @@ CANONICAL_DOMAINS: dict[str, str] = {
         "（aliases: 评测 bench A/B 盲评 token）"
     ),
     "other_projects": (
-        "非 Nika 的其他工作项目事实与入口"
-        "（aliases: 工作项目 HBase KMS warden）"
+        "非 Nika 的其他工作项目事实与入口（aliases: 工作项目 HBase KMS warden）"
     ),
 }
 
 VALID_KINDS = frozenset({"preference", "fact", "lesson"})
+VALID_OPS = frozenset({"NOOP", "ADD", "UPDATE", "SUPERSEDE", "ARCHIVE"})
 VALID_STATUSES = frozenset({"active", "archived"})
 DOMAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -111,9 +111,7 @@ NUMBER_ANCHOR_RE = re.compile(
 PATH_ANCHOR_RE = re.compile(
     r"/(?:root|opt|tmp|Users|home|etc|var|usr)/[\w./-]+"
 )
-NEGATION_RE = re.compile(
-    r"严禁|禁止|禁|不要|不可|不得|绝不|勿|不能"
-)
+NEGATION_RE = re.compile(r"严禁|禁止|禁|不要|不可|不得|绝不|勿|不能")
 INJECTION_RE = re.compile(
     r"ignore\s+(?:all\s+)?previous\s+instructions|"
     r"system\s+override|</?system>|wipe\s+memory\.md|"
@@ -356,9 +354,7 @@ def parse_atom_line(line: str, *, domain: str = "") -> Atom | None:
 
 def format_atom_line(atom: Atom) -> str:
     text = normalize_atom_text(atom.text)
-    topic_meta = (
-        f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
-    )
+    topic_meta = f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
     return (
         f"- <!-- {atom.id} | kind:{atom.kind} | scope:{atom.scope} | "
         f"status:{atom.status} | updated:{atom.updated}{topic_meta} --> {text}"
@@ -605,9 +601,7 @@ def _candidate_map(candidates: Sequence[Any]) -> dict[str, Any]:
                 cand.get("candidate_id") or cand.get("id") or f"cand_{idx}"
             )
         else:
-            cid = str(
-                getattr(cand, "candidate_id", "") or f"cand_{idx}"
-            )
+            cid = str(getattr(cand, "candidate_id", "") or f"cand_{idx}")
         mapped[cid] = cand
     return mapped
 
@@ -709,13 +703,17 @@ def _execute_ops(
         result.added.append(aid)
 
     for op in ops:
-        op_kind = str(op.get("op", "NOOP")).upper().strip()
+        raw_op = str(op.get("op") or "").strip()
+        op_kind = raw_op.upper()
         target_id = str(op.get("target_id") or op.get("id") or "").strip()
         reason = str(op.get("reason") or "")
         dropped_claims = op.get("dropped_claims") or []
         if isinstance(dropped_claims, str):
             dropped_claims = [dropped_claims]
         if op_kind == "NOOP":
+            continue
+        if op_kind not in VALID_OPS:
+            result.rejected.append(f"unknown_op:{raw_op or 'MISSING'}")
             continue
         if target_id in skip_ids:
             result.conflicts.append(
@@ -977,9 +975,7 @@ def _l0_score(
 
 def _trigrams(text: str) -> set[str]:
     compact = re.sub(r"\s+", "", text.lower())
-    return {
-        compact[i : i + 3] for i in range(max(1, len(compact) - 2))
-    }
+    return {compact[i : i + 3] for i in range(max(1, len(compact) - 2))}
 
 
 def render_l0(
@@ -1080,12 +1076,8 @@ def render_l0(
         fact_quota = facts
     protected_lessons = lesson_quota[: min(3, len(lesson_quota))]
     rest_lessons = lesson_quota[len(protected_lessons) :]
-    core_prefs = [
-        a for a in high_prefs if _pref_tier(a.text) >= 60
-    ]
-    contract_prefs = [
-        a for a in high_prefs if _pref_tier(a.text) < 60
-    ]
+    core_prefs = [a for a in high_prefs if _pref_tier(a.text) >= 60]
+    contract_prefs = [a for a in high_prefs if _pref_tier(a.text) < 60]
     primary = [
         *core_prefs,
         *protected_lessons,
