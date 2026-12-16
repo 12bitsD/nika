@@ -7,10 +7,9 @@ import contextlib
 import json
 import os
 import signal
-import socket
 import struct
 import subprocess
-import tempfile
+import sys
 import time
 import urllib.parse
 import zlib
@@ -23,16 +22,9 @@ import pytest
 from tests.support.browser import chromium_bin, spawn_chromium
 from tests.support.wait import wait_until
 
-websockets = pytest.importorskip("websockets")
-
 REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
 PASSWORD = "cdp-ref-pass"
 THREAD_KEY = "web:ref_cdp"
-
-BROWSER = chromium_bin()
-pytestmark = pytest.mark.skipif(
-    not BROWSER, reason="headless Chromium/Chrome unavailable"
-)
 
 
 def _png(w: int = 160, h: int = 90) -> bytes:
@@ -148,7 +140,8 @@ class _Cdp:
             if msg.get("id") == cid:
                 if "error" in msg:
                     raise RuntimeError(f"{method}: {msg['error']}")
-                return msg.get("result", {})
+                result: dict[str, Any] = msg.get("result", {})
+                return result
             if "method" in msg:
                 self.events.append(msg)
 
@@ -177,8 +170,8 @@ class _Cdp:
         return res.get("result", {}).get("value")
 
 
-async def _wait_expr(cdp: _Cdp, expr: str, timeout: float = 15.0) -> Any:
-    async with asyncio.timeout(timeout):
+async def _wait_expr(cdp: _Cdp, expr: str, max_seconds: float = 15.0) -> Any:
+    async with asyncio.timeout(max_seconds):
         while True:
             val = await cdp.eval(expr)
             if val:
@@ -187,19 +180,25 @@ async def _wait_expr(cdp: _Cdp, expr: str, timeout: float = 15.0) -> Any:
     return None
 
 
+@pytest.mark.skipif(
+    not chromium_bin(), reason="headless Chromium/Chrome unavailable"
+)
 def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
     tmp_path: Path,
 ) -> None:
     async def run() -> dict[str, Any]:
+        websockets = pytest.importorskip("websockets")
         ws_root = tmp_path / "ws"
         (ws_root / "scratch").mkdir(parents=True)
-        (ws_root / "scratch" / "flow.png").write_bytes(_png())
+        ws_img = ws_root / "scratch" / "flow.png"
+        ws_img.write_bytes(_png())
         port_file = tmp_path / "port.json"
         env = dict(os.environ)
         env["PYTHONPATH"] = REPO_SRC
-        srv = subprocess.Popen(
+        srv = await asyncio.to_thread(
+            subprocess.Popen,
             [
-                os.sys.executable, "-c", _SERVER_SCRIPT,
+                sys.executable, "-c", _SERVER_SCRIPT,
                 str(tmp_path / "db.sqlite"), str(ws_root),
                 str(tmp_path / "atts"), THREAD_KEY, str(port_file),
             ],
@@ -212,7 +211,9 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
         chrome: subprocess.Popen[str] | None = None
         try:
             await wait_until(
-                lambda: port_file.exists(), timeout_sec=20.0, desc="server ready"
+                lambda: port_file.exists(),
+                timeout_sec=20.0,
+                desc="server ready",
             )
             info = json.loads(port_file.read_text(encoding="utf-8"))
             base = f"http://127.0.0.1:{info['port']}/"
@@ -227,7 +228,8 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
                     f"{base}api/attachments/{info['att_first']}",
                     headers={"If-None-Match": etag},
                 )
-                att_inline = r1.headers.get("content-disposition", "").startswith("inline")
+                disp = r1.headers.get("content-disposition", "")
+                att_inline = disp.startswith("inline")
                 att_304 = r2.status_code
 
             chrome, bws = spawn_chromium(
@@ -235,12 +237,20 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
             )
             http_base = bws.split("/devtools/", 1)[0].replace("ws://", "http://")
 
-            async def _page() -> dict[str, Any]:
-                async with httpx.AsyncClient(trust_env=False, timeout=5.0) as hc:
-                    targets = (await hc.get(f"{http_base}/json/list")).json()
-                return next((t for t in targets if t.get("type") == "page"), {})
+            async def _page() -> dict[str, Any] | None:
+                async with httpx.AsyncClient(
+                    trust_env=False, timeout=5.0
+                ) as hc:
+                    resp = await hc.get(f"{http_base}/json/list")
+                    targets = resp.json()
+                pages = [t for t in targets if t.get("type") == "page"]
+                return pages[0] if pages else None
 
-            page = await wait_until(_page, timeout_sec=20.0, desc="page target")
+            page_hit: dict[str, Any] | None = await wait_until(
+                _page, timeout_sec=20.0, desc="page target"
+            )
+            assert page_hit is not None
+            page: dict[str, Any] = page_hit
             async with websockets.connect(
                 page["webSocketDebuggerUrl"], max_size=32 * 1024 * 1024
             ) as ws:
@@ -315,11 +325,13 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
                     for e in cdp.events
                     if e.get("method") == "Network.requestWillBeSent"
                 ]
-                ext_leaked = any("external.invalid" in u for u in req_urls_before)
+                ext_leaked = any(
+                    "external.invalid" in u for u in req_urls_before
+                )
                 mid_att_requested = any(
                     info["att_mid"] in u for u in req_urls_before
                 )
-                # Scroll the middle turn (index 5, never in initial/top viewport)
+                # Scroll middle turn (index 5, never in initial/top view)
                 # into view -> IntersectionObserver assigns src on demand.
                 await cdp.eval(
                     "document.querySelectorAll('#feed .turn')[5]"
@@ -344,7 +356,7 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
                         cdp,
                         "Boolean(window.__nikaApp?.wsDrawer?.activeTab === 'preview'"
                         " && document.querySelector('#wsPanePreview:not(.hidden) img'))",
-                        timeout=5.0,
+                        max_seconds=5.0,
                     )
                 )
                 return {

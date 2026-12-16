@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import struct
 import zlib
 from pathlib import Path
 
 import httpx
-import pytest
 
-from nika.contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
+from nika.contracts import (
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+)
 from nika.core.attachments import AttachmentStore, format_attachments_block
 from nika.im.feishu import FeishuAdapter
 from nika.storage.db import NikaLedger
@@ -18,7 +23,6 @@ from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import STATIC_URI as _STATIC
 from tests.support import run_web_module as _run_node
-import hashlib
 
 
 def _write_auth_hash(path: Path, password: str) -> Path:
@@ -58,7 +62,10 @@ async def _authed_client(tmp_path: Path):
         _write_auth_hash(tmp_path / "auth.json", "pass-123")
     )
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
+        feishu_adapter=FeishuAdapter(
+            scheduler=None,  # type: ignore[arg-type]
+            allowlist=frozenset(),
+        ),
         auth=auth,
         ledger=ledger,
         attachments=store,
@@ -89,7 +96,9 @@ async def test_bitmap_attachment_served_inline_with_etag_and_304(
         assert r1.status_code == 200
         cd = r1.headers["content-disposition"]
         assert cd.startswith("inline;")
-        assert "\r" not in cd and "\n" not in cd and ";" not in cd.split(";", 1)[1].split('="', 1)[1][:-1]
+        fname_part = cd.split(";", 1)[1].split('="', 1)[1][:-1]
+        assert "\r" not in cd and "\n" not in cd
+        assert ";" not in fname_part
         assert r1.headers["x-content-type-options"] == "nosniff"
         etag = r1.headers.get("etag", "")
         assert etag.startswith('"') and etag.endswith('"')
@@ -189,12 +198,15 @@ process.stdout.write(JSON.stringify(cases));
 """
     )
     assert out["wsRel"]["kind"] == "workspace", out
-    assert out["wsRel"]["src"].startswith("/api/threads/web%3At1/workspace/raw?")
+    ws_prefix = "/api/threads/web%3At1/workspace/raw?"
+    assert out["wsRel"]["src"].startswith(ws_prefix)
     assert "path=scratch%2Fflow.png" in out["wsRel"]["src"]
     assert "target=wt_src" in out["wsRel"]["src"]
     assert out["wsSvg"]["kind"] == "blocked"
     assert out["wsTraversal"]["kind"] == "blocked"
-    assert out["att"] == {"kind": "attachment", "src": "/api/attachments/att_123abc"}
+    assert out["att"] == {
+        "kind": "attachment", "src": "/api/attachments/att_123abc"
+    }
     assert out["extHttps"]["kind"] == "external"
     assert out["extHttps"]["host"] == "example.com"
     assert out["protoRel"]["kind"] == "external"
@@ -275,7 +287,8 @@ process.stdout.write(JSON.stringify({
     assert out["count"] == 2, out
     assert out["observed"] == 2
     assert out["beforeViewport"] == [None, None, None], out
-    assert out["afterOneVisible"][0].startswith("/api/threads/web%3At1/workspace/raw?")
+    ws_prefix = "/api/threads/web%3At1/workspace/raw?"
+    assert out["afterOneVisible"][0].startswith(ws_prefix)
     assert out["afterOneVisible"][1] is None
     assert "tracker.example" in out["extBtnText"]
     assert out["blockedText"]
