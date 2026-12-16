@@ -658,8 +658,10 @@ export class FeedView {
       this.syncRegenGate();
     }
     this.board?.setAgent(activeAgent);
-    this.hooks.onPromptIndex?.();
     if (!this.replaying) {
+      if (!this._finishingHistory) {
+        this.hooks.onPromptIndex?.();
+      }
       this.hooks.onFilterChanged?.();
     }
   }
@@ -866,7 +868,14 @@ export class FeedView {
     this.frames.flushNow({ follow: false });
     this.activeSig = '';
     this.approvalId = '';
-    this.applyFilter();
+    // Defer the prompt-index notification to the end of finishHistory (after
+    // restoreViewScroll) so a full replay rebuilds the rail DOM exactly once.
+    this._finishingHistory = true;
+    try {
+      this.applyFilter();
+    } finally {
+      this._finishingHistory = false;
+    }
     this.syncRunning();
     this.hooks.onHistoryRendered?.(Boolean(preserveScroll));
     if (!preserveScroll) {
@@ -1887,7 +1896,9 @@ export class FeedView {
     });
     if (added) {
       this.hooks.onUserPrompt(text);
-      this.hooks.onPromptIndex?.();
+      if (!this.replaying) {
+        this.hooks.onPromptIndex?.();
+      }
     }
   }
 

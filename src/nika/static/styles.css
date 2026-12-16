@@ -728,7 +728,7 @@ a:hover { border-bottom-color: var(--accent); }
 
 .turn { margin: 0 0 var(--turn-gap); animation: fade-in var(--dur-2) var(--ease-out); }
 .turn:last-child { margin-bottom: 8px; }
-.feed-inner[data-cv="1"] .turn:not(.is-live):not([data-streaming="true"]):not(:focus-within):not(.has-menu):not(:has(.turn-model-menu)):not(:has(.is-anchor-target)) {
+.feed-inner[data-cv="1"] .turn:not(.is-live):not([data-streaming="true"]):not(:focus-within):not(.has-menu):not(:has(.turn-model-menu)):not(:has(.is-anchor-target)):not(:has(.is-prompt-anchor-target)) {
   content-visibility: auto;
   contain-intrinsic-size: auto 220px;
 }
@@ -752,7 +752,8 @@ a:hover { border-bottom-color: var(--accent); }
   scroll-margin-top: 12px;
   transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out), background-color var(--dur-2) var(--ease-out);
 }
-.user-line.is-anchor-target {
+.user-line.is-anchor-target,
+.user-line.is-prompt-anchor-target {
   border-color: color-mix(in srgb, var(--accent) 65%, var(--line));
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -3048,7 +3049,8 @@ mark.find-hit.active,
   transition: border-color var(--dur-2) var(--ease-out), box-shadow var(--dur-2) var(--ease-out);
 }
 .dispatch-card.is-located,
-.dispatch-card.is-anchor-target {
+.dispatch-card.is-anchor-target,
+.dispatch-card.is-prompt-anchor-target {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
