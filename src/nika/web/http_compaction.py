@@ -6,7 +6,7 @@ Spec / Ownership:
   `(session_id, seq)` — never scans `session_events` globally.
 - Caches aggregates for 45s; all text payloads pass through `redact_secrets`.
 - Archives individual compactions as redacted offline Eval Cases via
-  `nika.eval.compaction.cases.export_compaction_case`.
+  `nika.storage.compaction_cases.export_compaction_case`.
 """
 
 from __future__ import annotations
@@ -29,9 +29,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from nika.eval.compaction.cases import export_compaction_case
 from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
 from nika.redaction import redact_secrets
+from nika.storage.compaction_cases import export_compaction_case
 
 from .http_auth import _require_web_auth
 from .http_errors import CACHE_NO_CACHE
