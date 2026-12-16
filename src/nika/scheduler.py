@@ -2062,7 +2062,11 @@ class NikaScheduler:
             raise
         except Exception as exc:
             logger.exception("Turn for task %s crashed", task_id)
-            await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
+            changed = await self._deps.ledger.set_task_status(
+                task_id, TaskStatus.FAILED
+            )
+            if not changed:
+                await self._deps.ledger.mark_wake_turn_failed(task_id)
             await self._notify_task_failure(
                 task_id, f"{type(exc).__name__}: {exc}", bridge
             )
@@ -2194,7 +2198,14 @@ class NikaScheduler:
         error: str = "",
     ) -> TaskRecord | None:
         latest = await self._deps.ledger.get_task(task_id)
-        if latest is None or latest.status != TaskStatus.RUNNING:
+        if latest is None:
+            return None
+        if status == TurnStatus.FAILED and latest.status != TaskStatus.RUNNING:
+            marked = await self._deps.ledger.mark_wake_turn_failed(task_id)
+            if marked is not None and marked.status == TaskStatus.FAILED:
+                await self._schedule_wake_retry_or_report(task_id)
+            return marked
+        if latest.status != TaskStatus.RUNNING:
             return latest
         next_status = {
             TurnStatus.APPROVAL_PENDING: TaskStatus.NEED_DECISION,
