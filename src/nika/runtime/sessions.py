@@ -112,12 +112,14 @@ def _turn_outcome_notes(events: Sequence[Event]) -> dict[int, str]:
     return notes
 
 
-def _extract_turns(events: Sequence[Event]) -> list[tuple[str, str, str]]:
-    """Group surface messages into ordered (timestamp, user, assistant) tuples."""
+def _extract_turns(
+    events: Sequence[Event], *, notes: Mapping[int, str] | None = None
+) -> list[tuple[str, str, str]]:
+    """Group surface messages into (timestamp, user, assistant) tuples."""
     user_texts: dict[int, str] = {}
     assistant_texts: dict[int, str] = {}
     timestamps: dict[int, str] = {}
-    turn_notes = _turn_outcome_notes(events)
+    turn_notes = _turn_outcome_notes(events) if notes is None else notes
     for turn, ts, role, content in iter_surface_messages(events):
         timestamps[turn] = ts
         text = content.strip()
@@ -136,6 +138,37 @@ def _extract_turns(events: Sequence[Event]) -> list[tuple[str, str, str]]:
     ]
 
 
+async def _with_tail_turn_notes(
+    store: EventStore,
+    sid: str,
+    surface: Sequence[Event],
+    turns: list[tuple[str, str, str]],
+    *,
+    tail: int,
+) -> list[tuple[str, str, str]]:
+    """Annotate silent tail turns without loading full recovery history."""
+    window = turns[-tail:] if tail > 0 else turns
+    if not window or all(a for _, _, a in window):
+        return turns
+    turn_ids = sorted({t for t, _, _, _ in iter_surface_messages(surface)})
+    if tail > 0:
+        turn_ids = turn_ids[-tail:]
+    missing = [
+        tid
+        for tid, (_, _, a) in zip(turn_ids, window, strict=False)
+        if not a
+    ]
+    if not missing:
+        return turns
+    load_range = getattr(store, "load_turn_range", None)
+    events = (
+        await load_range(sid, missing[0], missing[-1])
+        if callable(load_range)
+        else await store.load_recovery(sid)
+    )
+    return _extract_turns(surface, notes=_turn_outcome_notes(events))
+
+
 async def _thread_title_for(ledger: NikaLedger, thread_key: str) -> str:
     thread = await ledger.get_thread(thread_key)
     if thread is None:
@@ -149,9 +182,11 @@ async def _thread_title_for(ledger: NikaLedger, thread_key: str) -> str:
 async def _summarize_session(
     store: EventStore, ledger: NikaLedger, sid: str
 ) -> tuple[str, str] | None:
-    turns = _extract_turns(await store.load_recovery(sid))
+    surface = await store.load_surface(sid)
+    turns = _extract_turns(surface, notes={})
     if not turns:
         return None
+    turns = await _with_tail_turn_notes(store, sid, surface, turns, tail=1)
     updated_at = turns[-1][0]
     task = await ledger.get_task_by_session(sid)
     identity = task.thread_key if task is not None else sid
@@ -285,9 +320,13 @@ async def _inspect_session(
         cleaned = await _resolve_session_id_by_title(ledger, title.strip())
     if not cleaned:
         raise ValueError("session_id or title is required for inspect")
-    turns = _extract_turns(await store.load_recovery(cleaned))
+    surface = await store.load_surface(cleaned)
+    turns = _extract_turns(surface, notes={})
     if not turns:
         return Completed(f"Session '{cleaned}' has no recorded turns.")
+    turns = await _with_tail_turn_notes(
+        store, cleaned, surface, turns, tail=last_turns
+    )
     blocks = [
         f"[Turn @ {ts}]\nUser: {u}\nAssistant: {a}"
         for ts, u, a in turns[-last_turns:]
