@@ -323,9 +323,7 @@ def _feishu_sender_and_message(
     raw_event = payload.get("event")
     event = raw_event if isinstance(raw_event, Mapping) else payload
     sender = event.get("sender")
-    sender_id = (
-        sender.get("sender_id") if isinstance(sender, Mapping) else None
-    )
+    sender_id = sender.get("sender_id") if isinstance(sender, Mapping) else None
     actor_id = (
         str(sender_id.get("open_id", "")).strip()
         if isinstance(sender_id, Mapping)
@@ -681,14 +679,15 @@ def _register_configured_wiki_tools(
     *,
     skill_admin: SkillAdmin | None = None,
 ) -> None:
-    if cfg.wikis:
+    has_kb_source = bool(
+        cfg.wikis or cfg.runtime.memory_dir.is_dir() or skill_admin is not None
+    )
+    if has_kb_source:
         register_wiki_tool(
             runtime,
             WikiMount(
                 work=(
-                    cfg.wikis["work"].root_path
-                    if "work" in cfg.wikis
-                    else None
+                    cfg.wikis["work"].root_path if "work" in cfg.wikis else None
                 ),
                 personal=(
                     cfg.wikis["personal"].root_path
@@ -949,7 +948,10 @@ def _tool_backend_hint(tool: str) -> str:
     if tool in {"write", "edit", "grep", "bash"}:
         return "configure workspace.roots"
     if tool == "wiki":
-        return "configure at least one [wiki.<name>] repository"
+        return (
+            "searches Memory/Skill out of the box; configure "
+            "[wiki.<name>] to also search/write Git Wiki"
+        )
     if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
         return "configure at least one [wiki.<name>] repository"
     if tool == "feishu_doc":
@@ -970,9 +972,7 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = strip_custom_specialist_tools(
-            name, frozenset(route.tools)
-        )
+        configured = strip_custom_specialist_tools(name, frozenset(route.tools))
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})
