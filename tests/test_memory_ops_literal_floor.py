@@ -211,3 +211,53 @@ def test_large_and_medium_files_stream_consistently_in_both_backends(
     for hr, hp in zip(hits_rg, hits_py, strict=True):
         assert hr.context_before == hp.context_before
         assert hr.context_after == hp.context_after
+
+
+def test_late_nul_byte_skips_file_in_both_backends(tmp_path: Path) -> None:
+    corpus = tmp_path.resolve()
+    payload = (
+        "edge_probe_token early line\n" + ("a" * 9000) + "\x00binary_tail\n"
+    )
+    (corpus / "late_nul.txt").write_bytes(payload.encode("utf-8"))
+    (corpus / "clean.txt").write_text(
+        "edge_probe_token clean\n", encoding="utf-8"
+    )
+    src = kb.SearchSource(label="work", scope="wiki", root=corpus)
+    hits_rg, _ = kb.literal_search(
+        "edge_probe_token", [src], kb.LiteralOptions(context=0), backend="rg"
+    )
+    hits_py, _ = kb.literal_search(
+        "edge_probe_token",
+        [src],
+        kb.LiteralOptions(context=0),
+        backend="python",
+    )
+    assert [(h.relpath, h.line_number) for h in hits_rg] == [("clean.txt", 1)]
+    assert [(h.relpath, h.line_number) for h in hits_py] == [("clean.txt", 1)]
+
+
+def test_utf16_bom_text_matches_line_numbers_in_both_backends(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path.resolve()
+    text = "# 标题\n第二行包含 utf16_probe_token 关键字\n第三行结尾\n"
+    (corpus / "le.txt").write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+    (corpus / "be.txt").write_bytes(b"\xfe\xff" + text.encode("utf-16-be"))
+    src = kb.SearchSource(label="work", scope="wiki", root=corpus)
+    hits_rg, _ = kb.literal_search(
+        "utf16_probe_token", [src], kb.LiteralOptions(context=1), backend="rg"
+    )
+    hits_py, _ = kb.literal_search(
+        "utf16_probe_token",
+        [src],
+        kb.LiteralOptions(context=1),
+        backend="python",
+    )
+    assert sorted((h.relpath, h.line_number) for h in hits_rg) == [
+        ("be.txt", 2),
+        ("le.txt", 2),
+    ]
+    assert sorted((h.relpath, h.line_number) for h in hits_py) == [
+        ("be.txt", 2),
+        ("le.txt", 2),
+    ]
