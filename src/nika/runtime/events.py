@@ -302,7 +302,9 @@ def _compact_tool_arg_items(
     for kind, payload in items:
         if not _is_tool_arg_step(kind, payload):
             runs.clear()
-            out.append((kind, payload if kind == "text_delta" else dict(payload)))
+            out.append(
+                (kind, payload if kind == "text_delta" else dict(payload))
+            )
             continue
         nbytes = _stream_item_nbytes(kind, payload)
         key = _tool_segment_key(payload)
@@ -514,9 +516,9 @@ class UnifiedPreviewBridge:
         self._queue: asyncio.Queue[
             tuple[OutputEventKind, dict[str, Any]] | None
         ] = asyncio.Queue(maxsize=_BRIDGE_QUEUE_MAX)
-        self._overflow_items: deque[
-            tuple[OutputEventKind, dict[str, Any]]
-        ] = deque()
+        self._overflow_items: deque[tuple[OutputEventKind, dict[str, Any]]] = (
+            deque()
+        )
         self._drainer: asyncio.Task[None] | None = None
         self._closing = False
         self._close_sentinel_queued = False
@@ -1087,6 +1089,7 @@ class UnifiedPreviewBridge:
                 args_delta = str(event.delta.get("arguments_delta", ""))
                 return "step", {
                     "step": event.step,
+                    "attempt": event.attempt,
                     "channel": "tool_call",
                     "index": int(event.delta.get("index", 0)),
                     "name": name,
