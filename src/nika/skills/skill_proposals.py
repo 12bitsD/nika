@@ -161,7 +161,7 @@ def scan_existing_skills(
 def build_default_draft(
     *, skill_name: str, title: str, trigger: str, do_instead: str
 ) -> str:
-    from .scene_routing import enrich_skill_draft_metadata
+    from .metadata import enrich_skill_draft_metadata
 
     steps = do_instead.strip() or title.strip()
     desc = (trigger.strip() or title.strip()).replace("\n", " ")[:160]
@@ -643,7 +643,7 @@ def _merge_sources_into(
 def _validated_prop_draft(
     prop: Any, *, route: str, fallback_name: str
 ) -> tuple[str, str]:
-    from .scene_routing import enrich_skill_draft_metadata
+    from .metadata import enrich_skill_draft_metadata
 
     draft = str(getattr(prop, "draft_skill_md", "") or "").strip()
     if route != "procedure" or not draft:
