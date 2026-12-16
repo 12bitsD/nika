@@ -82,10 +82,10 @@ def receipt_path_for(task_id: str, out_dir: Path | None = None) -> Path:
     return folder / f"{tid}.json"
 
 
-def write_receipt(receipt: FormalReceipt, path: Path) -> Path:
-    """Atomically persist a receipt JSON (tmp file + os.replace)."""
+def write_json_atomic(path: Path, data: Mapping[str, Any]) -> Path:
+    """Atomically persist a JSON mapping (tmp file + os.replace)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(receipt.to_dict(), ensure_ascii=False, indent=2) + "\n"
+    payload = json.dumps(dict(data), ensure_ascii=False, indent=2) + "\n"
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
     )
@@ -97,6 +97,11 @@ def write_receipt(receipt: FormalReceipt, path: Path) -> Path:
         Path(tmp_name).unlink(missing_ok=True)
         raise
     return path
+
+
+def write_receipt(receipt: FormalReceipt, path: Path) -> Path:
+    """Atomically persist a receipt JSON."""
+    return write_json_atomic(path, receipt.to_dict())
 
 
 def load_receipt(path: Path) -> FormalReceipt | None:

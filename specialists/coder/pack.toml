@@ -12,6 +12,8 @@ tools = [
   "device_transfer",
   "consult_peer",
   "report_task",
+  "spec_card",
+  "prove_audit",
   "state_check",
 ]
-skills = []
+skills = ["formal-verify"]

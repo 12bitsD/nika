@@ -22,6 +22,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, assert_never, cast
 
 from nextloop import (
@@ -66,6 +67,7 @@ from nika.contracts import (
     StateSyncState,
     TaskKind,
     TaskStatus,
+    is_prove_prompt,
     parse_specialist,
     verify_nextloop_version,
 )
@@ -76,6 +78,7 @@ from nika.core.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
+from nika.core.prove_mode import PROVE_MODE_MARKER, expand_prove_prompt
 from nika.core.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
@@ -444,6 +447,7 @@ class NikaScheduler:
         self._active_dispatches: dict[str, set[str]] = {}
         self._card_scene_skills: dict[tuple[str, str], tuple[str, ...]] = {}
         self._task_scene_plans: dict[str, Any] = {}
+        self._prove_keeper: Any = None
         self._async_watchers: set[str] = set()
         self._search_index_task: asyncio.Task[None] | None = None
         self._outbox_retry_task: asyncio.Task[None] | None = None
@@ -1212,8 +1216,10 @@ class NikaScheduler:
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> IngestOutcome:
         pack = _lookup_pack(self._deps.packs, task.specialist)
-        prompt = _expand_mention_prompt(
-            _expand_skill_slash_prompt(envelope.prompt, pack)
+        prompt = expand_prove_prompt(
+            _expand_mention_prompt(
+                _expand_skill_slash_prompt(envelope.prompt, pack)
+            )
         )
         tagged = f"{USER_STEER_PREFIX}\n{prompt}"
         steered = await self._loop.steer(
@@ -1556,8 +1562,10 @@ class NikaScheduler:
             latest = await self._deps.ledger.get_task(task.task_id)
             if latest is not None:
                 raw_prompt = latest.prompt
-        base = _expand_mention_prompt(
-            _expand_skill_slash_prompt(raw_prompt, pack)
+        base = expand_prove_prompt(
+            _expand_mention_prompt(
+                _expand_skill_slash_prompt(raw_prompt, pack)
+            )
         )
         queued = self._runs.pop_steers(task.task_id)
         body = (
@@ -2068,6 +2076,21 @@ class NikaScheduler:
                         "[WorktreeContext] 当前绑定工作区不是可用的非裸 Git 仓库，"
                         "未启用独立 worktree（直接在工作区读写）。\n\n"
                     )
+            if is_prove_prompt(task.prompt) or PROVE_MODE_MARKER in task.prompt:
+                from nika.formal.gates import install_prove_guard
+
+                prove_root = (
+                    wt_info.path
+                    if wt_info is not None
+                    else Path(thread.workspace)
+                    if thread is not None and thread.workspace
+                    else Path.cwd()
+                )
+                if self._prove_keeper is None:
+                    self._prove_keeper = install_prove_guard(
+                        self._deps.runtime, prove_root
+                    )
+                self._prove_keeper.mark_prove_task(task.task_id)
             initial_input = await self._drain_initial_prompt(task)
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"

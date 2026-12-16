@@ -1061,6 +1061,10 @@ WRITE_SPEC = ToolSpec(
         "properties": {
             "path": {"type": "string", "minLength": 1},
             "content": {"type": "string"},
+            "contract_change_reason": {
+                "type": "string",
+                "description": "修改已锁定形式化断言/守卫时必填：说明原保护什么、为何变更、是否放宽",
+            },
         },
         "required": ["path", "content"],
         "additionalProperties": False,
@@ -1078,6 +1082,10 @@ EDIT_SPEC = ToolSpec(
             "path": {"type": "string", "minLength": 1},
             "old_text": {"type": "string", "minLength": 1},
             "new_text": {"type": "string"},
+            "contract_change_reason": {
+                "type": "string",
+                "description": "修改已锁定形式化断言/守卫时必填：说明原保护什么、为何变更、是否放宽",
+            },
         },
         "required": ["path", "old_text", "new_text"],
         "additionalProperties": False,

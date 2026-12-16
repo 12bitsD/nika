@@ -16,6 +16,8 @@ tools = [
   "message_peer",
   "team_ctl",
   "report_task",
+  "spec_card",
+  "prove_audit",
   "consult_peer",
 ]
-skills = ["wiki", "feishu_doc", "team_ops", "shard_merge"]
+skills = ["wiki", "feishu_doc", "team_ops", "shard_merge", "formal-verify", "formal-review"]

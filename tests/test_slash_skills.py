@@ -184,7 +184,7 @@ async def test_available_skills_api_auth_roles_and_errors(
 
         r_coder = await client.get("/api/skills/available?role=coder")
         assert r_coder.status_code == 200
-        assert r_coder.json()["skills"] == []
+        assert {s["name"] for s in r_coder.json()["skills"]} == {"formal-verify"}
 
         r_doc = await client.get("/api/skills/available?role=doc_research")
         doc_names = {s["name"] for s in r_doc.json()["skills"]}
@@ -210,7 +210,10 @@ async def test_available_skills_api_auth_roles_and_errors(
         )
         assert tog.status_code == 200
         r_coder2 = await client.get("/api/skills/available?role=coder")
-        assert [s["name"] for s in r_coder2.json()["skills"]] == ["alpha-skill"]
+        assert [s["name"] for s in r_coder2.json()["skills"]] == [
+            "alpha-skill",
+            "formal-verify",
+        ]
 
         runtime.grant_role("wiki", "coder")
         tog_wiki = await client.post(
@@ -221,6 +224,7 @@ async def test_available_skills_api_auth_roles_and_errors(
         r_coder3 = await client.get("/api/skills/available?role=coder")
         assert {s["name"] for s in r_coder3.json()["skills"]} == {
             "alpha-skill",
+            "formal-verify",
             "wiki",
         }
 
@@ -230,7 +234,10 @@ async def test_available_skills_api_auth_roles_and_errors(
         )
         assert tog_off.status_code == 200
         r_coder4 = await client.get("/api/skills/available?role=coder")
-        assert [s["name"] for s in r_coder4.json()["skills"]] == ["alpha-skill"]
+        assert [s["name"] for s in r_coder4.json()["skills"]] == [
+            "alpha-skill",
+            "formal-verify",
+        ]
 
 
 async def test_expand_skill_slash_prompt_truth_table_and_adversarial(

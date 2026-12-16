@@ -20,6 +20,8 @@ from nika.core.attachments import (
     OpenAiWhisperTranscriber,
 )
 from nika.core.tools import NikaToolRuntime
+from nika.formal.gates import PROVE_AUDIT_SPEC, register_prove_audit_tool
+from nika.formal.spec_card import SPEC_CARD_SPEC, register_spec_card_tool
 from nika.formal.tool import STATE_CHECK_SPEC, register_state_check_tool
 from nika.im.feishu import (
     FeishuAdapter,
@@ -150,7 +152,9 @@ _DECLARED_TOOL_SPECS = (
     POCKET_TOOL_SPEC,
     SESSION_CTL_SPEC,
     SHARD_MERGE_SPEC,
+    SPEC_CARD_SPEC,
     STATE_CHECK_SPEC,
+    PROVE_AUDIT_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
     WATCH_CTL_SPEC,
@@ -818,6 +822,8 @@ def _assemble_serve_tool_runtime(
     )
     register_shard_merge_tool(runtime, mount)
     register_state_check_tool(runtime, mount)
+    register_spec_card_tool(runtime, mount)
+    register_prove_audit_tool(runtime, mount)
     wt_manager = WorktreeManager(
         cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
     )
