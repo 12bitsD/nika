@@ -1181,10 +1181,11 @@ export class ThreadNavigator {
           feed.reset();
         }
         if (fromSnapshot && Number(data.scrollTop) > 0) {
-          feed.scrollCache?.set?.(viewScrollKey(tk, DEFAULT_FOCUS), {
-            top: Number(data.scrollTop),
-            mode: 'READING',
-          });
+          const savedScroll = { top: Number(data.scrollTop), mode: 'READING' };
+          feed.scrollCache?.set?.(viewScrollKey(tk, DEFAULT_FOCUS), savedScroll);
+          if (agentBar?.focus && agentBar.focus !== DEFAULT_FOCUS) {
+            feed.scrollCache?.set?.(viewScrollKey(tk, agentBar.focus), savedScroll);
+          }
         }
         if (agentBar) {
           if (agentBar.threadKey && agentBar.threadKey !== tk) {
