@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
 import threading
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
@@ -22,12 +21,16 @@ from nika.memory.memory_prefix import _resolve_contained_file
 from nika.proc import run_bounded_process
 from nika.redaction import _SECRET_PATTERNS as _SECRET_PATTERNS
 from nika.redaction import redact_secrets as redact_secrets
+from nika.storage import watch_store
 from nika.storage.ledger_records import truncate_thread_title
+from nika.watch.watches import watch_wire_dict
 
 from .http_auth import _require_web_auth
 from .http_errors import CACHE_NO_CACHE
 
 if TYPE_CHECKING:
+    import sqlite3
+
     from .http_app import HttpDaemonDeps
 
 DASHBOARD_SPECIALISTS = ("main", "coder", "top_talent", "doc_research", "eval")
@@ -321,24 +324,8 @@ async def _load_memory_payload(deps: HttpDaemonDeps) -> dict[str, Any]:
 async def _read_usage_offloop(
     ledger: Any, fn: Any
 ) -> Any:
-    """Run read-only usage SQL on a dedicated WAL reader off the event loop."""
-    path = getattr(ledger, "path", None)
-    if path is None or str(path) == ":memory:":
-        return await ledger._read_fast(fn)
-
-    def _run() -> Any:
-        conn = sqlite3.connect(
-            str(path), timeout=2.0, check_same_thread=False
-        )
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON")
-            conn.execute("PRAGMA busy_timeout = 2000")
-            return fn(conn)
-        finally:
-            conn.close()
-
-    return await asyncio.to_thread(_run)
+    """Run read-only usage SQL through the ledger's dedicated WAL reader."""
+    return await ledger.read_usage_offloop(fn)
 
 
 async def _read_memory_commits(root: Path) -> list[dict[str, str]]:
@@ -403,35 +390,48 @@ def _empty_spec_stats() -> dict[str, Any]:
     }
 
 
-def _build_dashboard_payload(
-    conn: sqlite3.Connection, days: int, today: str, start_day: str
-) -> dict[str, Any]:
-    day_rows = conn.execute(SQL_USAGE_DAILY, (start_day,)).fetchall()
-    by_day = {str(r["day_utc"]): r for r in day_rows}
+def _usage_daily_series(
+    conn: sqlite3.Connection,
+    days: int,
+    today: str,
+    by_day: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    if by_day is None:
+        start_day = (
+            datetime.fromisoformat(today).replace(tzinfo=UTC)
+            - timedelta(days=days - 1)
+        ).strftime("%Y-%m-%d")
+        day_rows = conn.execute(SQL_USAGE_DAILY, (start_day,)).fetchall()
+        by_day = {str(r["day_utc"]): r for r in day_rows}
     usage_daily: list[dict[str, Any]] = []
-    period_tokens = 0
-    period_cost = 0.0
     for offset in range(days - 1, -1, -1):
         day = (
             datetime.fromisoformat(today).replace(tzinfo=UTC)
             - timedelta(days=offset)
         ).strftime("%Y-%m-%d")
         r = by_day.get(day)
-        inp = int(r["input_tokens"]) if r is not None else 0
-        outp = int(r["output_tokens"]) if r is not None else 0
-        cached = int(r["cached_tokens"]) if r is not None else 0
-        cost = round(float(r["est_cost_usd"]), 6) if r is not None else 0.0
-        period_tokens += inp + outp
-        period_cost += cost
         usage_daily.append(
             {
                 "day": day,
-                "input_tokens": inp,
-                "output_tokens": outp,
-                "cached_tokens": cached,
-                "est_cost_usd": cost,
+                "input_tokens": int(r["input_tokens"]) if r is not None else 0,
+                "output_tokens": int(r["output_tokens"]) if r is not None else 0,
+                "cached_tokens": int(r["cached_tokens"]) if r is not None else 0,
+                "est_cost_usd": (
+                    round(float(r["est_cost_usd"]), 6) if r is not None else 0.0
+                ),
             }
         )
+    return usage_daily
+
+
+def _build_dashboard_payload(
+    conn: sqlite3.Connection, days: int, today: str, start_day: str
+) -> dict[str, Any]:
+    day_rows = conn.execute(SQL_USAGE_DAILY, (start_day,)).fetchall()
+    by_day = {str(r["day_utc"]): r for r in day_rows}
+    usage_daily = _usage_daily_series(conn, days, today, by_day)
+    period_tokens = sum(d["input_tokens"] + d["output_tokens"] for d in usage_daily)
+    period_cost = sum(d["est_cost_usd"] for d in usage_daily)
     today_row = by_day.get(today)
 
     specs: dict[str, dict[str, Any]] = {
@@ -986,6 +986,19 @@ def _build_summary_payload(
             }
         )
 
+    watches_summary = []
+    for entry in watch_store.list_watches_enriched(conn):
+        w = watch_wire_dict(entry["watch"])
+        watches_summary.append(
+            {
+                **w,
+                "lease_open": entry["lease_open"],
+                "active_task_id": entry["active_task_id"],
+                "recent_runs": entry["recent_runs"],
+                "budget_exhausted": entry["budget_exhausted"],
+                "failure_summary": entry["failure_summary"],
+            }
+        )
     return {
         "generated_at": now_utc.isoformat(),
         "today": today,
@@ -996,10 +1009,12 @@ def _build_summary_payload(
             "active": active,
         },
         "abnormal_watches": abnormal_watches,
+        "watches": watches_summary,
+        "usage_daily": _usage_daily_series(conn, 14, local_today.isoformat()),
     }
 
 
-_USAGE_CACHE: dict[str, tuple[float, int, dict[str, Any]]] = {}
+_USAGE_CACHE: dict[str, tuple[float, Any, dict[str, Any]]] = {}
 _USAGE_CACHE_LOCK = threading.Lock()
 _USAGE_CACHE_TTL_SEC = 5.0
 
@@ -1307,9 +1322,7 @@ def _parse_usage_filters(
             ws_or.append(f"COALESCE(th.workspace, '') IN ({marks})")
             params.extend(non_empty)
         if want_local:
-            ws_or.append(
-                "(u.thread_key != '' AND COALESCE(th.workspace, '') = '')"
-            )
+            ws_or.append("(COALESCE(th.workspace, '') = '')")
         clauses.append("(" + " OR ".join(ws_or) + ")")
     status = str(qp.get("status") or "all").strip().lower()
     if status not in ("all", "success", "error", ""):
@@ -1352,22 +1365,6 @@ def _local_day_for_row(row: Mapping[str, Any], tz_offset_min: int) -> str:
     if ts is None:
         return str(row["day_local"] or row["day_utc"] or "")
     return (ts + timedelta(minutes=tz_offset_min)).date().isoformat()
-
-
-def _build_usage_payload(
-    conn: sqlite3.Connection, flt: dict[str, Any], group_by: list[str]
-) -> dict[str, Any]:
-    rows = [
-        dict(r)
-        for r in conn.execute(
-            _USAGE_SELECT_SQL
-            + "WHERE "
-            + flt["where"]
-            + " ORDER BY u.created_at ASC",
-            flt["params"],
-        ).fetchall()
-    ]
-    return _aggregate_usage_rows(rows, flt, group_by)
 
 
 def _aggregate_usage_rows(
@@ -1515,89 +1512,98 @@ def _build_usage_tasks_payload(
     limit: int,
     sort: str,
 ) -> dict[str, Any]:
+    base_where = flt["where"]
+    params = list(flt["params"])
+    meta_row = conn.execute(
+        "SELECT "
+        "COALESCE(SUM(CASE WHEN u.task_id = '' AND u.thread_key = '' "
+        "THEN u.est_cost_usd ELSE 0 END), 0.0) AS u_cost, "
+        "COALESCE(SUM(CASE WHEN u.task_id = '' AND u.thread_key = '' "
+        "THEN u.input_tokens + u.output_tokens ELSE 0 END), 0) AS u_tok, "
+        "COUNT(DISTINCT CASE WHEN u.task_id != '' OR u.thread_key != '' "
+        "THEN CASE WHEN u.task_id != '' "
+        "THEN 'task:' || u.task_id ELSE 'thread:' || u.thread_key END END) "
+        "AS n_groups "
+        "FROM usage_stats u "
+        "LEFT JOIN threads th ON th.thread_key = u.thread_key "
+        "WHERE " + base_where,
+        params,
+    ).fetchone()
+    unlinked_cost = float(meta_row["u_cost"] or 0.0)
+    unlinked_tokens = int(meta_row["u_tok"] or 0)
+    total_groups = int(meta_row["n_groups"] or 0)
+    grp_expr = (
+        "CASE WHEN u.task_id != '' THEN 'task:' || u.task_id "
+        "ELSE 'thread:' || u.thread_key END"
+    )
+    order_sql = (
+        "SUM(MAX(0, u.input_tokens) + MAX(0, u.output_tokens)) DESC"
+        if sort == "tokens"
+        else "SUM(MAX(0.0, u.est_cost_usd)) DESC"
+    )
     sql = (
-        "SELECT u.task_id, u.thread_key, u.session_id, u.specialist, "
-        "u.input_tokens, u.output_tokens, u.cached_tokens, u.est_cost_usd, "
-        "u.status, u.ttft_ms, u.latency_ms, u.created_at, "
-        "COALESCE(th.workspace, '') AS workspace, "
-        "COALESCE(th.custom_title, '') AS thread_title, "
-        "COALESCE(t.prompt, '') AS task_prompt, "
-        "COALESCE(t.status, '') AS task_status "
+        f"SELECT {grp_expr} AS grp_key, "
+        "MAX(u.task_id) AS task_id, MAX(u.thread_key) AS thread_key, "
+        "MAX(COALESCE(th.workspace, '')) AS workspace, "
+        "MAX(COALESCE(th.custom_title, '')) AS thread_title, "
+        "MAX(COALESCE(t.prompt, '')) AS task_prompt, "
+        "MAX(COALESCE(t.status, '')) AS task_status, "
+        "SUM(MAX(0, u.input_tokens)) AS input_tokens, "
+        "SUM(MAX(0, u.output_tokens)) AS output_tokens, "
+        "SUM(MAX(0, u.cached_tokens)) AS cached_tokens, "
+        "SUM(MAX(0.0, u.est_cost_usd)) AS est_cost_usd, "
+        "SUM(CASE WHEN u.status = 'error' THEN 0 ELSE 1 END) AS calls, "
+        "SUM(CASE WHEN u.status = 'error' THEN 1 ELSE 0 END) AS error_calls, "
+        "AVG(CASE WHEN u.ttft_ms > 0 THEN u.ttft_ms END) AS avg_ttft_ms, "
+        "MAX(u.created_at) AS last_at "
         "FROM usage_stats u "
         "LEFT JOIN threads th ON th.thread_key = u.thread_key "
         "LEFT JOIN tasks t ON t.task_id = u.task_id "
-        "WHERE " + flt["where"]
+        f"WHERE {base_where} AND (u.task_id != '' OR u.thread_key != '') "
+        f"GROUP BY {grp_expr} "
+        f"ORDER BY {order_sql}, MAX(u.created_at) DESC LIMIT ?"
     )
-    groups: dict[str, dict[str, Any]] = {}
-    unlinked_cost = 0.0
-    unlinked_tokens = 0
-    for r in conn.execute(sql, flt["params"]).fetchall():
-        tid = str(r["task_id"] or "")
-        tk = str(r["thread_key"] or "")
-        if not tid and not tk:
-            unlinked_cost += max(0.0, float(r["est_cost_usd"] or 0.0))
-            unlinked_tokens += int(r["input_tokens"] or 0) + int(
-                r["output_tokens"] or 0
-            )
-            continue
-        key = f"task:{tid}" if tid else f"thread:{tk}"
-        g = groups.get(key)
-        if g is None:
-            g = {
-                "key": key,
-                "task_id": tid,
-                "thread_key": tk,
-                "session_id": str(r["session_id"] or ""),
-                "specialist": str(r["specialist"] or ""),
-                "workspace": str(r["workspace"] or ""),
-                "thread_title": str(r["thread_title"] or ""),
-                "task_prompt": str(r["task_prompt"] or ""),
-                "task_status": str(r["task_status"] or ""),
-                **_new_stat_bucket(),
-                "last_at": "",
-            }
-            groups[key] = g
-        _accum_bucket(g, r)
-        ts = str(r["created_at"] or "")
-        if ts > g["last_at"]:
-            g["last_at"] = ts
-            if r["session_id"]:
-                g["session_id"] = str(r["session_id"])
-            if r["specialist"]:
-                g["specialist"] = str(r["specialist"])
-        if not g["task_prompt"] and r["task_prompt"]:
-            g["task_prompt"] = str(r["task_prompt"])
-        if not g["task_status"] and r["task_status"]:
-            g["task_status"] = str(r["task_status"])
+    rows = conn.execute(sql, (*params, limit)).fetchall()
     items: list[dict[str, Any]] = []
-    for g in groups.values():
-        ttfts = sorted(g.pop("_ttfts", []))
-        lats = sorted(g.pop("_latencies", []))
-        del lats
-        avg_ttft = round(sum(ttfts) / len(ttfts), 1) if ttfts else 0.0
-        prompt = g.pop("task_prompt")
-        thread_title = redact_secrets(g.pop("thread_title"))
+    for r in rows:
+        inp = int(r["input_tokens"] or 0)
+        cached = int(r["cached_tokens"] or 0)
+        prompt = str(r["task_prompt"] or "")
+        thread_title = redact_secrets(str(r["thread_title"] or ""))
         title = _redacted_title(prompt, limit=80) or thread_title
         items.append(
             {
-                **g,
+                "key": str(r["grp_key"]),
+                "task_id": str(r["task_id"] or ""),
+                "thread_key": str(r["thread_key"] or ""),
+                "session_id": "",
+                "specialist": "",
+                "workspace": str(r["workspace"] or ""),
+                "task_status": str(r["task_status"] or ""),
+                "input_tokens": inp,
+                "uncached_input_tokens": max(0, inp - cached),
+                "output_tokens": int(r["output_tokens"] or 0),
+                "cached_tokens": cached,
+                "total_tokens": inp + int(r["output_tokens"] or 0),
+                "calls": int(r["calls"] or 0),
+                "error_calls": int(r["error_calls"] or 0),
+                "last_at": str(r["last_at"] or ""),
                 "title": title,
                 "thread_title": thread_title,
-                "est_cost_usd": round(g["est_cost_usd"], 6),
-                "avg_ttft_ms": avg_ttft,
+                "est_cost_usd": round(float(r["est_cost_usd"] or 0.0), 6),
+                "avg_ttft_ms": (
+                    round(float(r["avg_ttft_ms"]), 1)
+                    if r["avg_ttft_ms"] is not None
+                    else 0.0
+                ),
             }
         )
-    sort_key = "total_tokens" if sort == "tokens" else "est_cost_usd"
-    items.sort(
-        key=lambda x: (x[sort_key], x["last_at"]),
-        reverse=True,
-    )
     return {
         "filters": flt["filters"],
         "sort": sort,
         "limit": limit,
-        "items": items[:limit],
-        "total_groups": len(items),
+        "items": items,
+        "total_groups": total_groups,
         "unlinked_cost": round(unlinked_cost, 6),
         "unlinked_tokens": unlinked_tokens,
     }
@@ -1932,6 +1938,11 @@ class DashboardApi:
                 (w.get("watch_id"), w.get("state"), w.get("updated_at"))
                 for w in payload["abnormal_watches"]
             ],
+            "watches": [
+                (w.get("watch_id"), w.get("state"), w.get("wake_count"), w.get("updated_at"))
+                for w in payload["watches"]
+            ],
+            "usage_daily": payload["usage_daily"],
         }
         raw = json.dumps(fp, sort_keys=True, ensure_ascii=False)
         etag = '"' + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32] + '"'
@@ -1967,19 +1978,13 @@ class DashboardApi:
             flt = _parse_usage_filters(qp, datetime.now(UTC))
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        cache_key = str(request.url.query)
+        cache_key = f"{id(ledger)}:{request.url.query}"
         now_mono = datetime.now(UTC).timestamp()
         with _USAGE_CACHE_LOCK:
             hit = _USAGE_CACHE.get(cache_key)
         if hit is not None and now_mono - hit[0] < _USAGE_CACHE_TTL_SEC:
-            cur_max = await ledger._read_fast(
-                lambda c: int(
-                    c.execute(
-                        "SELECT COALESCE(MAX(id), 0) FROM usage_stats"
-                    ).fetchone()[0]
-                )
-            )
-            if cur_max == hit[1]:
+            cur_fp = await ledger.usage_cache_fingerprint()
+            if cur_fp == hit[1]:
                 return JSONResponse(
                     hit[2], headers={"Cache-Control": CACHE_NO_CACHE}
                 )
@@ -1987,11 +1992,11 @@ class DashboardApi:
             ledger,
             lambda conn: _query_usage_fast(conn, flt, group_by),
         )
-        max_id = int(built.pop("_max_id", 0))
+        fp = await ledger.usage_cache_fingerprint()
         with _USAGE_CACHE_LOCK:
             if len(_USAGE_CACHE) > 64:
                 _USAGE_CACHE.clear()
-            _USAGE_CACHE[cache_key] = (now_mono, max_id, built)
+            _USAGE_CACHE[cache_key] = (now_mono, fp, built)
         return JSONResponse(
             built, headers={"Cache-Control": CACHE_NO_CACHE}
         )

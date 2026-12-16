@@ -822,6 +822,7 @@ class NikaLedger:
                 self._init_or_migrate_locked()
                 self._secure_db_files()
                 self._read_conn = self._open_fast_reader()
+                self._write_seq = 0
                 self._snapshot_conn = (
                     self._open_fast_reader()
                     if self._read_conn is not None
@@ -873,6 +874,7 @@ class NikaLedger:
             try:
                 yield self._conn
                 self._conn.execute("COMMIT")
+                self._write_seq += 1
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -923,6 +925,45 @@ class NikaLedger:
     def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
         msg = str(exc).lower()
         return "locked" in msg or "busy" in msg
+
+    async def read_usage_offloop(
+        self, fn: Callable[[sqlite3.Connection], _T]
+    ) -> _T:
+        """Run read-only usage SQL on a dedicated WAL reader off the event loop."""
+        if str(self.path) == ":memory:":
+            return await self._read_fast(fn)
+
+        def _run() -> _T:
+            conn = sqlite3.connect(
+                str(self.path), timeout=2.0, check_same_thread=False
+            )
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 2000")
+                return fn(conn)
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(_run)
+
+    async def usage_cache_fingerprint(self) -> tuple[int, int, str, int]:
+        """Cheap monotonic fingerprint covering usage rows and thread workspaces."""
+
+        def _read(conn: sqlite3.Connection) -> tuple[int, int, str, int]:
+            row = conn.execute(
+                "SELECT (SELECT COALESCE(MAX(id), 0) FROM usage_stats) AS uid, "
+                "(SELECT COALESCE(MAX(rowid), 0) FROM threads) AS tid, "
+                "(SELECT COALESCE(MAX(updated_at), '') FROM threads) AS tupd"
+            ).fetchone()
+            return (
+                int(row["uid"]),
+                int(row["tid"]),
+                str(row["tupd"]),
+                self._write_seq,
+            )
+
+        return await self._read_fast(_read)
 
     async def _read_fast(
         self, fn: Callable[[sqlite3.Connection], _T]
@@ -5439,6 +5480,7 @@ class NikaLedger:
         last_receipt: Mapping[str, Any] | None = None,
         consecutive_failures: int | None = None,
         tokens_used: int | None = None,
+        expected_lease_task_id: str | None = None,
     ) -> WatchRecord | None:
         """Transition watch state and update scheduling/receipt metadata."""
         return await self._run_write(
@@ -5454,6 +5496,7 @@ class NikaLedger:
                 last_receipt=last_receipt,
                 consecutive_failures=consecutive_failures,
                 tokens_used=tokens_used,
+                expected_lease_task_id=expected_lease_task_id,
             )
         )
 

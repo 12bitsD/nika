@@ -251,6 +251,11 @@ export class DashboardController {
     this.usageData = null;
     this.usageTasks = null;
     this.usageLoading = false;
+    this._usageSeq = 0;
+    this._usagePending = false;
+    this._lastWatchesSig = '';
+    this._lastViewKey = '';
+    this.detailState = new Map();
     this.usageMetric = 'cost';
     this.usageStackBy = 'model';
     this.usageSort = 'cost';
@@ -514,6 +519,12 @@ export class DashboardController {
             return;
           }
           if (changed) {
+            if (Array.isArray(this.summary?.watches)) {
+              this._applyWatchPayload({ watches: this.summary.watches }, reqSeq);
+            }
+            if (Array.isArray(this.summary?.usage_daily)) {
+              this.data = { ...this.data, usage_daily: this.summary.usage_daily };
+            }
             this.renderBody({ quiet: true });
           }
           return;
@@ -536,7 +547,18 @@ export class DashboardController {
         if (imPayload?.ok) {
           this.imSettings.applyPayload(imPayload, { quiet: true });
         }
-        this.renderBody({ quiet: true });
+        const dataSig = JSON.stringify([this.watches, this.imStatus || null]);
+        const vKey = this.viewKey();
+        const body = this.bodyEl();
+        const skipRender =
+          dataSig === this._lastWatchesSig &&
+          vKey === this._lastViewKey &&
+          Boolean(body?.children?.length);
+        this._lastWatchesSig = dataSig;
+        this._lastViewKey = vKey;
+        if (!skipRender) {
+          this.renderBody({ quiet: true });
+        }
         return;
       }
       const [dashRes, watchRes, imRes, sumChanged] = await Promise.all([
@@ -716,9 +738,11 @@ export class DashboardController {
       this.notifyCardEl.remove();
     }
     const prevScroll = quiet ? body.scrollTop : 0;
-    const openKeys = quiet
-      ? Array.from(body.querySelectorAll('details[open][data-detail-key]'), (d) => d.dataset.detailKey)
-      : [];
+    for (const d of body.querySelectorAll('details[data-detail-key]') || []) {
+      if (d.dataset?.detailKey) {
+        this.detailState.set(d.dataset.detailKey, Boolean(d.open));
+      }
+    }
     const activeFilter = quiet && this.filterBarEl && isWithin(this.doc.activeElement, this.filterBarEl)
       ? this.doc.activeElement.dataset?.filterKey || ''
       : '';
@@ -749,15 +773,15 @@ export class DashboardController {
     } else {
       this.renderOverviewTab(body);
     }
+    for (const det of body.querySelectorAll('details[data-detail-key]') || []) {
+      const key = det.dataset?.detailKey;
+      if (key && this.detailState.has(key)) {
+        det.open = this.detailState.get(key);
+      }
+    }
     if (quiet) {
       body.scrollTop = prevScroll;
       const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape : (v) => String(v);
-      for (const key of openKeys) {
-        const det = body.querySelector(`details[data-detail-key="${esc(key)}"]`);
-        if (det) {
-          det.open = true;
-        }
-      }
       if (activeFilter && this.filterBarEl) {
         const next = this.filterBarEl.querySelector(`[data-filter-key="${esc(activeFilter)}"]`);
         next?.focus?.();
@@ -1096,7 +1120,9 @@ export class DashboardController {
     body.appendChild(bottomRow);
 
     const chartDetails = this.el('details', 'dash-card dash-secondary-charts');
-    chartDetails.open = true;
+    chartDetails.open = this.detailState.has('overview-charts')
+      ? Boolean(this.detailState.get('overview-charts'))
+      : true;
     chartDetails.dataset.detailKey = 'overview-charts';
     chartDetails.appendChild(
       this.el('summary', 'dash-secondary-summary', `历史用量趋势速览（近 ${Math.max(7, this.days)} 天）`),
@@ -1933,12 +1959,37 @@ export class DashboardController {
     return p;
   }
 
+  viewKey() {
+    const f = this.automationFilters || {};
+    return [
+      this.isMobileView() ? 'm' : 'd',
+      this.tab,
+      this.days,
+      f.kind || '',
+      f.status || '',
+      f.target || '',
+      f.group || '',
+      this.memorySel.kind,
+      this.memorySel.key,
+    ].join(':');
+  }
+
+  usageFilterSig() {
+    return JSON.stringify([
+      this.usageFilters,
+      this.usageStackBy,
+      this.usageSort,
+    ]);
+  }
+
   async loadUsageData({ quiet = false } = {}) {
     if (this.usageLoading) {
+      this._usagePending = true;
       return;
     }
     this.usageLoading = true;
-    const seq = ++this.refreshSeq;
+    const seq = ++this._usageSeq;
+    const sig = this.usageFilterSig();
     try {
       const [uRes, tRes] = await Promise.all([
         this.hooks.api(
@@ -1952,7 +2003,7 @@ export class DashboardController {
         return;
       }
       const [uData, tData] = await Promise.all([uRes.json(), tRes.json()]);
-      if (seq !== this.refreshSeq && !quiet) {
+      if (seq !== this._usageSeq || sig !== this.usageFilterSig()) {
         return;
       }
       this.usageData = uData || null;
@@ -1964,21 +2015,28 @@ export class DashboardController {
       // Keep legacy specialist cards as fallback when usage endpoint is unavailable.
     } finally {
       this.usageLoading = false;
+      if (this._usagePending || sig !== this.usageFilterSig()) {
+        this._usagePending = false;
+        void this.loadUsageData({ quiet: true });
+      }
     }
   }
 
   usageOptions() {
     const r = this.usageData?.rankings || {};
     const pick = (rows, key) => (Array.isArray(rows) ? rows : []).map((x) => String(x[key] || '')).filter(Boolean);
-    const uniq = (arr) => [...new Set(arr.filter(Boolean))];
+    const uniq = (arr) => [...new Set(arr.filter((x) => x !== '' && x !== null && x !== undefined))];
     const specs = uniq([
       ...(this.data?.specialists || []).map((s) => s.specialist),
       ...pick(r.specialists || r.by_specialist, 'specialist'),
       ...(this.usageFilters.specialists || []),
     ]);
+    const wsRows = Array.isArray(r.workspaces || r.by_workspace)
+      ? (r.workspaces || r.by_workspace)
+      : [];
     const workspaces = uniq([
       ...(this.data?.overview?.workspaces || []),
-      ...pick(r.workspaces || r.by_workspace, 'workspace'),
+      ...wsRows.map((x) => (x.unlinked || !x.workspace ? 'local' : String(x.workspace))),
       ...(this.usageFilters.workspaces || []),
     ]);
     return {

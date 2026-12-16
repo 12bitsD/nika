@@ -573,6 +573,16 @@ class WatchRunner:
             interrupted and watch.schedule_id is None
         )
         facts = await collect_watch_facts(watch, env=self._env)
+        current = await self._ledger.get_watch(watch.watch_id)
+        if (
+            current is None
+            or (
+                watch.schedule_id is None
+                and current.state in TERMINAL_WATCH_STATES
+            )
+            or current.lease_task_id != watch.lease_task_id
+        ):
+            return
         until_ok = bool(evaluate(watch.until_expr, facts))
         sched_kind = (
             str(watch.wake_spec.get("kind") or "") if watch.schedule_id else ""
@@ -606,6 +616,15 @@ class WatchRunner:
             and _parse_iso(watch.next_check_at) > ref
         ):
             nxt = watch.next_check_at
+        manual_prev = str((watch.last_receipt or {}).get("_manual_prev_state") or "")
+        final_state = tr.snap.state
+        final_dirty = tr.snap.dirty
+        release_lease = tr.release_lease
+        if manual_prev in ("paused", "done", "failed"):
+            final_state = manual_prev
+            final_dirty = False
+            nxt = None
+            release_lease = True
         current = await self._ledger.get_watch(watch.watch_id)
         live_tokens = (
             current.tokens_used if current is not None else watch.tokens_used
@@ -623,12 +642,13 @@ class WatchRunner:
         }
         updated = await self._ledger.update_watch_state(
             watch.watch_id,
-            tr.snap.state,
+            final_state,
             next_check_at=nxt,
-            release_lease=tr.release_lease,
-            dirty=tr.snap.dirty,
+            release_lease=release_lease,
+            dirty=final_dirty,
             last_receipt=receipt,
             consecutive_failures=tr.snap.fails,
+            expected_lease_task_id=watch.lease_task_id,
         )
         if updated is None:
             return
@@ -731,13 +751,6 @@ class WatchRunner:
         if watch is None:
             return None
         if action == "run_now":
-            if watch.state in ("done", "paused", "failed", "need_decision"):
-                await self._ledger.update_watch_state(
-                    watch_id,
-                    "sleeping",
-                    dirty=False,
-                    consecutive_failures=0,
-                )
             await self.wake_now(watch_id, "manual:run_now", manual=True)
             return await self._ledger.get_watch(watch_id)
         if action in ("add_budget", "reset_usage"):
