@@ -77,7 +77,7 @@ def test_compact_mixed_description_preserves_head_and_respects_cap() -> None:
     assert len(out) <= 120
     assert "\n" not in out
     assert out.startswith("整理期末复习讲义与公式卡片")
-    assert out.endswith("…")
+    assert " … " in out or out.endswith("…")
 
     short = "Build HTML slides"
     assert compact_skill_description(short, 160) == short
@@ -277,3 +277,48 @@ def test_real_catalog_readonly_size_comparison() -> None:
         f"raw_chars={stats['raw_chars']} compact_chars={stats['compact_chars']} "
         f"raw_bytes={stats['raw_bytes']} compact_bytes={stats['compact_bytes']}"
     )
+
+
+def test_comparison_and_pipe_prefixes_are_preserved() -> None:
+    assert clean_skill_description("> 5ms p95 latency budget") == (
+        "> 5ms p95 latency budget"
+    )
+    assert (
+        clean_skill_description("| foo or bar pipeline")
+        == "| foo or bar pipeline"
+    )
+    assert (
+        clean_skill_description("-> bar migration step")
+        == "-> bar migration step"
+    )
+    assert clean_skill_description(">\n  Keep p99 > 5ms under load.\n") == (
+        "Keep p99 > 5ms under load."
+    )
+    assert (
+        clean_skill_description("|-\n  Literal block line\n")
+        == "Literal block line"
+    )
+
+
+def test_multi_sentence_truncation_marks_elided_middle() -> None:
+    raw = (
+        "Analyze chatlet trace records for a conversation. "
+        "It pages through message history and resolves trace identifiers. "
+        "It also supports exporting structured debug bundles for offline inspection. "
+        "Use when the user asks to fetch or analyze Chatlet V2 chat/message data."
+    )
+    out = compact_skill_description(raw, 140)
+    assert len(out) <= 140
+    assert out.startswith("Analyze chatlet trace records for a conversation.")
+    assert " … " in out
+    assert "Use when the user asks to fetch or analyze Chatlet" in out
+
+
+def test_tiny_budget_below_skeleton_still_keeps_every_skill_name() -> None:
+    specs = _synthetic_specs(94)
+    names = [s.name for s in specs]
+    block = render_compact_skills_block(specs, budget_chars=200)
+    assert len(block) > 200
+    assert _advertised_skills(block) == names
+    for name in names:
+        assert f"- {name}:" in block

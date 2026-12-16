@@ -14,7 +14,8 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-_YAML_BLOCK_RE = re.compile(r"^[>|][+-]?(?:\s+|$)")
+_YAML_BLOCK_LINE_RE = re.compile(r"^[>|][+-]?$")
+_YAML_CHOMP_PREFIX_RE = re.compile(r"^[>|][+-]\s+")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _BACKTICK_RE = re.compile(r"`([^`]+)`")
 _QUOTED_RUN_RE = re.compile(
@@ -30,10 +31,24 @@ _TRIGGER_TAIL_RE = re.compile(
 _BOUNDARY_CHARS = "。；，、！？.!?;, "
 
 
+def _strip_yaml_block_marker(line: str) -> str:
+    stripped = line.strip()
+    if _YAML_BLOCK_LINE_RE.fullmatch(stripped):
+        return ""
+    return _YAML_CHOMP_PREFIX_RE.sub("", stripped, count=1)
+
+
 def clean_skill_description(raw: str) -> str:
-    """Collapse YAML block scalars, links, and whitespace into one clean line."""
-    lines = [_YAML_BLOCK_RE.sub("", line).strip() for line in raw.splitlines()]
-    text = " ".join(line for line in lines if line)
+    """Collapse YAML block scalars, links, and whitespace into one clean line.
+
+    Only standalone ``>``/``|`` block headers and explicit chomping prefixes
+    (``>- ``/``|+ ``) are removed, preserving comparisons like ``> 5ms``.
+    """
+    text = " ".join(
+        cleaned
+        for line in raw.splitlines()
+        if (cleaned := _strip_yaml_block_marker(line))
+    )
     text = _MD_LINK_RE.sub(r"\1", text)
     text = _BACKTICK_RE.sub(r"\1", text)
     text = " ".join(text.split())
@@ -57,12 +72,14 @@ def _pack_head_and_trigger(text: str, head: str, room: int) -> str | None:
     if not m or head == text or len(head) >= room - 24:
         return None
     tail = m.group(0)
-    tail_room = room - len(head) - 1
+    skipped_middle = bool(text[len(head) : m.start()].strip(" 。；;"))
+    sep = " … " if skipped_middle else " "
+    tail_room = room - len(head) - len(sep)
+    if tail_room < 8:
+        return None
     if len(tail) <= tail_room:
-        suffix = "…" if len(head) + 1 + len(tail) < len(text) else ""
-        return f"{head} {tail}{suffix}"
-    packed = f"{head} {_cut_at_boundary(tail, tail_room)}"
-    return packed if len(packed) <= room + 1 else None
+        return f"{head}{sep}{tail}"
+    return f"{head}{sep}{_cut_at_boundary(tail, tail_room)}"
 
 
 def compact_skill_description(raw: str, max_chars: int = 160) -> str:
