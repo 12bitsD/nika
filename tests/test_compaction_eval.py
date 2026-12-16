@@ -758,5 +758,10 @@ def test_is_transient_error_ignores_digits_inside_400_message() -> None:
         ProviderError("HTTP 400: max_tokens=500 is below minimum")
     )
     assert _is_transient_error(ProviderError("HTTP 429: rate limit exceeded"))
+    assert _is_transient_error(ProviderError("429 engine_overloaded"))
+    assert _is_transient_error(ProviderError("Error code: 503 - overloaded"))
+    assert _is_transient_error(
+        ProviderError("HTTP 503 overloaded", code="overloaded_error")
+    )
     assert _is_transient_error(ProviderError("HTTP/1.1 503 Service Unavailable"))
     assert not _is_transient_error(ProviderError("invalid_request_error"))
