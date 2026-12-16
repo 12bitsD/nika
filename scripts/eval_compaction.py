@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -462,6 +463,22 @@ def _report_paths(out: Path) -> tuple[Path, Path]:
     return out / "eval_report.json", out / "eval_report.md"
 
 
+def _is_transient_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if not isinstance(exc, ProviderError):
+        return False
+    if exc.retryable:
+        return True
+    code = str(exc.code or "").strip()
+    if not code:
+        match = re.search(r"\b(408|409|429|5\d{2})\b", str(exc))
+        code = match.group(1) if match else ""
+    return code in ("408", "409", "429") or (
+        len(code) == 3 and code.startswith("5") and code.isdigit()
+    )
+
+
 async def _retry_transient(
     fn: Any, *, attempts: int = 4, base_delay: float = 2.0
 ) -> Any:
@@ -469,8 +486,8 @@ async def _retry_transient(
     for idx in range(attempts):
         try:
             return await fn()
-        except (ProviderError, TimeoutError):
-            if idx + 1 >= attempts:
+        except (ProviderError, TimeoutError) as exc:
+            if idx + 1 >= attempts or not _is_transient_error(exc):
                 raise
             await asyncio.sleep(base_delay * (2**idx))
 

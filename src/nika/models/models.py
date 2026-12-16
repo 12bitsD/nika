@@ -2269,7 +2269,7 @@ class RoutingModelProvider:
         # if the endpoint only rejects `thinking`. All other requests strip
         # all reasoning params in one retry (no redundant 400 round-trip).
         staged = (
-            (is_compaction_request() or _THINKING_PARAM_KEY in request.parameters)
+            is_compaction_request()
             and self._has_thinking_param(backend, request)
             and self._has_non_thinking_reasoning(backend, request)
         )
