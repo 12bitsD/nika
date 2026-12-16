@@ -1445,21 +1445,26 @@ class NikaScheduler:
 
         if self._routing_cfg() is None:
             return pack.skill_registry
-        key = (task.thread_key, str(task.specialist))
-        inherited = self._card_scene_skills.get(key, ())
+        role = str(task.specialist)
+        inherited = self._card_scene_skills.get((task.thread_key, role), ())
         admin = self._deps.skill_admin
         if not inherited or admin is None:
             return pack.skill_registry
-        extra_paths = admin.skill_paths(inherited)
+        extra_paths = admin.skill_paths(inherited, role=role)
         if not extra_paths:
             return pack.skill_registry
         own = pack.skill_registry
         own_paths = [str(s.path) for s in own.list()] if own is not None else []
-        merged = list(dict.fromkeys([*own_paths, *extra_paths]))
-        role_tools = tuple(
-            sorted(pack.tools | {"skill_view", "read_tool_result"})
+        own_names = {s.name for s in own.list()} if own is not None else set()
+        role_tools = frozenset(pack.tools) | {"skill_view", "read_tool_result"}
+        valid_extra = _filter_inheritable_skill_paths(
+            extra_paths, role_tools, role, own_names
         )
-        return SkillRegistry(merged, available_tools=role_tools)
+        if not valid_extra:
+            return pack.skill_registry
+        return SkillRegistry(
+            [*own_paths, *valid_extra], available_tools=tuple(sorted(role_tools))
+        )
 
     def _routing_cfg(self) -> Any | None:
         cfg = getattr(self._deps, "skill_routing", None)
@@ -4092,3 +4097,40 @@ class NikaScheduler:
         )
         for session_id in sessions:
             self._release_prefix(session_id)
+
+
+def _filter_inheritable_skill_paths(
+    paths: Sequence[str],
+    role_tools: frozenset[str],
+    role: str,
+    own_names: set[str],
+) -> list[str]:
+    """Keep inherited Markdown skills that will not break the child's registry."""
+    from pathlib import Path
+
+    from nextloop import SkillError, SkillRegistry
+
+    out: list[str] = []
+    seen = set(own_names)
+    for raw in paths:
+        try:
+            spec = SkillRegistry._read_spec(Path(raw))
+        except SkillError as exc:
+            logger.warning(
+                "Skipping malformed inherited skill %s for %s: %s", raw, role, exc
+            )
+            continue
+        if spec.name in seen:
+            continue
+        missing = sorted(set(spec.requires_tools) - role_tools)
+        if missing:
+            logger.info(
+                "Skipping inherited skill %s for %s: requires unavailable tools %s",
+                spec.name,
+                role,
+                ", ".join(missing),
+            )
+            continue
+        seen.add(spec.name)
+        out.append(raw)
+    return out
