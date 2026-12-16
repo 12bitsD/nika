@@ -538,7 +538,9 @@ async def _check_empty_thread(cdp: _Cdp, base: str) -> dict[str, Any]:
     await _wait_expr(
         cdp,
         "decodeURIComponent(location.hash.slice(1)) === 'web:popover-empty' "
-        "&& Boolean(document.getElementById('dispatchBoardDock')?.classList.contains('hidden'))",
+        "&& Boolean(document.getElementById('dispatchBoardDock')?.classList.contains('hidden')) "
+        "&& (document.querySelector('.studio-main')?.clientHeight || 0) > 100 "
+        "&& Boolean(document.querySelector('#feed .feed-inner'))",
     )
     return await cdp.eval(
         """(() => {
