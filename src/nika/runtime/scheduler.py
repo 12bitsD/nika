@@ -1137,6 +1137,8 @@ class NikaScheduler:
         if req.clear_context:
             from .clear_ops import clear_for_session
 
+            if req.cancel_task_id:
+                await self._runs.wait_exit(req.cancel_task_id, timeout_s=5.0)
             cleared = await clear_for_session(
                 self,
                 thread_key=parent.thread_key,
@@ -1752,12 +1754,13 @@ class NikaScheduler:
 
     @staticmethod
     async def _await_compact_idle(session_id: str) -> None:
+        from .clear_ops import clear_lock_for
         from .compact_ops import compact_lock_for
 
-        lock = compact_lock_for(session_id)
-        if lock is not None and lock.locked():
-            async with lock:
-                pass
+        for lock in (compact_lock_for(session_id), clear_lock_for(session_id)):
+            if lock is not None and lock.locked():
+                async with lock:
+                    pass
 
     async def _deliver_wish_usage(
         self,

@@ -8,12 +8,21 @@ Verification scopes:
     I3: EPOCH never tears an open turn or hijacks an active writer lease.
     I4: never two active runners bound to the same card worktree.
     I5: clearing an idle peer never falsely rejects just because main is busy.
+    I6: clear/recover never hijacks the writer lease of a cancelled runner
+        whose DB row is FAILED but whose coroutine is still unwinding.
+    I7: clear never steals the writer lease after a new turn attached writer.
+    I8: orphaned pending inputs/approvals from cancelled turns never
+        permanently block `/clear`.
   Mutants D0 (delete rows), D1 (rotate session_id), D2a (no idle guard),
-  D2b (separate parallel clear + dispatch tools), and D2c (thread-level
-  `active_task_id` busy check copied from `/compact`) each yield concrete
-  counterexamples; the shipped design D3 (target-session idle guard +
-  repair-before-EPOCH + empty-surface `compaction_events` + single-transaction
-  CAS + atomic `message_peer(clear_context=True)`) has 0 violations.
+  D2b (separate parallel clear + dispatch tools), D2c (thread-level
+  `active_task_id` busy check), D4 (clear immediately after cancel without
+  waiting for runner exit), D5 (no maintenance-lock wait / pre-CAS recheck),
+  and D6 (no orphan pending recovery) each yield concrete counterexamples;
+  the shipped design D3 (target-session + executing-runner idle guard, wait
+  for cancelled runner exit, maintenance-lock wait before turn attach,
+  pre-CAS busy recheck, orphan repair/cancel, empty-surface
+  `compaction_events`, single-transaction CAS, and atomic
+  `message_peer(clear_context=True)`) has 0 violations.
 - [本次轨迹已核验] Concrete traces executed against a real nextloop
   `SQLiteEventStore` + `AgentLoop`: pre-EPOCH WorkingContext and repaired
   orphan tool calls stay hidden (P1), and concurrent writes abort the clear
@@ -74,6 +83,11 @@ class _State:
     old_wt: bool = False
     new_wt: bool = False
     main_running: bool = False
+    runner_exiting: bool = False
+    orphan_pending: bool = False
+    clear_preflight: bool = False
+    t2_db_open: bool = False
+    t2_attached: bool = False
 
 
 def _bfs(design: str) -> tuple[int, dict[str, list[str]]]:
@@ -155,7 +169,11 @@ def _bfs(design: str) -> tuple[int, dict[str, list[str]]]:
                     )
                 )
         else:
-            if st.old_runner == "idle" and st.review_queued_same_sid:
+            if (
+                st.old_runner == "idle"
+                and st.review_queued_same_sid
+                and not (design == "D3_atomic_idle_epoch" and st.clear_preflight)
+            ):
                 bug = ["BUG:I1_review_saw_old_ctx"] if st.has_old_ctx else []
                 succ.append(
                     (
@@ -187,6 +205,124 @@ def _bfs(design: str) -> tuple[int, dict[str, list[str]]]:
             succ.append(
                 (replace(st, main_running=True), [*path, "main_turn_starts"])
             )
+
+        # --- Interleaving A: cancel marks DB FAILED before runner unwinds ---
+        if (
+            st.old_runner == "open"
+            and st.old_running_task == "T_old"
+            and not st.runner_exiting
+        ):
+            succ.append(
+                (replace(st, runner_exiting=True), [*path, "cancel_task_db_only"])
+            )
+        if st.runner_exiting:
+            succ.append(
+                (
+                    replace(
+                        st,
+                        runner_exiting=False,
+                        old_runner="idle",
+                        old_running_task="",
+                        old_wt=False,
+                        approval_pending=False,
+                        orphan_pending=True,
+                    ),
+                    [*path, "cancelled_runner_finishes_unwind"],
+                )
+            )
+
+        # --- Interleaving B: clear preflight vs new turn T2 attach_writer ---
+        if st.clear_preflight and not st.t2_db_open:
+            succ.append(
+                (replace(st, t2_db_open=True), [*path, "t2_arrives_db_queued"])
+            )
+        turn_may_attach = (
+            design == "D5_turn_attach_during_clear_no_lock"
+        ) or not st.clear_preflight
+        if (
+            st.t2_db_open
+            and st.old_runner == "idle"
+            and not st.t2_attached
+            and not st.runner_exiting
+            and turn_may_attach
+        ):
+            succ.append(
+                (replace(st, t2_attached=True), [*path, "t2_attach_writer"])
+            )
+        if st.t2_attached:
+            succ.append(
+                (
+                    replace(
+                        st,
+                        t2_attached=False,
+                        t2_db_open=False,
+                        old_runner="open",
+                        old_running_task="T2",
+                        old_wt=True,
+                    ),
+                    [*path, "t2_append_turn_start"],
+                )
+            )
+
+        # --- Orphaned pending state from a cancelled turn (Issue 3) ---
+        if st.orphan_pending and st.has_old_ctx and st.old_runner == "idle":
+            if design == "D6_no_orphan_recovery":
+                succ.append(
+                    (
+                        st,
+                        [
+                            *path,
+                            "clear_rejected_pending_inputs",
+                            "BUG:I8_orphan_pending_permanently_blocks_clear",
+                        ],
+                    )
+                )
+            elif design == "D3_atomic_idle_epoch" and not st.clear_preflight:
+                succ.append(
+                    (
+                        replace(st, orphan_pending=False),
+                        [*path, "clear_repair_and_cancel_orphans"],
+                    )
+                )
+
+        if design == "D4_cancel_clear_no_exit_wait":
+            if st.runner_exiting and st.has_old_ctx:
+                succ.append(
+                    (
+                        replace(st, has_old_ctx=False, cleared=True, old_runner="torn"),
+                        [
+                            *path,
+                            "clear_recover_force_epoch",
+                            "BUG:I6_clear_recover_hijacked_unwinding_runner",
+                        ],
+                    )
+                )
+        elif design == "D5_turn_attach_during_clear_no_lock":
+            if (
+                st.has_old_ctx
+                and not st.clear_preflight
+                and st.old_runner == "idle"
+                and not st.t2_db_open
+                and not st.runner_exiting
+            ):
+                succ.append(
+                    (replace(st, clear_preflight=True), [*path, "clear_preflight_seq"])
+                )
+            if st.clear_preflight:
+                succ.append(
+                    (
+                        replace(st, has_old_ctx=False, cleared=True, clear_preflight=False),
+                        [
+                            *path,
+                            "clear_cas_commit",
+                            *(
+                                ["BUG:I7_clear_stole_lease_from_attached_turn"]
+                                if st.t2_attached
+                                else []
+                            ),
+                        ],
+                    )
+                )
 
         if design == "D0_delete_rows":
             if st.has_old_ctx:
@@ -315,23 +451,45 @@ def _bfs(design: str) -> tuple[int, dict[str, list[str]]]:
                         )
                     )
         elif design == "D3_atomic_idle_epoch":
+            # Standalone /clear while cancelled runner is still unwinding -> busy.
+            if st.runner_exiting:
+                succ.append((st, [*path, "clear_busy_runner_exiting"]))
+            # Entry idle guard: no running/exiting/queued task, no approval gate.
             if (
                 st.has_old_ctx
+                and not st.clear_preflight
+                and not st.runner_exiting
                 and st.old_runner == "idle"
+                and not st.t2_db_open
+                and not st.t2_attached
                 and not st.old_queue
                 and not st.approval_pending
                 and not st.review_queued_same_sid
             ):
                 succ.append(
-                    (
-                        replace(st, has_old_ctx=False, cleared=True),
-                        [*path, "clear_idle_epoch_CAS"],
-                    )
+                    (replace(st, clear_preflight=True), [*path, "clear_preflight_seq"])
                 )
+            # Pre-CAS recheck: if any new task arrived meanwhile, abort cleanly.
+            if st.clear_preflight:
+                if st.t2_db_open or st.old_queue or st.review_queued_same_sid:
+                    succ.append(
+                        (replace(st, clear_preflight=False), [*path, "clear_abort_busy"])
+                    )
+                else:
+                    succ.append(
+                        (
+                            replace(st, has_old_ctx=False, cleared=True, clear_preflight=False),
+                            [*path, "clear_cas_commit"],
+                        )
+                    )
+            # Atomic cancel + wait-for-exit + clear + enqueue.
             if (
                 not st.review_queued_same_sid
                 and st.old_running_task != "T_review"
+                and not st.clear_preflight
+                and not st.runner_exiting
                 and st.old_runner == "idle"
+                and not st.t2_db_open
                 and not st.old_queue
                 and not st.approval_pending
             ):
@@ -349,7 +507,7 @@ def _bfs(design: str) -> tuple[int, dict[str, list[str]]]:
 
         for nst, npath in succ:
             record(npath)
-            if nst not in seen and len(npath) < 18:
+            if nst not in seen and len(npath) < 22:
                 seen.add(nst)
                 q.append((nst, npath))
     return len(seen), bugs
@@ -361,6 +519,9 @@ _EXPECTED_MUTANT_BUGS = {
     "D2a_clear_no_idle_guard": "I3",
     "D2b_separate_parallel_tools": "I1",
     "D2c_thread_active_task_busy_guard": "I5",
+    "D4_cancel_clear_no_exit_wait": "I6",
+    "D5_turn_attach_during_clear_no_lock": "I7",
+    "D6_no_orphan_recovery": "I8",
 }
 
 
@@ -378,7 +539,7 @@ def test_clear_fsm_mutants_produce_counterexamples(
 def test_clear_fsm_d3_exhaustive_zero_violations() -> None:
     reachable, bugs = _bfs("D3_atomic_idle_epoch")
     print(f"\n[D3_atomic_idle_epoch] reachable_states={reachable} violations={len(bugs)}")
-    assert reachable == 18
+    assert reachable > 18
     assert bugs == {}
 
 
