@@ -749,7 +749,8 @@ export class DashboardController {
       this.tab === 'compactions' &&
       this.archiveDraftKey &&
       focused &&
-      focused.classList?.contains('dash-comp-note-input')
+      (focused.closest?.('.dash-comp-archive-form') ||
+        focused.classList?.contains('dash-comp-note-input'))
     ) {
       return;
     }
@@ -3213,7 +3214,17 @@ export class DashboardController {
   }
 
   async submitCompactionArchive(rec, input, statusEl, onDone) {
+    if (this.archiveSubmitting) {
+      return;
+    }
     const notes = String(input.value || '').trim();
+    this.archiveSubmitting = true;
+    this.archiveError = '';
+    for (const ctrl of input.parentElement?.children || []) {
+      if (ctrl && typeof ctrl.tagName === 'string') {
+        ctrl.disabled = true;
+      }
+    }
     statusEl.textContent = '收录中…';
     try {
       const res = await this.hooks.api('/api/dashboard/compactions/archive', {
@@ -3241,11 +3252,21 @@ export class DashboardController {
         this.compactionCli = cp.cli_command || '';
       }
       this.archiveDraftKey = '';
+      this.archiveDraftText = '';
+      this.archiveError = '';
+      this.archiveSubmitting = false;
       input.blur?.();
       onDone?.();
       this.renderBody({ quiet: true });
     } catch {
-      statusEl.textContent = '收录失败，请重试';
+      this.archiveSubmitting = false;
+      this.archiveError = '收录失败，请重试';
+      statusEl.textContent = this.archiveError;
+      for (const ctrl of input.parentElement?.children || []) {
+        if (ctrl && typeof ctrl.tagName === 'string') {
+          ctrl.disabled = false;
+        }
+      }
     }
   }
 
@@ -3289,7 +3310,10 @@ export class DashboardController {
         casesCard?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
         return;
       }
-      this.archiveDraftKey = this.archiveDraftKey === key ? '' : key;
+      const nextKey = this.archiveDraftKey === key ? '' : key;
+      this.archiveDraftKey = nextKey;
+      this.archiveDraftText = '';
+      this.archiveError = '';
       if (this.archiveDraftKey) {
         this.detailState.set(`comp_${key}`, true);
       }
@@ -3307,7 +3331,11 @@ export class DashboardController {
       input.type = 'text';
       input.placeholder = '简短备注（可选，例如：漏记在途 task_id / 旧工作树禁令冲突）';
       input.maxLength = 500;
-      const status = this.el('span', 'dash-comp-sub muted', '');
+      input.value = this.archiveDraftText || '';
+      input.oninput = () => {
+        this.archiveDraftText = input.value;
+      };
+      const status = this.el('span', 'dash-comp-sub muted', this.archiveError || '');
       const okBtn = this.el('button', 'btn primary sm', '确认收录');
       okBtn.type = 'button';
       okBtn.onclick = () => {
@@ -3319,9 +3347,14 @@ export class DashboardController {
       cancelBtn.type = 'button';
       cancelBtn.onclick = () => {
         this.archiveDraftKey = '';
+        this.archiveDraftText = '';
+        this.archiveError = '';
         input.blur?.();
         this.renderBody({ quiet: true });
       };
+      input.disabled = Boolean(this.archiveSubmitting);
+      okBtn.disabled = Boolean(this.archiveSubmitting);
+      cancelBtn.disabled = Boolean(this.archiveSubmitting);
       form.append(input, okBtn, cancelBtn, status);
       det.appendChild(form);
     }

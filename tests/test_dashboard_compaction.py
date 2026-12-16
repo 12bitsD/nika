@@ -1189,3 +1189,44 @@ def test_compaction_archive_opens_details_and_detail_errors_are_not_cached() -> 
         "process.stdout.write(JSON.stringify({ openedForDraft, detailCalls, cached: dash.compactionDetailCache.has('sess_a_7') }));"
     )
     assert out == {"openedForDraft": True, "detailCalls": 2, "cached": False}
+
+
+
+def test_compaction_archive_draft_survives_blur_and_rerender() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async () => ({ ok: false, status: 503, json: async () => ({}) }),\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "const rec = { session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false };\n"
+        "dash.compactions = { kpi: {}, daily: [], specialists: [], recent: [rec] };\n"
+        "dash.compactionsLoadedDays = dash.days;\n"
+        "dash.archiveDraftKey = 'sess_a_7';\n"
+        "dash.renderBody({ quiet: true });\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const input = body.querySelector('.dash-comp-note-input');\n"
+        "input.value = '保留在途 task_abc';\n"
+        "input.oninput();\n"
+        "// Focus moves to the confirm button inside the form, then a non-quiet re-render happens.\n"
+        "const okBtn = { closest: () => null };\n"
+        "fakeDoc.activeElement = okBtn;\n"
+        "dash.renderBody({ quiet: false });\n"
+        "const input2 = fakeDoc.getElementById('dashboardBody').querySelector('.dash-comp-note-input');\n"
+        "const kept = input2.value;\n"
+        "// Failed submit surfaces a persistent error and re-enables controls.\n"
+        "const status = { textContent: '' };\n"
+        "await dash.submitCompactionArchive(rec, input2, status, () => {});\n"
+        "dash.renderBody({ quiet: true });\n"
+        "const input3 = fakeDoc.getElementById('dashboardBody').querySelector('.dash-comp-note-input');\n"
+        "process.stdout.write(JSON.stringify({ kept, keptAfterError: input3.value, err: dash.archiveError, disabled: input3.disabled }));"
+    )
+    assert out == {
+        "kept": "保留在途 task_abc",
+        "keptAfterError": "保留在途 task_abc",
+        "err": "收录失败，请重试",
+        "disabled": False,
+    }
