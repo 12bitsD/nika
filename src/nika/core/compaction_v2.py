@@ -449,11 +449,13 @@ class _HandleScanner:
 _HANDLE_CARRY_TASK_RE = re.compile(r"\btask_[A-Za-z0-9_-]{8,}\b")
 _HANDLE_CARRY_JOB_RE = re.compile(r"\bjob_[A-Za-z0-9_-]{4,}\b")
 _HANDLE_CLOSED_WORD_RE = re.compile(
-    r"已完成|已回包|已验收|已取消|已结束|已退出|已终止|已关闭|已合入|失败"
-    r"|completed|closed|exited|killed|cancelled|failed",
+    r"已完成|已回包|回包完成|已验收|已取消|已结束|已退出|已终止|已关闭|已合入|已合并"
+    r"|completed|closed|exited|killed|cancelled",
     re.I,
 )
-_HANDLE_OPEN_LINE_RE = re.compile(r"在途|等待|运行中|未闭合|queued|running", re.I)
+_HANDLE_OPEN_LINE_RE = re.compile(
+    r"在途|等待|等回包|运行中|评审中|未闭合|queued|running", re.I
+)
 
 
 def _open_handles_section(summary: str) -> str:
@@ -461,9 +463,14 @@ def _open_handles_section(summary: str) -> str:
     sec_start: int | None = None
     sec_end = len(lines)
     for i, ln in enumerate(lines):
-        if re.match(r"^\s*(?:[-*]\s*)?3[.、)]\s*\S", ln) and sec_start is None:
+        if (
+            re.match(r"^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:[-*]\s*)?3[.、)]\s*\S", ln)
+            or "活跃外部句柄" in ln
+        ) and sec_start is None:
             sec_start = i
-        elif sec_start is not None and re.match(r"^\s*(?:[-*]\s*)?4[.、)]\s*\S", ln):
+        elif sec_start is not None and re.match(
+            r"^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:[-*]\s*)?4[.、)]\s*\S", ln
+        ):
             sec_end = i
             break
     if sec_start is not None:

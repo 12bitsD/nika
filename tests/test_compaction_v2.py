@@ -1571,3 +1571,25 @@ def test_async_fallback_receipt_keeps_task_open_and_summary_seed_skips_completed
     carried = extract_handles_from_messages([env])
     assert carried.task_ids == ("task_cccccccccccccccccccccccccccccccc",)
     assert carried.job_ids == ("job_live98765",)
+
+
+
+def test_summary_handle_seed_handles_markdown_headers_and_failed_keyword() -> None:
+    from nika.core.compaction_v2 import extract_handles_from_messages
+
+    summary = (
+        "**1. 当前目标**\n继续推进。\n"
+        "### 2. 已验证进展\n"
+        "- 此前等待的 task_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 回包完成，改动已合并至 main。\n"
+        "**3. 活跃外部句柄与待决事项**\n"
+        "- task_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb 在途：修复上轮 failed 的用例，等待回包\n"
+        "- job_live12345 运行中：重跑失败测试\n"
+        "### 4. 下一步动作\n收割。"
+    )
+    env = Message(
+        role="user",
+        content="[Constraint ledger]\n- (none)\n\n[Task summary]\n" + summary,
+    )
+    carried = extract_handles_from_messages([env])
+    assert carried.task_ids == ("task_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",)
+    assert carried.job_ids == ("job_live12345",)
