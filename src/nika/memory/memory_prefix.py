@@ -63,9 +63,13 @@ def _read_scoped_memory(
 ) -> str:
     if path.is_symlink() or not path.is_file():
         return ""
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
     out: list[str] = []
     used_bytes = 0
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in raw_lines:
         if len(out) >= max_lines:
             break
         match = SCOPE_TAG_RE.search(raw_line)
@@ -167,7 +171,9 @@ class FrozenPrefixAssembler:
             if mem_path.is_file():
                 canonical = render_l0(root, specialist="main", write=False)
                 if memory_md_is_hand_edited(root, canonical):
-                    return _read_scoped_memory(mem_path, specialist=role)
+                    manual = _read_scoped_memory(mem_path, specialist=role)
+                    if manual:
+                        return manual
             rendered = render_l0(root, specialist=role, write=False)
             lines = [
                 SCOPE_TAG_RE.sub("", ln).rstrip()

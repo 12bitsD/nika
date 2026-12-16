@@ -289,3 +289,133 @@ def test_main_memory_search_drills_into_other_roles_preferences(
     )
     assert "coder_pref_drilldown_token" not in eval_out.content
     assert "No matches for query" in eval_out.content
+
+
+def test_non_utf8_and_symlink_memory_md_never_overwritten(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    gbk_bytes = "用户编辑器保存的中文手改\r\n".encode("gbk")
+    (mem / "MEMORY.md").write_bytes(gbk_bytes)
+    ms.render_l0(mem, write=True)
+    assert (mem / "MEMORY.md").read_bytes() == gbk_bytes
+    sp = FrozenPrefixAssembler(mem).assemble(
+        session_id="s_gbk", base_system_prompt="BASE", specialist="main"
+    )
+    assert sp.startswith("BASE")
+
+    mem2 = tmp_path / "memory2"
+    mem2.mkdir()
+    target = tmp_path / "real_manual.md"
+    target.write_text("# external manual\n", encoding="utf-8")
+    (mem2 / "MEMORY.md").symlink_to(target)
+    ms.render_l0(mem2, write=True)
+    assert (mem2 / "MEMORY.md").is_symlink()
+    assert target.read_text(encoding="utf-8") == "# external manual\n"
+
+
+def test_legacy_memory_md_migrates_with_backup_and_keeps_updating(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    legacy = "# 旧手工索引（改过 H1）\n- 用户旧手写条目：保留原始习惯\n"
+    (mem / "MEMORY.md").write_text(legacy, encoding="utf-8")
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "第一条自动偏好",
+            }
+        ],
+    )
+    ms.render_l0(mem, write=True)
+
+    bak = mem / "MEMORY.md.pre-l0.bak"
+    assert bak.read_text(encoding="utf-8") == legacy
+    migrated = (mem / "MEMORY.md").read_text(encoding="utf-8")
+    assert "用户旧手写条目：保留原始习惯" in migrated
+    assert "<!-- auto:start -->" in migrated and "<!-- auto:end -->" in migrated
+    assert "第一条自动偏好" in migrated
+
+    ms.apply_ops(
+        mem,
+        "user_profile",
+        [
+            {
+                "op": "ADD",
+                "kind": "preference",
+                "scope": "global",
+                "text": "第二条增量自动偏好",
+            }
+        ],
+    )
+    ms.render_l0(mem, write=True)
+    updated = (mem / "MEMORY.md").read_text(encoding="utf-8")
+    assert "用户旧手写条目：保留原始习惯" in updated
+    assert "第二条增量自动偏好" in updated
+    assert bak.read_text(encoding="utf-8") == legacy
+
+
+def test_redlines_packed_as_whole_lines_before_long_preferences(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    for i in range(30):
+        ms.apply_ops(
+            mem,
+            "security_redlines",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "preference",
+                    "scope": "global",
+                    "text": f"严禁修改 /opt/nika 配置项 {i:02d}，未经批准不得变更部署参数。",
+                }
+            ],
+        )
+    for i in range(25):
+        ms.apply_ops(
+            mem,
+            "security_redlines",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "lesson",
+                    "scope": "global",
+                    "text": f"操作禁令 {i:02d}：禁止在生产环境删除密钥文件，不得跳过脱敏检查 {i}。",
+                }
+            ],
+        )
+    for i in range(40):
+        ms.apply_ops(
+            mem,
+            "frontend_studio",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "preference",
+                    "scope": "global",
+                    "text": f"超长普通样式偏好 {i:02d}："
+                    + "详细描述卡片边框阴影渐变与留白比例参数" * 8
+                    + "。",
+                }
+            ],
+        )
+    l0 = ms.render_l0(mem, specialist="main", write=False)
+    assert len(l0.encode("utf-8")) <= ms.L0_MAX_BYTES
+    bullets = [
+        ln
+        for ln in l0.splitlines()
+        if ln.startswith("- ") and "domains/" not in ln
+    ]
+    assert all(ln.rstrip().endswith("。") for ln in bullets), bullets[-3:]
+    security_hits = sum("操作禁令" in ln for ln in bullets)
+    style_hits = sum("超长普通样式偏好" in ln for ln in bullets)
+    assert security_hits >= 15, f"security={security_hits} style={style_hits}"
+    assert security_hits > style_hits
