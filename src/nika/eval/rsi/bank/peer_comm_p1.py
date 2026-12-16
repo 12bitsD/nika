@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from ..schema import CaseTier, RegisterMode
-from ..suites.peer_comm_probes import PeerCommCaseSpec, make_peer_comm_cases
+from ..suites.peer_comm_probes import (
+    PeerCommCaseSpec,
+    make_peer_comm_cases,
+)
 
 PEER_COMM_P1_CASES = make_peer_comm_cases(
     (

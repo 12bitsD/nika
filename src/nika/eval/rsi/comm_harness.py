@@ -22,7 +22,8 @@ from nextloop import (
     project_traces,
 )
 
-from ...contracts import (
+from nika.contracts import (
+    ALL_DECLARED_TOOLS,
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
@@ -31,15 +32,15 @@ from ...contracts import (
     TaskKind,
     TaskStatus,
 )
-from ...daemon.assembly import ALL_DECLARED_TOOLS
-from ...db import ChildTaskSpec, NikaLedger, TaskRecord
-from ...delivery import SchedulerDeps
-from ...feishu import RecordedFeishuTransport
-from ...message_context import sender_kind
-from ...packs import load_specialist_packs
-from ...scheduler import NikaScheduler
-from ...sessions import iter_surface_messages
-from ...tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.message_context import sender_kind
+from nika.runtime.scheduler import NikaScheduler
+from nika.runtime.sessions import iter_surface_messages
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import ChildTaskSpec, NikaLedger, TaskRecord
+
 from ..fixtures import LocalPocketContractServer
 from .live_scheduler import _parse_json_args, _register_live_tools
 from .schema import ExecutionArtifacts, RsiCase
@@ -50,21 +51,27 @@ async def _blank_envelope(*_args: Any, **_kwargs: Any) -> str:
 
 
 async def _legacy_fifo_specialist(
-    self: NikaLedger, specialist: str
+    self: NikaLedger, session_id: str
 ) -> TaskRecord | None:
+    row = await self._query_one_task(
+        "SELECT * FROM tasks WHERE session_id = ? AND kind != 'consult' LIMIT 1",
+        (session_id,),
+    )
+    if row is None:
+        return None
     return await self._query_one_task(
         "SELECT * FROM tasks WHERE specialist = ? AND kind != 'consult' "
         "AND status = 'queued' AND NOT EXISTS ("
         "  SELECT 1 FROM tasks r WHERE r.specialist = tasks.specialist "
         "  AND r.kind != 'consult' AND r.status = 'running'"
         ") ORDER BY created_at ASC, rowid ASC LIMIT 1",
-        (specialist,),
+        (str(row.specialist),),
     )
 
 
 def _legacy_parse_peer(args: Mapping[str, Any]) -> Any:
-    from ...contracts import PeerMessageRequest
-    from ...contracts import SpecialistId as Sid
+    from nika.contracts import PeerMessageRequest
+    from nika.contracts import SpecialistId as Sid
 
     raw_files = args.get("files") or ()
     files = (
@@ -85,16 +92,16 @@ def _legacy_parse_peer(args: Mapping[str, Any]) -> Any:
 
 def _strip_envelope_if_disabled() -> None:
     if os.environ.get("NIKA_BENCH_ENVELOPE", "on") == "off":
-        import nika.scheduler as sched_mod
+        import nika.runtime.scheduler as sched_mod
 
         setattr(sched_mod, "build_turn_envelope", _blank_envelope)  # noqa: B010
     if os.environ.get("NIKA_BENCH_LEGACY", "0") == "1":
-        import nika.scheduler as sched_mod
-        import nika.team_ops as team_mod
+        import nika.runtime.scheduler as sched_mod
+        import nika.runtime.team_ops as team_mod
 
         setattr(  # noqa: B010
             NikaLedger,
-            "get_next_queued_specialist_task",
+            "get_next_queued_session_task",
             _legacy_fifo_specialist,
         )
         setattr(  # noqa: B010
@@ -265,6 +272,8 @@ async def _call_synthetic_agent(
     }
     if str(action.get("wait", "settled")) != "settled":
         payload["wait"] = False
+    else:
+        payload["wait"] = True
     try:
         return await scoped.execute(
             ToolCall(f"call_{aid}", "message_peer", json.dumps(payload)),

@@ -21,14 +21,8 @@ from nextloop import (
     ToolCall,
     ToolContext,
 )
-from support import (
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-)
 
-import nika.export as export_mod
-from nika.auth import SingleUserAuth
+import nika.daemon.export as export_mod
 from nika.contracts import (
     IngressEnvelope,
     IngressSource,
@@ -39,18 +33,24 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.dispatch_view import dispatch_preview, parse_dispatch_prompt
+from nika.core.tools import NikaToolRuntime
 from nika.error_view import redact_display_text, redact_secrets
-from nika.events import UnifiedPreviewBridge, _clip
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.history_view import compact_history_events
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.workspace import (
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.dispatch_view import dispatch_preview, parse_dispatch_prompt
+from nika.runtime.events import UnifiedPreviewBridge, _clip
+from nika.runtime.history_view import compact_history_events
+from nika.runtime.scheduler import NikaScheduler
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.workspace import (
     WorkspaceMount,
     _edit_metadata,
     register_workspace_tools,
+)
+from tests.support import (
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
 )
 
 _FAKE_SK = "sk-" + "wave1_" + "a" * 32
@@ -503,7 +503,7 @@ class _DispatchFlowProvider:
             args = {
                 "specialist": "coder",
                 "message": self.message,
-                "files": ["src/nika/events.py", "src/nika/steps.js"],
+                "files": ["src/nika/runtime/events.py", "src/nika/steps.js"],
                 "constraints": "Do not leak secrets",
                 "acceptance": "All tests green rc=0",
                 "wait": True,
@@ -601,7 +601,7 @@ async def test_dispatch_full_brief_endpoint_and_exact_parent_recovery(
             body = detail.json()
             d = body["dispatch"]
             assert d["goal"] == long_goal
-            assert d["files"] == ["src/nika/events.py", "src/nika/steps.js"]
+            assert d["files"] == ["src/nika/runtime/events.py", "src/nika/steps.js"]
             assert d["constraints"] == "Do not leak secrets"
             assert d["acceptance"] == "All tests green rc=0"
             assert d["mode"] == "sync"
@@ -620,7 +620,7 @@ async def test_compact_history_retry_step_merges_settled_tools(
 ) -> None:
     storage = build_ledger_store(tmp_path / "retry.db")
     assert storage.ledger is not None
-    from nika.events import OutputEventBus
+    from nika.runtime.events import OutputEventBus
 
     bus = OutputEventBus(storage.ledger)
     settled_tools = [
@@ -869,8 +869,57 @@ def test_nika_own_python_sources_are_not_mangled_by_redaction() -> None:
     assert corrupted == [], corrupted[:10]
 
 
+def test_sk_redaction_tiers_spare_hyphenated_prose_and_mask_embedded_keys() -> None:
+    from nika import redaction as search_redaction
+
+    prose = (
+        "Render a <=2KB task-scoped snapshot from authorized active atoms.",
+        "session-scoped and repo-scoped caches stay disk-backed",
+        "risk-based desk-check mask-scoped flask-based whisk-away",
+        "ta" + "sk-" + "scoped-snapshot keeps hyphenated prose intact",
+                "ri" + "sk-" + "based-model-v2 and "
+        "di" + "sk-" + "backed-store-v1 stay readable",
+    )
+    for sample in prose:
+        assert redact_secrets(sample) == sample, sample
+        assert search_redaction.redact_secrets(sample) == sample, sample
+
+    fake_sk = "sk-" + "fakesecret1_" + "a" * 24
+    fake_ghp = "ghp_" + "FakeToken" + "2" * 24
+    fake_pat = "github_pat_" + "FakePat" + "3" * 20
+    fake_xox = "xoxb-" + "1234567890-" + "4" * 20
+    positives = (
+        # High-confidence key embedded directly in text without a delimiter.
+        "A" * 8170 + fake_sk,
+        "logprefix" + fake_sk + "logsuffix",
+        # Lowercase-only sk- body >=12 chars at a real token boundary.
+        "key: " + "sk-" + "shortlowervalue",
+        # Delimited credentials across other token families.
+        f'OPENAI_API_KEY="{fake_sk}"',
+        f"--token={fake_ghp}",
+        f"({fake_pat})",
+        f"['{fake_xox}']",
+        f'{{"pat":"{fake_pat}"}}',
+        f"https://user:{fake_ghp}@example.invalid/repo",
+        f"https://api.example.invalid/v1?api_key={fake_sk}&ok=1",
+        f"Authorization: Bearer {fake_sk}",
+    )
+    for sample in positives:
+        red = redact_secrets(sample)
+        sred = search_redaction.redact_secrets(sample)
+        assert "[REDACTED]" in red, sample
+        assert "[REDACTED]" in sred, sample
+        for fake in (fake_sk, fake_ghp, fake_pat, fake_xox):
+            if fake in sample:
+                assert fake not in red, sample
+                assert fake not in sred, sample
+    # error_view's shorter {6,} sk- tier still masks short standalone tokens.
+    short_fake = "sk-" + "1234567890"
+    assert short_fake not in redact_secrets("key: " + short_fake)
+
+
 def test_clip_preview_redacts_before_slicing_at_cut_boundary() -> None:
-    from nika.dispatch_view import _clip_preview
+    from nika.runtime.dispatch_view import _clip_preview
 
     body = (
         "Config below:\n"
@@ -890,7 +939,7 @@ def test_clip_preview_redacts_before_slicing_at_cut_boundary() -> None:
 
 def test_parse_dispatch_prompt_preserves_inline_headers_in_goal() -> None:
     from nika.contracts import PeerMessageRequest
-    from nika.dispatch_view import parse_dispatch_prompt
+    from nika.runtime.dispatch_view import parse_dispatch_prompt
 
     goal = (
         "请审查下面的结构：\n\n[Files]\n只是说明文字不是列表\n\n"
@@ -911,7 +960,7 @@ def test_parse_dispatch_prompt_preserves_inline_headers_in_goal() -> None:
 
 
 def test_over_2000_line_file_edit_computes_exact_stats(tmp_path: Path) -> None:
-    from nika.workspace import _edit_metadata
+    from nika.workspace.workspace import _edit_metadata
 
     before = "".join(f"line_{i} = {i}\n" for i in range(2600))
     after_lines = [
@@ -933,14 +982,14 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
-    from support import build_ledger_store, make_scheduler_deps
 
-    from nika.auth import SingleUserAuth
-    from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "persist.db")
-    provider = _DispatchFlowProvider("审计 src/nika/events.py")
+    provider = _DispatchFlowProvider("审计 src/nika/runtime/events.py")
     deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
     sched = NikaScheduler(deps)
     auth = SingleUserAuth.from_plaintext("pw")
@@ -986,8 +1035,8 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
             r = await client.get(f"/api/threads/{tk}/tasks/{dispatch.task_id}")
             assert r.status_code == 200
             d = r.json()["dispatch"]
-            assert d["goal"] == "审计 src/nika/events.py"
-            assert d["files"] == ["src/nika/events.py", "src/nika/steps.js"]
+            assert d["goal"] == "审计 src/nika/runtime/events.py"
+            assert d["files"] == ["src/nika/runtime/events.py", "src/nika/steps.js"]
             assert d["constraints"] == "Do not leak secrets"
             assert d["source"] == "tool_call"
 
@@ -1003,8 +1052,36 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
                     if t["task_id"] == dispatch.task_id
                 )
                 assert d_turn["sender_specialist"] == "main"
-                assert d_turn["dispatch"]["goal"] == "审计 src/nika/events.py"
+                assert d_turn["dispatch"]["goal"] == "审计 src/nika/runtime/events.py"
         assert t_main
     finally:
         await sched.close()
         await storage.close()
+
+
+def test_redaction_preserves_string_prefixes_and_non_secret_patterns() -> None:
+    from nika.error_view import redact_display_text
+
+    # Synthetic-only fixtures: never real credentials.
+    assert (
+        redact_display_text('AUTH_TOKEN = "fictional-token-value-0001"')
+        == 'AUTH_TOKEN = "[REDACTED]"'
+    )
+    assert (
+        redact_display_text('AUTH_TOKEN = r"fictional-token-value-0002"')
+        == 'AUTH_TOKEN = r"[REDACTED]"'
+    )
+    assert (
+        redact_display_text('api_key: "fictional-key-value-0003"')
+        == 'api_key: "[REDACTED]"'
+    )
+    assert (
+        redact_display_text("https://example.test/cb?token=fictional-query-0004")
+        == "https://example.test/cb?token=[REDACTED]"
+    )
+
+    route_pattern = "_CHAT_ROUTE_PATTERN = r\"route[\\s:'\\\"]*chat_completions\\b\""
+    assert redact_display_text(route_pattern) == route_pattern
+    interpolated = 'WELCOME_TOKEN = f"hello-{user_id}"'
+    assert redact_display_text(interpolated) == interpolated
+    assert redact_display_text("max_tokens = 4096") == "max_tokens = 4096"

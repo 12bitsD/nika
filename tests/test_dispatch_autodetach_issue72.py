@@ -8,18 +8,18 @@ import sqlite3
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
-from nextloop import CandidateRequest, FinishReason, ModelResponse, ToolCall
-from support import (
-    build_ledger_store,
-    load_integration_packs,
-    make_scheduler_deps,
-    wait_for_condition,
+from nextloop import (
+    CandidateRequest,
+    Completed,
+    FinishReason,
+    ModelResponse,
+    ToolCall,
 )
 
-import nika.scheduler as scheduler_mod
+import nika.runtime.scheduler as scheduler_mod
 from nika.contracts import (
     IngressEnvelope,
     PeerMessageRequest,
@@ -29,14 +29,20 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.delivery import SchedulerDeps
-from nika.dispatch_view import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.dispatch_view import (
     format_cross_card_inflight,
 )
-from nika.feishu import RecordedFeishuTransport
-from nika.ledger_records import ChildTaskSpec, TaskRecord
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec, TaskRecord
+from tests.support import (
+    build_ledger_store,
+    load_integration_packs,
+    make_scheduler_deps,
+    wait_for_condition,
+)
 
 
 def _spec(
@@ -97,7 +103,7 @@ async def _make_parent(
     )
     assert dec.task is not None
     await ledger.mark_task_running(dec.task.task_id)
-    return dec.task
+    return cast(TaskRecord, dec.task)
 
 
 async def test_db_promote_dispatch_async_and_indexed_gate(
@@ -283,7 +289,7 @@ async def test_gate_nd_and_unconsumed_peer_reply_stickiness(
         await storage.close()
 
 
-async def test_running_foreign_ahead_detaches_within_grace(
+async def test_running_same_session_ahead_detaches_within_grace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(scheduler_mod, "_SYNC_DISPATCH_QUEUE_GRACE_S", 0.05)
@@ -299,13 +305,13 @@ async def test_running_foreign_ahead_detaches_within_grace(
     monkeypatch.setattr(sched, "_emit_state_sync", _spy_sync)
     try:
         blocker = await ledger.create_card_agent_task(
-            _spec("web:card_a", "ev_a", TaskKind.INGRESS, "coder", "busy")
+            _spec("web:card_b", "ev_a", TaskKind.INGRESS, "coder", "busy")
         )
         await ledger.mark_task_running(blocker.task_id)
         parent = await _make_parent(ledger, "web:card_b", "ev_b")
         t0 = time.perf_counter()
         res = await sched._execute_peer_message_child(
-            parent, _req("只读审计 `src/nika/scheduler.py`"), call_key="mp_1"
+            parent, _req("只读审计 `src/nika/runtime/scheduler.py`"), call_key="mp_1"
         )
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.5, f"blocked {elapsed:.3f}s"
@@ -474,8 +480,13 @@ async def test_already_running_after_grace_stays_synchronous(
     deps = make_scheduler_deps(storage, object(), NikaToolRuntime())
     sched = NikaScheduler(deps)
 
+    async def _hold_turn(*_a: Any, **_k: Any) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(sched, "_run_turn", _hold_turn)
+
     async def _fake_report(store: Any, spec: Any, settled: Any) -> Any:
-        return scheduler_mod.Completed(f"SYNC_DONE:{settled.task_id}")
+        return Completed(f"SYNC_DONE:{settled.task_id}")
 
     monkeypatch.setattr(
         scheduler_mod, "format_child_report_with_receipt", _fake_report
@@ -559,7 +570,7 @@ class _EndToEndProvider:
                         json.dumps(
                             {
                                 "specialist": "coder",
-                                "message": "只读审计 `src/nika/scheduler.py`",
+                                "message": "只读审计 `src/nika/runtime/scheduler.py`",
                                 "wait": True,
                             }
                         ),
@@ -593,7 +604,7 @@ async def test_e2e_autodetach_wake_and_crash_recovery_exactly_once(
             IngressEnvelope(
                 event_id="ev_hold_a",
                 source="web",
-                thread_key="web:card_a",
+                thread_key="web:card_b",
                 prompt="HOLD_A",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                 requested_specialist="coder",
@@ -601,8 +612,14 @@ async def test_e2e_autodetach_wake_and_crash_recovery_exactly_once(
         )
 
         async def _a_running() -> bool:
-            t = await storage.ledger.get_latest_card_agent("web:card_a", "coder")
-            return t is not None and t.status == TaskStatus.RUNNING
+            hold = await storage.ledger.get_latest_card_agent("web:card_b", "coder")
+            if hold is None:
+                return False
+            rows = await storage.ledger.list_session_queue(hold.session_id)
+            return any(
+                t.status == TaskStatus.RUNNING and t.kind == TaskKind.INGRESS
+                for t in rows
+            )
 
         await wait_for_condition(_a_running)
         t0 = time.perf_counter()
@@ -613,6 +630,7 @@ async def test_e2e_autodetach_wake_and_crash_recovery_exactly_once(
                 thread_key="web:card_b",
                 prompt="DISPATCH_B",
                 reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                requested_specialist="main",
             )
         )
 
@@ -696,7 +714,7 @@ async def test_same_card_consult_excluded_from_gate_and_overlap(
                 kind=TaskKind.CONSULT,
                 specialist="coder",
                 depth=1,
-                prompt="blind review `src/nika/scheduler.py`",
+                prompt="blind review `src/nika/runtime/scheduler.py`",
                 async_wait=True,
             )
         )
@@ -932,8 +950,13 @@ async def test_r1_running_long_ttft_exceeds_sync_budget_detaches_once(
     deps = make_scheduler_deps(storage, object(), NikaToolRuntime())
     sched = NikaScheduler(deps)
 
+    async def _hold_turn(*_a: Any, **_k: Any) -> None:
+        await asyncio.Future()
+
+    monkeypatch.setattr(sched, "_run_turn", _hold_turn)
+
     async def _fake_report(store: Any, spec: Any, settled: Any) -> Any:
-        return scheduler_mod.Completed(f"ASYNC_DONE:{settled.task_id}")
+        return Completed(f"ASYNC_DONE:{settled.task_id}")
 
     delivered: list[str] = []
 
@@ -983,17 +1006,17 @@ async def test_r1_running_long_ttft_exceeds_sync_budget_detaches_once(
 def test_r2_cross_card_inflight_notice_objective_no_cancel_nudge() -> None:
     """Cross-card notice states objective in-flight counts only; no regex NLP
     intent guessing and no cancel_task_id nudge."""
-    from nika.dispatch_view import format_cross_card_inflight
+    from nika.runtime.dispatch_view import format_cross_card_inflight
 
     secret = _fake_secret()
     active = [
         _mk_task(
             "t_a1", "web:a", TaskKind.INGRESS, TaskStatus.RUNNING,
-            f"只读审计 `src/nika/scheduler.py` token={secret}",
+            f"只读审计 `src/nika/runtime/scheduler.py` token={secret}",
         ),
         _mk_task(
             "t_a2", "web:a", TaskKind.DISPATCH, TaskStatus.QUEUED,
-            "edit src/nika/db.py",
+            "edit src/nika/storage/db.py",
         ),
         _mk_task(
             "t_local", "web:b", TaskKind.DISPATCH, TaskStatus.RUNNING,

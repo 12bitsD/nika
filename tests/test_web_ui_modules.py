@@ -5,9 +5,9 @@ from __future__ import annotations
 import json
 import re
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_markdown_escapes_fenced_code_and_renders_blocks() -> None:
@@ -223,7 +223,7 @@ def test_navigator_and_shared_option_renderers() -> None:
         "}));"
     )
     assert out["specCount"] == 5 and out["mSpecCount"] == 5
-    assert out["srcCount"] == 5
+    assert out["srcCount"] == 3
     assert out["cur"] == "web:x" and out["modelCur"] == "web:x"
     assert "open:web:x" in out["calls"]
     assert "feed.history" in out["calls"]
@@ -1490,29 +1490,19 @@ def test_composer_constructor_defers_thread_binding_until_activation() -> None:
     assert out["ok"] is True
 
 
-def test_apply_starter_with_draft_on_empty_thread_preserves_draft() -> None:
+def test_boot_banner_renders_text_only_without_starter_hooks() -> None:
     out = _run_node(
-        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
-        "let cur = 'web:a';\n"
-        "const composer = makeComposer(ComposerController, {\n"
-        "  currentThread: () => cur,\n"
-        "  newSession: () => {\n"
-        "    cur = 'web:new'; composer.activateThread(cur);\n"
-        "  },\n"
-        "  api: async () => ({}),\n"
-        "});\n"
-        "composer.activateThread('web:a');\n"
-        "composer.input.value = 'my draft';\n"
-        "composer.applyStarter({ prompt: 'starter prompt' });\n"
-        "const afterStarter = composer.input.value;\n"
-        "cur = 'web:a';\n"
-        "composer.activateThread('web:a');\n"
+        f"import {{ buildBootBanner }} from '{_STATIC}sidebar.js';\n"
+        "const banner = buildBootBanner(fakeDoc);\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  afterStarter, restored: composer.input.value,\n"
+        "  cls: banner.className, children: banner.children.length,\n"
+        "  html: banner.innerHTML,\n"
         "}));"
     )
-    assert out["afterStarter"] == "starter prompt"
-    assert out["restored"] == "my draft"
+    assert out["cls"] == "boot-banner"
+    assert out["children"] == 0
+    assert "boot-starter" not in out["html"]
+
 
 
 def test_decide_guards_double_click_and_keeps_newer_approval() -> None:
@@ -2314,9 +2304,9 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
     import re
     from html.parser import HTMLParser
 
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    static_dir = REPO_ROOT / "src" / "nika" / "static"
+    static_dir = REPO_ROOT / "src" / "nika" / "web" / "static"
 
     class _Tree(HTMLParser):
         def __init__(self) -> None:
@@ -2381,9 +2371,9 @@ def test_composer_block_cursor_anchored_to_input_wrap() -> None:
 
 def test_web_model_suggest_dropdown_anchored_and_keyboard() -> None:
     """网关模型下拉挂在输入框下方（不用原生 datalist），支持过滤与键盘。"""
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    index_path = REPO_ROOT / "src/nika/static/index.html"
+    index_path = REPO_ROOT / "src/nika/web/static/index.html"
     html = index_path.read_text(encoding="utf-8")
     assert "<datalist" not in html and 'list="remoteModelList"' not in html
     assert 'id="modelCfgSuggest"' in html
@@ -2450,9 +2440,9 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
     """拉取后展示常驻网关模型列表，一键填入，保存后保留且不挡提示。"""
     import re
 
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    index_path = REPO_ROOT / "src/nika/static/index.html"
+    index_path = REPO_ROOT / "src/nika/web/static/index.html"
     html = index_path.read_text(encoding="utf-8")
     status_pos = html.index('id="modelCfgStatus"')
     grid_pos = html.index('class="model-cfg-grid"')
@@ -2503,7 +2493,7 @@ def test_web_remote_models_render_visible_section_and_survive_refresh() -> (
 
 
 def test_web_im_settings_scoped_panel_moved_out_of_global_modal() -> None:
-    html = (REPO_ROOT / "src/nika/static/index.html").read_text(encoding="utf-8")
+    html = (REPO_ROOT / "src/nika/web/static/index.html").read_text(encoding="utf-8")
     assert 'id="imBtn"' not in html
     assert 'id="settingsTabIm"' not in html
     assert 'id="imCfgPanel"' not in html
@@ -2862,7 +2852,7 @@ def test_peer_origin_sign_uses_pill_class_not_fixed_avatar() -> None:
         "}));"
     )
     assert blank == {"text": "你", "isOrigin": False}
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     assert re.search(
         r"\.user-line \.prompt-sign\.prompt-sign-origin\s*\{[^}]*width:\s*auto",
         css,
@@ -2910,9 +2900,9 @@ def test_sidebar_truncates_titles_to_20_chars_and_renames_inline() -> None:
 
 
 def test_thread_list_css_prevents_horizontal_overflow() -> None:
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     list_rule = css.split(".thread-list {", 1)[1].split("}", 1)[0]
@@ -2922,7 +2912,7 @@ def test_thread_list_css_prevents_horizontal_overflow() -> None:
 
 
 def test_styles_css_braces_are_balanced_outside_comments_and_strings() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     stripped = re.sub(
         r'/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
         "",

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,12 +20,12 @@ from nextloop import (
     skill_view,
 )
 
-from ...doc_lint import format_doc_lint_notice, lint_document_markdown
-from ...feishu_doc import FEISHU_DOC_SPEC
-from ...markdown_sections import find_h2_indices
-from ...scheduler import MESSAGE_PEER_SPEC, SKILL_VIEW_SPEC
-from ...team_ops import TEAM_CTL_SPEC
-from ...wiki import git_head_sha
+from nika.core.doc_lint import format_doc_lint_notice, lint_document_markdown
+from nika.core.markdown_sections import find_h2_indices
+from nika.im.feishu_doc import FEISHU_DOC_SPEC
+from nika.memory.wiki import git_head_sha
+from nika.runtime.scheduler import MESSAGE_PEER_SPEC, SKILL_VIEW_SPEC
+from nika.runtime.team_ops import TEAM_CTL_SPEC
 
 
 @dataclass
@@ -40,6 +40,7 @@ class MainSandboxState:
     team_ctl_calls: list[dict[str, Any]] = field(default_factory=list)
     dispatch_steps: list[int] = field(default_factory=list)
     skill_view_calls: list[str] = field(default_factory=list)
+    skill_view_denied: list[str] = field(default_factory=list)
 
 
 def _git_commit(repo: Path, rel: str, content: str, message: str) -> str:
@@ -211,21 +212,36 @@ def register_main_skill_view(
     repo_root: Path | None,
     trace: list[str],
     state: MainSandboxState,
+    *,
+    skills_dir: Path | None = None,
+    allowed_skills: Sequence[str] | None = None,
 ) -> None:
-    """Register skill_view backed by repo skills/ when available."""
-    if repo_root is None:
+    """Register skill_view filtered to the role's visible skills allowlist."""
+    resolved = skills_dir if skills_dir is not None else (
+        repo_root / "skills" if repo_root is not None else None
+    )
+    if resolved is None or not resolved.is_dir():
         return
-    skills_dir = repo_root / "skills"
-    if not skills_dir.is_dir():
-        return
-    skill_reg = SkillRegistry([skills_dir])
+    if allowed_skills is None:
+        skill_dirs = [resolved]
+    else:
+        skill_dirs = [
+            resolved / name
+            for name in sorted(set(allowed_skills))
+            if (resolved / name / "SKILL.md").is_file()
+        ]
+    skill_reg = SkillRegistry(skill_dirs)
     handler = skill_view(skill_reg)
 
     def _wrapped(args: Mapping[str, Any], ctx: ToolContext) -> Any:
         name = str(args.get("name", ""))
-        state.skill_view_calls.append(name)
         res = handler(args, ctx)
-        trace.append(f"skill_view({name}) -> loaded")
+        if getattr(res, "is_error", False):
+            state.skill_view_denied.append(name)
+            trace.append(f"skill_view({name}) -> denied_or_missing")
+        else:
+            state.skill_view_calls.append(name)
+            trace.append(f"skill_view({name}) -> loaded")
         return res
 
     reg.register(SKILL_VIEW_SPEC, _wrapped)
