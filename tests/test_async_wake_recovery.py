@@ -565,7 +565,7 @@ async def test_resume_interrupted_wake_no_double_count_or_budget_bypass(
         after_int = await ledger.get_task(wake.task_id)
         assert after_int is not None and after_int.wake_retries == 1
 
-        # Within budget: resume keeps wake budget ownership and does not +1 again.
+        # Within budget: resume keeps wake budget ownership, no double +1.
         resumed = await ledger.resume_interrupted_task(tk)
         assert resumed is not None, "resume within budget must enqueue a turn"
         mid = await ledger.get_task(wake.task_id)
