@@ -525,8 +525,8 @@ export class FeedView {
     if (sessionId && parent.sessionId !== sessionId) {
       parent.sessionId = sessionId;
       parent.root.dataset.sessionId = sessionId;
-      setHidden(parent.root, !this.isTurnVisible(parent));
     }
+    setHidden(parent.root, !this.isTurnVisible(parent));
     return parent;
   }
 
@@ -559,6 +559,7 @@ export class FeedView {
       existing.setSpecialist(specialist);
       if (specialist && existing.spec !== prevSpec) {
         this.filterDirty = true;
+        setHidden(existing.root, !this.isTurnVisible(existing));
       }
       this.syncTurnSession(existing, sessionId);
       return existing;
@@ -976,11 +977,43 @@ export class FeedView {
     );
   }
 
+  renderTurnPromptOrDispatch(view, meta, prompt) {
+    if (this.isStructuredDispatch(meta)) {
+      if (view.dispatchCard) {
+        return;
+      }
+      view.updateDispatch(
+        {
+          taskId: meta.task_id,
+          sender: meta.sender_specialist || 'main',
+          status: meta.status,
+          reportStatus: meta.report_status,
+          summary: meta.summary_preview,
+          queuePosition: Number(meta.queue_position) || 0,
+          startedAt: meta.started_at || '',
+          completedAt: meta.completed_at,
+          createdAt: meta.created_at,
+          updatedAt: meta.updated_at,
+          promptTruncated: meta.prompt_truncated,
+          dispatch: meta.dispatch,
+        },
+        this.dispatchHooks(),
+      );
+      this.board?.upsertFromCard(view.dispatchCard);
+    } else if (prompt && !view.promptRendered) {
+      view.addUserLine(prompt, {
+        origin: this.originForKind(meta.kind, meta),
+        source: resolveTurnSource(meta),
+      });
+    }
+  }
+
   loadHistoryTurn(turn) {
     if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
       return null;
     }
     const existing = this.turns.get(turn.task_id);
+    const prompt = String(turn.prompt || '');
     if (
       this.historicalOnly
       && existing
@@ -994,9 +1027,12 @@ export class FeedView {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
       existing.setSourceMeta(turn);
+      this.syncTurnSession(existing, turn.session_id);
+      // A provisional turn (e.g. created by an out-of-order state_sync or a
+      // steer before task_started) may not have its prompt/dispatch card yet.
+      this.renderTurnPromptOrDispatch(existing, turn, prompt);
       return existing;
     }
-    const prompt = String(turn.prompt || '');
     if (DECISION_PROMPT_RE.test(prompt)) {
       const prior = this.findPriorSessionTurn(turn.session_id);
       if (prior) {
@@ -1046,32 +1082,7 @@ export class FeedView {
     }
     view.isTopLevel = turn.kind === 'ingress' && !turn.parent_task_id;
     view.promptTruncated = Boolean(turn.prompt_truncated);
-    if (this.isStructuredDispatch(turn)) {
-      view.updateDispatch(
-        {
-          taskId: turn.task_id,
-          sender: turn.sender_specialist || 'main',
-          status: turn.status,
-          reportStatus: turn.report_status,
-          summary: turn.summary_preview,
-          queuePosition: Number(turn.queue_position) || 0,
-          startedAt: turn.started_at,
-          completedAt: turn.completed_at,
-          createdAt: turn.created_at,
-          startedAt: turn.started_at || '',
-          updatedAt: turn.updated_at,
-          promptTruncated: turn.prompt_truncated,
-          dispatch: turn.dispatch,
-        },
-        this.dispatchHooks(),
-      );
-      this.board?.upsertFromCard(view.dispatchCard);
-    } else if (prompt) {
-      view.addUserLine(prompt, {
-        origin: this.originForKind(turn.kind, turn),
-        source: resolveTurnSource(turn),
-      });
-    }
+    this.renderTurnPromptOrDispatch(view, turn, prompt);
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
       view.markSettled();
     }
@@ -1110,10 +1121,7 @@ export class FeedView {
       view.promptText = String(p.prompt);
     }
     if (this.historicalOnly) {
-      if (!view.isHistorical) {
-        return;
-      }
-      if (p.prompt) {
+      if (p.prompt && !view.promptRendered && !this.isStructuredDispatch(p)) {
         view.addUserLine(p.prompt, {
           origin: this.originForKind(p.kind, p),
           source: resolveTurnSource(p),
@@ -1340,6 +1348,12 @@ export class FeedView {
     ) {
       if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
         // Thread-level specialist switch has no per-turn state to regress.
+      } else if (
+        ev.kind === 'task_started'
+        && !existing.promptRendered
+        && !this.isStructuredDispatch(ev.payload)
+      ) {
+        // Provisional turn created before its prompt arrived: hydrate once.
       } else if (id) {
         return;
       }

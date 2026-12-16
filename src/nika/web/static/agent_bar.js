@@ -296,20 +296,9 @@ export class AgentBar {
     }
     const known = this.agents.get(payload.specialist);
     this.agents.set(payload.specialist, known || 'idle');
-    if (payload.source !== 'web') {
-      return;
-    }
-    if (this.switchSeq > 0 && payload.specialist !== this.focus) {
-      return;
-    }
-    if (this.focus === payload.specialist) {
-      return;
-    }
-    this.focus = transitionAgentFocus(this, {
-      type: 'switch',
-      specialist: payload.specialist,
-    }).focus;
-    this.hooks.onFocus(this.focus);
+    // Focus is owned by explicit local user switches (switchTo); background
+    // 'switched' echoes (delayed SSE, reconnect replay, other windows) only
+    // upsert the agent tab and must never steal focus.
   }
 
   applyDispatchTasks(tasks, seq = 0) {

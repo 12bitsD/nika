@@ -382,9 +382,9 @@ export class PromptNavigator {
     this.count.textContent = user.length ? String(user.length) : '';
     const inner = feed?.inner || null;
     const prevInner = this._syncedInner;
-    const detached = this.items.some(
-      (e) => e.flashEl && e.flashEl.isConnected === false,
-    );
+    const detached =
+      this.items.some((e) => e.flashEl && e.flashEl.isConnected === false) ||
+      this.peerItems.some((e) => e.flashEl && e.flashEl.isConnected === false);
     if (sig === this.sig && inner === prevInner && !detached) {
       // restoreViewScroll() may leave scrollTop at 0 (emitting no scroll
       // event) when switching back to a thread parked at the top.

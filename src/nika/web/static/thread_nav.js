@@ -16,6 +16,26 @@ const ACTIVITY_ACTIVE_MS = 4000;
 const ACTIVITY_IDLE_MS = 15000;
 const ACTIVITY_SSE_DEBOUNCE_MS = 350;
 
+function mergeHistorySnapshot(tk, data, base, row) {
+  const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
+  const epChanged = Boolean(
+    data?.epoch
+    && threadStore.epoch
+    && data.epoch !== threadStore.epoch
+    && !threadStore.retiredEpochs.has(data.epoch),
+  );
+  const hasNewerLive = !epChanged && (
+    threadStore.localGen(tk) !== base.gen
+    || threadStore.threadStamp(tk) > base.stamp
+    || threadStore.threadSeq(tk) > Math.max(base.seq, histSeq)
+  );
+  const merged = threadStore.mergeHistoryActivity(tk, data, {
+    row,
+    startStamp: hasNewerLive ? -1 : base.startStamp,
+  });
+  return { hasNewerLive, merged };
+}
+
 export class ThreadNavigator {
   constructor(initialThread, deps) {
     this.curThread = initialThread;
@@ -34,6 +54,7 @@ export class ThreadNavigator {
     this.sseActivitySeq = 0;
     this.sseWasRetry = false;
     this.threadSseStamp = new Map();
+    this._retriedHistoryEpoch = '';
     this.deps.model.select(initialThread);
   }
 
@@ -1071,24 +1092,27 @@ export class ThreadNavigator {
             this.syncTitlebar();
           }
         }
-        const epChanged = Boolean(
-          data?.epoch
-          && threadStore.epoch
-          && data.epoch !== threadStore.epoch
-          && !threadStore.retiredEpochs.has(data.epoch),
-        );
         const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
-        const hasNewerLive = !epChanged && (
-          threadStore.localGen(tk) !== baseGen
-          || threadStore.threadStamp(tk) > baseStamp
-          || threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq)
-        );
-        const merged = threadStore.mergeHistoryActivity(tk, data, {
-          row: this.deps.model.byKey?.get?.(tk),
-          startStamp: hasNewerLive ? -1 : startStamp,
-        });
+        const base = {
+          gen: baseGen, seq: baseSeq, stamp: baseStamp, startStamp,
+        };
+        const row = this.deps.model.byKey?.get?.(tk);
+        let { hasNewerLive, merged } = mergeHistorySnapshot(tk, data, base, row);
         if (merged.dropped) {
-          return;
+          // Snapshot came from an already-retired epoch (e.g. a daemon restart
+          // raced an in-flight /history). Re-read once instead of stranding a
+          // freshly reset feed empty; if the server stays on that epoch, accept
+          // and render the snapshot rather than leaving a blank view.
+          const retryKey = tk + '|' + String(data?.epoch || '');
+          if (this._retriedHistoryEpoch !== retryKey && tk === this.curThread) {
+            this._retriedHistoryEpoch = retryKey;
+            void this.reloadCurrent();
+            return;
+          }
+          threadStore.retiredEpochs.delete(data?.epoch);
+          ({ hasNewerLive, merged } = mergeHistorySnapshot(tk, data, base, row));
+        } else {
+          this._retriedHistoryEpoch = '';
         }
         if (data?.thread_activity && merged.applied) {
           if (tk === this.curThread) {
