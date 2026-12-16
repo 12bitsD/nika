@@ -12,11 +12,9 @@ import signal
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import warnings
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import closing, contextmanager, suppress
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from contextlib import closing
 from datetime import UTC, datetime
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -30,16 +28,18 @@ from nextloop import (
     SQLiteEventStore,
 )
 
-from .auth import write_auth_hash
-from .config import (
-    HomeLayout,
+from nika.config import _CliEnv as _CliEnv
+from nika.config import _resolve_db_path as _resolve_db_path
+from nika.config import (
     ensure_nika_home,
     home_layout,
     load_nika_config,
     load_secrets_env,
 )
-from .contracts import verify_nextloop_version
-from .daemon.assembly import (
+from nika.contracts import verify_nextloop_version
+from nika.core.file_snapshot import _atomic_output as _atomic_output
+from nika.core.tools import NikaToolRuntime
+from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
     ConfiguredServeRuntime,
     _build_routing_provider_graph,
@@ -50,45 +50,24 @@ from .daemon.assembly import (
     _tool_backend_hint,
     build_configured_serve_runtime,
 )
-from .daemon.lifecycle import (
+from nika.daemon.lifecycle import (
     _close_model_provider,
     _memory_git_head,
 )
-from .db import NikaLedger
-from .eval.runner import (
+from nika.im.feishu import FeishuTransport, LarkApiFeishuTransport
+from nika.models.models import (
     build_http_client,
     build_openai_provider,
     load_provider_settings,
 )
-from .extensions import FilesystemExtensionEngine
-from .feishu import FeishuTransport, LarkApiFeishuTransport
-from .packs import load_specialist_packs
-from .scheduler import NikaScheduler, SchedulerDeps
-from .tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.web.auth import write_auth_hash
+from nika.workspace.extensions import FilesystemExtensionEngine
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class _CliEnv:
-    values: Mapping[str, str]
-
-    @property
-    def home(self) -> HomeLayout:
-        raw = self.values.get("NIKA_HOME", "~/.nika").strip() or "~/.nika"
-        return home_layout(raw)
-
-    @property
-    def db_path(self) -> str:
-        return self.values.get("NIKA_DB_PATH", "").strip()
-
-    @property
-    def provider_config(self) -> str:
-        return self.values.get("NIKA_PROVIDER_CONFIG", "").strip()
-
-    @property
-    def auth_password(self) -> str:
-        return self.values.get("NIKA_AUTH_PASSWORD", "").strip()
 
 
 class _NoopRecoveryProvider:
@@ -102,28 +81,6 @@ class _NoopRecoveryProvider:
         del request, attempt, cancel
         raise RuntimeError("Offline recover does not invoke live LLM turns")
 
-
-@contextmanager
-def _atomic_output(target: Path, prefix: str) -> Iterator[Path]:
-    """Yield a 0o600 temp path in target.parent, then atomically replace target."""
-    if target.is_symlink():
-        raise PermissionError(f"Refusing symlink output target: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_str = tempfile.mkstemp(
-        prefix=prefix, suffix=".tmp", dir=target.parent
-    )
-    os.close(fd)
-    os.chmod(tmp_str, 0o600)
-    tmp_path = Path(tmp_str)
-    try:
-        yield tmp_path
-        if target.is_symlink():
-            raise PermissionError(f"Refusing symlink output target: {target}")
-        os.replace(tmp_path, target)
-    except BaseException:
-        with suppress(OSError):
-            tmp_path.unlink()
-        raise
 
 
 async def _check_serve_assembly(
@@ -366,23 +323,6 @@ def _cmd_reload(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
     os.kill(pid, signal.SIGHUP)
     print(json.dumps({"status": "ok", "pid": pid, "signal": "SIGHUP"}))
     return 0
-
-
-def _resolve_db_path(
-    raw_db: str,
-    home_dir: Path,
-    env: Mapping[str, str] | None = None,
-    *,
-    config_path: Path | None = None,
-) -> Path:
-    if raw_db.strip():
-        return Path(raw_db).expanduser().resolve()
-    env_db = _CliEnv(env or {}).db_path
-    if env_db:
-        return Path(env_db).expanduser().resolve()
-    home = home_layout(home_dir)
-    cfg = load_nika_config(config_path or home.config_path)
-    return cfg.runtime.db_path.expanduser().resolve()
 
 
 def _cmd_backup(ns: argparse.Namespace, env: Mapping[str, str]) -> int:

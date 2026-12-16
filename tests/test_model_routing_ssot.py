@@ -10,13 +10,13 @@ from typing import Any, cast
 import httpx
 from nextloop import CandidateRequest
 
-from nika.auth import SingleUserAuth
 from nika.config import load_nika_config
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
 from nika.model_catalog import CatalogEntry, ModelCatalogStore
 from nika.model_routes import ModelRouteStore
-from nika.models import RoutingModelProvider
+from nika.models.models import RoutingModelProvider
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 BARE_MODELS = """[providers.p]
 protocol = "openai"

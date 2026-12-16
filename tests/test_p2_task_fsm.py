@@ -21,20 +21,9 @@ from nextloop import (
     TurnStatus,
     utc_now,
 )
-from nextloop.events.approval import (
-    ApprovalItem,
-    ApprovalRequest,
-    approval_requested_event,
-)
-from support import (
-    STATIC_URI,
-    StaticModelProvider,
-    build_ledger_store,
-    make_scheduler_deps,
-    run_web_module,
-)
+from nextloop.contracts import ApprovalItem, ApprovalRequest
+from nextloop.events.approval import approval_requested_event
 
-from nika.compact_ops import _busy_code, _session_has_open_task
 from nika.contracts import (
     TASK_EXECUTABLE_STATUSES,
     TASK_OPEN_STATUSES,
@@ -49,17 +38,7 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger, _task_status_in
-from nika.delivery import TaskDeliveryOwner
-from nika.fork_ops import commit_fork, prepare_fork
-from nika.history_view import (
-    HISTORY_CACHE,
-    load_windowed_events,
-    select_turn_window,
-)
-from nika.ledger_records import TaskRecord
-from nika.plan_mode import _submit_plan_impl
-from nika.progress import (
+from nika.core.progress import (
     WAITING_APPROVAL_MAX_BYTES,
     ApprovalBrief,
     approval_brief_from_snapshot,
@@ -67,8 +46,31 @@ from nika.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.compact_ops import _busy_code, _session_has_open_task
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.fork_ops import commit_fork, prepare_fork
+from nika.runtime.history_view import (
+    HISTORY_CACHE,
+    load_windowed_events,
+    select_turn_window,
+)
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import (
+    SCHEMA_VERSION,
+    ChildTaskSpec,
+    NikaLedger,
+    _task_status_in,
+)
+from nika.storage.ledger_records import TaskRecord
+from nika.workspace.plan_mode import _submit_plan_impl
+from tests.support import (
+    STATIC_URI,
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+    run_web_module,
+)
 
 RT = ReplyTarget(ReplyKind.FEISHU_CARD, "oc_p2_s2")
 
@@ -501,7 +503,7 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
                 "verification": ["curl /healthz"],
                 "risks": ["brief downtime"],
             },
-            SimpleNamespace(session_id=t.session_id),
+            SimpleNamespace(session_id=t.session_id),  # type: ignore[arg-type]
         )
         assert res.is_error is False
         row = await ledger.get_task(t.task_id)
@@ -514,8 +516,8 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
         async def _forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("store IO must not run on snapshot hit")
 
-        store.load_surface = _forbidden  # type: ignore[method-assign]
-        store.load_recovery = _forbidden  # type: ignore[method-assign]
+        store.load_surface = _forbidden  # type: ignore[method-assign, assignment]
+        store.load_recovery = _forbidden  # type: ignore[method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert brief == snap
     finally:
@@ -712,7 +714,7 @@ async def test_delivery_entry_survives_compaction_and_zero_sql_scan(
                 scanned.append(len(rows))
             return rows
 
-        store._read_rows_locked = _spy  # type: ignore[method-assign]
+        store._read_rows_locked = _spy  # type: ignore[method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert scanned == []
         assert brief.scope == "git_host_push"
@@ -1100,10 +1102,10 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
 ) -> None:
     import httpx
 
-    from nika.auth import SingleUserAuth
-    from nika.events import OutputEventBus
-    from nika.feishu import FeishuAdapter
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.im.feishu import FeishuAdapter
+    from nika.runtime.events import OutputEventBus
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
 
     storage = build_ledger_store(tmp_path / "hist_board.db")
     ledger = storage.ledger
@@ -1150,7 +1152,7 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
         app = create_http_app(
             HttpDaemonDeps(
                 feishu_adapter=FeishuAdapter(
-                    scheduler=SimpleNamespace(),  # type: ignore[arg-type]
+                    scheduler=SimpleNamespace(),
                     allowlist=frozenset({"ou_owner"}),
                 ),
                 auth=SingleUserAuth.from_plaintext("pw"),
@@ -1283,7 +1285,7 @@ async def test_native_approval_expiry_without_snapshot_expiry_uses_store(
 
 
 def test_turns_terminal_keeps_stopped_sync_pseudo_state() -> None:
-    from support import STATIC_URI, run_web_module
+    from tests.support import STATIC_URI, run_web_module
 
     out = run_web_module(
         f"import {{ FeedView }} from '{STATIC_URI}turns.js';\n"
@@ -1341,7 +1343,7 @@ async def test_purge_thread_also_deletes_delivery_outbox_rows(
     """PR #99 R1 P2: physical thread purge removes delivery_outbox rows."""
     from datetime import UTC, datetime, timedelta
 
-    from nika.trace_tools import purge_eligible_threads
+    from nika.skills.trace_tools import purge_eligible_threads
 
     storage = build_ledger_store(tmp_path / "purge_outbox.db")
     ledger, store = storage.ledger, storage.store

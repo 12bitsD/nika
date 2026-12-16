@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _TREE_SHIM = r"""
 const SHOW_TEXT = 4;
@@ -53,7 +53,7 @@ def test_parse_inline_code_path_strict_rules() -> None:
     out = _run_node(
         f"import {{ parseInlineCodePath }} from '{_STATIC}path_links.js';\n"
         "const accepted = [\n"
-        "  'src/nika/db.py:42',\n"
+        "  'src/nika/storage/db.py:42',\n"
         "  'apps/foo/bar.go#L10-L20',\n"
         "  './a/b.ts:5',\n"
         "  './README.md',\n"
@@ -77,7 +77,7 @@ def test_parse_inline_code_path_strict_rules() -> None:
         "process.stdout.write(JSON.stringify({ accepted, rejected }));"
     )
     assert out["accepted"][0] == {
-        "path": "src/nika/db.py",
+        "path": "src/nika/storage/db.py",
         "line": 42,
         "endLine": 0,
     }
@@ -107,7 +107,7 @@ def test_linkify_inline_code_paths_idempotent_and_xss_safe() -> None:
         + "  linkifyInlineCodePaths, bindWorkspacePathLinks,\n"
         + f"}} from '{_STATIC}path_links.js';\n"
         "const host = fakeDoc.createElement('div');\n"
-        "const c1 = makeCode(fakeDoc, 'src/nika/db.py:42');\n"
+        "const c1 = makeCode(fakeDoc, 'src/nika/storage/db.py:42');\n"
         "host.appendChild(c1.root);\n"
         "linkifyInlineCodePaths(host, fakeDoc);\n"
         "const firstCount = collectByAttr(host, 'data-ws-path').length;\n"
@@ -161,7 +161,7 @@ def test_linkify_inline_code_paths_idempotent_and_xss_safe() -> None:
     assert out["firstCount"] == 1
     assert out["secondCount"] == 1
     assert out["nestedButtons"] is False
-    assert out["text"] == "src/nika/db.py:42"
+    assert out["text"] == "src/nika/storage/db.py:42"
     assert out["mixedLinks"] == [["src/a.py", "12"], ["src/b.py", "1"]]
     assert out["mixedText"] == "See (src/a.py:12), then src/b.py."
     assert out["badCount"] == 0
@@ -169,7 +169,7 @@ def test_linkify_inline_code_paths_idempotent_and_xss_safe() -> None:
     assert out["xssImgs"] == 0
     assert "<img src=x onerror=window.__xss=1>" in out["xssText"]
     assert out["xssFlag"] is None
-    assert out["opened"] == [["src/nika/db.py", {"line": 42, "endLine": 0}]]
+    assert out["opened"] == [["src/nika/storage/db.py", {"line": 42, "endLine": 0}]]
     assert out["prevented"] is True
 
 
@@ -179,13 +179,13 @@ def test_fuzzy_path_score_and_palette_items() -> None:
         f"  fuzzyPathScore, buildFilePaletteItems,\n"
         f"}} from '{_STATIC}palette_items.js';\n"
         "const files = [\n"
-        "  'src/nika/db.py', 'README.md',\n"
+        "  'src/nika/storage/db.py', 'README.md',\n"
         "  'docs/deep/nested/about_db_python.md',\n"
         "];\n"
-        "const sBase = fuzzyPathScore('dbpy', 'src/nika/db.py');\n"
+        "const sBase = fuzzyPathScore('dbpy', 'src/nika/storage/db.py');\n"
         "const sDeep = fuzzyPathScore(\n"
         "  'dbpy', 'docs/deep/nested/about_db_python.md');\n"
-        "const sMiss = fuzzyPathScore('zzz', 'src/nika/db.py');\n"
+        "const sMiss = fuzzyPathScore('zzz', 'src/nika/storage/db.py');\n"
         "const opened = [];\n"
         "const quoted = [];\n"
         "const items = buildFilePaletteItems(files, 'db', {\n"
@@ -203,9 +203,9 @@ def test_fuzzy_path_score_and_palette_items() -> None:
     assert out["sBase"] > out["sDeep"] > 0
     assert out["sMiss"] == -1
     assert out["top"]["label"] == "db.py"
-    assert out["top"]["hint"] == "src/nika"
-    assert out["opened"] == ["src/nika/db.py"]
-    assert out["quoted"] == ["src/nika/db.py"]
+    assert out["top"]["hint"] == "src/nika/storage"
+    assert out["opened"] == ["src/nika/storage/db.py"]
+    assert out["quoted"] == ["src/nika/storage/db.py"]
     assert out["capped"] == 50
 
 
@@ -222,7 +222,7 @@ def test_palette_files_mode_lazy_fetch_enter_and_tab() -> None:
         "  starterItems: () => [], sessionItems: () => [],\n"
         "  fileItems: async () => {\n"
         "    fetches += 1;\n"
-        "    return { files: ['src/nika/db.py', 'src/nika/http_app.py'] };\n"
+        "    return { files: ['src/nika/storage/db.py', 'src/nika/web/http_app.py'] };\n"
         "  },\n"
         "  openFile: (p) => opened.push(p),\n"
         "  quoteFile: (p) => quoted.push(p),\n"
@@ -242,8 +242,8 @@ def test_palette_files_mode_lazy_fetch_enter_and_tab() -> None:
     )
     assert out["beforeOpen"] == 0
     assert out["fetches"] == 2
-    assert out["quoted"] == ["src/nika/db.py"]
-    assert out["opened"] == ["src/nika/db.py"]
+    assert out["quoted"] == ["src/nika/storage/db.py"]
+    assert out["opened"] == ["src/nika/storage/db.py"]
 
 
 def test_parse_unified_diff_and_pair_side_by_side() -> None:
@@ -430,7 +430,7 @@ def test_code_viewer_lang_mapping_and_path_ref() -> None:
         f"import {{ extToLang, formatPathRef }}\n"
         f"  from '{_STATIC}code_viewer.js';\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  py: extToLang('src/nika/db.py'),\n"
+        "  py: extToLang('src/nika/storage/db.py'),\n"
         "  ts: extToLang('web/app.tsx'),\n"
         "  unknown: extToLang('Makefile'),\n"
         "  single: formatPathRef('src/a.py', 7, 7),\n"
@@ -715,7 +715,7 @@ def test_rollback_modal_sets_app_inert_and_traps_tab() -> None:
 def test_app_escape_layering_cmd_p_gate_and_mobile_drawer_cleanup() -> None:
     out = _run_node(
         "import fs from 'node:fs';\n"
-        "const src = fs.readFileSync('/Users/user/.nika/worktrees/ws-ux-100x-mustdo/src/nika/static/app.js', 'utf8');\n"
+        f"const src = fs.readFileSync(new URL('app.js', {_STATIC!r}), 'utf8');\n"
         "const grab = (sig) => { const s = src.indexOf(sig); let d = 0, i = src.indexOf('{', s); for (; i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(s, i + 1); } throw new Error(sig); };\n"
         "const IDS = { appView: 'appView' };\n"
         "const byId = (doc, id) => doc.getElementById(id);\n"
@@ -914,7 +914,7 @@ def test_workspace_drawer_probes_meta_when_unbound_and_recovers() -> None:
 def _extract_app_methods(*signatures: str) -> str:
     from pathlib import Path as _P
 
-    src = (_P(__file__).resolve().parents[1] / "src/nika/static/app.js").read_text(
+    src = (_P(__file__).resolve().parents[1] / "src/nika/web/static/app.js").read_text(
         encoding="utf-8"
     )
     chunks = []
@@ -1264,5 +1264,8 @@ def test_turn_artifacts_requires_completed_current_turn_writes() -> None:
         "drawer.resetForLogout();\n"
         "process.stdout.write(JSON.stringify({ emitted, touchedCalls }));"
     )
-    assert out["emitted"] == [["turn1", ["a.html"]], ["turn4", ["d.md"]]]
+    assert out["emitted"] == [
+        ["turn1", [{"path": "a.html", "target": ""}]],
+        ["turn4", [{"path": "d.md", "target": ""}]],
+    ]
     assert out["touchedCalls"] == [9, 39]

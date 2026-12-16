@@ -21,7 +21,7 @@ FORBIDDEN_TRACKED = re.compile(
     r"[\"']?[A-Za-z0-9+/=_-]{24,})",
     re.IGNORECASE,
 )
-VENDOR_PREFIX = "src/nika/static/vendor/"
+VENDOR_PREFIX = "src/nika/web/static/vendor/"
 
 
 def _is_audit_exempt(rel: str) -> bool:

@@ -8,16 +8,25 @@ from pathlib import Path
 
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..contracts import SpecialistId, TaskKind
-from ..db import NikaLedger
-from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from ..feishu_doc import register_feishu_doc_tools
-from ..packs import load_specialist_packs
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from ..sessions import register_session_tools
-from ..tools import NikaToolRuntime
-from ..wiki import WikiMount, git_head_sha, register_wiki_tools
-from ..workspace import WorkspaceMount, register_workspace_tools
+from nika.contracts import SpecialistId, TaskKind
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import (
+    FeishuAdapter,
+    FeishuInboundEvent,
+    RecordedFeishuTransport,
+)
+from nika.im.feishu_doc import register_feishu_doc_tools
+from nika.memory.wiki import WikiMount, git_head_sha, register_wiki_tools
+from nika.runtime.scheduler import (
+    ORCHESTRATION_TOOLS,
+    NikaScheduler,
+    SchedulerDeps,
+)
+from nika.runtime.sessions import register_session_tools
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+
 from .fixtures import (
     InMemoryFeishuDocStore,
     close_eval_resources,
@@ -56,8 +65,8 @@ def _setup_stage1_env(
         tmp / "personal",
         {"notes/life.md": "# Life\n\n## Routine\ngym=07:30\n"},
     )
-    ledger = NikaLedger(tmp / "nika.db")
-    store = SQLiteEventStore(str(tmp / "nika.db"))
+    ledger = NikaLedger(tmp / "nika.storage.db")
+    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
     transport = RecordedFeishuTransport()
     runtime = NikaToolRuntime()
     register_wiki_tools(
