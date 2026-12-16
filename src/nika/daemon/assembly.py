@@ -20,6 +20,7 @@ from nika.core.attachments import (
     OpenAiWhisperTranscriber,
 )
 from nika.core.tools import NikaToolRuntime
+from nika.formal.tool import STATE_CHECK_SPEC, register_state_check_tool
 from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
@@ -149,6 +150,7 @@ _DECLARED_TOOL_SPECS = (
     POCKET_TOOL_SPEC,
     SESSION_CTL_SPEC,
     SHARD_MERGE_SPEC,
+    STATE_CHECK_SPEC,
     SEARCH_TRACE_SPEC,
     SCHEDULE_CTL_SPEC,
     WATCH_CTL_SPEC,
@@ -815,6 +817,7 @@ def _assemble_serve_tool_runtime(
         local_jobs=jobs,
     )
     register_shard_merge_tool(runtime, mount)
+    register_state_check_tool(runtime, mount)
     wt_manager = WorktreeManager(
         cfg.runtime.home_dir, workspace_roots=cfg.workspace.roots
     )

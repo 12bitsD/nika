@@ -11,11 +11,13 @@ Spec / Ownership:
 from __future__ import annotations
 
 import json
+import os
 import re
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from nextloop import (
@@ -34,6 +36,11 @@ from nextloop import (
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind, TaskStatus
 from nika.core.tool_actions import ActionSchema, ActionSpec
 from nika.core.tools import NikaToolRuntime
+from nika.formal.receipt import (
+    find_formal_receipt_line,
+    format_receipt_line,
+    load_receipt,
+)
 from nika.storage.db import NikaLedger, TaskRecord
 
 from .message_context import (
@@ -206,8 +213,9 @@ def format_execution_receipt(
     telemetry: TurnTelemetry,
     *,
     extra_wiki_revs: Sequence[str] = (),
+    formal_line: str = "",
 ) -> str:
-    """Format one-line objective harness receipt for main QA verification."""
+    """Format objective harness receipt; append `formal:` line when present."""
     tools_str = (
         ",".join(f"{name}×{cnt}" for name, cnt in telemetry.tool_counts)
         if telemetry.tool_counts
@@ -222,7 +230,48 @@ def format_execution_receipt(
     for raw in extra_wiki_revs:
         _append_unique(revs, str(raw).strip())
     parts.append(f"wiki_rev={','.join(revs) if revs else 'none'}")
-    return f"[execution_receipt: {' | '.join(parts)}]"
+    base = f"[execution_receipt: {' | '.join(parts)}]"
+    return f"{base}\n{formal_line}" if formal_line else base
+
+
+def _latest_state_check_receipt_path(events: Sequence[Event]) -> Path | None:
+    """Recover the receipt path emitted by the latest `state_check` tool result."""
+    latest: Path | None = None
+    for tr in _select_turn_traces(events, None):
+        if tr.name != "state_check" or tr.is_error or not tr.result:
+            continue
+        try:
+            payload = json.loads(str(tr.result))
+        except ValueError:
+            continue
+        raw = payload.get("receipt_path") if isinstance(payload, Mapping) else None
+        if isinstance(raw, str) and raw.strip():
+            latest = Path(raw)
+    return latest
+
+
+def _formal_line_for_task(
+    task_id: str,
+    events: Sequence[Event],
+    receipt_dirs: Sequence[Path],
+) -> str:
+    search_dirs = list(receipt_dirs)
+    env_dir = os.environ.get("NIKA_FORMAL_OUT_DIR", "").strip()
+    if env_dir:
+        search_dirs.append(Path(env_dir))
+    search_dirs.append(Path.cwd())
+    line = find_formal_receipt_line(task_id, search_dirs)
+    if line:
+        return line
+    emitted = _latest_state_check_receipt_path(events)
+    if emitted is not None and emitted.is_file():
+        try:
+            receipt = load_receipt(emitted)
+        except (OSError, ValueError):
+            return f"formal: unreadable receipt ({emitted.name}) | FAIL"
+        if receipt is not None:
+            return format_receipt_line(receipt)
+    return ""
 
 
 async def _load_surface_safe(store: EventStore, session_id: str) -> list[Event]:
@@ -263,6 +312,8 @@ async def format_child_report_with_receipt(
     store: EventStore,
     spec_id: SpecialistId | str,
     settled: TaskRecord | None,
+    *,
+    receipt_dirs: Sequence[Path] = (),
 ) -> Completed:
     """Build message_peer result with child report and objective receipt."""
     if settled is None or settled.status == TaskStatus.FAILED:
@@ -273,7 +324,10 @@ async def format_child_report_with_receipt(
         else settled.status.value
     )
     events = await _load_surface_safe(store, settled.session_id)
-    receipt = format_execution_receipt(extract_turn_telemetry(events))
+    formal_line = _formal_line_for_task(settled.task_id, events, receipt_dirs)
+    receipt = format_execution_receipt(
+        extract_turn_telemetry(events), formal_line=formal_line
+    )
     body = settled.summary or "(empty summary)"
     text = f"[{str(spec_id)} report: {report}]\n{body}\n{receipt}"
     interventions = _extract_user_interventions(settled.prompt, events)

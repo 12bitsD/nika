@@ -47,6 +47,7 @@ EXPECTED_SUBPACKAGES = frozenset(
         "watch",
         "web",
         "daemon",
+        "formal",
     }
 )
 
@@ -54,18 +55,19 @@ EXPECTED_SUBPACKAGES = frozenset(
 # top-level src/nika/*.py modules such as contracts/config/error_view).
 ALLOWED_TARGETS: dict[str, frozenset[str]] = {
     "root": frozenset({"root"}),
-    "cli": frozenset({"root", "core", "models", "storage", "workspace", "skills", "memory", "im", "runtime", "watch", "web", "daemon"}),
+    "cli": frozenset({"root", "core", "models", "storage", "workspace", "skills", "memory", "im", "runtime", "watch", "web", "daemon", "formal"}),
     "core": frozenset({"root"}),
     "models": frozenset({"root", "core"}),
     "storage": frozenset({"root", "core"}),
     "workspace": frozenset({"root", "core", "storage"}),
+    "formal": frozenset({"root", "core", "workspace"}),
     "skills": frozenset({"root", "core", "storage", "workspace", "memory"}),
     "memory": frozenset({"root", "core", "storage", "workspace"}),
     "im": frozenset({"root", "core", "storage"}),
-    "runtime": frozenset({"root", "core", "models", "storage", "workspace", "skills", "memory", "im"}),
+    "runtime": frozenset({"root", "core", "models", "storage", "workspace", "skills", "memory", "im", "formal"}),
     "watch": frozenset({"root", "core", "storage", "workspace", "runtime"}),
     "web": frozenset({"root", "core", "storage", "workspace", "skills", "memory", "im", "runtime", "watch"}),
-    "daemon": frozenset({"root", "core", "models", "storage", "workspace", "skills", "memory", "im", "runtime", "watch", "web"}),
+    "daemon": frozenset({"root", "core", "models", "storage", "workspace", "skills", "memory", "im", "runtime", "watch", "web", "formal"}),
 }
 
 

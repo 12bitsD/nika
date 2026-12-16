@@ -570,6 +570,7 @@ ALL_DECLARED_TOOLS: tuple[str, ...] = (
     "pocket",
     "session_ctl",
     "shard_merge",
+    "state_check",
     "search_trace",
     "schedule_ctl",
     "watch_ctl",
