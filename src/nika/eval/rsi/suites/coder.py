@@ -4,6 +4,14 @@ from __future__ import annotations
 
 from types import MappingProxyType
 
+from ..bank.cloud_trace_doc_craft import CLOUD_DOC_CRAFT_CASES
+from ..bank.cloud_trace_eval_ops import CLOUD_EVAL_OPS_CASES
+from ..bank.cloud_trace_intent_collab import (
+    CLOUD_INTENT_COLLAB_CASES,
+)
+from ..bank.cloud_trace_observability import (
+    CLOUD_OBSERVABILITY_CASES,
+)
 from ..bank.coder_p1 import CODER_P1_CASES
 from ..bank.coder_p2 import CODER_P2_CASES
 from ..bank.coder_p3 import CODER_P3_CASES
@@ -19,7 +27,10 @@ from ..bank.doc_write_p1_p3 import (
     DOC_WRITE_P2_CASES,
     DOC_WRITE_P3_CASES,
 )
-from ..bank.doc_write_p4_p5 import DOC_WRITE_P4_CASES, DOC_WRITE_P5_CASES
+from ..bank.doc_write_p4_p5 import (
+    DOC_WRITE_P4_CASES,
+    DOC_WRITE_P5_CASES,
+)
 from ..bank.doc_write_p6 import DOC_WRITE_P6_CASES
 from ..bank.doc_write_p7 import DOC_WRITE_P7_CASES
 from ..bank.doc_write_p8 import DOC_WRITE_P8_CASES
@@ -38,8 +49,14 @@ from ..bank.main_p2 import MAIN_P2_CASES
 from ..bank.main_p3 import MAIN_P3_CASES
 from ..bank.main_p4 import MAIN_P4_CASES
 from ..bank.main_p5 import MAIN_P5_CASES
-from ..bank.main_report_p1_p2 import MAIN_REPORT_P1_CASES, MAIN_REPORT_P2_CASES
-from ..bank.main_report_p3_p4 import MAIN_REPORT_P3_CASES, MAIN_REPORT_P4_CASES
+from ..bank.main_report_p1_p2 import (
+    MAIN_REPORT_P1_CASES,
+    MAIN_REPORT_P2_CASES,
+)
+from ..bank.main_report_p3_p4 import (
+    MAIN_REPORT_P3_CASES,
+    MAIN_REPORT_P4_CASES,
+)
 from ..bank.main_report_p5 import MAIN_REPORT_P5_CASES
 from ..bank.main_report_p6 import MAIN_REPORT_P6_CASES
 from ..bank.peer_comm_hard import PEER_COMM_HARD_CASES
@@ -130,6 +147,13 @@ SUITE_REGISTRY = MappingProxyType(
     }
 )
 
+CLOUD_TRACE_CASES: tuple[RsiCase, ...] = (
+    *CLOUD_EVAL_OPS_CASES,
+    *CLOUD_DOC_CRAFT_CASES,
+    *CLOUD_INTENT_COLLAB_CASES,
+    *CLOUD_OBSERVABILITY_CASES,
+)
+
 EXTRA_SUITE_REGISTRY = MappingProxyType(
     {
         "main_collab": MAIN_COLLAB_CASES,
@@ -138,6 +162,7 @@ EXTRA_SUITE_REGISTRY = MappingProxyType(
         "peer_comm": PEER_COMM_CASES,
         "peer_comm_hard": PEER_COMM_HARD_CASES,
         "real_repo_bench": REAL_REPO_BENCH_CASES,
+        "cloud_trace": CLOUD_TRACE_CASES,
     }
 )
 

@@ -8,9 +8,7 @@ from typing import Any
 
 import httpx
 from nextloop import EventType, NewEvent, SurfaceOp
-from support import build_ledger_store
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     IngressEnvelope,
     ReplyKind,
@@ -20,15 +18,17 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.dispatch_view import build_dispatch_board
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_client_api import _card_agents_payload
-from nika.ledger_records import ChildTaskSpec
-from nika.message_context import queue_rows_to_messages
-from nika.team_ops import _format_roster_entry
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.dispatch_view import build_dispatch_board
+from nika.runtime.events import OutputEventBus
+from nika.runtime.message_context import queue_rows_to_messages
+from nika.runtime.team_ops import _format_roster_entry
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_client_api import _card_agents_payload
+from tests.support import build_ledger_store
 
 
 class _NoopScheduler:
@@ -268,7 +268,7 @@ async def test_roster_shows_global_busy_receipt_over_local_queued(
     store = storage.store
     await store.attach_writer_checked(
         remote.session_id,
-        None,
+        None,  # type: ignore[arg-type]
         initial_events=[
             NewEvent(
                 event_type=EventType.STEP_START,

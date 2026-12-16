@@ -14,10 +14,7 @@ from nextloop import (
     FinishReason,
     ModelResponse,
 )
-from support import LedgerStore, build_ledger_store, make_scheduler_deps
 
-from nika.attachments import AttachmentStore
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -29,12 +26,15 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.feishu_commands import handle_feishu_slash_command
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.attachments import AttachmentStore
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.feishu_commands import handle_feishu_slash_command
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import LedgerStore, build_ledger_store, make_scheduler_deps
 
 
 def _env(
@@ -276,7 +276,7 @@ async def test_cas_race_runner_vs_queue_mutations_200_rounds(
 async def test_queue_steer_when_buffer_refuses_never_loses_message(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from support import load_integration_packs
+    from tests.support import load_integration_packs
 
     storage = build_ledger_store(tmp_path / "busy.db")
     runtime = NikaToolRuntime()
@@ -726,9 +726,9 @@ async def test_queue_mode_on_need_decision_never_auto_approves_or_runs(
 ) -> None:
     """Path A + B: queue mode never clears need_decision and waits for approval."""
     from nextloop import ToolCall
-    from support import load_integration_packs, register_integration_tools
 
     from nika.contracts import ApprovalScope
+    from tests.support import load_integration_packs, register_integration_tools
 
     storage = build_ledger_store(tmp_path / "nd_queue.db")
     runtime = NikaToolRuntime()
@@ -841,7 +841,7 @@ async def test_queue_mode_on_need_decision_never_auto_approves_or_runs(
         await asyncio.wait_for(sched.drain(), timeout=3)
         other_row = await storage.ledger.get_task(other)
         assert other_row is not None and other_row.status == TaskStatus.DONE
-        assert (await storage.ledger.get_task(q1)).status == TaskStatus.QUEUED
+        assert (await storage.ledger.get_task(q1)).status == TaskStatus.QUEUED  # type: ignore[union-attr]
 
         # Approving resumes T1 and then drains Q1, Q2 in order.
         res = await sched.apply_control(
@@ -938,7 +938,7 @@ async def test_queue_tombstones_use_failed_and_never_hijack_resume_or_retry(
     tmp_path: Path,
 ) -> None:
     from nika.contracts import QUEUE_DELETED_MARKER, QUEUE_STEERED_MARKER
-    from nika.http_client_api import _turn_wire_dict
+    from nika.web.http_client_api import _turn_wire_dict
 
     storage = build_ledger_store(tmp_path / "tomb.db")
     deps = make_scheduler_deps(storage, _GateProvider(), NikaToolRuntime())
@@ -1112,7 +1112,7 @@ async def test_web_attachment_echo_redacts_and_matches_sse_and_history(
         t1_id = await sched.ingest(_env("ev_t1_echo", "T1_RUNNING"))
         await asyncio.wait_for(provider.first_started.wait(), timeout=2)
         async with (
-            deps.event_bus.subscribe("web:q24") as bus_q,
+            deps.event_bus.subscribe("web:q24") as bus_q,  # type: ignore[union-attr]
             httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app),
                 base_url="http://test.local",
@@ -1247,6 +1247,40 @@ async def test_web_attachment_echo_redacts_and_matches_sse_and_history(
             )
             assert secret not in hsteer["payload"]["text"]
             assert hsteer["payload"]["text"] == steer_body["text"]
+    finally:
+        provider.gate.set()
+        await sched.close()
+        await storage.close()
+
+
+async def test_watch_steer_state_sync_carries_origin_event_id(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "watch_steer_origin.db")
+    provider = _GateProvider()
+    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    try:
+        tid = await sched.ingest(_env("ev_watch_base", "T1_RUNNING"))
+        await asyncio.wait_for(provider.first_started.wait(), timeout=2)
+        event_bus = deps.event_bus
+        assert event_bus is not None
+        async with event_bus.subscribe("web:q24") as bus:
+            steered_tid = await sched.ingest(
+                _env("watch_notify:w42:3", "Watch 触发：目标已更新")
+            )
+            assert steered_tid == tid
+            payload = None
+            while not bus.empty():
+                ev = bus.get_nowait()
+                if (
+                    ev.kind == "state_sync"
+                    and ev.payload.get("state") == "steered"
+                ):
+                    payload = ev.payload
+                    break
+            assert payload is not None
+            assert payload["origin_event_id"] == "watch_notify:w42:3"
     finally:
         provider.gate.set()
         await sched.close()

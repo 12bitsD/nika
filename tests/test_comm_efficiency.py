@@ -16,14 +16,6 @@ from nextloop import (
     ModelResponse,
     ToolCall,
 )
-from support import (
-    LocalPocketContractServer,
-    build_ledger_store,
-    load_integration_packs,
-    pocket_http_client,
-    register_integration_tools,
-    wait_for_condition,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -35,13 +27,21 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.feishu import RecordedFeishuTransport
-from nika.ledger_records import ChildTaskSpec, TaskRecord
-from nika.run_queue import RunQueue
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.run_queue import RunQueue
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec, TaskRecord
+from tests.support import (
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+    wait_for_condition,
+)
 
 
 def _child_spec(
@@ -374,7 +374,7 @@ async def test_cancel_running_child_task_stops_execution(
 
 
 def test_relative_read_falls_back_to_workspace_root(tmp_path: Path) -> None:
-    from nika.wiki import WikiMount, _read_target_path
+    from nika.memory.wiki import WikiMount, _read_target_path
 
     ws = tmp_path / "ws"
     wiki_work = ws / "wiki_work"
@@ -392,7 +392,7 @@ def test_relative_read_falls_back_to_workspace_root(tmp_path: Path) -> None:
 def test_user_intervention_extracted_from_live_surface_user_message() -> None:
     from nextloop import EventType, NewEvent
 
-    from nika.team_ops import _extract_user_interventions
+    from nika.runtime.team_ops import _extract_user_interventions
 
     ev = NewEvent(
         event_type=EventType.USER_MESSAGE,
@@ -696,7 +696,7 @@ async def test_superseded_running_task_restores_files_before_next_task(
 def test_file_write_journal_skips_external_edits_and_noop(
     tmp_path: Path,
 ) -> None:
-    from nika.write_journal import FileWriteJournal
+    from nika.core.write_journal import FileWriteJournal
 
     journal = FileWriteJournal()
     target = tmp_path / "a.py"
@@ -721,7 +721,7 @@ def test_file_write_journal_skips_external_edits_and_noop(
 async def test_ledger_hot_paths_use_composite_indexes_and_returning(
     tmp_path: Path,
 ) -> None:
-    from nika.db import _LATEST_CARD_AGENT_SQL
+    from nika.storage.db import _LATEST_CARD_AGENT_SQL
 
     ledger = build_ledger_store(tmp_path / "idx.db").ledger
     try:
@@ -882,11 +882,11 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
 ) -> None:
     from collections.abc import Callable
 
-    from nika.message_context import (
+    from nika.runtime.message_context import (
         describe_sender,
         load_session_queue,
     )
-    from nika.team_ops import _handle_queue
+    from nika.runtime.team_ops import _handle_queue
 
     ledger = NikaLedger(tmp_path / "snap.db")
     try:
@@ -972,7 +972,7 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
             return await orig_fast(fn)
 
         monkeypatch.setattr(ledger, "_read_fast", _counting_fast)
-        from nika.message_context import build_turn_envelope
+        from nika.runtime.message_context import build_turn_envelope
 
         env = await build_turn_envelope(ledger, active, thread)
         env_reads = len(reads)
@@ -996,9 +996,9 @@ async def test_envelope_and_team_queue_use_single_snapshot_reads(
 async def test_team_queue_snapshot_defers_payload_fetch_and_strips_ws(
     tmp_path: Path,
 ) -> None:
-    from nika.ledger_records import task_prompt_preview
-    from nika.message_context import load_session_queue
-    from nika.team_ops import _TEAM_SPECIALISTS, _handle_queue
+    from nika.runtime.message_context import load_session_queue
+    from nika.runtime.team_ops import _TEAM_SPECIALISTS, _handle_queue
+    from nika.storage.ledger_records import task_prompt_preview
 
     ledger = NikaLedger(tmp_path / "topn.db")
     try:
@@ -1098,10 +1098,10 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
 
             async def _spy_sleep(
                 delay: float = 0, *args: object, **kwargs: object
-            ) -> object:
+            ) -> None:
                 if tracking_sleep and delay >= 0.05:
                     long_sleeps.append(delay)
-                return await real_sleep(  # type: ignore[arg-type]
+                await real_sleep(
                     delay, *args, **kwargs
                 )
 
@@ -1294,7 +1294,7 @@ def test_workspace_grep_prunes_heavy_dirs_and_stops_at_60_hits(
 ) -> None:
     import re
 
-    from nika import workspace as w
+    from nika.workspace import workspace as w
 
     repo = tmp_path / "repo"
     (repo / "src").mkdir(parents=True)
@@ -1348,7 +1348,7 @@ def test_workspace_grep_skips_unreadable_dirs_and_matches_crlf_anchors(
 ) -> None:
     import os
 
-    from nika import workspace as w
+    from nika.workspace import workspace as w
 
     root = tmp_path / "crlf"
     (root / "build").mkdir(parents=True)
@@ -1557,8 +1557,8 @@ def _long_turn_drafts(t: int, steer: str) -> list[Any]:
 async def test_long_session_telemetry_projects_only_target_turn_slice(
     tmp_path: Path,
 ) -> None:
-    from nika.message_context import USER_STEER_PREFIX
-    from nika.team_ops import (
+    from nika.runtime.message_context import USER_STEER_PREFIX
+    from nika.runtime.team_ops import (
         _extract_user_interventions,
         _group_turns_with_tools,
         extract_turn_telemetry,
@@ -2020,7 +2020,7 @@ async def test_preview_bridge_preserves_delta_events_and_slices_latest_turn(
         SurfaceOp,
     )
 
-    from nika.events import OutputEventBus, UnifiedPreviewBridge
+    from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
 
     storage = build_ledger_store(tmp_path / "bridge_coalesce.db")
     store = storage.store
@@ -2123,7 +2123,7 @@ async def test_preview_bridge_flush_waits_for_inflight_tool_projection(
         SurfaceOp,
     )
 
-    from nika.events import OutputEventBus, UnifiedPreviewBridge
+    from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
 
     storage = build_ledger_store(tmp_path / "bridge_flush_race.db")
     store = storage.store

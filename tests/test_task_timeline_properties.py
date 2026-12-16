@@ -6,8 +6,7 @@ import random
 from typing import Any, Literal
 
 from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
-from nika.ledger_records import TaskRecord
-from nika.timeline import (
+from nika.runtime.timeline import (
     PHASE_ORDER,
     build_task_timeline,
     build_thread_timeline,
@@ -16,6 +15,7 @@ from nika.timeline import (
     subtract_intervals,
     union_ms,
 )
+from nika.storage.ledger_records import TaskRecord
 
 
 def _iso_ms(offset_ms: float) -> str:
