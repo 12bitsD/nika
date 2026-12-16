@@ -21,6 +21,35 @@ const PEER_FOCUS_TTL_MS = 5000;
 const PEER_FOCUS_HEARTBEAT_MS = 1000;
 const DEFAULT_TITLE = 'Nika — Agent Studio';
 const DEFAULT_FAVICON = '/static/icon.svg';
+const DONE_AGG_WINDOW_MS = 10 * 60 * 1000;
+
+function hasWaitingForTask(card, tid, aid) {
+  if (aid && card.waiting.has(aid)) return true;
+  if (tid && card.waiting.has(tid)) return true;
+  for (const info of card.waiting.values()) {
+    if ((tid && info.taskId === tid) || (aid && info.approvalId === aid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function pushDecisionIntent(intents, card, { seq, tk, tid, aid, spec }) {
+  const alreadyWaiting = hasWaitingForTask(card, tid, aid);
+  card.running.delete(tid);
+  card.errors.delete(tid);
+  card.waiting.set(aid, { taskId: tid, approvalId: aid, specialist: spec });
+  if (!alreadyWaiting) {
+    intents.push({
+      seq,
+      threadKey: tk,
+      taskId: tid,
+      kind: 'decision',
+      specialist: spec,
+      tag: `nika-decision-${tk}-${tid || aid}`,
+    });
+  }
+}
 
 function emptyCard() {
   return { running: new Set(), waiting: new Map(), errors: new Map() };
@@ -148,27 +177,24 @@ export function reduceNotifyEvent(state, ev) {
     }
   } else if (kind === 'need_decision') {
     const aid = String(p.approval_id || tid || 'default');
-    const hadWaiting = card.waiting.size > 0;
-    card.running.delete(tid);
-    card.errors.delete(tid);
-    card.waiting.set(aid, { taskId: tid, approvalId: aid, specialist: spec });
-    if (!hadWaiting) {
-      intents.push({
-        seq, threadKey: tk, taskId: tid, kind: 'decision', specialist: spec,
-        tag: `nika-decision-${tk}`,
-      });
-    }
+    pushDecisionIntent(intents, card, { seq, tk, tid, aid, spec });
   } else if (kind === 'final') {
     const reason = String(p.alert_reason || 'done');
     card.running.delete(tid);
     if (reason === 'need_decision') {
       const aid = String(p.approval_id || tid || 'default');
-      const hadWaiting = card.waiting.size > 0;
-      card.waiting.set(aid, { taskId: tid, approvalId: aid, specialist: spec });
-      if (!hadWaiting) {
+      pushDecisionIntent(intents, card, { seq, tk, tid, aid, spec });
+    } else if (reason === 'failed') {
+      for (const [key, info] of card.waiting) {
+        if (info.taskId === tid) card.waiting.delete(key);
+      }
+      const errKey = tid || `anon-${seq}`;
+      const hadError = card.errors.has(errKey);
+      card.errors.set(errKey, spec);
+      if (!hadError) {
         intents.push({
-          seq, threadKey: tk, taskId: tid, kind: 'decision', specialist: spec,
-          tag: `nika-decision-${tk}`,
+          seq, threadKey: tk, taskId: tid, kind: 'error', specialist: spec,
+          tag: `nika-error-${tk}-${errKey}`,
         });
       }
     } else if (reason === 'blocked') {
@@ -369,7 +395,7 @@ export function buildNotificationCopy({
       body: '任务待你拍板，点击查看',
     };
   }
-  if (kind === 'error') {
+  if (kind === 'error' || kind === 'failed') {
     return {
       title: `${prefix}${who} 报错`,
       body: '任务执行出错，点击查看',
@@ -603,9 +629,16 @@ export class NotificationController {
 
   bindFocusTracking() {
     const markInteraction = () => {
-      this.lastFocusInteractionAt = Date.now();
+      const now = Date.now();
+      this.lastFocusInteractionAt = now;
+      for (const [key, entry] of this.doneAgg) {
+        if (!entry || now - Number(entry.updatedAt || 0) >= DONE_AGG_WINDOW_MS) {
+          this.doneAgg.delete(key);
+        }
+      }
       const tk = this.getCurrentThread();
       if (tk && this.doc.visibilityState === 'visible') {
+        this.doneAgg.delete(tk);
         this.state = clearCardSeen(this.state, tk);
         this.renderChrome();
       }
@@ -803,13 +836,19 @@ export class NotificationController {
     const tk = intent.threadKey;
     let aggregatedSpecs = [];
     if (intent.kind === 'done') {
-      const set = this.doneAgg.get(tk) || new Set();
-      set.add(intent.specialist || 'main');
+      const now = Date.now();
+      const prev = this.doneAgg.get(tk);
+      const entry =
+        prev && now - Number(prev.updatedAt || 0) < DONE_AGG_WINDOW_MS
+          ? prev
+          : { specs: new Set(), updatedAt: now };
+      entry.specs.add(intent.specialist || 'main');
+      entry.updatedAt = now;
       if (this.doneAgg.size > 64 && !this.doneAgg.has(tk)) {
         this.doneAgg.delete(this.doneAgg.keys().next().value);
       }
-      this.doneAgg.set(tk, set);
-      aggregatedSpecs = [...set];
+      this.doneAgg.set(tk, entry);
+      aggregatedSpecs = [...entry.specs];
     }
     const customTitle = String(this.getThreadTitle?.(tk) || '').slice(0, 40);
     const copy = buildNotificationCopy({

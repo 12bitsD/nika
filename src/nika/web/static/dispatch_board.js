@@ -30,6 +30,8 @@ const SETTLED_BOARD_STATUSES = new Set([
   'handoff',
 ]);
 
+const MAX_SETTLED_ITEMS = 20;
+
 const ROW_LABELS = Object.freeze({
   running: '执行中',
   queued: '排队中',
@@ -87,7 +89,18 @@ export class DispatchBoard {
     };
 
     this.listEl = el(doc, 'div', 'dispatch-board-list');
+    this.emptyEl = el(doc, 'div', 'dispatch-board-empty hidden');
+    this.listEl.appendChild(this.emptyEl);
     this.root.append(this.head, this.listEl);
+    this.disposed = false;
+  }
+
+  reset() {
+    this.epoch += 1;
+    this.items.clear();
+    for (const row of this.rows.values()) row.root.remove();
+    this.rows.clear();
+    this.render();
   }
 
   setAgent(agent) {
@@ -126,23 +139,40 @@ export class DispatchBoard {
     this.render();
   }
 
+  pruneSettled(map) {
+    let settledCount = 0;
+    for (const item of map.values()) {
+      if (SETTLED_BOARD_STATUSES.has(item.status)) settledCount += 1;
+    }
+    if (settledCount <= MAX_SETTLED_ITEMS) return;
+    const settled = [...map.values()]
+      .filter((it) => SETTLED_BOARD_STATUSES.has(it.status))
+      .sort(
+        (a, b) =>
+          parseTime(a.updated_at || a.created_at) -
+          parseTime(b.updated_at || b.created_at),
+      );
+    for (const old of settled.slice(0, settledCount - MAX_SETTLED_ITEMS)) {
+      map.delete(old.task_id);
+    }
+  }
+
   applyTasks(tasks = []) {
     this.epoch += 1;
     const next = new Map();
-    for (const [id, prior] of this.items) {
-      if (SETTLED_BOARD_STATUSES.has(prior.status)) {
-        next.set(id, prior);
-      }
-    }
     for (const raw of tasks || []) {
       if (!raw?.task_id) continue;
       const key = normalizeDispatchStatus(raw.status, raw.report_status);
       if (!Object.hasOwn(STATUS_ORDER, key)) continue;
       const prior = this.items.get(raw.task_id);
+      const updatedAt = raw.updated_at || raw.completed_at || prior?.updated_at || '';
       if (
         prior &&
         SETTLED_BOARD_STATUSES.has(prior.status) &&
-        !SETTLED_BOARD_STATUSES.has(key)
+        !SETTLED_BOARD_STATUSES.has(key) &&
+        updatedAt &&
+        prior.updated_at &&
+        parseTime(updatedAt) < parseTime(prior.updated_at)
       ) {
         continue;
       }
@@ -158,54 +188,102 @@ export class DispatchBoard {
         paused_ms: Number(prior?.paused_ms) || 0,
         paused_at: key === 'need_decision' ? prior?.paused_at || '' : '',
         created_at: raw.created_at || prior?.created_at || '',
+        updated_at: updatedAt,
         queue_position: Number(raw.queue_position) || 0,
         ahead_count: Number(raw.ahead_count) || 0,
         busy_elsewhere: Boolean(raw.busy_elsewhere),
         running_preview: raw.running_preview || '',
         activity: prior?.activity || '',
-        summary: prior?.summary || '',
+        summary: raw.summary_preview
+          ? String(raw.summary_preview).slice(0, 160)
+          : prior?.summary || '',
       });
     }
+    // Retain recently settled rows that the open-task snapshot omits, but let
+    // explicit active entries (retry/resume of the same task_id) reactivate.
+    for (const [id, prior] of this.items) {
+      if (!next.has(id) && SETTLED_BOARD_STATUSES.has(prior.status)) {
+        next.set(id, prior);
+      }
+    }
+    this.pruneSettled(next);
     this.items = next;
     this.render();
   }
 
   upsertFromCard(card) {
-    this.epoch += 1;
     const s = card?.state;
     if (!s?.taskId || !s.specialist) return;
-    const key = normalizeDispatchStatus(s.status, s.reportStatus);
-    if (!Object.hasOwn(STATUS_ORDER, key)) {
-      if (this.items.delete(s.taskId)) this.render();
-      return;
-    }
-    const prior = this.items.get(s.taskId);
-    const next = {
+    this.upsert({
       task_id: s.taskId,
       specialist: s.specialist,
       sender_specialist: s.sender || 'main',
+      status: s.status,
+      report_status: s.reportStatus,
+      mode: s.mode,
+      title: s.goal || '',
+      started_at: s.startedAt,
+      paused_ms: s.pausedMs,
+      paused_at: s.pausedAt,
+      created_at: s.createdAt,
+      updated_at: s.updatedAt || s.completedAt,
+      queue_position: s.queuePosition,
+      ahead_count: s.aheadCount,
+      busy_elsewhere: s.busyElsewhere,
+      running_preview: s.runningPreview,
+      activity: s.activity,
+      summary: String(s.summary || '').slice(0, 160),
+    });
+  }
+
+  upsert(s) {
+    this.epoch += 1;
+    if (!s?.task_id) return;
+    const key = normalizeDispatchStatus(s.status, s.report_status);
+    if (!Object.hasOwn(STATUS_ORDER, key)) {
+      if (this.items.delete(s.task_id)) this.render();
+      return;
+    }
+    const prior = this.items.get(s.task_id);
+    const updatedAt = s.updated_at || prior?.updated_at || '';
+    if (
+      prior &&
+      SETTLED_BOARD_STATUSES.has(prior.status) &&
+      !SETTLED_BOARD_STATUSES.has(key) &&
+      updatedAt &&
+      prior.updated_at &&
+      parseTime(updatedAt) < parseTime(prior.updated_at)
+    ) {
+      return;
+    }
+    const next = {
+      task_id: s.task_id,
+      specialist: s.specialist || prior?.specialist || '',
+      sender_specialist: s.sender_specialist || prior?.sender_specialist || 'main',
       status: key,
-      report_status: s.reportStatus || '',
-      mode: s.mode || '',
+      report_status: s.report_status || '',
+      mode: s.mode || prior?.mode || '',
       title:
-        String(s.goal || '').replace(/\s+/g, ' ').slice(0, 120) ||
+        String(s.title || '').replace(/\s+/g, ' ').slice(0, 120) ||
         prior?.title ||
         '',
-      started_at: s.startedAt || prior?.started_at || '',
-      paused_ms: Number(s.pausedMs ?? prior?.paused_ms) || 0,
-      paused_at: key === 'need_decision' ? s.pausedAt || prior?.paused_at || '' : '',
-      created_at: s.createdAt || prior?.created_at || '',
-      queue_position: s.queuePosition || prior?.queue_position || 0,
-      ahead_count: s.aheadCount || prior?.aheadCount || 0,
-      busy_elsewhere: Boolean(s.busyElsewhere),
-      running_preview: s.runningPreview || prior?.runningPreview || '',
+      started_at: s.started_at || prior?.started_at || '',
+      paused_ms: Number(s.paused_ms ?? prior?.paused_ms) || 0,
+      paused_at: key === 'need_decision' ? s.paused_at || prior?.paused_at || '' : '',
+      created_at: s.created_at || prior?.created_at || '',
+      updated_at: updatedAt,
+      queue_position: s.queue_position || prior?.queue_position || 0,
+      ahead_count: s.ahead_count || prior?.ahead_count || 0,
+      busy_elsewhere: Boolean(s.busy_elsewhere),
+      running_preview: s.running_preview || prior?.running_preview || '',
       activity: s.activity || prior?.activity || '',
       summary: String(s.summary || prior?.summary || '').slice(0, 160),
     };
     if (prior && Object.keys(next).every((k) => prior[k] === next[k])) {
       return;
     }
-    this.items.set(s.taskId, next);
+    this.items.set(s.task_id, next);
+    this.pruneSettled(this.items);
     this.render();
   }
 
@@ -232,7 +310,7 @@ export class DispatchBoard {
       this._fetchTimer = null;
       Promise.resolve(this.hooks.fetchBoard?.())
         .then((data) => {
-          if (this.epoch !== epoch) return;
+          if (this.disposed || this.epoch !== epoch) return;
           if (Array.isArray(data?.dispatch_tasks)) {
             this.applyTasks(data.dispatch_tasks);
             this.hooks.onBoardTasks?.(data.dispatch_tasks);
@@ -244,6 +322,8 @@ export class DispatchBoard {
   }
 
   dispose() {
+    this.disposed = true;
+    this.epoch += 1;
     if (this._fetchTimer) {
       clearTimeout(this._fetchTimer);
       this._fetchTimer = null;
@@ -271,9 +351,9 @@ export class DispatchBoard {
     });
   }
 
-  renderHead(list = null) {
-    const visible = list || this.visibleItems();
-    const summary = summarizeBoardTasks(visible, 'main');
+  renderHead() {
+    // Card-wide summary stays visible even when the focused specialist has no rows.
+    const summary = summarizeBoardTasks(this.items.values(), 'main');
     if (this.headStats.textContent !== summary.summaryText) {
       this.headStats.textContent = summary.summaryText;
     }
@@ -347,18 +427,39 @@ export class DispatchBoard {
         row.dur.textContent = '';
       }
     }
+    if (!hasRunning) {
+      for (const it of this.items.values()) {
+        if (it.status === 'running') {
+          hasRunning = true;
+          break;
+        }
+      }
+    }
     if (hasRunning) registerDispatchTicker(this._tick);
     else unregisterDispatchTicker(this._tick);
   }
 
   render() {
     const list = this.visibleItems();
-    this.root.classList.toggle('hidden', list.length === 0);
-    this.renderHead(list);
+    const hasAny = this.items.size > 0;
+    this.root.classList.toggle('hidden', !hasAny);
+    this.renderHead();
+    if (this.emptyEl) {
+      const showEmpty = hasAny && !list.length;
+      const who = this.activeAgent && this.activeAgent !== 'main' ? this.activeAgent : '当前视角';
+      const emptyText = showEmpty
+        ? `${who} 暂无任务${this.headStats.textContent ? ' · 全卡 ' + this.headStats.textContent : ''}`
+        : '';
+      if (this.emptyEl.textContent !== emptyText) {
+        this.emptyEl.textContent = emptyText;
+      }
+      this.emptyEl.classList.toggle('hidden', !showEmpty);
+    }
     if (!list.length) {
-      unregisterDispatchTicker(this._tick);
       for (const row of this.rows.values()) row.root.remove();
       this.rows.clear();
+      if (hasAny) this.renderTimers();
+      else unregisterDispatchTicker(this._tick);
       return;
     }
     const alive = new Set(list.map((it) => it.task_id));

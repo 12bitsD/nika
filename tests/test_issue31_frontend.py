@@ -29,7 +29,7 @@ def test_p09_reducer_dedup_merged_decision_and_stop_clears_all() -> None:
                 payload: {{ approval_id: 'm1' }} }});
         feed({{ seq: 4, thread_key: 'web:a', task_id: 'm1', kind: 'final',
                 payload: {{ alert_reason: 'blocked' }} }});
-        if (pops !== 2) throw new Error('expected 1 decision + 1 urgent blocked pop, got ' + pops);
+        if (pops !== 3) throw new Error('expected 2 independent decisions + 1 urgent blocked pop, got ' + pops);
         if (deriveBadgeState(st).kind !== 'alert') throw new Error('expected alert');
 
         // 3 concurrent children cleared by stopped carrying only m1.

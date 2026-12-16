@@ -10,14 +10,41 @@ const SETTLED_STATUSES = new Set([
   'handoff',
 ]);
 
-function statusBucket(status) {
+function statusBucket(status, opts = {}) {
   const s = String(status || '').trim();
   if (s === 'running') return 'running';
   if (s === 'queued') return 'queued';
   if (s === 'need_decision' || s === 'waiting') return 'waiting';
   if (s === 'blocked') return 'blocked';
+  if (!opts.failedAsDone && s === 'failed') return 'failed';
+  if (!opts.failedAsDone && (s === 'stopped' || s === 'interrupted')) return 'stopped';
   if (SETTLED_STATUSES.has(s)) return 'done';
   return 'queued';
+}
+
+const AGENT_STATUS_PRIORITY = Object.freeze({
+  idle: 0,
+  interrupted: 1,
+  done: 2,
+  busy: 3,
+  failed: 4,
+  blocked: 5,
+  queued: 6,
+  running: 7,
+  need_decision: 8,
+  waiting: 8,
+});
+
+// Aggregate multiple task statuses of one specialist by urgency so a late
+// terminal `done` never masks an unresolved `need_decision` / `running` task.
+export function pickAgentTabStatus(current, incoming, opts = {}) {
+  const norm = (s) => (s === 'need_decision' ? 'waiting' : String(s || 'idle'));
+  const cur = norm(current);
+  const nxt = norm(incoming);
+  if (opts.lastStatusWins) return nxt;
+  const curRank = AGENT_STATUS_PRIORITY[cur] ?? 0;
+  const nxtRank = AGENT_STATUS_PRIORITY[nxt] ?? 0;
+  return nxtRank > curRank ? nxt : cur;
 }
 
 export function boardVisibleForAgent(task, agent, opts = {}) {
@@ -33,21 +60,31 @@ export function boardVisibleForAgent(task, agent, opts = {}) {
 
 // Single O(N) pass over board tasks; returns counts + perspective-visible list.
 export function summarizeBoardTasks(tasks, activeAgent = 'main', opts = {}) {
-  const counts = { done: 0, running: 0, queued: 0, waiting: 0, blocked: 0 };
+  const counts = {
+    failed: 0,
+    waiting: 0,
+    blocked: 0,
+    running: 0,
+    queued: 0,
+    done: 0,
+    stopped: 0,
+  };
   const visibleTasks = [];
   for (const task of tasks || []) {
     if (!task || !boardVisibleForAgent(task, activeAgent, opts)) {
       continue;
     }
     visibleTasks.push(task);
-    counts[statusBucket(task.status)] += 1;
+    counts[statusBucket(task.status, opts)] += 1;
   }
   const parts = [];
-  if (counts.done) parts.push(`✓ ${counts.done} 完成`);
-  if (counts.running) parts.push(`▶ ${counts.running} 执行中`);
-  if (counts.queued) parts.push(`◷ ${counts.queued} 排队`);
+  if (counts.failed) parts.push(`✗ ${counts.failed} 失败`);
   if (counts.waiting) parts.push(`? ${counts.waiting} 待拍板`);
   if (counts.blocked) parts.push(`■ ${counts.blocked} 受阻`);
+  if (counts.running) parts.push(`▶ ${counts.running} 执行中`);
+  if (counts.queued) parts.push(`◷ ${counts.queued} 排队`);
+  if (counts.done) parts.push(`✓ ${counts.done} 完成`);
+  if (counts.stopped) parts.push(`⊘ ${counts.stopped} 已停止`);
   return {
     counts,
     visibleTasks,
@@ -173,8 +210,24 @@ export function stepOrchestration(state, event, opts = {}) {
           };
           notifications[tag] = { ...intent, specs: [specialist] };
           intents.push(intent);
+        } else if (status === 'failed' && !opts.silentFailed) {
+          const tag = `failed:${tk}:${taskId}`;
+          const intent = {
+            kind: 'failed',
+            level: 'urgent',
+            threadKey: tk,
+            taskId,
+            tag,
+            title: `${card}${specialist} 执行失败`,
+            body: `${specialist} 任务执行失败，点击查看原因`,
+            specialists: [specialist],
+          };
+          notifications[tag] = { ...intent, specs: [specialist] };
+          intents.push(intent);
         } else if (status === 'need_decision') {
-          const tag = `decision:${tk}`;
+          const tag = opts.cardScopedDecisionTag
+            ? `decision:${tk}`
+            : `decision:${tk}:${taskId}`;
           const intent = {
             kind: 'need_decision',
             level: 'urgent',

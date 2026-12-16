@@ -420,3 +420,254 @@ def test_wave2_n6_n7_dom_invariants_mobile_and_desktop() -> None:
     assert d["topbarIconsMissingAria"] == 0, d["topbarIconsMissingAria"]
     assert d["promptNavAria"], "promptNavBtn missing aria-label"
     assert not d["dashTitle"].lstrip().startswith("{"), d["dashTitle"]
+
+
+_ROUND21_SERVER = r"""
+import asyncio
+import hashlib
+import json
+import socket
+import sys
+from pathlib import Path
+
+import uvicorn
+from nika.contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget, ReportStatus, TaskKind, TaskStatus
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+
+
+async def main() -> None:
+    db_path, t1, t2, port_file = sys.argv[1:5]
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    ledger = NikaLedger(db_path)
+    bus = OutputEventBus(ledger)
+    salt = b"\x22" * 16
+    digest = hashlib.pbkdf2_hmac("sha256", b"cdp-hci-w4-pass", salt, 1)
+    auth = SingleUserAuth(password_hash=f"pbkdf2_sha256$1${salt.hex()}${digest.hex()}")
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        event_bus=bus,
+        auth=auth,
+        ledger=ledger,
+    )
+    for tk in (t1, t2):
+        await ledger.ensure_thread(thread_key=tk, source="web")
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=f"{tk}:root", source=IngressSource.WEB, thread_key=tk,
+                prompt="根任务", reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        root = dec.task
+        await bus.emit(
+            thread_key=tk, task_id=root.task_id, session_id=root.session_id,
+            specialist="main", kind="task_started",
+            payload={"prompt": "根任务", "kind": "ingress", "status": "running"},
+        )
+        await ledger.mark_task_running(root.task_id)
+        await bus.emit(
+            thread_key=tk, task_id=root.task_id, session_id=root.session_id,
+            specialist="main", kind="final", payload={"text": "根回答", "alert_reason": "done"},
+        )
+        await ledger.settle_delivered(root.task_id, f"fm_{tk}", "ok")
+        if tk != t1:
+            continue
+        for spec, mode in (("coder", "running"), ("eval", "need_decision"), ("top_talent", "failed")):
+            child = await ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=root.task_id, origin_event_id=f"{tk}:{spec}",
+                    origin_call_id=f"call_{spec}", thread_key=tk, kind=TaskKind.DISPATCH,
+                    specialist=spec, depth=0, prompt=f"{spec} 处理子任务",
+                )
+            )
+            await bus.emit(
+                thread_key=tk, task_id=child.task_id, session_id=child.session_id,
+                specialist=spec, kind="task_started",
+                payload={
+                    "prompt": f"{spec} 处理子任务", "kind": "dispatch", "sender": "agent",
+                    "sender_specialist": "main", "status": "running",
+                    "dispatch": {"goal": f"{spec} 处理子任务", "specialist": spec, "files": [], "mode": "async"},
+                },
+            )
+            await ledger.mark_task_running(child.task_id)
+            if mode == "need_decision":
+                await bus.emit(
+                    thread_key=tk, task_id=child.task_id, session_id=child.session_id,
+                    specialist=spec, kind="need_decision",
+                    payload={"approval_id": f"ap_{spec}", "text": f"{spec} 请求拍板"},
+                )
+                await ledger.record_report(child.task_id, ReportStatus.NEED_DECISION, f"{spec} 请求拍板")
+                await ledger.set_task_status(child.task_id, TaskStatus.NEED_DECISION)
+            elif mode == "failed":
+                await bus.emit(
+                    thread_key=tk, task_id=child.task_id, session_id=child.session_id,
+                    specialist=spec, kind="final",
+                    payload={"text": f"{spec} 执行失败", "alert_reason": "failed"},
+                )
+                await ledger.set_task_status(child.task_id, TaskStatus.FAILED)
+    app = create_http_app(deps)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    Path(port_file).write_text(str(port), encoding="utf-8")
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    try:
+        await server.serve(sockets=[sock])
+    finally:
+        await ledger.close()
+
+
+asyncio.run(main())
+"""
+
+
+def test_hci_round21_n5_summary_mobile_picker_and_missing_hash(tmp_path: Path) -> None:
+    port_file = tmp_path / "port.txt"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = REPO_SRC
+    env["NIKA_HOME"] = str(tmp_path / "nika_home")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _ROUND21_SERVER, str(tmp_path / "db.sqlite"), T1, T2, str(port_file)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    chrome: subprocess.Popen[str] | None = None
+    try:
+
+        deadline = time.monotonic() + 20
+        while not port_file.exists() and time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(proc.stderr.read() if proc.stderr else "server died")
+            time.sleep(0.05)
+        port = int(port_file.read_text(encoding="utf-8"))
+        base = f"http://127.0.0.1:{port}/"
+        chrome, browser_ws = spawn_chromium(tmp_path / "chrome-profile", window_size="1440,900")
+
+        async def _run() -> dict[str, Any]:
+            cookie = await asyncio.to_thread(_login_cookie, base)
+            http_base = browser_ws.split("/devtools/", 1)[0].replace("ws://", "http://")
+
+            async def _page() -> dict[str, Any] | None:
+                try:
+                    async with httpx.AsyncClient(trust_env=False, timeout=5.0) as hc:
+                        targets = (await hc.get(f"{http_base}/json/list")).json()
+                except (httpx.HTTPError, ValueError):
+                    return None
+                found = next((t for t in targets if t.get("type") == "page"), None)
+                return dict(found) if isinstance(found, dict) else None
+
+            page = cast(dict[str, Any], await wait_until(_page, timeout_sec=30.0, desc="chromium page"))
+            async with websockets.connect(page["webSocketDebuggerUrl"], max_size=32 * 1024 * 1024) as ws:
+                cdp = _Cdp(ws)
+                await cdp.call("Page.enable")
+                await cdp.call("Runtime.enable")
+                await cdp.call("Network.enable")
+                await cdp.call(
+                    "Network.setCookie",
+                    {"name": "nika_session", "value": cookie.split("=", 1)[1], "url": base, "httpOnly": True},
+                )
+                await cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 390, "height": 844, "deviceScaleFactor": 2, "mobile": True},
+                )
+                await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": True})
+                await cdp.call(
+                    "Emulation.setEmulatedMedia",
+                    {"features": [{"name": "hover", "value": "none"}, {"name": "pointer", "value": "coarse"}]},
+                )
+                await cdp.call("Page.navigate", {"url": f"{base}#{urllib.parse.quote(T1)}"})
+                await _wait_expr(cdp, "document.querySelectorAll('#agentBar .agent-tab').length >= 3")
+                await _wait_expr(cdp, "Boolean(document.querySelector('.dispatch-board-stats')?.textContent)")
+                out: dict[str, Any] = {}
+                out["mobileInitial"] = await cdp.eval(
+                    """(() => {
+                      const bar = document.getElementById('agentBar');
+                      const more = document.querySelector('#agentBar .agent-bar-more');
+                      const r = more ? more.getBoundingClientRect() : null;
+                      return {
+                        vw: window.innerWidth,
+                        overflow: bar ? bar.scrollWidth > bar.clientWidth : false,
+                        more: r ? { x: r.x, right: r.right, w: r.width, h: r.height } : null,
+                        tabs: [...document.querySelectorAll('#agentBar .agent-tab')].map((t) => t.textContent.trim()),
+                        boardHidden: document.querySelector('.dispatch-board')?.classList.contains('hidden'),
+                        stats: document.querySelector('.dispatch-board-stats')?.textContent || '',
+                      };
+                    })()"""
+                )
+                # Two taps on mobile: '+' -> doc_research (unbound specialist, zero tasks).
+                await cdp.eval("document.querySelector('#agentBar .agent-bar-more')?.click(); true")
+                await _wait_expr(cdp, "Boolean(document.querySelector('.agent-picker-sheet'))")
+                await cdp.eval(
+                    """(() => {
+                      const btn = [...document.querySelectorAll('.agent-picker-item')].find((b) => b.textContent.includes('doc_research'));
+                      btn?.click();
+                      return Boolean(btn);
+                    })()"""
+                )
+                await _wait_expr(
+                    cdp,
+                    "document.querySelector('#agentBar .agent-tab.active')?.dataset.agent === 'doc_research'",
+                )
+                out["emptyAgentTab"] = await cdp.eval(
+                    """(() => ({
+                      boardHidden: document.querySelector('.dispatch-board')?.classList.contains('hidden'),
+                      stats: document.querySelector('.dispatch-board-stats')?.textContent || '',
+                      emptyVisible: Boolean(document.querySelector('.dispatch-board-empty') && !document.querySelector('.dispatch-board-empty').classList.contains('hidden')),
+                    }))()"""
+                )
+                # Missing #hash via full reload and via in-place hashchange must both show routeNotice.
+                await cdp.call("Page.navigate", {"url": f"{base}#web%3Anonexistent_hash"})
+                await _wait_expr(
+                    cdp,
+                    "(() => { const n = document.getElementById('routeNotice'); return Boolean(n && !n.classList.contains('hidden') && n.textContent.includes('未找到')); })()",
+                )
+                out["missingHash"] = await cdp.eval(
+                    "({ notice: document.getElementById('routeNotice').textContent, hash: decodeURIComponent(location.hash.slice(1)), search: location.search })"
+                )
+                await cdp.eval("document.getElementById('routeNotice').classList.add('hidden'); location.hash = '#web%3Amissing_live'; true")
+                await _wait_expr(
+                    cdp,
+                    "(() => { const n = document.getElementById('routeNotice'); return Boolean(n && !n.classList.contains('hidden') && n.textContent.includes('未找到')); })()",
+                )
+                out["missingHashLive"] = await cdp.eval(
+                    "document.getElementById('routeNotice').textContent"
+                )
+                return out
+
+        data = asyncio.run(_run())
+    finally:
+        if chrome is not None and chrome.poll() is None:
+            os.killpg(chrome.pid, signal.SIGKILL)
+            chrome.wait()
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+    mi = data["mobileInitial"]
+    assert mi["overflow"] is True, mi
+    assert mi["more"] is not None, mi
+    assert mi["more"]["x"] >= 0 and mi["more"]["right"] <= 390, mi
+    assert mi["more"]["w"] >= 44 and mi["more"]["h"] >= 44, mi
+    assert any("待拍板" in t for t in mi["tabs"]), mi
+    assert mi["boardHidden"] is False
+    assert "✗ 1 失败" in mi["stats"], mi
+    assert "完成" not in mi["stats"], mi
+    assert "? 1 待拍板" in mi["stats"], mi
+
+    et = data["emptyAgentTab"]
+    assert et["boardHidden"] is False, et
+    assert "✗ 1 失败" in et["stats"], et
+    assert et["emptyVisible"] is True, et
+
+    mh = data["missingHash"]
+    assert "未找到指定会话" in mh["notice"], mh
+    assert "nonexistent" not in mh["hash"], mh
+    assert "thread=" not in mh["search"], mh
+    assert "未找到指定会话" in data["missingHashLive"]

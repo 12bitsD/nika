@@ -25,12 +25,16 @@ export function byId(doc, id) {
   return doc.getElementById(id);
 }
 
-export function threadFromHash() {
-  return resolveThreadLocation({
+export function threadFromHash(knownThreads = null, lastThread = '') {
+  const loc = resolveThreadLocation({
     hash: globalThis.location?.hash || '',
     search: globalThis.location?.search || '',
-    lastThread: readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD,
-  }).openThread;
+    lastThread: lastThread || readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD,
+    knownThreads,
+  });
+  globalThis.__lastRouteNotice = loc.notice;
+  globalThis.__lastRouteFound = loc.found;
+  return loc.openThread;
 }
 
 function safeDecodeHash(raw) {
@@ -535,10 +539,16 @@ export function bindGlobalUi(doc, win, handlers) {
     }
   });
   win.addEventListener('hashchange', () => {
-    const tk = threadFromHash();
-    if (!appView().classList.contains('hidden')) {
-      handlers.onHashThread(tk);
+    if (appView().classList.contains('hidden')) {
+      return;
     }
+    const known = handlers.getKnownThreads ? handlers.getKnownThreads() : null;
+    const last = handlers.getLastThread ? handlers.getLastThread() : '';
+    const tk = threadFromHash(known, last);
+    handlers.onHashThread(tk, {
+      notice: globalThis.__lastRouteNotice || '',
+      found: globalThis.__lastRouteFound !== false,
+    });
   });
 }
 

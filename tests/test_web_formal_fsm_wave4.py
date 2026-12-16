@@ -72,6 +72,7 @@ import {{
   stepOrchestration,
   summarizeBoardTasks,
   describeAgentTab,
+  pickAgentTabStatus,
 }} from '{STATIC_URI}orchestration_state.js';
 {_BFS_HELPER}
 
@@ -79,7 +80,7 @@ const TASKS = [
   {{ taskId: 't1', specialist: 'coder', senderSpecialist: 'main' }},
   {{ taskId: 't2', specialist: 'eval', senderSpecialist: 'coder' }},
 ];
-const STATUSES = ['running', 'queued', 'need_decision', 'done', 'blocked'];
+const STATUSES = ['running', 'queued', 'need_decision', 'done', 'blocked', 'failed', 'stopped'];
 let init = createOrchestrationState();
 for (const t of TASKS) {{
   init = stepOrchestration(init, {{ type: 'task_status', ...t, status: 'running' }});
@@ -88,7 +89,7 @@ const EVENTS = [
   ...TASKS.flatMap((t) => STATUSES.map((st) => ({{
     type: 'task_status', ...t, status: st, label: t.taskId + ':' + st,
   }}))),
-  ...['main', 'coder', 'eval'].map((a) => ({{ type: 'switch_tab', agent: a, label: 'tab(' + a + ')' }})),
+  ...['main', 'coder', 'eval', 'doc_research'].map((a) => ({{ type: 'switch_tab', agent: a, label: 'tab(' + a + ')' }})),
   {{ type: 'set_background', value: true, label: 'bg_on' }},
   {{ type: 'set_background', value: false, label: 'bg_off' }},
 ];
@@ -101,12 +102,12 @@ function run(opts) {{
       // INV-N5-3: Background blocked / need_decision MUST immediately emit an urgent notification
       // carrying card title + specialist + reason (unless already notified for that task+status).
       if (ev.type === 'task_status' && before.background && before.tasks[ev.taskId]?.status !== ev.status) {{
-        if (ev.status === 'blocked' || ev.status === 'need_decision') {{
+        if (ev.status === 'blocked' || ev.status === 'need_decision' || ev.status === 'failed') {{
           const hit = next.lastIntents.find((i) =>
             i.threadKey === 'web:hci' && i.taskId === ev.taskId &&
             (i.kind === ev.status) && i.level === 'urgent' &&
             i.title.includes('HCI 优化') && i.title.includes(ev.specialist) && Boolean(i.body));
-          if (!hit) return {{ ...next, __bad: 'N5_3_MISSING_URGENT_ALERT' }};
+          if (!hit) return {{ ...next, __bad: ev.status === 'failed' ? 'N5_7_FAILED_NOT_URGENT' : 'N5_3_MISSING_URGENT_ALERT' }};
         }}
       }}
       return next;
@@ -114,8 +115,9 @@ function run(opts) {{
     keyOf: (s) => JSON.stringify([
       Object.entries(s.tasks).map(([k, v]) => [k, v.status]).sort(),
       s.activeAgent, s.background,
-      Object.keys(s.notifications).sort().map((k) => [k, s.notifications[k].kind, (s.notifications[k].specs || []).join(',')]),
+      Object.keys(s.notifications).sort().map((k) => [k, s.notifications[k].kind]),
     ]),
+    maxStates: 60000,
     check: (s) => {{
       if (s.__bad) return s.__bad;
       const sum = summarizeBoardTasks(Object.values(s.tasks), s.activeAgent, opts);
@@ -140,9 +142,18 @@ function run(opts) {{
         return 'N5_4_DONE_NOT_AGGREGATED_BY_CARD';
       }}
       // INV-N5-5: Progress conservation: sum of buckets == total tracked tasks.
-      const c = summarizeBoardTasks(Object.values(s.tasks), 'main').counts;
-      const total = c.done + c.running + c.queued + c.waiting + c.blocked;
+      const c = summarizeBoardTasks(Object.values(s.tasks), 'main', opts).counts;
+      const total = c.done + c.running + c.queued + c.waiting + c.blocked + (c.failed || 0) + (c.stopped || 0);
       if (total !== Object.keys(s.tasks).length) return 'N5_5_PROGRESS_NOT_CONSERVED';
+      const statuses = Object.values(s.tasks).map((t) => t.status);
+      if (statuses.includes('failed') && c.failed !== statuses.filter((st) => st === 'failed').length) return 'N5_6_FAILED_MASKED_AS_DONE';
+      if (statuses.includes('stopped') && c.stopped !== statuses.filter((st) => st === 'stopped').length) return 'N5_6_STOPPED_MASKED_AS_DONE';
+      for (const [tag, n] of Object.entries(s.notifications)) {{
+        if (n.kind === 'need_decision' && tag !== 'decision:web:hci:' + n.taskId) return 'N5_8_DECISION_NOTIFICATION_OVERWRITTEN';
+      }}
+      const coderStatuses = Object.values(s.tasks).filter((t) => t.specialist === 'coder').map((t) => t.status);
+      const tabSt = coderStatuses.reduce((acc, st) => pickAgentTabStatus(acc, st, opts), 'idle');
+      if (coderStatuses.includes('need_decision') && (tabSt !== 'waiting' || pickAgentTabStatus(tabSt, 'done', opts) !== 'waiting')) return 'N5_9_DONE_MASKED_WAITING_TAB';
       return '';
     }},
   }});
@@ -152,7 +163,11 @@ const mutSenderOnly = run({{ senderOnlyBoardFilter: true }});
 const mutBareSymbol = run({{ symbolOnlyTabs: true }});
 const mutSilentBlocked = run({{ silentBlocked: true }});
 const mutDoneStorm = run({{ unaggregatedDone: true }});
-process.stdout.write(JSON.stringify({{ clean, mutSenderOnly, mutBareSymbol, mutSilentBlocked, mutDoneStorm }}));
+const mutFailedAsDone = run({{ failedAsDone: true }});
+const mutSilentFailed = run({{ silentFailed: true }});
+const mutDecisionTag = run({{ cardScopedDecisionTag: true }});
+const mutLastStatusWins = run({{ lastStatusWins: true }});
+process.stdout.write(JSON.stringify({{ clean, mutSenderOnly, mutBareSymbol, mutSilentBlocked, mutDoneStorm, mutFailedAsDone, mutSilentFailed, mutDecisionTag, mutLastStatusWins }}));
 """
     out = _node_json(script)
     assert out["clean"]["violation"] is None, out["clean"]["violation"]
@@ -168,6 +183,10 @@ process.stdout.write(JSON.stringify({{ clean, mutSenderOnly, mutBareSymbol, mutS
         "N5_4_DONE_NOTIFICATION_STORM",
         "N5_4_DONE_NOT_AGGREGATED_BY_CARD",
     )
+    assert out["mutFailedAsDone"]["violation"]["invariant"] == "N5_6_FAILED_MASKED_AS_DONE"
+    assert out["mutSilentFailed"]["violation"]["invariant"] == "N5_7_FAILED_NOT_URGENT"
+    assert out["mutDecisionTag"]["violation"]["invariant"] == "N5_8_DECISION_NOTIFICATION_OVERWRITTEN"
+    assert out["mutLastStatusWins"]["violation"]["invariant"] == "N5_9_DONE_MASKED_WAITING_TAB"
 
 
 def test_n5_dispatch_board_summary_strip_done_retention_and_agent_perspective() -> None:
@@ -283,11 +302,17 @@ const URL_CASES = [
   {{ hash: '#web%3At1', search: '', label: 'url(#t1)' }},
   {{ hash: '', search: '?thread=web%3At2', label: 'url(?t2)' }},
   {{ hash: '', search: '?thread=web%3Amissing', label: 'url(?missing)' }},
+  {{ hash: '#web%3Amissing', search: '', label: 'url(#missing)' }},
+  {{ hash: '#web%3Amissing', search: '?thread=web%3At2', label: 'url(#missing+?t2)' }},
   {{ hash: '#web%3At1', search: '?thread=web%3At2', label: 'url(#t1+?t2)' }},
 ];
 const EVENTS = [
   ...['live', 'connecting…', 'retry…', '连接失败'].map((st) => ({{ type: 'sse', status: st, label: 'sse(' + st + ')' }})),
   {{ type: 'tick_2s', label: 'tick_2s' }},
+  {{ type: 'sse', status: 'live', now: 1000, label: 'sse(live@1000)' }},
+  {{ type: 'sse', status: 'retry…', now: 1500, label: 'sse(retry@1500)' }},
+  {{ type: 'tick', now: 3200, label: 'tick@3200' }},
+  {{ type: 'tick', now: 3600, label: 'tick@3600' }},
   ...URL_CASES.map((u) => ({{ type: 'boot', ...u, lastThread: 'web:t1', knownThreads: KNOWN }})),
   {{ type: 'mobile_nav', page: 'chat', label: 'nav(chat)' }},
   {{ type: 'mobile_nav', page: 'sessions', label: 'nav(sessions)' }},
@@ -298,9 +323,16 @@ function run(opts) {{
   return bfsExplore({{
     init: createConnectionState(),
     events: () => EVENTS,
-    step: (s, ev) => stepConnection(s, ev, opts),
-    keyOf: (s) => JSON.stringify([s.status, s.durationBucket, s.openThread, s.lastThread, s.notice, s.mobilePage, s.running]),
+    step: (before, ev) => {{
+      const next = stepConnection(before, ev, opts);
+      if (ev.now && (before.status === 'live' || (before.durationBucket === 'short' && next.durationBucket === 'long')) && next.disconnectedAt && next.status !== 'live' && ev.now - next.disconnectedAt < 2000 && next.durationBucket === 'long') {{
+        return {{ ...next, __bad: 'N6_5_FLASH_DISCONNECT_PREMATURE_BANNER' }};
+      }}
+      return next;
+    }},
+    keyOf: (s) => JSON.stringify([s.status, s.disconnectedAt, s.durationBucket, s.openThread, s.lastThread, s.notice, s.mobilePage, s.running]),
     check: (s, ev) => {{
+      if (s.__bad) return s.__bad;
       const mobile = describeConnectionUi(s, {{ viewportWidth: 390, opts }});
       const desktop = describeConnectionUi(s, {{ viewportWidth: 1440, opts }});
       // INV-N6-1: Mobile chat view + disconnected >2s => banner visible on first screen.
@@ -324,7 +356,7 @@ function run(opts) {{
         if (req && KNOWN.includes(req)) {{
           if (s.openThread !== req || s.notice) return 'N6_3_URL_TARGET_NOT_OPENED';
         }}
-        if (q && !KNOWN.includes(q)) {{
+        if (req && !KNOWN.includes(req)) {{
           if (!s.notice.includes('未找到')) return 'N6_4_MISSING_THREAD_SILENT';
           if (s.openThread !== 'web:t1') return 'N6_4_MISSING_THREAD_WRONG_FALLBACK';
         }}
@@ -338,7 +370,9 @@ const clean = run({{}});
 const mutNoBanner = run({{ noMobileBanner: true }});
 const mutIgnoreQuery = run({{ ignoreQueryThread: true }});
 const mutSilentMissing = run({{ silentMissingThread: true }});
-process.stdout.write(JSON.stringify({{ clean, mutNoBanner, mutIgnoreQuery, mutSilentMissing }}));
+const mutSkipHashCheck = run({{ skipKnownThreadCheck: true }});
+const mutInstantBanner = run({{ instantOfflineBanner: true }});
+process.stdout.write(JSON.stringify({{ clean, mutNoBanner, mutIgnoreQuery, mutSilentMissing, mutSkipHashCheck, mutInstantBanner }}));
 """
     out = _node_json(script)
     assert out["clean"]["violation"] is None, out["clean"]["violation"]
@@ -350,6 +384,8 @@ process.stdout.write(JSON.stringify({{ clean, mutNoBanner, mutIgnoreQuery, mutSi
         "N6_4_MISSING_THREAD_SILENT",
     )
     assert out["mutSilentMissing"]["violation"]["invariant"] == "N6_4_MISSING_THREAD_SILENT"
+    assert out["mutSkipHashCheck"]["violation"]["invariant"] == "N6_4_MISSING_THREAD_SILENT"
+    assert out["mutInstantBanner"]["violation"]["invariant"] == "N6_5_FLASH_DISCONNECT_PREMATURE_BANNER"
 
 
 # ---------------------------------------------------------------------------
@@ -402,3 +438,220 @@ process.stdout.write(JSON.stringify({{
     assert out["clean"]["violation"] is None, out["clean"]["violation"]
     assert out["clean"]["truncated"] is False
     assert out["mutHiddenEntry"]["reachedEval"] is False
+
+
+# ---------------------------------------------------------------------------
+# Round 2.1 regression tests (eval P1s + blind review)
+# ---------------------------------------------------------------------------
+
+
+def test_n5_round21_failed_and_stopped_buckets_and_failed_urgent_alert() -> None:
+    out = run_web_module(
+        f"import {{ summarizeBoardTasks, createOrchestrationState, stepOrchestration }} from '{STATIC_URI}orchestration_state.js';\n"
+        "const sum = summarizeBoardTasks([\n"
+        "  { task_id: 'f1', specialist: 'coder', status: 'failed' },\n"
+        "  { task_id: 'f2', specialist: 'eval', status: 'failed' },\n"
+        "  { task_id: 'f3', specialist: 'main', status: 'failed' },\n"
+        "  { task_id: 's1', specialist: 'coder', status: 'stopped' },\n"
+        "  { task_id: 'd1', specialist: 'coder', status: 'done' },\n"
+        "], 'main');\n"
+        "let st = createOrchestrationState({ threadKey: 'web:t1', threadTitle: 'HCI' });\n"
+        "st = stepOrchestration(st, { type: 'set_background', value: true });\n"
+        "st = stepOrchestration(st, { type: 'task_status', taskId: 'f1', specialist: 'coder', status: 'running' });\n"
+        "st = stepOrchestration(st, { type: 'task_status', taskId: 'f1', specialist: 'coder', status: 'failed' });\n"
+        "process.stdout.write(JSON.stringify({ counts: sum.counts, text: sum.summaryText, intents: st.lastIntents }));"
+    )
+    assert out["counts"]["failed"] == 3
+    assert out["counts"]["stopped"] == 1
+    assert out["counts"]["done"] == 1
+    assert "✗ 3 失败" in out["text"]
+    assert "✓ 1 完成" in out["text"]
+    assert any(i["kind"] == "failed" and i["level"] == "urgent" for i in out["intents"])
+
+
+def test_n5_round21_multi_specialist_decision_notifications_and_done_window() -> None:
+    out = run_web_module(
+        f"import {{ createNotifyState, reduceNotifyEvent, NotificationController }} from '{STATIC_URI}notifications.js';\n"
+        "let st = createNotifyState();\n"
+        "const r1 = reduceNotifyEvent(st, { seq: 1, thread_key: 'web:t1', task_id: 'c1', specialist: 'coder', kind: 'need_decision', payload: { approval_id: 'a1' } });\n"
+        "const r2 = reduceNotifyEvent(r1.state, { seq: 2, thread_key: 'web:t1', task_id: 'e1', specialist: 'eval', kind: 'need_decision', payload: { approval_id: 'a2' } });\n"
+        "const r3 = reduceNotifyEvent(r2.state, { seq: 3, thread_key: 'web:t1', task_id: 'c1', specialist: 'coder', kind: 'final', payload: { alert_reason: 'need_decision', approval_id: 'a1' } });\n"
+        "const r4 = reduceNotifyEvent(r3.state, { seq: 4, thread_key: 'web:t1', task_id: 'f1', specialist: 'coder', kind: 'final', payload: { alert_reason: 'failed' } });\n"
+        "let now = 1000000;\n"
+        "const shown = [];\n"
+        "const ctrl = new NotificationController({\n"
+        "  doc: fakeDoc, win: { Notification: function (title, opts) { shown.push({ title, body: opts.body }); }, localStorage: { getItem: () => '1' } },\n"
+        "  getCurrentThread: () => 'web:other',\n"
+        "});\n"
+        "ctrl.win.Notification.permission = 'granted';\n"
+        "ctrl.isFocused = () => false;\n"
+        "ctrl.hasPeerFocus = () => false;\n"
+        "const origNow = Date.now;\n"
+        "Date.now = () => now;\n"
+        "ctrl.maybeNotify({ threadKey: 'web:t1', kind: 'done', specialist: 'coder' });\n"
+        "now += 60 * 1000;\n"
+        "ctrl.maybeNotify({ threadKey: 'web:t1', kind: 'done', specialist: 'eval' });\n"
+        "now += 11 * 60 * 1000;\n"
+        "ctrl.maybeNotify({ threadKey: 'web:t1', kind: 'done', specialist: 'top_talent' });\n"
+        "now += 60 * 1000;\n"
+        "ctrl.maybeNotify({ threadKey: 'web:t1', kind: 'done', specialist: 'main' });\n"
+        "Date.now = origNow;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  i1: r1.intents, i2: r2.intents, i3: r3.intents, i4: r4.intents, shown,\n"
+        "}));"
+    )
+    assert len(out["i1"]) == 1 and len(out["i2"]) == 1
+    assert out["i1"][0]["tag"] != out["i2"][0]["tag"]
+    assert out["i3"] == []
+    assert any(i["kind"] == "error" for i in out["i4"])
+    assert "coder" in out["shown"][1]["body"] and "eval" in out["shown"][1]["body"]
+    assert "coder" not in out["shown"][3]["body"] and "eval" not in out["shown"][3]["body"]
+    assert "top_talent" in out["shown"][3]["body"]
+
+
+def test_n5_round21_board_empty_tab_summary_retry_and_stale_guard() -> None:
+    out = run_web_module(
+        f"import {{ DispatchBoard }} from '{STATIC_URI}dispatch_board.js';\n"
+        "const board = new DispatchBoard(fakeDoc, {});\n"
+        "board.applyTasks([\n"
+        "  { task_id: 't_run', specialist: 'coder', sender_specialist: 'main', status: 'running', title: '写代码' },\n"
+        "  { task_id: 't_wait', specialist: 'eval', sender_specialist: 'main', status: 'need_decision', title: '待拍板' },\n"
+        "]);\n"
+        "board.setAgent('doc_research');\n"
+        "const hiddenOnEmptyAgent = board.root.classList.contains('hidden');\n"
+        "const headOnEmptyAgent = board.headStats.textContent;\n"
+        "const emptyEl = board.listEl.querySelector('.dispatch-board-empty');\n"
+        "const emptyText = emptyEl?.textContent || '';\n"
+        "board.setAgent('main');\n"
+        "board.upsert({ task_id: 't_retry', specialist: 'coder', status: 'blocked', updated_at: '2026-01-01T00:00:01Z' });\n"
+        "board.applyTasks([{ task_id: 't_retry', specialist: 'coder', status: 'running', updated_at: '2026-01-01T00:00:02Z' }]);\n"
+        "const statusAfterRetry = board.items.get('t_retry')?.status;\n"
+        "board.upsert({ task_id: 't_retry', specialist: 'coder', status: 'done', updated_at: '2026-01-01T00:00:10Z' });\n"
+        "board.upsert({ task_id: 't_retry', specialist: 'coder', status: 'running', updated_at: '2026-01-01T00:00:05Z' });\n"
+        "const statusAfterStaleEvent = board.items.get('t_retry')?.status;\n"
+        "for (let i = 0; i < 30; i++) {\n"
+        "  board.upsert({ task_id: 'old_' + i, specialist: 'coder', status: 'done', updated_at: '2026-01-01T00:01:' + String(i).padStart(2, '0') + 'Z' });\n"
+        "}\n"
+        "const settledCount = [...board.items.values()].filter((i) => i.status === 'done').length;\n"
+        "board.reset();\n"
+        "const itemsAfterReset = board.items.size;\n"
+        "board.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  hiddenOnEmptyAgent, headOnEmptyAgent, hasEmpty: Boolean(emptyEl),\n"
+        "  emptyText, statusAfterRetry, statusAfterStaleEvent,\n"
+        "  settledCount, itemsAfterReset,\n"
+        "}));"
+    )
+    assert out["hiddenOnEmptyAgent"] is False
+    assert "▶ 1 执行中" in out["headOnEmptyAgent"]
+    assert out["hasEmpty"] is True
+    assert "暂无" in out["emptyText"]
+    assert out["statusAfterRetry"] == "running"
+    assert out["statusAfterStaleEvent"] == "done"
+    assert 0 < out["settledCount"] <= 20
+    assert out["itemsAfterReset"] == 0
+
+
+def test_n5_round21_agent_bar_waiting_beats_late_done() -> None:
+    out = run_web_module(
+        f"import {{ AgentBar }} from '{STATIC_URI}agent_bar.js';\n"
+        "const host = new FakeEl();\n"
+        "const bar = new AgentBar(fakeDoc, host, { onFocus() {} });\n"
+        "bar.load({ focus_specialist: 'main', thread_key: 'web:t1', agents: [\n"
+        "  { specialist: 'eval', status: 'need_decision', task_id: 'e1', session_id: 's1' },\n"
+        "  { specialist: 'eval', status: 'done', task_id: 'e2', session_id: 's1' },\n"
+        "] });\n"
+        "const afterLoad = bar.agents.get('eval');\n"
+        "bar.load({ focus_specialist: 'main', thread_key: 'web:t1', agents: [\n"
+        "  { specialist: 'eval', status: 'done', task_id: 'e2', session_id: 's1' },\n"
+        "  { specialist: 'eval', status: 'need_decision', task_id: 'e1', session_id: 's1' },\n"
+        "] });\n"
+        "const afterReverseLoad = bar.agents.get('eval');\n"
+        "bar.applyEvent({ kind: 'need_decision', thread_key: 'web:t1', task_id: 'e1', specialist: 'eval', seq: 10, payload: { approval_id: 'a1' } });\n"
+        "bar.applyEvent({ kind: 'final', thread_key: 'web:t1', task_id: 'e2', specialist: 'eval', seq: 11, payload: { alert_reason: 'done' } });\n"
+        "const afterLiveDone = bar.agents.get('eval');\n"
+        "bar.dispose?.();\n"
+        "process.stdout.write(JSON.stringify({ afterLoad, afterReverseLoad, afterLiveDone }));"
+    )
+    assert out["afterLoad"] == "waiting"
+    assert out["afterReverseLoad"] == "waiting"
+    assert out["afterLiveDone"] == "waiting"
+
+
+def test_n6_round21_hash_missing_validation_and_disconnect_edge_clock() -> None:
+    out = run_web_module(
+        f"import {{ resolveThreadLocation, createConnectionState, stepConnection, describeConnectionUi }} from '{STATIC_URI}connection_state.js';\n"
+        f"import {{ threadFromHash }} from '{STATIC_URI}controls.js';\n"
+        "globalThis.location = { hash: '#web%3Anonexistent', search: '' };\n"
+        "const loc = resolveThreadLocation({ hash: '#web%3Anonexistent', search: '', lastThread: 'web:t1', knownThreads: ['web:t1'] });\n"
+        "const fromHash = threadFromHash(['web:t1'], 'web:t1');\n"
+        "const fromHashNotice = globalThis.__lastRouteNotice || '';\n"
+        "let s = createConnectionState();\n"
+        "s = stepConnection(s, { type: 'running', value: true });\n"
+        "s = stepConnection(s, { type: 'sse', status: 'live', now: 1000 });\n"
+        "s = stepConnection(s, { type: 'sse', status: 'retry…', now: 1500 });\n"
+        "const discAt = s.disconnectedAt;\n"
+        "s = stepConnection(s, { type: 'tick', now: 3400 });\n"
+        "const bucketAt1900 = s.durationBucket;\n"
+        "s = stepConnection(s, { type: 'sse', status: 'retry…', now: 3550 });\n"
+        "const bucketAt2050 = s.durationBucket;\n"
+        "const suffix = describeConnectionUi(s).runningSuffix;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  loc, fromHash, fromHashNotice, discAt, bucketAt1900, bucketAt2050, suffix,\n"
+        "}));"
+    )
+    assert out["loc"]["found"] is False
+    assert out["loc"]["openThread"] == "web:t1"
+    assert "未找到指定会话" in out["loc"]["notice"]
+    assert out["fromHash"] == "web:t1"
+    assert "未找到指定会话" in out["fromHashNotice"]
+    assert out["discAt"] == 1500
+    assert out["bucketAt1900"] == "short"
+    assert out["bucketAt2050"] == "long"
+    assert "待同步" in out["suffix"]
+
+
+def test_n5_round21_board_retry_empty_tab_and_stale_bfs() -> None:
+    out = run_web_module(
+        f"import {{ DispatchBoard }} from '{STATIC_URI}dispatch_board.js';\n"
+        + _BFS_HELPER
+        + """
+const EVENTS = [
+  { label: 'block@2', run: (b) => b.upsert({ task_id: 't1', specialist: 'coder', status: 'blocked', updated_at: '2026-01-01T00:00:02Z' }) },
+  { label: 'retry@3', run: (b) => b.applyTasks([{ task_id: 't1', specialist: 'coder', status: 'running', updated_at: '2026-01-01T00:00:03Z' }]) },
+  { label: 'done@10', run: (b) => b.upsert({ task_id: 't1', specialist: 'coder', status: 'done', updated_at: '2026-01-01T00:00:10Z' }) },
+  { label: 'stale_run@5', run: (b) => b.upsert({ task_id: 't1', specialist: 'coder', status: 'running', updated_at: '2026-01-01T00:00:05Z' }) },
+  { label: 'tab(doc_research)', run: (b) => b.setAgent('doc_research') },
+  { label: 'tab(coder)', run: (b) => b.setAgent('coder') },
+];
+function replay(labels) {
+  const b = new DispatchBoard(fakeDoc, {});
+  b.upsert({ task_id: 't1', specialist: 'coder', status: 'running', updated_at: '2026-01-01T00:00:01Z' });
+  for (const l of labels) EVENTS.find((e) => e.label === l).run(b);
+  return b;
+}
+const init = { trace: [], status: 'running', agent: '' };
+const res = bfsExplore({
+  init,
+  events: () => EVENTS,
+  step: (s, ev) => {
+    const trace = [...s.trace, ev.label];
+    const b = replay(trace);
+    const n = { trace, status: b.items.get('t1')?.status || '', agent: b.activeAgent };
+    let bad = '';
+    if (b.items.size > 0 && b.root.classList.contains('hidden')) bad = 'B1_EMPTY_TAB_HIDES_BOARD';
+    if (!bad && b.items.size > 0 && !b.headStats.textContent) bad = 'B1_EMPTY_SUMMARY_HEAD';
+    if (!bad && ev.label === 'retry@3' && s.status === 'blocked' && n.status !== 'running') bad = 'B2_RETRY_BLOCKED';
+    if (!bad && ev.label === 'stale_run@5' && s.status === 'done' && n.status !== 'done') bad = 'B3_STALE_RESURRECTED';
+    b.dispose();
+    return bad ? { ...n, __bad: bad } : n;
+  },
+  keyOf: (s) => JSON.stringify([s.status, s.agent, s.trace.slice(-1)]),
+  check: (s) => s.__bad || '',
+});
+process.stdout.write(JSON.stringify(res));
+"""
+    )
+    assert out["violation"] is None, out["violation"]
+    assert out["truncated"] is False
+    assert out["states"] >= 4
