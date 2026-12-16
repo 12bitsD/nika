@@ -90,7 +90,6 @@ COMPACTION_V2_SYSTEM_PROMPT = """你负责将当前会话压缩为供后续轮�
 
 _LEDGER_HEADING_RE = re.compile(r"^[ \t]*\[Constraint ledger\][ \t]*$", re.I | re.M)
 _SUMMARY_HEADING_RE = re.compile(r"^[ \t]*\[Task summary\][ \t]*$", re.I | re.M)
-_ANY_HEADING_RE = re.compile(r"^[ \t]*\[[A-Za-z][^\]\n]{0,60}\][ \t]*$", re.M)
 _CID_RE = re.compile(r"\[C(\d{1,5})\]")
 _REVOKED_RE = re.compile(r"\[REVOKED\]", re.I)
 _NONE_LEDGER_RE = re.compile(r"^(?:[-*•]\s*)?(?:\((?:none|empty)\)|none|无|暂无|N/?A)[.。]?\s*$", re.I)
@@ -211,9 +210,10 @@ class CompactionRunResult:
 
 
 def _is_none_ledger_body(body: str) -> bool:
+    """True only for an explicit `(none)`/`无` marker, never for a blank section."""
     lines = [line.strip() for line in body.splitlines() if line.strip()]
     if not lines:
-        return True
+        return False
     return all(_NONE_LEDGER_RE.match(line) is not None for line in lines)
 
 
@@ -227,8 +227,12 @@ def number_ledger(
     """Assign stable `[Cxxx]` IDs to prior ledger lines, preserving existing IDs."""
     if not prior_ledger or not prior_ledger.strip():
         return "", ()
-    raw_lines = [line.strip() for line in prior_ledger.splitlines() if line.strip()]
-    if _is_none_ledger_body(prior_ledger):
+    raw_lines = [
+        line.strip()
+        for line in prior_ledger.splitlines()
+        if line.strip() and _NONE_LEDGER_RE.match(line.strip()) is None
+    ]
+    if not raw_lines:
         return "", ()
     used_nums: set[int] = set()
     for line in raw_lines:
@@ -717,25 +721,29 @@ def parse_compaction_output_v2(text: str) -> ParsedCompaction:
     ledger = ""
     explicitly_empty = False
 
+    # Split only on the two known section headings so bracketed lines inside
+    # the summary (e.g. [TODO], [execution_receipt: ...]) are preserved verbatim.
     if summary_match is not None:
-        tail = cleaned[summary_match.end() :]
-        next_heading = _ANY_HEADING_RE.search(tail)
-        summary = (tail[: next_heading.start()] if next_heading else tail).strip()
+        summary_end = (
+            ledger_match.start()
+            if ledger_match is not None and ledger_match.start() > summary_match.end()
+            else len(cleaned)
+        )
+        summary = cleaned[summary_match.end() : summary_end].strip()
 
     if ledger_match is not None:
         if summary_match is not None and summary_match.start() < ledger_match.end():
-            # Reversed heading order or overlapping headings: never swallow summary.
-            start = summary_match.end() if ledger_match.start() >= summary_match.end() else ledger_match.end()
-            body = cleaned[start:].strip()
+            # Reversed heading order: never swallow summary into ledger.
             if ledger_match.start() >= summary_match.end():
                 summary = cleaned[summary_match.end() : ledger_match.start()].strip()
+            body = cleaned[ledger_match.end() :].strip()
         else:
             end = summary_match.start() if summary_match is not None else len(cleaned)
             body = cleaned[ledger_match.end() : end].strip()
-        if _is_none_ledger_body(body):
+        if body and _is_none_ledger_body(body):
             ledger = ""
             explicitly_empty = True
-        else:
+        elif body:
             ledger = body
 
     return ParsedCompaction(
@@ -759,15 +767,15 @@ def normalize_compaction_output(
 ) -> str:
     """Render canonical two-section text compatible with nextloop's parser."""
     parsed = parse_compaction_output_v2(raw_text)
-    if parsed.has_ledger_header:
-        ledger_body = (
-            EMPTY_LEDGER_SENTINEL
-            if parsed.ledger_explicitly_empty
-            else parsed.ledger
-        )
+    if parsed.has_ledger_header and parsed.ledger_explicitly_empty:
+        ledger_body = EMPTY_LEDGER_SENTINEL
+    elif parsed.has_ledger_header and parsed.ledger:
+        ledger_body = parsed.ledger
     else:
+        # Missing heading or blank section: inherit prior ledger, never wipe it.
         numbered, _ = number_ledger(prior_ledger)
-        ledger_body = numbered or (prior_ledger or "").strip() or EMPTY_LEDGER_SENTINEL
+        raw_prior = (prior_ledger or "").strip()
+        ledger_body = numbered or raw_prior or EMPTY_LEDGER_SENTINEL
     return f"[Constraint ledger]\n{ledger_body}\n\n[Task summary]\n{parsed.summary}"
 
 
@@ -821,6 +829,11 @@ def validate_compaction_output(
 
     active_prior = tuple(e.cid for e in index.prior_entries if not e.revoked)
     combined_ledger = parsed.ledger
+    blank_ledger_section = (
+        parsed.has_ledger_header
+        and not parsed.ledger
+        and not parsed.ledger_explicitly_empty
+    )
     missing_cids: tuple[str, ...] = ()
     if not active_prior or parsed.ledger_explicitly_empty:
         ledger_coverage = 1.0
@@ -828,12 +841,18 @@ def validate_compaction_output(
         present = {f"[C{int(m.group(1)):03d}]" for m in _CID_RE.finditer(combined_ledger)}
         missing_cids = tuple(cid for cid in active_prior if cid not in present)
         ledger_coverage = (len(active_prior) - len(missing_cids)) / len(active_prior)
-        if ledger_coverage < 0.5:
+        if blank_ledger_section:
+            issues.append("blank [Constraint ledger] section with active prior ledger")
+            hints.append(
+                "请保留仍生效的 `[Cxxx]` 条目，或逐条标 REVOKED；"
+                "若确无约束请显式写 `- (none)`，不要将台账留空。"
+            )
+        elif ledger_coverage < 0.5:
             issues.append(
                 f"prior ledger coverage {ledger_coverage:.0%} < 50%; missing: "
                 + ", ".join(missing_cids)
             )
-        if missing_cids:
+        if missing_cids and not blank_ledger_section:
             hints.append(
                 "旧台账中的以下编号未在新台账中出现，请保留仍生效的条目，或将已失效/已完成的标注 `[REVOKED]`（"
                 "若确实全部已解除可写 `- (none)`）: " + ", ".join(missing_cids)
@@ -898,8 +917,12 @@ def _previous_compaction_seq(events: Sequence[Event]) -> int | None:
 def _resolve_ledger(
     parsed: ParsedCompaction, index: CompactionIndex, prior_ledger: str | None
 ) -> str:
-    if not parsed.has_ledger_header:
-        return index.numbered_prior_ledger or (prior_ledger or "").strip()
+    if not parsed.has_ledger_header or (
+        not parsed.ledger and not parsed.ledger_explicitly_empty
+    ):
+        numbered = index.numbered_prior_ledger
+        raw_prior = (prior_ledger or "").strip()
+        return numbered or raw_prior
     if parsed.ledger_explicitly_empty:
         return ""
     return parsed.ledger
@@ -1087,7 +1110,7 @@ def build_fallback_compaction_event(
     )
 
 
-_COMPACTION_PROMPT_SIGNATURE = COMPACTION_V2_SYSTEM_PROMPT[:48]
+_NEXTLOOP_LEDGER_PROMPT_SUFFIX = "\n\nOutput exactly two sections in order:"
 
 
 def is_v2_compaction_request(request: CandidateRequest) -> bool:
@@ -1095,31 +1118,59 @@ def is_v2_compaction_request(request: CandidateRequest) -> bool:
     if not request.messages or request.messages[-1].role != "user":
         return False
     content = request.messages[-1].content
+    prompt_matches = content == COMPACTION_V2_SYSTEM_PROMPT or content.startswith(
+        COMPACTION_V2_SYSTEM_PROMPT + _NEXTLOOP_LEDGER_PROMPT_SUFFIX
+    )
     return (
-        content.startswith(_COMPACTION_PROMPT_SIGNATURE)
-        and "[Constraint ledger]" in content
-        and "[Task summary]" in content
+        prompt_matches
         and request.parameters.get("thinking") == {"type": "disabled"}
+        and request.parameters.get("reasoning_effort") == "low"
+        and request.parameters.get("max_tokens") == COMPACTION_V2_MAX_TOKENS
     )
 
 
-def wrap_provider_for_compaction_v2(provider: ModelProvider) -> ModelProvider:
+def wrap_provider_for_compaction_v2(
+    provider: ModelProvider, *, context_window: int = 0
+) -> ModelProvider:
     """Wrap `provider` only when `NIKA_COMPACTION_PROFILE=v2` is active."""
     if resolve_compaction_profile() != COMPACTION_V2_PROFILE:
         return provider
     if isinstance(provider, CompactionV2Provider):
+        if context_window and provider._context_window != context_window:
+            return CompactionV2Provider(
+                provider._inner, context_window=context_window
+            )
         return provider
-    return CompactionV2Provider(provider)
+    return CompactionV2Provider(provider, context_window=context_window)
 
 
 class CompactionV2Provider(ModelProvider):
     """Provider wrapper bringing auto-compaction onto the v2 index + gate path."""
 
-    def __init__(self, inner: ModelProvider) -> None:
+    def __init__(self, inner: ModelProvider, *, context_window: int = 0) -> None:
         self._inner = inner
+        self._context_window = context_window
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
+
+    def with_model(self, alias: str) -> CompactionV2Provider:
+        fn = getattr(self._inner, "with_model", None)
+        if not callable(fn):
+            raise AttributeError("underlying provider does not support with_model")
+        cloned: ModelProvider = fn(alias)
+        return CompactionV2Provider(cloned, context_window=self._context_window)
+
+    def with_parameters(
+        self, extra_parameters: Mapping[str, Any]
+    ) -> CompactionV2Provider:
+        fn = getattr(self._inner, "with_parameters", None)
+        if not callable(fn):
+            raise AttributeError(
+                "underlying provider does not support with_parameters"
+            )
+        cloned: ModelProvider = fn(extra_parameters)
+        return CompactionV2Provider(cloned, context_window=self._context_window)
 
     async def complete(
         self,
@@ -1190,6 +1241,12 @@ class CompactionV2Provider(ModelProvider):
             ),
         )
 
+    def _retry_budget(self, pre_tokens: int) -> int:
+        if self._context_window <= 0:
+            return COMPACTION_V2_RETRY_MAX_TOKENS
+        remaining = self._context_window - pre_tokens - 1024
+        return min(COMPACTION_V2_RETRY_MAX_TOKENS, max(4096, remaining))
+
     async def _dispatch(
         self,
         request: CandidateRequest,
@@ -1212,37 +1269,47 @@ class CompactionV2Provider(ModelProvider):
             else request.messages[:-1]
         )
         index = build_compaction_index_from_messages(history_msgs, prior_ledger)
-        pre_tokens = request_token_estimate(request)
         retry_count = 0
         outgoing = self._build_auto_request(request, index)
+        pre_tokens = request_token_estimate(outgoing)
 
+        # Never stream internal compaction attempts (failed attempt + retry
+        # would concatenate in the preview channel).
         with compaction_request_scope():
             response = await self._call_inner(
-                outgoing, attempt=attempt, cancel=cancel, emit=emit
+                outgoing, attempt=attempt, cancel=cancel, emit=None
             )
         gate = validate_compaction_output(
             response.content,
             finish_reason=response.finish_reason,
             index=index,
         )
-        if not gate.ok and not (cancel is not None and cancel.is_set()):
+        cancelled = cancel is not None and cancel.is_set()
+        retry_error: str | None = None
+        if not gate.ok and not cancelled:
             retry_count = 1
             retry_req = self._build_auto_request(
                 request,
                 index,
                 retry_hint=gate.retry_hint,
-                max_tokens=COMPACTION_V2_RETRY_MAX_TOKENS,
+                max_tokens=self._retry_budget(pre_tokens),
             )
-            with compaction_request_scope():
-                response = await self._call_inner(
-                    retry_req, attempt=attempt, cancel=cancel, emit=emit
+            try:
+                with compaction_request_scope():
+                    response = await self._call_inner(
+                        retry_req, attempt=attempt, cancel=cancel, emit=None
+                    )
+                gate = validate_compaction_output(
+                    response.content,
+                    finish_reason=response.finish_reason,
+                    index=index,
                 )
-            gate = validate_compaction_output(
-                response.content,
-                finish_reason=response.finish_reason,
-                index=index,
-            )
+            except Exception as exc:  # noqa: BLE001 - never crash turn on retry
+                retry_error = f"{type(exc).__name__}: {exc}"
+                logger.warning("compaction_v2 retry call failed: %s", retry_error)
+            cancelled = cancel is not None and cancel.is_set()
 
+        accepted = gate.ok and retry_error is None and not cancelled
         telemetry = {
             "trigger": "auto",
             "profile": COMPACTION_V2_PROFILE,
@@ -1253,15 +1320,24 @@ class CompactionV2Provider(ModelProvider):
             "duration_ms": round((time.monotonic() - started) * 1000, 3),
             "finish_reason": _finish_reason_name(response.finish_reason),
             "retry_count": retry_count,
-            "gate_ok": gate.ok,
+            "gate_ok": accepted,
             "gate_issues": list(gate.issues),
         }
+        if retry_error is not None:
+            telemetry["retry_error"] = retry_error
         AUTO_COMPACTION_TELEMETRY.append(telemetry)
         logger.info("compaction_v2_auto %s", json.dumps(telemetry, ensure_ascii=False))
 
-        if gate.parsed.has_summary_header and gate.parsed.summary:
+        if accepted:
             normalized = normalize_compaction_output(
                 response.content, prior_ledger=prior_ledger
             )
             return replace(response, content=normalized)
-        return response
+        # Reject half-written/truncated output: empty content makes
+        # nextloop.valid_compaction return False, preserving original history.
+        logger.warning(
+            "compaction_v2 gate rejected auto-compaction (retries=%d): %s",
+            retry_count,
+            "; ".join(gate.issues) or retry_error or "cancelled",
+        )
+        return replace(response, content="")

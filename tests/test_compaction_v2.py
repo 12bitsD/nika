@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +58,7 @@ from nika.core.compaction_v2 import (
     build_unfolded_compaction_request,
     compaction_v2_parameters,
     extract_active_handles,
+    normalize_compaction_output,
     number_ledger,
     parse_compaction_output_v2,
     resolve_compaction_profile,
@@ -724,14 +725,26 @@ async def test_staged_reasoning_peel_preserves_reasoning_effort_when_accepted() 
 
 
 def test_parse_empty_ledger_does_not_swallow_summary_and_branch_noise_filtered() -> None:
-    parsed = parse_compaction_output_v2(
+    blank = parse_compaction_output_v2(
         "[Constraint ledger]\n\n[Task summary]\n用户已解除所有限制，继续当前任务。"
     )
-    assert parsed.has_ledger_header is True
-    assert parsed.has_summary_header is True
-    assert parsed.ledger_explicitly_empty is True
-    assert parsed.ledger == ""
-    assert parsed.summary == "用户已解除所有限制，继续当前任务。"
+    assert blank.has_ledger_header is True
+    assert blank.has_summary_header is True
+    # Blank section is NOT an explicit clear; only `- (none)` clears the ledger.
+    assert blank.ledger_explicitly_empty is False
+    assert blank.ledger == ""
+    assert blank.summary == "用户已解除所有限制，继续当前任务。"
+
+    explicit = parse_compaction_output_v2(
+        "[Constraint ledger]\n- (none)\n\n[Task summary]\n无生效约束。"
+    )
+    assert explicit.ledger_explicitly_empty is True
+    assert explicit.summary == "无生效约束。"
+
+    # Stray `- (none)` lines mixed into a real ledger must not be numbered.
+    numbered, entries = number_ledger("- (none)\n- 禁止写主目录\n- (none)")
+    assert len(entries) == 1
+    assert numbered == "- [C001] 禁止写主目录"
 
     events = [
         _assistant_tool(
@@ -921,6 +934,7 @@ async def test_auto_compaction_explicit_empty_ledger_persists_none_sentinel() ->
         Message(
             role="user",
             content=COMPACTION_V2_SYSTEM_PROMPT
+            + "\n\nOutput exactly two sections in order:\n[Constraint ledger]\n...\n[Task summary]\n..."
             + "\n\nExisting constraint ledger (preserve every still-active constraint):\n"
             + "[Constraint ledger]\n- 只准在 /tmp/old-wt 改代码",
         ),
@@ -946,7 +960,7 @@ async def test_auto_compaction_explicit_empty_ledger_persists_none_sentinel() ->
         ) -> ModelResponse:
             del request, attempt, cancel
             return ModelResponse(
-                content="[Constraint ledger]\n\n[Task summary]\n用户已解除旧目录禁令，当前无生效禁令。",
+                content="[Constraint ledger]\n- (none)\n\n[Task summary]\n用户已解除旧目录禁令，当前无生效禁令。",
                 finish_reason=FinishReason.STOP,
             )
 
@@ -978,7 +992,7 @@ async def test_manual_compact_empty_ledger_does_not_resurrect_across_epochs(
         "[Task summary]\n当前在 /tmp/old-wt 处理任务 A。"
     )
     reply_c2 = (
-        "[Constraint ledger]\n\n"
+        "[Constraint ledger]\n- (none)\n\n"
         "[Task summary]\n用户已解除目录限制，现在直接在主目录推进任务 B。"
     )
     provider = _ScriptedProvider([(reply_c1, FinishReason.STOP), (reply_c2, FinishReason.STOP)])
@@ -1049,3 +1063,192 @@ async def test_manual_compact_empty_ledger_does_not_resurrect_across_epochs(
         store.close()
         await sched.close()
         await ls.close()
+
+
+async def test_auto_compaction_retry_still_length_rejects_without_committing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NIKA_COMPACTION_PROFILE", "v2")
+    AUTO_COMPACTION_TELEMETRY.clear()
+
+    class _AlwaysTruncatedProvider(ModelProvider):
+        def __init__(self) -> None:
+            self.compaction_calls = 0
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            if request.messages[-1].content.startswith(COMPACTION_V2_SYSTEM_PROMPT[:48]):
+                self.compaction_calls += 1
+                return ModelResponse(
+                    content="[Constraint ledger]\n- [C001] 禁止写主目录\n\n[Task summary]\n写到一半被截断",
+                    finish_reason=FinishReason.LENGTH,
+                )
+            return ModelResponse(content="继续工作", finish_reason=FinishReason.STOP)
+
+    class _Delivery:
+        async def deliver(self, message: FinalMessage) -> None:
+            del message
+
+    cfg = LoopConfig(
+        system_prompt="sys",
+        compaction_prompt=COMPACTION_V2_SYSTEM_PROMPT,
+        compaction_parameters=compaction_v2_parameters(),
+        compaction_ledger_enabled=True,
+        compaction_graceful_fallback=True,
+        context_window=4_000,
+        output_reserve=256,
+        compaction_soft_ratio=0.5,
+        compaction_soft_min_tokens=500,
+        tool_result_fold_bytes=100_000,
+    )
+    inner = _AlwaysTruncatedProvider()
+    store: EventStore = InMemoryEventStore()
+    loop = AgentLoop()
+    for turn in range(1, 5):
+        outcome = await loop.run(
+            TurnContext(
+                session_id="s_trunc",
+                input_id=f"in-{turn}",
+                initial_input=f"第 {turn} 轮：禁止写主目录。" + "长" * 1500,
+                config=cfg,
+                store=store,
+                provider=wrap_provider_for_compaction_v2(inner),
+                tools=ToolRegistry(),
+                delivery=_Delivery(),
+            )
+        )
+        assert outcome.status == TurnStatus.SUCCEEDED, outcome
+    assert inner.compaction_calls >= 2
+    surface = await store.load_surface("s_trunc")
+    epochs = [e for e in surface if e.event_type == EventType.COMPACTION]
+    assert all("写到一半被截断" not in str(e.payload.get("summary") or "") for e in epochs)
+    assert AUTO_COMPACTION_TELEMETRY
+    assert AUTO_COMPACTION_TELEMETRY[-1]["gate_ok"] is False
+
+
+async def test_auto_compaction_retry_error_and_window_clamp_degrade_safely() -> None:
+    from nika.core.compaction_v2 import CompactionV2Provider
+
+    retry_max_tokens: list[int] = []
+
+    class _FlakyProvider(ModelProvider):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del attempt, cancel
+            self.calls += 1
+            if self.calls == 1:
+                return ModelResponse(
+                    content="[Constraint ledger]\n- [C001] x\n\n[Task summary]\n半截",
+                    finish_reason=FinishReason.LENGTH,
+                )
+            retry_max_tokens.append(int(request.parameters["max_tokens"]))
+            raise RuntimeError("simulated gateway 500 on retry")
+
+    prompt = COMPACTION_V2_SYSTEM_PROMPT + "\n\nOutput exactly two sections in order:\n[Constraint ledger]\n...\n[Task summary]\n..."
+    req = CandidateRequest(
+        session_id="s",
+        turn=1,
+        step=1,
+        messages=(Message("system", "sys"), Message("user", "历史 " * 4000), Message("user", prompt)),
+        tools=(),
+        parameters=compaction_v2_parameters(),
+    )
+    provider = CompactionV2Provider(_FlakyProvider(), context_window=40_000)
+    res = await provider.complete(req)
+    assert res.content == ""
+    assert len(retry_max_tokens) == 1
+    assert 4096 <= retry_max_tokens[0] < COMPACTION_V2_RETRY_MAX_TOKENS
+
+
+def test_blank_ledger_with_active_prior_fails_gate_and_inherits_on_normalize() -> None:
+    prior = "- 禁止写主目录 /Users/user/nika"
+    idx = build_compaction_index([], prior)
+    raw = "[Constraint ledger]\n\n[Task summary]\n本轮进展正常。"
+    gate = validate_compaction_output(raw, finish_reason="stop", index=idx)
+    assert gate.ok is False
+    assert "blank [Constraint ledger]" in " ".join(gate.issues)
+    assert "- (none)" in gate.retry_hint
+
+    normalized = normalize_compaction_output(raw, prior_ledger=prior)
+    assert "[C001] 禁止写主目录" in normalized
+    assert EMPTY_LEDGER_SENTINEL not in normalized
+
+
+def test_summary_with_todo_and_execution_receipt_lines_survives_normalize() -> None:
+    raw = (
+        "[Constraint ledger]\n- [C001] 不要 push\n\n"
+        "[Task summary]\n当前进度：\n"
+        "[TODO] 补齐回归测试\n"
+        "[Status] waiting\n"
+        "[execution_receipt: task_id=task_99 | status=queued_async | async_wait=true]\n"
+        "下一步：等待回包。"
+    )
+    parsed = parse_compaction_output_v2(raw)
+    assert "[TODO] 补齐回归测试" in parsed.summary
+    assert "[execution_receipt: task_id=task_99" in parsed.summary
+    assert parsed.summary.endswith("下一步：等待回包。")
+    normalized = normalize_compaction_output(raw, prior_ledger="- 不要 push")
+    reparsed = parse_compaction_output_v2(normalized)
+    assert reparsed.summary == parsed.summary
+
+
+def test_request_detection_ignores_quoted_sp_and_clone_preserves_wrapper() -> None:
+    from nika.core.compaction_v2 import (
+        CompactionV2Provider,
+        is_v2_compaction_request,
+    )
+
+    # A user quoting the SP verbatim in a normal turn must NOT be intercepted.
+    user_req = CandidateRequest(
+        session_id="s",
+        turn=1,
+        step=1,
+        messages=(
+            Message("system", "sys"),
+            Message("user", COMPACTION_V2_SYSTEM_PROMPT),
+        ),
+        tools=(),
+        parameters={},
+    )
+    assert is_v2_compaction_request(user_req) is False
+
+    class _CloneableProvider(ModelProvider):
+        def __init__(self, tag: str = "base") -> None:
+            self.tag = tag
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return ModelResponse(content="ok")
+
+        def with_model(self, alias: str) -> _CloneableProvider:
+            return _CloneableProvider(alias)
+
+        def with_parameters(self, extra: Mapping[str, Any]) -> _CloneableProvider:
+            del extra
+            return _CloneableProvider("params")
+
+    wrapped = CompactionV2Provider(_CloneableProvider(), context_window=64_000)
+    m = wrapped.with_model("m2")
+    p = wrapped.with_parameters({"temperature": 0.6})
+    assert isinstance(m, CompactionV2Provider) and isinstance(p, CompactionV2Provider)
+    assert m._inner.tag == "m2" and p._inner.tag == "params"  # type: ignore[attr-defined]

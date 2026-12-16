@@ -1770,16 +1770,12 @@ class NikaScheduler:
             resolved = self._wish_provider
         else:
             resolved = base
-        from nika.core.compaction_v2 import wrap_provider_for_compaction_v2
-
         override = self._turn_model_overrides.get(str(task.task_id))
         if override:
             with_model = getattr(resolved, "with_model", None)
             if callable(with_model):
-                return wrap_provider_for_compaction_v2(
-                    cast(ModelProvider, with_model(override))
-                )
-        return wrap_provider_for_compaction_v2(resolved)
+                return cast(ModelProvider, with_model(override))
+        return resolved
 
     async def _run_task(self, task: TaskRecord, input_id: str | None) -> None:
         """Execute one task turn end-to-end and trigger post-settle handoff."""
@@ -2075,12 +2071,17 @@ class NikaScheduler:
             initial_input = await self._drain_initial_prompt(task)
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"
+            from nika.core.compaction_v2 import wrap_provider_for_compaction_v2
+
+            turn_provider = wrap_provider_for_compaction_v2(
+                provider, context_window=loop_cfg.context_window
+            )
             ctx = TurnContext(
                 session_id=task.session_id,
                 initial_input=f"{skills_block}{initial_input}",
                 config=loop_cfg,
                 store=self._deps.store,
-                provider=provider,
+                provider=turn_provider,
                 tools=tools,
                 delivery=TaskDeliveryOwner(task, self._deps, bridge),
                 input_id=input_id or task.origin_event_id or task.task_id,
