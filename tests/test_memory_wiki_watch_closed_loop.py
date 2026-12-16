@@ -24,7 +24,6 @@ from nextloop import (
     ToolCall,
 )
 
-from nika.auth import SingleUserAuth, write_auth_hash
 from nika.config import DreamingConfig, WikiRepoConfig, load_nika_config
 from nika.contracts import (
     IngressEnvelope,
@@ -34,33 +33,34 @@ from nika.contracts import (
     SpeakerContext,
     TaskKind,
 )
-from nika.daemon.maintenance import _build_dreaming_engine
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.dreaming import (
+from nika.core.tools import NikaToolRuntime
+from nika.daemon.dreaming import (
     DreamingEngine,
     SessionDreamingEngine,
     make_session_analyzer,
 )
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.memory_ops import (
+from nika.daemon.maintenance import _build_dreaming_engine
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.memory.memory_ops import (
     execute_memory_op,
     parse_memory_op,
     register_memory_ops_tool,
 )
-from nika.memory_prefix import (
+from nika.memory.memory_prefix import (
     TaskContext,
     TaskMemorySnapshotter,
     build_task_memory_snapshot,
 )
-from nika.memory_store import apply_ops, list_all_atoms, render_l0
-from nika.packs import SpecialistPack
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.watches import WatchRunner, register_watch_tools
-from nika.wiki_registry import WikiRegistry
+from nika.memory.memory_store import apply_ops, list_all_atoms, render_l0
+from nika.memory.wiki_registry import WikiRegistry
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.packs import SpecialistPack
+from nika.storage.db import NikaLedger
+from nika.watch.watches import WatchRunner, register_watch_tools
+from nika.web.auth import SingleUserAuth, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 _OWNER = SpeakerContext(actor_id="web_owner", is_owner=True)
 _MEMBER = SpeakerContext(actor_id="ou_member", is_owner=False)
@@ -365,7 +365,7 @@ def test_failed_correct_preserves_original_value(tmp_path: Path) -> None:
 def test_atomic_batch_abort_and_write_failure_keep_original(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from nika import memory_store
+    from nika.memory import memory_store
 
     mem = tmp_path / "mem"
     _run_op(mem, action="remember", topic="超时时间", text="超时时间设为 30s")

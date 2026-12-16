@@ -26,15 +26,15 @@ from nika.contracts import (
     ReplyTarget,
     SpeakerContext,
 )
-from nika.db import NikaLedger
-from nika.dreaming import (
+from nika.daemon.dreaming import (
     CandidateAtom,
     DreamingParseError,
     DreamingProposal,
     SessionDreamingEngine,
     chunk_session_trace,
 )
-from nika.memory_store import apply_ops, list_all_atoms
+from nika.memory.memory_store import apply_ops, list_all_atoms
+from nika.storage.db import NikaLedger
 
 _OWNER = SpeakerContext(actor_id="web_owner", is_owner=True)
 _MEMBER = SpeakerContext(actor_id="ou_group_member", is_owner=False)
@@ -156,7 +156,7 @@ async def test_session_engine_consumes_all_sessions_and_checkpoints_each(
             TaskKind,
             TaskStatus,
         )
-        from nika.db import ChildTaskSpec
+        from nika.storage.db import ChildTaskSpec
 
         filler = "背景上下文段落。" * 1200
         sess_late = await _seed_turn(
@@ -274,7 +274,7 @@ async def test_session_engine_consumes_all_sessions_and_checkpoints_each(
 
 
 def engine_analyzer(provider: _ScriptedDreamProvider) -> Any:
-    from nika.dreaming import make_model_analyzer
+    from nika.daemon.dreaming import make_model_analyzer
 
     return make_model_analyzer(provider)
 
@@ -436,7 +436,7 @@ async def test_unverified_and_non_owner_cannot_write_preferences(
         )
         assert "[non-error tool output omitted]" in member_prompt
         assert "verified_owner" not in member_prompt
-        from nika.dreaming import export_session_trace_with_provenance
+        from nika.daemon.dreaming import export_session_trace_with_provenance
 
         grp_thread = await ledger.get_thread("feishu_thread:grp")
         assert grp_thread is not None and grp_thread.last_session_id

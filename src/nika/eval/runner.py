@@ -11,11 +11,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import ssl
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,14 +21,16 @@ from nextloop import (
     CandidateRequest,
     Message,
     ModelProvider,
-    OpenAIProvider,
     ProviderError,
 )
 
-from ..config import DEFAULT_EVAL_MAX_TOKENS
-
-DEFAULT_EVAL_MODEL = "kimi-k3.1-pro"
-DEFAULT_EVAL_TIMEOUT = 90.0
+from nika.config import DEFAULT_EVAL_MAX_TOKENS as DEFAULT_EVAL_MAX_TOKENS
+from nika.config import DEFAULT_EVAL_MODEL as DEFAULT_EVAL_MODEL
+from nika.config import DEFAULT_EVAL_TIMEOUT as DEFAULT_EVAL_TIMEOUT
+from nika.models.models import LiveProviderSettings as LiveProviderSettings
+from nika.models.models import build_http_client as build_http_client
+from nika.models.models import build_openai_provider as build_openai_provider
+from nika.models.models import load_provider_settings as load_provider_settings
 
 
 class EvalOutcomeKind(StrEnum):
@@ -59,79 +59,6 @@ class EvalCaseResult:
     case_id: str
     outcome: EvalOutcomeKind
     detail: str
-
-
-@dataclass(frozen=True)
-class LiveProviderSettings:
-    """Validated endpoint/key settings for live OpenAI-compatible eval runs."""
-
-    base_url: str
-    api_key: str = field(repr=False)
-    model_id: str = DEFAULT_EVAL_MODEL
-    ca_bundle: str = ""
-
-    def __post_init__(self) -> None:
-        if not self.base_url.strip() or not self.api_key.strip():
-            raise ValueError("base_url and api_key must be non-empty")
-
-
-def load_provider_settings(
-    env: Mapping[str, str], local_file: Path
-) -> LiveProviderSettings:
-    """Load provider config from NIKA_EVAL_* env vars or fallback JSON file."""
-    env_url = env.get("NIKA_EVAL_BASE_URL", "").strip()
-    env_key = env.get("NIKA_EVAL_API_KEY", "").strip()
-    if bool(env_url) != bool(env_key):
-        raise ValueError(
-            "partial NIKA_EVAL_* config: set both BASE_URL and API_KEY"
-        )
-    if env_url and env_key:
-        return LiveProviderSettings(
-            base_url=env_url,
-            api_key=env_key,
-            model_id=env.get("NIKA_EVAL_MODEL", DEFAULT_EVAL_MODEL).strip()
-            or DEFAULT_EVAL_MODEL,
-            ca_bundle=env.get("SSL_CERT_FILE", "").strip(),
-        )
-    if not local_file.is_file():
-        raise RuntimeError(
-            f"Missing eval config at {local_file} and NIKA_EVAL_* env vars"
-        )
-    raw = json.loads(local_file.read_text(encoding="utf-8"))
-    return LiveProviderSettings(
-        base_url=str(raw["base_url"]),
-        api_key=str(raw["api_key"]),
-        model_id=str(raw.get("model_id", DEFAULT_EVAL_MODEL)),
-        ca_bundle=str(raw.get("ca_bundle", "")),
-    )
-
-
-def build_http_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
-    """Build httpx AsyncClient honoring optional custom CA bundle."""
-    if settings.ca_bundle.strip():
-        bundle = Path(settings.ca_bundle)
-        if not bundle.is_file():
-            raise FileNotFoundError(f"ca_bundle not found: {bundle}")
-        ctx = ssl.create_default_context(cafile=str(bundle))
-        return httpx.AsyncClient(verify=ctx, timeout=DEFAULT_EVAL_TIMEOUT)
-    return httpx.AsyncClient(timeout=DEFAULT_EVAL_TIMEOUT)
-
-
-def build_openai_provider(
-    settings: LiveProviderSettings, client: httpx.AsyncClient
-) -> OpenAIProvider:
-    """Build nextloop OpenAIProvider configured for live eval/daemon turns."""
-    return OpenAIProvider(
-        model_id=settings.model_id,
-        base_url=settings.base_url,
-        api_key=settings.api_key,
-        default_parameters={
-            "max_tokens": DEFAULT_EVAL_MAX_TOKENS,
-            "temperature": 1,
-        },
-        timeout_seconds=DEFAULT_EVAL_TIMEOUT,
-        http_client=client,
-    )
 
 
 def _is_transient_status(status_code: int) -> bool:

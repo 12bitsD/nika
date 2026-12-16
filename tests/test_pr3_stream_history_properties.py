@@ -10,15 +10,18 @@ from pathlib import Path
 from typing import Any, cast
 
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import (
+from nika.runtime.events import (
     _DELTA_BATCH_MAX,
     _DELTA_BYTES_MAX,
     OutputEventBus,
     _compact_tool_arg_items,
 )
-from nika.history_view import paginate_turn_window_sql, select_turn_window
-from nika.http_sse import _iter_replay_since, _ReplayCursor
+from nika.runtime.history_view import (
+    paginate_turn_window_sql,
+    select_turn_window,
+)
+from nika.storage.db import NikaLedger
+from nika.web.http_sse import _iter_replay_since, _ReplayCursor
 
 
 def _sym_item(sym: int) -> tuple[Any, dict[str, Any]]:
@@ -32,7 +35,7 @@ def _sym_item(sym: int) -> tuple[Any, dict[str, Any]]:
 async def _check_sse_cursors(
     bus: OutputEventBus, tk: str, base_seq: int, max_seq: int
 ) -> int:
-    import nika.http_sse as sse_mod
+    import nika.web.http_sse as sse_mod
 
     checked = 0
     orig_page = int(cast(Any, sse_mod)._SSE_REPLAY_PAGE_SIZE)

@@ -18,12 +18,12 @@ import httpx
 from nextloop import PreviewEvent, PreviewKind
 from starlette.requests import Request
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus, UnifiedPreviewBridge
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -228,8 +228,8 @@ async def test_57_turns_with_early_active_task_paginate_gaplessly(
 ) -> None:
     """57 turns with active turn #2 pinned at turns[0]: JS cursor must page
     through all 57 turns without skipping any, including concurrent inserts."""
-    from support import STATIC_URI as _STATIC
-    from support import run_web_module as _run_node
+    from tests.support import STATIC_URI as _STATIC
+    from tests.support import run_web_module as _run_node
 
     ledger = NikaLedger(tmp_path / "p57.db")
     bus = OutputEventBus(ledger)
@@ -377,7 +377,7 @@ async def test_legacy_non_object_payloads_replay_via_sse_and_history(
     """Executable contract for legacy non-object output_events payloads:
     string / list / number / null are wrapped as {'legacy': raw} without
     crashing SSE replay or /history, preserving the original value."""
-    from nika.http_sse import _sse_event_stream
+    from nika.web.http_sse import _sse_event_stream
 
     ledger = NikaLedger(tmp_path / "legacy_payloads.db")
     bus = OutputEventBus(ledger)
@@ -463,9 +463,9 @@ async def test_legacy_non_object_payloads_replay_via_sse_and_history(
 def _cycle_item(src: str, dst: str) -> dict[str, str]:
     return {
         "rule_id": "BCS014",
-        "file": f"@ROOT@/src/nika/{src}.py",
+        "file": f"@ROOT@/src/nika/{src}",
         "message": "dependency cycle detected",
-        "actual": f"{src}.py -> {dst}.py",
+        "actual": f"{src} -> {dst}",
         "severity": "violation",
     }
 
@@ -474,22 +474,22 @@ def test_bits_baseline_distinguishes_cycles_instead_of_global_count() -> None:
     """Different dependency cycles must never cancel via a global count."""
     mod = runpy.run_path(str(REPO_ROOT / "scripts" / "check_bits_baseline.py"))
     filter_new = cast(Callable[..., Any], mod["filter_new_violations"])
-    base = [_cycle_item("a", "b")]
-    different_cycle = [_cycle_item("c", "d")]
+    base = [_cycle_item("a.py", "b.py")]
+    different_cycle = [_cycle_item("c.py", "d.py")]
     new_v, _ = filter_new(base, different_cycle, REPO_ROOT)
     assert len(new_v) == 1, "distinct cycle was masked by global count!"
     # Representative edges of the SAME existing strongly connected component
-    # (delivery -> feishu vs delivery -> events) are not a new cycle.
-    same_a = [_cycle_item("delivery", "feishu")]
-    same_b = [_cycle_item("delivery", "events")]
+    # (runtime/scheduler <-> runtime/compact_ops) are not a new cycle.
+    same_a = [_cycle_item("runtime/scheduler.py", "runtime/compact_ops.py")]
+    same_b = [_cycle_item("runtime/compact_ops.py", "runtime/scheduler.py")]
     new_same, _ = filter_new(same_a, same_b, REPO_ROOT)
     assert new_same == []
 
 
 def test_feed_view_reset_clears_pagination_cursor() -> None:
     """Switching threads must not leak nextBeforeTurn from the previous thread."""
-    from support import STATIC_URI as _STATIC
-    from support import run_web_module as _run_node
+    from tests.support import STATIC_URI as _STATIC
+    from tests.support import run_web_module as _run_node
 
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
@@ -608,7 +608,7 @@ async def test_parallel_interleaved_tool_arg_fragments_coalesce_per_call(
 def test_repeated_substring_tool_name_fragments_are_not_deduped() -> None:
     """Repeated-suffix name chunks ('run_ab' + 'ab') must not be swallowed
     by prev.endswith(delta); empty chunks and cumulative snapshots still work."""
-    from nika.events import _compact_tool_arg_items, _merge_tool_name
+    from nika.runtime.events import _compact_tool_arg_items, _merge_tool_name
 
     assert _merge_tool_name("run_ab", "ab") == "run_abab"
     assert _merge_tool_name("get_", "et_") == "get_et_"

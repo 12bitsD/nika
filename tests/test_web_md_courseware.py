@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_plain_note_renders_without_toc_or_rich_assets() -> None:
@@ -292,11 +293,11 @@ async def test_real_browser_offline_math_mermaid_toc_and_svg(
 
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient
 
-    from nika.auth import SingleUserAuth
-    from nika.db import NikaLedger
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.storage.db import NikaLedger
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
 
     course = tmp_path / "course"
     (course / "figs").mkdir(parents=True)
@@ -544,7 +545,7 @@ from pathlib import Path
 import uvicorn
 from starlette.applications import Starlette
 from starlette.routing import Mount
-import nika.web_ui as web_ui
+import nika.web.web_ui as web_ui
 
 site = Path(sys.argv[1]).resolve()
 static_dir = Path(web_ui.__file__).resolve().parent / "static"
@@ -598,7 +599,7 @@ def _build_and_verify_wheel(tmp_path: Path) -> tuple[Path, Path]:
     assert build.returncode == 0, build.stderr.decode()
     wheel = next(dist.glob("nika-*.whl"))
 
-    css = (repo / "src/nika/static/vendor/katex.min.css").read_text(
+    css = (repo / "src/nika/web/static/vendor/katex.min.css").read_text(
         encoding="utf-8"
     )
     font_refs = sorted(set(re.findall(r"url\((fonts/[A-Za-z0-9_.-]+)\)", css)))
@@ -606,14 +607,14 @@ def _build_and_verify_wheel(tmp_path: Path) -> tuple[Path, Path]:
     with zipfile.ZipFile(wheel) as zf:
         names = set(zf.namelist())
         for rel in font_refs:
-            entry = "nika/static/vendor/" + rel
+            entry = "nika/web/static/vendor/" + rel
             assert entry in names, entry
             assert len(zf.read(entry)) > 100
         for lic in ("katex", "mermaid", "dompurify", "highlightjs", "marked"):
-            entry = f"nika/static/vendor/LICENSE-{lic}.txt"
+            entry = f"nika/web/static/vendor/LICENSE-{lic}.txt"
             assert entry in names, entry
             assert len(zf.read(entry)) > 200
-        katex_lic = zf.read("nika/static/vendor/LICENSE-katex.txt").decode(
+        katex_lic = zf.read("nika/web/static/vendor/LICENSE-katex.txt").decode(
             "utf-8"
         )
         assert "MIT License" in katex_lic and "Khan Academy" in katex_lic
@@ -636,9 +637,9 @@ def _build_and_verify_wheel(tmp_path: Path) -> tuple[Path, Path]:
     )
     assert install.returncode == 0, install.stderr.decode()
     assert (
-        install_dir / "nika/static/vendor/fonts/KaTeX_Main-Regular.woff2"
+        install_dir / "nika/web/static/vendor/fonts/KaTeX_Main-Regular.woff2"
     ).is_file()
-    assert (install_dir / "nika/static/vendor/LICENSE-katex.txt").is_file()
+    assert (install_dir / "nika/web/static/vendor/LICENSE-katex.txt").is_file()
     return repo, install_dir
 
 
@@ -685,7 +686,8 @@ async def _assert_browser_loads_installed_fonts(
     tmp_path: Path, base: str
 ) -> None:
     import websockets
-    from test_dashboard import _CdpClient
+
+    from tests.test_dashboard import _CdpClient
 
     proc, page_ws = await _launch_chrome_page_ws(
         tmp_path / "chrome-wheel-profile"

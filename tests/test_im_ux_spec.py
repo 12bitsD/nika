@@ -9,11 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from nextloop import FinishReason, ModelResponse
-from support import (
-    StaticModelProvider,
-    build_ledger_store,
-    make_scheduler_deps,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -23,19 +18,24 @@ from nika.contracts import (
     ReplyKind,
     ReplyTarget,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import _make_card_action_handler
-from nika.delivery import TaskDeliveryOwner
-from nika.events import OutputEventBus
-from nika.feishu import (
+from nika.im.feishu import (
     CardState,
     FeishuAdapter,
     FeishuInboundEvent,
     LiveStatusCardSession,
     RecordedFeishuTransport,
 )
-from nika.feishu_live import FeishuStateSyncListener, parse_lark_card_action
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.im.feishu_live import FeishuStateSyncListener, parse_lark_card_action
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 
 def _sync_event(
@@ -443,7 +443,7 @@ async def test_r11_r13_r14_card_steps_panel_and_live_status() -> None:
     """R11/R13/R14: 首步工具名与参数进折叠面板，流式输入与重试状态可见。"""
     from nextloop import PreviewKind
 
-    from nika.feishu import PreviewProgressBridge
+    from nika.im.feishu import PreviewProgressBridge
 
     now = [10.0]
     tx = RecordedFeishuTransport()
@@ -479,14 +479,14 @@ async def test_r11_r13_r14_card_steps_panel_and_live_status() -> None:
                 "index": 0,
                 "call_id": "c1",
                 "name_delta": "read",
-                "arguments_delta": '{"path": "src/nika/feishu.py"}',
+                "arguments_delta": '{"path": "src/nika/im/feishu.py"}',
             },
         )
     )
     await bridge.flush()
     texts = [t for *_, t in tx.patched_cards + tx.created_cards]
     assert any("正在生成回复" in t or "read" in t for t in texts)
-    from nika.feishu import CardMeta, _encode_action_card
+    from nika.im.feishu import CardMeta, _encode_action_card
 
     payload = _encode_action_card(
         "working",
@@ -497,7 +497,7 @@ async def test_r11_r13_r14_card_steps_panel_and_live_status() -> None:
     )
     assert "collapsible_panel" in payload
     assert "read" in payload
-    assert "src/nika/feishu.py" in payload
+    assert "src/nika/im/feishu.py" in payload
 
     tx2 = RecordedFeishuTransport()
     card2 = LiveStatusCardSession(
@@ -528,7 +528,7 @@ def test_r12_preview_mapping_preserves_parallel_tool_index_and_args() -> None:
     """R12: Web SSE 的 tool_call 步骤保留 index 与参数摘要，并行工具不串台。"""
     from nextloop import PreviewKind
 
-    from nika.events import UnifiedPreviewBridge
+    from nika.runtime.events import UnifiedPreviewBridge
 
     mapped = UnifiedPreviewBridge._map_preview(
         _preview(
@@ -553,7 +553,7 @@ def test_r12_preview_mapping_preserves_parallel_tool_index_and_args() -> None:
 
 async def test_r15_r16_trailing_flush_and_transient_rate_limit() -> None:
     """R15/R16: 2s 节流保留最后一帧；瞬时限流不触发重复发卡。"""
-    from nika.feishu import PreviewProgressBridge
+    from nika.im.feishu import PreviewProgressBridge
 
     class _FlakyTx(RecordedFeishuTransport):
         def __init__(self) -> None:
@@ -601,7 +601,7 @@ def test_r17_r18_r19_step_tracker_traces_pacing_and_snapshot() -> None:
         ToolCallTrace,
     )
 
-    from nika.progress import StepTracker, summarize_tool_args
+    from nika.core.progress import StepTracker, summarize_tool_args
 
     cmd = "pytest tests/test_im_ux_spec.py -q"
     assert (
@@ -679,8 +679,8 @@ async def test_r21_r29_approval_brief_shows_tool_args_and_child_context(
     from nextloop import EventType, NewEvent, SurfaceOp
 
     from nika.contracts import ReportStatus, TaskStatus
-    from nika.delivery import TaskDeliveryOwner
-    from nika.progress import build_approval_brief
+    from nika.core.progress import build_approval_brief
+    from nika.runtime.delivery import TaskDeliveryOwner
 
     storage = build_ledger_store(tmp_path / "r21.db")
     tx = RecordedFeishuTransport()
@@ -699,7 +699,7 @@ async def test_r21_r29_approval_brief_shows_tool_args_and_child_context(
             )
         )
         from nika.contracts import TaskKind
-        from nika.db import ChildTaskSpec
+        from nika.storage.db import ChildTaskSpec
 
         child = await storage.ledger.create_child_task(
             ChildTaskSpec(
@@ -780,7 +780,7 @@ async def test_r21_r29_approval_brief_shows_tool_args_and_child_context(
 def test_r22_r23_r24_card_form_note_nicknames_and_handoff_banner() -> None:
     """R22/R23/R24: 表单附言透传、分身中文昵称与待批徽标、转交横幅。"""
     from nika.contracts import StateSyncState
-    from nika.feishu import build_cardkit2_payload
+    from nika.im.feishu import build_cardkit2_payload
 
     ctl = parse_lark_card_action(
         {
@@ -832,7 +832,7 @@ async def test_r25_r26_shared_card_board_keeps_parent_and_child_steps() -> None:
     """R25/R26: 主分身与子分身/盲审共享卡片时，步骤面板不互相覆盖且标明身份。"""
     from nextloop import PreviewKind
 
-    from nika.feishu import PreviewProgressBridge
+    from nika.im.feishu import PreviewProgressBridge
 
     tx = RecordedFeishuTransport()
     card = LiveStatusCardSession(
@@ -863,7 +863,7 @@ async def test_r25_r26_shared_card_board_keeps_parent_and_child_steps() -> None:
                 "channel": "tool_call",
                 "index": 0,
                 "name_delta": "read",
-                "arguments_delta": '{"path": "src/nika/scheduler.py"}',
+                "arguments_delta": '{"path": "src/nika/runtime/scheduler.py"}',
             },
         )
     )
@@ -889,7 +889,7 @@ async def test_r25_r26_shared_card_board_keeps_parent_and_child_steps() -> None:
     meta = await card._card_meta(CardState.RUNNING, "")
     joined = "\n".join(meta.steps)
     assert "message_peer" in joined
-    assert "可达鸭" in joined and "src/nika/scheduler.py" in joined
+    assert "可达鸭" in joined and "src/nika/runtime/scheduler.py" in joined
     assert "耿鬼 盲审" in joined and "grep" in joined
 
 
@@ -897,8 +897,8 @@ async def test_r31_web_attachments_are_formatted_into_prompt(
     tmp_path: Path,
 ) -> None:
     """R31: Web 上传附件不再被静默丢弃，统一拼接入站提示词。"""
-    from nika.attachments import AttachmentStore
-    from nika.http_client_api import _web_envelope
+    from nika.core.attachments import AttachmentStore
+    from nika.web.http_client_api import _web_envelope
 
     store = AttachmentStore(tmp_path / "atts")
     ref = store.save_bytes("web:t1", "error.log", "text/plain", b"boom")
@@ -926,7 +926,7 @@ async def test_r31_web_attachments_are_formatted_into_prompt(
 
 def test_r32_lark_cli_normalization_preserves_media_type() -> None:
     """R32: lark_cli_event 桥接保留真实 message_type 与 content JSON。"""
-    from nika.feishu_live import _normalize_lark_cli_message
+    from nika.im.feishu_live import _normalize_lark_cli_message
 
     out = _normalize_lark_cli_message(
         {
@@ -952,7 +952,7 @@ async def test_r33_vision_provider_expands_images_and_falls_back(
     import httpx
     from nextloop import CandidateRequest, Message
 
-    from nika.models import VisionModelProvider
+    from nika.models.models import VisionModelProvider
 
     img = tmp_path / "shot.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
@@ -1022,8 +1022,8 @@ async def test_r34_r38_feishu_media_edge_cases(tmp_path: Path) -> None:
     """R34–R38: post 图文顺序、语音无 ASR 提示、合并转发边界、贴纸与视频下载。"""
     import json
 
-    from nika.attachments import AttachmentStore
-    from nika.feishu_live import parse_feishu_multimodal_message
+    from nika.core.attachments import AttachmentStore
+    from nika.im.feishu_live import parse_feishu_multimodal_message
 
     atts = AttachmentStore(tmp_path / "atts")
 
@@ -1161,11 +1161,11 @@ async def test_r41_r48_feishu_slash_commands_and_dm_new_topic(
         assert thread is not None and thread.workspace == "nika-bot"
 
         tx.created_cards.clear()
-        await _send("om_path", "/src/nika/feishu.py")
+        await _send("om_path", "/src/nika/im/feishu.py")
         await sched.drain()
         assert provider.requests
         last_prompt = provider.requests[-1].messages[-1].content or ""
-        assert "/src/nika/feishu.py" in last_prompt
+        assert "/src/nika/im/feishu.py" in last_prompt
 
         await _send("om_new", "/new")
         old_thread = await storage.ledger.get_thread("feishu:dm:oc_dm")
@@ -1187,12 +1187,12 @@ async def test_r44_r45_r47_reply_anchor_and_thread_consistency(
     tmp_path: Path,
 ) -> None:
     """R44/R45/R47: 引用回复不拆话题、带原文锚点与群上下文，卡片回复原消息。"""
-    from nika.attachments import AttachmentStore
+    from nika.core.attachments import AttachmentStore
     from nika.daemon.assembly import _feishu_sender_and_message
-    from nika.feishu import GroupContextMessage, derive_feishu_thread_key
-    from nika.feishu_hydrate import enrich_feishu_inbound_context
-    from nika.feishu_live import parse_feishu_multimodal_message
-    from nika.webhook_ingress import _parse_feishu_event
+    from nika.im.feishu import GroupContextMessage, derive_feishu_thread_key
+    from nika.im.feishu_hydrate import enrich_feishu_inbound_context
+    from nika.im.feishu_live import parse_feishu_multimodal_message
+    from nika.im.webhook_ingress import _parse_feishu_event
 
     raw_msg = {
         "message_id": "om_reply_1",
@@ -1291,7 +1291,7 @@ async def test_r44_r45_r47_reply_anchor_and_thread_consistency(
 
 async def test_r51_r52_r58_doc_link_prehydration_bounded_and_deduped() -> None:
     """R51/R52/R58: 入站飞书文档链接自动预注水标题与 H2，去重、限量、失败不阻塞。"""
-    from nika.feishu_hydrate import extract_doc_links, hydrate_feishu_docs
+    from nika.im.feishu_hydrate import extract_doc_links, hydrate_feishu_docs
 
     text = (
         "看下 https://xxx.feishu.cn/docx/doxcnABC123 和 "
@@ -1327,7 +1327,7 @@ async def test_r51_r52_r58_doc_link_prehydration_bounded_and_deduped() -> None:
 
 async def test_r53_comment_anchor_sliced_from_real_doc() -> None:
     """R53: 评论事件没带 anchor_paragraphs 时，按引用句从文档切出前后 ±2 段。"""
-    from nika.feishu_hydrate import hydrate_comment_anchor
+    from nika.im.feishu_hydrate import hydrate_comment_anchor
 
     doc = "\n\n".join(f"第{i}段内容" for i in range(1, 8))
     doc = doc.replace("第4段内容", "第4段包含需要修改的核心指标口径说明")
@@ -1360,9 +1360,9 @@ async def test_r54_r56_r59_doc_edit_receipt_and_comment_delivery(
     from nextloop import FinalMessage
 
     from nika.contracts import SpecialistId, TaskKind
-    from nika.delivery import TaskDeliveryOwner
-    from nika.feishu import clean_comment_plain_text
-    from nika.feishu_doc import register_feishu_doc_tools
+    from nika.im.feishu import clean_comment_plain_text
+    from nika.im.feishu_doc import register_feishu_doc_tools
+    from nika.runtime.delivery import TaskDeliveryOwner
 
     assert (
         clean_comment_plain_text("**加粗** 和 [链接](https://a.com)\n第二行")
@@ -1452,7 +1452,7 @@ def test_r55_wiki_unchanged_receipt_uses_canonical_rev_format() -> None:
 
     receipt = "📝 Wiki: 0h:projects/nika.md · rev a1b2c3d (unchanged)"
     assert re.search(r"^📝 Wiki: .+ · rev [0-9a-f]+", receipt)
-    from nika.wiki import format_unchanged_receipt
+    from nika.memory.wiki import format_unchanged_receipt
 
     actual = format_unchanged_receipt("0h", "projects/nika.md", "a1b2c3d")
     assert actual == receipt
@@ -1460,8 +1460,8 @@ def test_r55_wiki_unchanged_receipt_uses_canonical_rev_format() -> None:
 
 def test_r61_r62_r63_r64_feishu_markdown_adapter_and_chunking() -> None:
     """R61–R64: 宽表转列表、HTML 清理、长代码折叠面板、超长安全分片。"""
-    from nika.feishu import build_cardkit2_payload
-    from nika.feishu_markdown import adapt_feishu_markdown, chunk_feishu_text
+    from nika.im.feishu import build_cardkit2_payload
+    from nika.im.feishu_markdown import adapt_feishu_markdown, chunk_feishu_text
 
     wide_table = (
         "| 方案 | 延迟 | 复杂度 | 推荐 |\n"
@@ -1504,7 +1504,7 @@ async def test_r65_r67_telemetry_footer_and_receipt_placement(
     """R65/R67: 最终卡片底部 note 展示耗时/步数/缓存与回执，正文保持干净。"""
     from nextloop import FinalMessage, TimingSource, TurnTrace
 
-    from nika.progress import format_turn_telemetry
+    from nika.core.progress import format_turn_telemetry
 
     trace = TurnTrace(
         session_id="s1",
@@ -1572,7 +1572,7 @@ async def test_r71_r79_outbound_attachments_web_and_feishu(
     """R71–R79: 产出图片/文件落库广播 Web 预览，飞书上传图片/文件并防路径越界。"""
     from nextloop import FinalMessage
 
-    from nika.outbound import collect_outbound_files
+    from nika.im.outbound import collect_outbound_files
 
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -1593,7 +1593,7 @@ async def test_r71_r79_outbound_attachments_web_and_feishu(
     assert [p.name for p in files] == ["chart.png", "report.pdf"]
 
     storage = build_ledger_store(tmp_path / "r71.db")
-    from nika.attachments import AttachmentStore
+    from nika.core.attachments import AttachmentStore
 
     atts = AttachmentStore(tmp_path / "atts")
     tx = RecordedFeishuTransport()
@@ -1642,7 +1642,7 @@ async def test_r71_r79_outbound_attachments_web_and_feishu(
 
 def test_r78_svg_sent_as_file_not_broken_image() -> None:
     """R78: SVG 在飞书按文件发送，避免 image_key 不支持导致丢图。"""
-    from nika.outbound import is_native_feishu_image
+    from nika.im.outbound import is_native_feishu_image
 
     assert is_native_feishu_image("a.png", "image/png") is True
     assert is_native_feishu_image("a.svg", "image/svg+xml") is False
@@ -1732,7 +1732,7 @@ async def test_r83_r89_stop_is_not_error_and_failure_has_retry(
         assert last[2] == "error"
         assert "限流" in last[4]
         assert fake_secret not in last[4]
-        from nika.feishu import CardMeta, _encode_action_card
+        from nika.im.feishu import CardMeta, _encode_action_card
 
         err_meta = CardMeta(thread_key="feishu:dm:oc_r83", state="error")
         card_json = _encode_action_card(last[4], err_meta)
@@ -1747,7 +1747,7 @@ async def test_r84_r86_interrupted_card_resume_button_and_control(
 ) -> None:
     """R84–R86: 中断卡片渲染「一键续跑」按钮，点击走 RESUME 控制真正拉起续跑。"""
     from nika.contracts import TaskStatus
-    from nika.feishu import CardMeta, _encode_action_card
+    from nika.im.feishu import CardMeta, _encode_action_card
 
     tk = "feishu:dm:oc_r84"
     card_json = _encode_action_card(
@@ -1803,7 +1803,7 @@ async def test_r84_r86_interrupted_card_resume_button_and_control(
 
 def test_r87_pocket_escalation_carries_source_header() -> None:
     """R87: Pocket 升级飞书通知带来源标题与 todo_id，默认完成仍保持静默。"""
-    from nika.pocket import _should_escalate, format_pocket_escalation
+    from nika.im.pocket import _should_escalate, format_pocket_escalation
 
     target = ReplyTarget(
         kind=ReplyKind.POCKET_CALLBACK,
@@ -1812,7 +1812,7 @@ def test_r87_pocket_escalation_carries_source_header() -> None:
         notify_channel_id="oc_dm",
         metadata={"todo_id": "todo_42"},
     )
-    from nika.pocket import PocketCallbackNotice
+    from nika.im.pocket import PocketCallbackNotice
 
     normal = PocketCallbackNotice(target, "跑完了", "")
     assert _should_escalate(normal) is False
@@ -1825,7 +1825,7 @@ def test_r87_pocket_escalation_carries_source_header() -> None:
 
 def test_r95_card_payload_size_guard() -> None:
     """R95: 折叠面板与步骤行有界，单卡片 JSON 不超飞书 30KB 上限。"""
-    from nika.feishu import build_cardkit2_payload
+    from nika.im.feishu import build_cardkit2_payload
 
     huge_panel = ("超大附件预览", "x" * 40000)
     card = build_cardkit2_payload(
@@ -1875,7 +1875,7 @@ async def test_final_c1_vision_preserves_tools_history_and_tool_response(
         ToolSpec,
     )
 
-    from nika.models import VisionModelProvider
+    from nika.models.models import VisionModelProvider
 
     img = tmp_path / "err.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nerr")
@@ -1966,8 +1966,8 @@ async def test_final_c2_cli_real_schema_text_post_media_and_reply(
     tmp_path: Path,
 ) -> None:
     """C2: 真实 lark-cli schema：{开头文本不丢、reply_to 映射、媒体补拉 key。"""
-    from nika.attachments import AttachmentStore
-    from nika.feishu_live import (
+    from nika.core.attachments import AttachmentStore
+    from nika.im.feishu_live import (
         _normalize_lark_cli_message,
         parse_cli_inbound_with_transport,
     )
@@ -2053,7 +2053,7 @@ async def test_final_c2_cli_real_schema_text_post_media_and_reply(
 
 def test_final_c3_card2_form_names_caption_footer_and_utf8_budget() -> None:
     """C3: Card 2.0 表单按钮唯一 name、notation 页脚、UTF-8 字节预算与超大错误码。"""
-    from nika.feishu import _is_permanent_card_error, build_cardkit2_payload
+    from nika.im.feishu import _is_permanent_card_error, build_cardkit2_payload
 
     card = build_cardkit2_payload(
         "等你拍板",
@@ -2110,7 +2110,7 @@ def test_final_c4_redact_env_headers_dicts_urls() -> None:
 
 async def test_final_i1_sync_keeps_steps_footer_clears_notes() -> None:
     """I1: 状态同步保留步骤/页脚；新卡片不带旧横幅；终态后迟到进度不回跳。"""
-    from nika.progress import StepTracker
+    from nika.core.progress import StepTracker
 
     tk = "feishu:dm:oc_i1"
     tx = RecordedFeishuTransport()
@@ -2217,7 +2217,7 @@ async def test_final_i2_double_decide_notice_and_concurrent_serialization(
 
 def test_final_i4_cli_card_action_preserves_form_value() -> None:
     """I4: lark-cli 卡片回调保留 form_value JSON 字符串。"""
-    from nika.feishu_live import _normalize_lark_cli_card_action
+    from nika.im.feishu_live import _normalize_lark_cli_card_action
 
     action_val = json.dumps(
         {"action": "decide", "decision": "approve", "thread_key": "tk"}
@@ -2311,7 +2311,7 @@ async def test_cli_bridge_degrades_when_card_unsubscribed() -> None:
     import io
     from typing import cast
 
-    from nika.feishu_live import CliEventProcessFactory, FeishuCliEventBridge
+    from nika.im.feishu_live import CliEventProcessFactory, FeishuCliEventBridge
 
     class _MsgProc:
         def __init__(self) -> None:
@@ -2402,7 +2402,7 @@ async def test_model_switch_store_and_routing_provider_next_turn(
     """切模型持久化到 ModelRouteStore，下一轮生效且重启不丢。"""
     from nika.config import ModelEntry
     from nika.model_routes import ModelRouteStore
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
 
     store = ModelRouteStore(tmp_path / "model_routes.toml")
     calls: list[str] = []
@@ -2477,11 +2477,11 @@ async def test_feishu_model_slash_command_and_http_api(
     """飞书 /model 与 Web /api/threads/{tk}/model 双端切模型并广播状态。"""
     import httpx
 
-    from nika.auth import SingleUserAuth
     from nika.config import ModelEntry
-    from nika.http_app import HttpDaemonDeps, create_http_app
     from nika.model_routes import ModelRouteStore
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
 
     store = ModelRouteStore(tmp_path / "routes.toml")
     models = {
@@ -2577,8 +2577,8 @@ def test_auth_cli_accepts_six_digit_pin(tmp_path: Path) -> None:
 
     import pytest
 
-    from nika.auth import SingleUserAuth
     from nika.ops import _cmd_auth
+    from nika.web.auth import SingleUserAuth
 
     ns = argparse.Namespace(
         home=str(tmp_path), password="739104", auth_action="init"
@@ -2598,7 +2598,7 @@ def test_telemetry_synthesized_before_turn_end() -> None:
     """单步回复在 TURN_END 落库前也能从 ModelCallTrace 合成耗时/缓存页脚。"""
     from nextloop import ModelCallTrace, ModelUsage, TimingSource
 
-    from nika.progress import telemetry_from_traces
+    from nika.core.progress import telemetry_from_traces
 
     call = ModelCallTrace(
         session_id="s",
@@ -2630,7 +2630,7 @@ async def test_telemetry_reads_recovery_log_and_shows_model() -> None:
     """遥测必须读完整事件流 load_recovery（load_surface 不含 attempt/turn）。"""
     from nextloop import Event, EventType, NewEvent
 
-    from nika.progress import latest_turn_telemetry
+    from nika.core.progress import latest_turn_telemetry
 
     events = [
         NewEvent(event_type=EventType.TURN_START, turn=1, step=0),
@@ -2772,7 +2772,7 @@ def test_load_nika_config_merges_model_catalog_overlay(tmp_path: Path) -> None:
     """load_nika_config 合并 model_catalog.toml：新增、删除墓碑、默认继承。"""
     from nika.config import load_nika_config
     from nika.model_catalog import CatalogEntry, ModelCatalogStore
-    from nika.models import configured_model_alias
+    from nika.models.models import configured_model_alias
 
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
@@ -2820,7 +2820,7 @@ async def test_routing_provider_live_model_crud_and_remote_fetch(
     from nika.config import ModelEntry, ProviderEntry, load_nika_config
     from nika.model_catalog import ModelCatalogStore
     from nika.model_routes import ModelRouteStore
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
 
     cfg = replace(
         load_nika_config(tmp_path / "absent.toml"),
@@ -2895,7 +2895,7 @@ async def test_routing_provider_live_model_crud_and_remote_fetch(
             200, json={"data": [{"id": "gpt-6.2-sol"}, {"id": "grok-4.7"}]}
         )
     )
-    from nika.models import _default_remote_fetcher
+    from nika.models.models import _default_remote_fetcher
 
     listed = await _default_remote_fetcher(
         cfg.providers["free_tokens"],
@@ -2913,16 +2913,16 @@ async def test_http_model_catalog_crud_api(tmp_path: Path) -> None:
 
     import httpx
 
-    from nika.auth import SingleUserAuth
     from nika.config import (
         ModelEntry,
         ProviderEntry,
         load_nika_config,
     )
-    from nika.http_app import HttpDaemonDeps, create_http_app
     from nika.model_catalog import ModelCatalogStore
     from nika.model_routes import ModelRouteStore
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
 
     cfg = replace(
         load_nika_config(tmp_path / "absent.toml"),
@@ -3019,10 +3019,10 @@ async def test_feishu_model_config_subcommands(tmp_path: Path) -> None:
         ProviderEntry,
         load_nika_config,
     )
-    from nika.feishu_commands import HELP_TEXT
     from nika.model_catalog import ModelCatalogStore
     from nika.model_routes import ModelRouteStore
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
+    from nika.runtime.feishu_commands import HELP_TEXT
 
     cfg = replace(
         load_nika_config(tmp_path / "absent.toml"),
@@ -3164,7 +3164,7 @@ def test_im_settings_store_and_config_overlay(tmp_path: Path) -> None:
 
 def test_im_diagnostics_gives_actionable_console_hints() -> None:
     """自检明确区分消息事件与卡片回调缺失，给出飞书后台点击路径并脱敏。"""
-    from nika.im_health import build_im_diagnostics
+    from nika.im.im_health import build_im_diagnostics
 
     report = build_im_diagnostics(
         enabled=True,
@@ -3190,9 +3190,9 @@ async def test_http_im_settings_api_and_hot_reconnect(tmp_path: Path) -> None:
     """Web /api/im/status 与 /api/im/config 保存后触发热重连且无需重启。"""
     import httpx
 
-    from nika.auth import SingleUserAuth
-    from nika.http_app import HttpDaemonDeps, create_http_app
     from nika.im_settings import ImSettingsStore
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
 
     store = ImSettingsStore(tmp_path / "im_settings.toml")
     reconnects: list[dict[str, Any]] = []
@@ -3270,7 +3270,7 @@ async def test_http_im_settings_api_and_hot_reconnect(tmp_path: Path) -> None:
 async def test_feishu_burst_batcher_merges_rapid_text_and_media() -> None:
     """飞书连发：0.8s 窗口内同会话多段文字/多图合并一轮；斜杠命令立即直通。"""
     from nika.contracts import AttachmentRef
-    from nika.feishu_burst import FeishuBurstBatcher
+    from nika.im.feishu_burst import FeishuBurstBatcher
 
     delivered: list[FeishuInboundEvent] = []
 
@@ -3351,10 +3351,10 @@ async def test_feishu_picker_cards_for_model_and_agent(tmp_path: Path) -> None:
     """飞书 /agent 与 /model 无参数时发可点击选择卡，点模型按钮直接切换。"""
     from nika.config import ModelEntry
     from nika.contracts import ControlActionKind
-    from nika.feishu import build_cardkit2_payload
-    from nika.feishu_live import parse_lark_card_action
+    from nika.im.feishu import build_cardkit2_payload
+    from nika.im.feishu_live import parse_lark_card_action
     from nika.model_routes import ModelRouteStore
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
 
     router = RoutingModelProvider(
         models={
@@ -3441,7 +3441,7 @@ async def test_feishu_set_home_binds_and_routes_schedules(
 ) -> None:
     """飞书 /set-home 绑定默认投递会话，定时任务动态路由到该会话，可解绑。"""
     from nika.im_settings import ImSettingsStore
-    from nika.schedules import ScheduleRunner
+    from nika.watch.schedules import ScheduleRunner
 
     store = ImSettingsStore(tmp_path / "im_settings.toml")
     storage = build_ledger_store(tmp_path / "home.db")
@@ -3477,7 +3477,7 @@ async def test_feishu_set_home_binds_and_routes_schedules(
             sched.ingest,
             home_channel_resolver=lambda: store.load().home_channel_id,
         )
-        from nika.ledger_records import ScheduleRecord
+        from nika.storage.ledger_records import ScheduleRecord
 
         rec = ScheduleRecord(
             schedule_id="sch_1",
@@ -3514,7 +3514,7 @@ def test_select_feishu_transport_reads_env_credentials(tmp_path: Path) -> None:
 
     from nika.config import load_nika_config
     from nika.daemon.assembly import _feishu_allowlist, _select_feishu_transport
-    from nika.feishu import LarkApiFeishuTransport
+    from nika.im.feishu import LarkApiFeishuTransport
 
     base = load_nika_config(tmp_path / "absent.toml")
     cfg = replace(
@@ -3540,7 +3540,7 @@ def test_select_feishu_transport_reads_env_credentials(tmp_path: Path) -> None:
 
 
 def test_builtin_packs_have_no_max_steps_and_default_970k_context() -> None:
-    from support import load_integration_packs
+    from tests.support import load_integration_packs
 
     packs = load_integration_packs(NikaToolRuntime())
     assert len(packs) == 6
@@ -3554,9 +3554,9 @@ async def test_control_switch_state_sync_does_not_bind_foreign_task(
     tmp_path: Path,
 ) -> None:
     from nextloop import CandidateRequest
-    from support import make_minimal_packs
 
     from nika.contracts import SpecialistId
+    from tests.support import make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "switch_iso.db")
     started = asyncio.Event()
@@ -3628,8 +3628,6 @@ async def test_control_switch_state_sync_does_not_bind_foreign_task(
 async def test_model_context_window_roundtrip_and_loop_config_passthrough(
     tmp_path: Path,
 ) -> None:
-    from support import load_integration_packs, make_scheduler_deps
-
     from nika.config import ModelEntry, ProviderEntry
     from nika.contracts import SpecialistId
     from nika.model_catalog import (
@@ -3637,7 +3635,8 @@ async def test_model_context_window_roundtrip_and_loop_config_passthrough(
         ModelCatalogStore,
         validate_catalog_entry,
     )
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
+    from tests.support import load_integration_packs, make_scheduler_deps
 
     store = ModelCatalogStore(tmp_path / "model_catalog.toml")
     default_entry = validate_catalog_entry(
@@ -3722,7 +3721,7 @@ async def test_dreaming_digests_memory_without_archiving_idle_threads(
 ) -> None:
     from nextloop import EventType, NewEvent, SurfaceOp
 
-    from nika.dreaming import DreamingEngine, DreamingProposal
+    from nika.daemon.dreaming import DreamingEngine, DreamingProposal
 
     bundle = build_ledger_store(tmp_path / "dream_keep.db")
     mem_dir = tmp_path / "memory"
@@ -3783,7 +3782,7 @@ async def test_dreaming_digests_memory_without_archiving_idle_threads(
 async def test_unarchive_control_restores_thread_to_default_list(
     tmp_path: Path,
 ) -> None:
-    from support import make_minimal_packs
+    from tests.support import make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "unarchive.db")
     sched = NikaScheduler(
@@ -3838,10 +3837,10 @@ async def test_consult_and_ingress_emit_live_prompt_and_report_events(
     from dataclasses import replace
 
     from nextloop import ToolCall
-    from support import ScriptedModelProvider, make_minimal_packs
 
     from nika.contracts import SpecialistId, TaskKind
-    from nika.http_client_api import _visible_turn_dicts
+    from nika.web.http_client_api import _visible_turn_dicts
+    from tests.support import ScriptedModelProvider, make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "consult_feed.db")
     provider = ScriptedModelProvider(
@@ -3952,9 +3951,9 @@ async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
     from dataclasses import replace
 
     from nextloop import ToolCall
-    from support import ScriptedModelProvider, make_minimal_packs
 
     from nika.contracts import SpecialistId
+    from tests.support import ScriptedModelProvider, make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "dispatch_feed.db")
     provider = ScriptedModelProvider(
@@ -4035,8 +4034,11 @@ async def test_thread_custom_title_persists_and_auto_title_truncates_to_20(
 ) -> None:
     import pytest
 
-    from nika.db import NikaLedger
-    from nika.ledger_records import THREAD_TITLE_MAX, display_thread_title
+    from nika.storage.db import NikaLedger
+    from nika.storage.ledger_records import (
+        THREAD_TITLE_MAX,
+        display_thread_title,
+    )
 
     db_path = tmp_path / "titles.db"
     ledger = NikaLedger(db_path)
@@ -4094,7 +4096,7 @@ async def test_session_ctl_find_inspect_and_rename_by_title(
 ) -> None:
     bundle = build_ledger_store(tmp_path / "session_names.db")
     runtime = NikaToolRuntime()
-    from nika.sessions import register_session_tools
+    from nika.runtime.sessions import register_session_tools
 
     register_session_tools(runtime, bundle.store, bundle.ledger)
     try:
@@ -4176,9 +4178,8 @@ async def test_session_ctl_find_inspect_and_rename_by_title(
 
 
 async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
-    from support import make_minimal_packs
-
-    from nika.feishu_commands import handle_feishu_slash_command
+    from nika.runtime.feishu_commands import handle_feishu_slash_command
+    from tests.support import make_minimal_packs
 
     bundle = build_ledger_store(tmp_path / "feishu_rename.db")
     sched = NikaScheduler(
@@ -4217,7 +4218,7 @@ async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
 
 def test_cardkit2_payload_avoids_v1_action_containers() -> None:
     """Card 2.0 rejects `"tag": "action"` (Feishu 230099); use column_set."""
-    from nika.feishu import build_cardkit2_payload
+    from nika.im.feishu import build_cardkit2_payload
 
     def _walk(node: Any) -> list[dict[str, Any]]:
         if isinstance(node, dict):
@@ -4243,7 +4244,7 @@ def test_cardkit2_payload_avoids_v1_action_containers() -> None:
     for state, expected_actions in expected_by_state.items():
         card = build_cardkit2_payload(
             "状态正文",
-            steps=["✓ read src/nika/feishu.py"],
+            steps=["✓ read src/nika/im/feishu.py"],
             thread_key="feishu:dm:oc_v2",
             state=state,
             approval_id="appr_1",
@@ -4280,7 +4281,7 @@ async def test_feishu_card_streams_only_final_reply_not_step_narration() -> None
     """Intermediate assistant deltas between tools must never hit Feishu."""
     from nextloop import PreviewKind
 
-    from nika.feishu import PreviewProgressBridge
+    from nika.im.feishu import PreviewProgressBridge
 
     now = [20.0]
     tx = RecordedFeishuTransport()
@@ -4318,7 +4319,7 @@ async def test_feishu_card_streams_only_final_reply_not_step_narration() -> None
                     "index": 0,
                     "call_id": f"c_{step}",
                     "name_delta": tool_name,
-                    "arguments_delta": '{"path":"src/nika/scheduler.py"}',
+                    "arguments_delta": '{"path":"src/nika/runtime/scheduler.py"}',
                 },
             )
         )
@@ -4338,8 +4339,8 @@ async def test_real_card2_callback_envelope_e2e_decide_and_cli(
 ) -> None:
     """Real Feishu card.action.trigger v2 + lark-cli envelopes reach scheduler."""
     from nika.contracts import ReportStatus, TaskStatus
-    from nika.feishu import CardMeta, _encode_action_card
-    from nika.feishu_live import _normalize_lark_cli_card_action
+    from nika.im.feishu import CardMeta, _encode_action_card
+    from nika.im.feishu_live import _normalize_lark_cli_card_action
 
     tk = "feishu:dm:oc_card2_real"
     storage = build_ledger_store(tmp_path / "card2_cb.db")
