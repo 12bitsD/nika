@@ -235,7 +235,7 @@ def _stream_item_nbytes(
 def _merge_tool_name(prev: str, delta: str) -> str:
     if not prev:
         return delta
-    if not delta or prev.endswith(delta):
+    if not delta:
         return prev
     if delta.startswith(prev):
         return delta

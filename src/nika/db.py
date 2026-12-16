@@ -2716,39 +2716,31 @@ class NikaLedger:
             if seen is not None and str(seen["task_id"]):
                 return self._get_task_locked(str(seen["task_id"]))
             now = utc_now()
+            prompt = f"[从中断任务 {row['task_id']} 续跑] {row['prompt']}"
+            if note.strip():
+                prompt += f"\n[续跑补充] {note.strip()}"
+            src = normalize_source(source)
             origin_call_id = str(row["origin_call_id"] or "")
             parent_task_id = str(row["parent_task_id"] or "")
-            is_wake = origin_call_id.startswith("peer_reply_") and bool(
-                parent_task_id
-            )
-            retry_sql = "wake_retries = wake_retries + 1, " if is_wake else ""
+            if origin_call_id.startswith("peer_reply_") and parent_task_id:
+                return self._resume_wake_locked(
+                    conn, row, event_id, prompt, src, now
+                )
             conn.execute(
                 "UPDATE tasks SET status = 'failed', "
-                f"{retry_sql}"
                 "waiting_approval_json = '', updated_at = ? "
                 "WHERE task_id = ? AND status = 'interrupted'",
                 (now, row["task_id"]),
             )
-            if is_wake:
-                conn.execute(
-                    "UPDATE tasks SET reply_delivered_at = "
-                    "COALESCE(reply_delivered_at, ?), reply_claimed_at = NULL "
-                    "WHERE task_id = ? AND async_wait = 1",
-                    (now, parent_task_id),
-                )
             conn.execute(
                 "UPDATE threads SET active_task_id = NULL, updated_at = ? "
                 "WHERE active_task_id = ?",
                 (now, row["task_id"]),
             )
-            prompt = f"[从中断任务 {row['task_id']} 续跑] {row['prompt']}"
-            if note.strip():
-                prompt += f"\n[续跑补充] {note.strip()}"
             target = (
                 _decode_target(row["reply_target_json"])
                 or ReplyTarget(ReplyKind.WEB_ONLY)
             )
-            src = normalize_source(source)
             envelope = IngressEnvelope(
                 event_id, src, thread_key, prompt, target
             )
@@ -2761,6 +2753,72 @@ class NikaLedger:
             )
 
         return await self._run_write(_resume)
+
+    def _resume_wake_locked(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        event_id: str,
+        prompt: str,
+        src: str,
+        now: str,
+    ) -> TaskRecord | None:
+        """Resume an interrupted peer_reply_ wake without double-counting or
+        bypassing its persistent retry budget (set_task_status already
+        charged wake_retries when the wake became INTERRUPTED)."""
+        task_id = str(row["task_id"])
+        thread_key = str(row["thread_key"])
+        specialist = str(row["specialist"])
+        retries = int(row["wake_retries"] or 0)
+        if retries > MAX_ASYNC_WAKE_RETRIES:
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', "
+                "waiting_approval_json = '', updated_at = ? "
+                "WHERE task_id = ? AND status = 'interrupted'",
+                (now, task_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET reply_delivered_at = "
+                "COALESCE(reply_delivered_at, ?), reply_claimed_at = NULL "
+                "WHERE task_id = ? AND async_wait = 1",
+                (now, str(row["parent_task_id"])),
+            )
+            conn.execute(
+                "UPDATE threads SET active_task_id = NULL, updated_at = ? "
+                "WHERE active_task_id = ?",
+                (now, task_id),
+            )
+            return None
+        conn.execute(
+            "UPDATE tasks SET status = 'queued', prompt = ?, "
+            "waiting_approval_json = '', updated_at = ? "
+            "WHERE task_id = ? AND status = 'interrupted'",
+            (prompt, now, task_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET reply_delivered_at = "
+            "COALESCE(reply_delivered_at, ?), reply_claimed_at = NULL "
+            "WHERE task_id = ? AND async_wait = 1",
+            (now, str(row["parent_task_id"])),
+        )
+        conn.execute(
+            "UPDATE threads SET active_task_id = NULL, updated_at = ? "
+            "WHERE active_task_id = ?",
+            (now, task_id),
+        )
+        target = (
+            _decode_target(row["reply_target_json"])
+            or ReplyTarget(ReplyKind.WEB_ONLY)
+        )
+        self._record_ingress_event_locked(
+            IngressEnvelope(event_id, src, thread_key, prompt, target),
+            task_id,
+            now,
+        )
+        self._bind_active_thread_locked(
+            thread_key, task_id, now, source=src, focus_specialist=specialist
+        )
+        return self._require_task_locked(task_id)
 
     async def accept_ingress(
         self, envelope: IngressEnvelope

@@ -602,3 +602,30 @@ async def test_parallel_interleaved_tool_arg_fragments_coalesce_per_call(
         assert all(r.payload.get("step") in (1, 2) for r in tool_rows)
     finally:
         await ledger.close()
+
+
+def test_repeated_substring_tool_name_fragments_are_not_deduped() -> None:
+    """Repeated-suffix name chunks ('run_ab' + 'ab') must not be swallowed
+    by prev.endswith(delta); empty chunks and cumulative snapshots still work."""
+    from nika.events import _compact_tool_arg_items, _merge_tool_name
+
+    assert _merge_tool_name("run_ab", "ab") == "run_abab"
+    assert _merge_tool_name("get_", "et_") == "get_et_"
+    assert _merge_tool_name("read_file", "") == "read_file"
+    assert _merge_tool_name("read", "read_file") == "read_file"
+    items: list[tuple[Any, Any]] = [
+        (
+            "step",
+            {
+                "channel": "tool_call",
+                "step": 1,
+                "index": 0,
+                "name": frag,
+                "args_delta": "{}",
+            },
+        )
+        for frag in ("run_ab", "ab")
+    ]
+    out = _compact_tool_arg_items(items)
+    assert len(out) == 1
+    assert out[0][1]["name"] == "run_abab"

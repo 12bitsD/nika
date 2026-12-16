@@ -80,10 +80,13 @@ class TimelineApi:
         hi_ms: float,
     ) -> tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]:
         traces: tuple[Any, ...] = ()
+        raw_events: tuple[Any, ...] = ()
         store = _resolve_store(self._deps)
         if store is not None and turn_range is not None and task.session_id:
-            raw_events = await store.load_turn_range(
-                task.session_id, turn_range[0], turn_range[1]
+            raw_events = tuple(
+                await store.load_turn_range(
+                    task.session_id, turn_range[0], turn_range[1]
+                )
             )
             traces = project_traces(raw_events)
         payload, parts = build_task_timeline_with_parts(
@@ -92,6 +95,7 @@ class TimelineApi:
             output_events=events,
             children=children,
             now_ms=hi_ms,
+            raw_events=raw_events,
         )
         return _redact_timeline(payload), parts
 
@@ -102,6 +106,24 @@ class TimelineApi:
         if not terminal or hi_ms <= 0:
             hi_ms = parse_ts_ms(now_iso())
         return hi_ms
+
+    @staticmethod
+    def _read_output_events_indexed(
+        conn: Any, tk: str, task_id: str
+    ) -> tuple[OutputEvent, ...]:
+        tail = conn.execute(
+            "SELECT * FROM output_events WHERE thread_key = ? AND task_id = ? "
+            "ORDER BY seq DESC LIMIT 4000",
+            (tk, task_id),
+        ).fetchall()
+        head = conn.execute(
+            "SELECT * FROM output_events WHERE thread_key = ? AND task_id = ? "
+            "AND kind IN ('task_started', 'need_decision', 'text_delta') "
+            "ORDER BY seq ASC LIMIT 64",
+            (tk, task_id),
+        ).fetchall()
+        by_seq = {int(r["seq"]): r for r in (*head, *tail)}
+        return tuple(_row_to_output(by_seq[s]) for s in sorted(by_seq))
 
     async def _load_one(
         self,
@@ -116,12 +138,9 @@ class TimelineApi:
         ) -> tuple[
             tuple[OutputEvent, ...], list[TaskRecord], tuple[int, int] | None
         ]:
-            oe_rows = conn.execute(
-                "SELECT * FROM output_events WHERE task_id = ? "
-                "ORDER BY seq DESC LIMIT 4000",
-                (task.task_id,),
-            ).fetchall()
-            events = tuple(_row_to_output(r) for r in reversed(oe_rows))
+            events = self._read_output_events_indexed(
+                conn, task.thread_key, task.task_id
+            )
             children = [
                 _row_to_task(r)
                 for r in conn.execute(

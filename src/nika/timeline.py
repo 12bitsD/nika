@@ -472,6 +472,48 @@ def build_task_timeline(
     return payload
 
 
+def _raw_turn_starts(raw_events: Sequence[Any]) -> list[float]:
+    return [
+        ts
+        for ev in raw_events
+        if str(getattr(ev, "event_type", "") or "") == "turn/start"
+        for ts in (parse_ts_ms(str(getattr(ev, "occurred_at", "") or "")),)
+        if ts > 0
+    ]
+
+
+def _open_tool_spans(
+    raw_events: Sequence[Any], span_end: float
+) -> list[_ToolSpan]:
+    """In-flight tool/call events without a closing tool/result yet."""
+    open_tools: dict[tuple[int, int, str], _ToolSpan] = {}
+    for ev in raw_events:
+        et = str(getattr(ev, "event_type", "") or "")
+        if et not in ("tool/call", "tool/result", "reconciliation/result"):
+            continue
+        payload = getattr(ev, "payload", None)
+        if not isinstance(payload, Mapping):
+            continue
+        key = (
+            int(getattr(ev, "turn", 0) or 0),
+            int(getattr(ev, "step", 0) or 0),
+            str(payload.get("call_id") or ""),
+        )
+        if et == "tool/call":
+            start = parse_ts_ms(str(getattr(ev, "occurred_at", "") or ""))
+            if start > 0:
+                open_tools[key] = _ToolSpan(
+                    name=str(payload.get("name") or ""),
+                    call_id=key[2],
+                    start=start,
+                    end=max(start, span_end),
+                    is_error=False,
+                )
+        else:
+            open_tools.pop(key, None)
+    return list(open_tools.values())
+
+
 def build_task_timeline_with_parts(
     task: TaskRecord,
     *,
@@ -479,6 +521,7 @@ def build_task_timeline_with_parts(
     output_events: Sequence[OutputEvent] = (),
     children: Sequence[TaskRecord] = (),
     now_ms: float | None = None,
+    raw_events: Sequence[Any] = (),
 ) -> tuple[dict[str, Any], dict[str, list[tuple[float, float]]]]:
     """Build the task payload plus full untruncated phase intervals."""
     now = parse_ts_ms(now_iso()) if now_ms is None else now_ms
@@ -487,8 +530,11 @@ def build_task_timeline_with_parts(
     end_raw = parse_ts_ms(task.updated_at) if terminal else now
     span_end = max(span_start, end_raw)
     models, tools, turns = _extract_spans(traces)
+    tools.extend(_open_tool_spans(raw_events, span_end))
     oe_start, approval_spans = _output_window(output_events, span_end)
     turn_starts = [s for s, _e, _st in turns if s > 0]
+    if not turn_starts and raw_events:
+        turn_starts = _raw_turn_starts(raw_events)
     if turn_starts:
         run_start = min(turn_starts)
     elif oe_start:
@@ -676,48 +722,76 @@ def _task_input_id_candidates(task: TaskRecord) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _scan_accepted_window(
+    conn: sqlite3.Connection,
+    session_id: str,
+    wanted: set[str],
+    found: dict[str, int],
+    window: tuple[str, str] | None,
+) -> None:
+    import json
+
+    if window is None:
+        cursor = conn.execute(
+            "SELECT turn, payload_json FROM session_events "
+            "WHERE session_id = ? AND event_type = 'input/accepted' "
+            "ORDER BY seq ASC",
+            (session_id,),
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT turn, payload_json FROM session_events "
+            "WHERE session_id = ? AND event_type = 'input/accepted' "
+            "AND occurred_at >= ? AND occurred_at <= ? ORDER BY seq ASC",
+            (session_id, window[0], window[1]),
+        )
+    for turn, raw_json in cursor:
+        if not any(iid in raw_json for iid in wanted):
+            continue
+        iid = str(json.loads(raw_json).get("input_id") or "").strip()
+        if iid in wanted and iid not in found:
+            found[iid] = int(turn)
+            if len(found) == len(wanted):
+                break
+
+
 def _session_accepted_turns(
-    conn: sqlite3.Connection, session_id: str, wanted: set[str]
+    conn: sqlite3.Connection,
+    session_id: str,
+    wanted: set[str],
+    window: tuple[str, str] | None,
 ) -> dict[str, int]:
+    """Resolve input_id -> earliest turn via the (session_id, seq) PK.
+
+    First scans the tasks' time slice (with substring prefilter and early
+    exit); any input_id missed due to clock skew or steer-merged earlier
+    turns falls back to a PK-ordered session scan for just those ids.
+    """
     if not session_id or not wanted:
         return {}
     found: dict[str, int] = {}
     try:
-        rows = conn.execute(
-            "SELECT turn, json_extract(payload_json, '$.input_id') AS iid "
-            "FROM session_events WHERE session_id = ? "
-            "AND event_type = 'input/accepted' ORDER BY seq DESC LIMIT 4000",
-            (session_id,),
-        ).fetchall()
+        if window is not None:
+            _scan_accepted_window(conn, session_id, wanted, found, window)
+        missing = wanted - found.keys()
+        if missing:
+            _scan_accepted_window(conn, session_id, missing, found, None)
     except sqlite3.OperationalError as exc:
         if "no such table: session_events" in str(exc):
             return {}
         raise
-    for row in rows:
-        iid = str(row["iid"] or "").strip()
-        if iid in wanted:
-            turn = int(row["turn"])
-            if iid not in found or turn < found[iid]:
-                found[iid] = turn
     return found
 
 
-def _session_continued_turns(
-    conn: sqlite3.Connection, session_id: str, lo_turn: int, hi_turn: int
-) -> set[int]:
-    try:
-        rows = conn.execute(
-            "SELECT turn, json_extract(payload_json, '$.status') AS st "
-            "FROM session_events WHERE session_id = ? "
-            "AND turn BETWEEN ? AND ? AND event_type = 'turn/end' "
-            "ORDER BY turn ASC",
-            (session_id, lo_turn, hi_turn),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if "no such table: session_events" in str(exc):
-            return set()
-        raise
-    return {int(r["turn"]) for r in rows if str(r["st"] or "") == "continued"}
+def _session_window_iso(tasks: Sequence[TaskRecord]) -> tuple[str, str] | None:
+    los = [parse_ts_ms(t.created_at) for t in tasks if t.created_at]
+    his = [parse_ts_ms(t.updated_at) for t in tasks if t.updated_at]
+    if not los:
+        return None
+    return (
+        format_ts_ms(max(0.0, min(los) - 300_000.0)),
+        format_ts_ms(max(his or los) + 300_000.0),
+    )
 
 
 def find_turn_ranges_by_input_id(
@@ -725,27 +799,21 @@ def find_turn_ranges_by_input_id(
 ) -> dict[str, tuple[int, int] | None]:
     """Resolve each task's session turn range via its INPUT_ACCEPTED input_id.
 
-    Batched per session using the (session_id, seq) primary key and
-    (session_id, turn, step, seq) index — never a per-task full-table scan,
-    never a fuzzy timestamp/anchor guess. Tasks with no matching accepted
-    input (e.g. cancelled while queued or legacy) map to None.
+    Batched per session using the (session_id, seq) primary key narrowed by
+    the tasks' time window — never a per-task full-table scan, never a fuzzy
+    timestamp/anchor guess. Tasks with no matching accepted input (e.g.
+    cancelled while queued or legacy) map to None.
     """
-    by_session: dict[str, set[str]] = {}
+    by_session: dict[str, list[TaskRecord]] = {}
     for task in tasks:
-        ids = _task_input_id_candidates(task)
-        if task.session_id and ids:
-            by_session.setdefault(task.session_id, set()).update(ids)
-    accepted: dict[str, dict[str, int]] = {
-        sid: _session_accepted_turns(conn, sid, wanted)
-        for sid, wanted in by_session.items()
-    }
-    continued: dict[str, set[int]] = {}
-    for sid, mapping in accepted.items():
-        if mapping:
-            turns = list(mapping.values())
-            continued[sid] = _session_continued_turns(
-                conn, sid, min(turns), max(turns) + 32
-            )
+        if task.session_id and _task_input_id_candidates(task):
+            by_session.setdefault(task.session_id, []).append(task)
+    accepted: dict[str, dict[str, int]] = {}
+    for sid, group in by_session.items():
+        wanted = {iid for t in group for iid in _task_input_id_candidates(t)}
+        accepted[sid] = _session_accepted_turns(
+            conn, sid, wanted, _session_window_iso(group)
+        )
     result: dict[str, tuple[int, int] | None] = {}
     for task in tasks:
         mapping = accepted.get(task.session_id, {})
@@ -757,12 +825,5 @@ def find_turn_ranges_by_input_id(
             ),
             None,
         )
-        if turn is None:
-            result[task.task_id] = None
-            continue
-        cont = continued.get(task.session_id, set())
-        end_turn = turn
-        while end_turn in cont:
-            end_turn += 1
-        result[task.task_id] = (turn, end_turn)
+        result[task.task_id] = (turn, turn) if turn is not None else None
     return result

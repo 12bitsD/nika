@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -14,9 +15,10 @@ from nextloop import (
     ModelResponse,
     ProviderError,
     SQLiteEventStore,
+    TurnOutcome,
 )
 
-from nika.contracts import ReplyKind, ReplyTarget, TaskKind
+from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
 from nika.db import MAX_ASYNC_WAKE_RETRIES, NikaLedger
 from nika.events import OutputEventBus
 from nika.feishu import RecordedFeishuTransport
@@ -464,12 +466,7 @@ async def test_resume_interrupted_wake_marks_delivered_and_consumes_budget(
         )
         assert wake is not None
         await ledger.mark_task_running(wake.task_id)
-        await ledger._run_write(
-            lambda c: c.execute(
-                "UPDATE tasks SET status = 'interrupted' WHERE task_id = ?",
-                (wake.task_id,),
-            )
-        )
+        await ledger.set_task_status(wake.task_id, TaskStatus.INTERRUPTED)
         before_child = await ledger.get_task(child.task_id)
         assert before_child is not None
 
@@ -479,9 +476,136 @@ async def test_resume_interrupted_wake_marks_delivered_and_consumes_budget(
         after_wake = await ledger.get_task(wake.task_id)
         after_child = await ledger.get_task(child.task_id)
         assert after_wake is not None and after_child is not None
-        assert after_wake.status.value == "failed"
+        assert after_wake.status.value in ("queued", "running")
         assert after_wake.wake_retries == 1, after_wake.wake_retries
+        assert res.task_id == wake.task_id
         assert after_child.reply_delivered_at is not None
+        assert await ledger.list_unwoken_detached_children() == ()
+    finally:
+        await ledger.close()
+
+
+async def test_wake_loop_run_crash_schedules_live_budgeted_retry(
+    tmp_path: Path,
+) -> None:
+    """Unhandled RuntimeError inside _loop.run during a wake must still start
+    the live wake retry pump (and report when the budget is exhausted)."""
+    db_path = tmp_path / "wake_crash.db"
+    store = SQLiteEventStore(str(db_path))
+    ledger = NikaLedger(db_path)
+    bus = OutputEventBus(ledger)
+    provider = _ScriptedProvider(["ok", "ok"])
+    sched = _make_scheduler(store, ledger, provider)
+    sched._deps.event_bus = bus
+    sched._wake_retry_initial_delay = 0.01
+    orig_run = sched._loop.run
+    crashes = {"n": 0}
+
+    async def _crash_first(ctx: Any) -> TurnOutcome:
+        if "peer_reply_" in str(ctx.input_id) and crashes["n"] < 1:
+            crashes["n"] += 1
+            raise RuntimeError("injected loop crash")
+        return await orig_run(ctx)
+
+    from typing import cast
+    cast(Any, sched._loop).run = _crash_first
+    try:
+        tk = "web:wake_crash"
+        _parent, child = await _seed_settled_async_child(ledger, tk)
+        await sched.recover()
+        for _ in range(60):
+            with contextlib.suppress(RuntimeError):
+                await asyncio.wait_for(sched.drain(), timeout=2.0)
+            wake = await _wake_row(ledger, tk)
+            if wake.status.value == "done" and crashes["n"] >= 1:
+                break
+            await asyncio.sleep(0.02)
+        wake = await _wake_row(ledger, tk)
+        assert crashes["n"] == 1
+        assert wake.status.value == "done", (
+            "live process never retried the crashed wake!",
+            wake.status,
+            wake.wake_retries,
+        )
+        assert wake.wake_retries == 1
+        assert provider.wake_prompts >= 1
+    finally:
+        await sched.close()
+        await ledger.close()
+
+
+async def test_resume_interrupted_wake_no_double_count_or_budget_bypass(
+    tmp_path: Path,
+) -> None:
+    """Interrupting via real set_task_status(INTERRUPTED) consumes 1 retry;
+    resume must not double-count, must keep budget ownership when resuming,
+    and must not spawn an unbudgeted ingress once retries are exhausted."""
+    db_path = tmp_path / "wake_budget_resume.db"
+    ledger = NikaLedger(db_path)
+    try:
+        tk = "web:wake_budget_resume"
+        _parent, child = await _seed_settled_async_child(ledger, tk)
+        wake = await ledger.create_async_reply_wake(
+            ChildTaskSpec(
+                parent_task_id=child.task_id,
+                origin_event_id="ev_parent",
+                origin_call_id=f"peer_reply_{child.task_id}",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="main",
+                depth=0,
+                prompt="wake main",
+            )
+        )
+        assert wake is not None
+        await ledger.mark_task_running(wake.task_id)
+        assert await ledger.set_task_status(
+            wake.task_id, TaskStatus.INTERRUPTED
+        )
+        after_int = await ledger.get_task(wake.task_id)
+        assert after_int is not None and after_int.wake_retries == 1
+
+        # Within budget: resume keeps wake budget ownership, no double +1.
+        resumed = await ledger.resume_interrupted_task(tk)
+        assert resumed is not None, "resume within budget must enqueue a turn"
+        mid = await ledger.get_task(wake.task_id)
+        assert mid is not None
+        assert mid.wake_retries == 1, f"double counted: {mid.wake_retries}"
+        assert (
+            str(resumed.origin_call_id or "") == f"peer_reply_{child.task_id}"
+        )
+        assert await ledger.list_unwoken_detached_children() == ()
+
+        # Exhaust budget via real status transitions.
+        for _ in range(MAX_ASYNC_WAKE_RETRIES - 1):
+            assert await ledger.set_task_status(
+                resumed.task_id, TaskStatus.QUEUED
+            )
+            assert await ledger.set_task_status(
+                resumed.task_id, TaskStatus.RUNNING
+            )
+            assert await ledger.set_task_status(
+                resumed.task_id, TaskStatus.FAILED
+            )
+        assert await ledger.set_task_status(resumed.task_id, TaskStatus.QUEUED)
+        assert await ledger.set_task_status(resumed.task_id, TaskStatus.RUNNING)
+        assert await ledger.set_task_status(
+            resumed.task_id, TaskStatus.INTERRUPTED
+        )
+        exhausted = await ledger.get_task(resumed.task_id)
+        assert exhausted is not None
+        assert exhausted.wake_retries == MAX_ASYNC_WAKE_RETRIES + 1
+
+        before_ids = {t.task_id for t in await ledger.list_tasks_for_thread(tk)}
+        blocked = await ledger.resume_interrupted_task(tk)
+        after_ids = {t.task_id for t in await ledger.list_tasks_for_thread(tk)}
+        assert blocked is None, (
+            "exhausted wake must not bypass budget via resume!"
+        )
+        assert after_ids == before_ids, "resume spawned an unbudgeted ingress!"
+        final = await ledger.get_task(resumed.task_id)
+        assert final is not None
+        assert final.wake_retries == MAX_ASYNC_WAKE_RETRIES + 1
         assert await ledger.list_unwoken_detached_children() == ()
     finally:
         await ledger.close()
