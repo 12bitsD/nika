@@ -553,3 +553,97 @@ def test_v2_draft_generation_enriches_routing_frontmatter() -> None:
         SceneRequest(role="main", prompt="帮我准备期末复习讲义"),
     )
     assert "lecture-review-pack" in plan.allowed_skills
+
+
+def test_v3_dispatch_prioritizes_turn_recommendations_over_full_stable() -> (
+    None
+):
+    from nika.skills.scene_routing import (
+        infer_skill_scenes,
+        strip_negation_clauses,
+    )
+
+    skills: list[SkillDoc] = [
+        *[
+            SkillDoc(
+                name=f"core-{i:02d}", description="Core helper.", core=True
+            )
+            for i in range(6)
+        ],
+        SkillDoc(
+            name="aaa-gif-tool",
+            description="把录屏转成 GIF 动图与表情包。",
+            triggers=("GIF 动图",),
+        ),
+        SkillDoc(
+            name="zzz-ui-layout",
+            description="前端界面排版与视觉设计规范，适合看板与交互页面。",
+            triggers=("视觉设计规范",),
+        ),
+        SkillDoc(
+            name="frontend-design",
+            description="构建精致的前端看板与交互界面，遵循现代视觉层次与组件规范。",
+            triggers=("前端看板",),
+        ),
+    ]
+    assert "frontend" in infer_skill_scenes(skills[-1])
+    plan = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main",
+            prompt="帮我做一个前端看板与交互界面",
+            max_stable=6,
+        ),
+    )
+    assert len(plan.stable_skills) == 6
+    rec_names = [r.name for r in plan.recommended_skills]
+    assert rec_names and rec_names[0] == "frontend-design"
+    inherited = select_dispatch_skills(
+        plan, target_role="coder", all_skills=skills, limit=6
+    )
+    assert inherited[:2] == ("frontend-design", "zzz-ui-layout")
+    assert "core-00" not in inherited[:2]
+
+    neg_doc = SkillDoc(
+        name="exam-formula-craft",
+        description=(
+            "Create a sprint-pack HTML handout for exam review and formula drills. "
+            "Do NOT use for engineering design docs or general Wiki articles."
+        ),
+    )
+    assert infer_skill_scenes(neg_doc) == ("course",)
+    zh_neg = SkillDoc(
+        name="course-handout",
+        description="整理期末复习讲义并输出 HTML，不用于制作前端交互看板或工程 Wiki",
+    )
+    assert "course" in infer_skill_scenes(zh_neg)
+    assert "frontend" not in infer_skill_scenes(zh_neg)
+    assert "wiki" not in infer_skill_scenes(zh_neg)
+    assert (
+        "wiki"
+        not in strip_negation_clauses(
+            "Use for course notes. Do NOT use for wiki pages."
+        ).lower()
+    )
+
+
+def test_v3_stable_scene_tier_ranks_by_relevance_not_alphabet() -> None:
+    skills = [
+        SkillDoc(
+            name="aaa-deploy-runbook",
+            description="生产环境部署发布检查清单与回滚流程。",
+        ),
+        SkillDoc(
+            name="zzz-frontend-ui",
+            description="前端界面视觉排版、看板布局与交互组件规范。",
+        ),
+    ]
+    plan = route_scene_skills(
+        skills,
+        SceneRequest(
+            role="main",
+            prompt="优化前端看板的视觉排版",
+            max_stable=2,
+        ),
+    )
+    assert plan.stable_skills[0].name == "zzz-frontend-ui"
