@@ -16,6 +16,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import Any
@@ -233,12 +234,12 @@ def _stream_item_nbytes(
 
 
 def _merge_tool_name(prev: str, delta: str) -> str:
-    if not prev:
-        return delta
-    if not delta:
-        return prev
+    """Merge two already-accumulated tool-name snapshots (raw name_delta
+    chunks are concatenated verbatim in publish(), never passed here)."""
     if delta.startswith(prev):
         return delta
+    if prev.startswith(delta):
+        return prev
     return prev + delta
 
 
@@ -513,6 +514,9 @@ class UnifiedPreviewBridge:
         self._queue: asyncio.Queue[
             tuple[OutputEventKind, dict[str, Any]] | None
         ] = asyncio.Queue(maxsize=_BRIDGE_QUEUE_MAX)
+        self._overflow_items: deque[
+            tuple[OutputEventKind, dict[str, Any]]
+        ] = deque()
         self._drainer: asyncio.Task[None] | None = None
         self._closing = False
         self._close_sentinel_queued = False
@@ -600,12 +604,6 @@ class UnifiedPreviewBridge:
             self._queue.put_nowait((kind, payload))
         self._arm_close_sentinel()
 
-    async def _put_when_drained(
-        self, kind: OutputEventKind, payload: dict[str, Any]
-    ) -> None:
-        await self._queue.put((kind, payload))
-        self._arm_close_sentinel()
-
     @staticmethod
     def _merge_delta_payload(
         prev: Mapping[str, Any], nxt: Mapping[str, Any]
@@ -616,60 +614,71 @@ class UnifiedPreviewBridge:
             merged["ttft_ms"] = nxt["ttft_ms"]
         return merged
 
-    @staticmethod
-    def _merge_full_queue_pair(
-        prev: tuple[OutputEventKind, dict[str, Any]],
-        item: tuple[OutputEventKind, dict[str, Any]],
-    ) -> tuple[OutputEventKind, dict[str, Any]] | None:
-        total = _stream_item_nbytes(prev[0], prev[1]) + _stream_item_nbytes(
-            item[0], item[1]
-        )
-        if total > _DELTA_BYTES_MAX or not _same_stream_item(prev, item):
-            return None
-        if prev[0] == "text_delta":
-            merged = dict(prev[1])
-            merged["delta"] = str(prev[1].get("delta", "")) + str(
-                item[1].get("delta", "")
+    def _compact_full_queue(
+        self, drained: list[tuple[OutputEventKind, dict[str, Any]] | None]
+    ) -> list[tuple[OutputEventKind, dict[str, Any]] | None]:
+        """Coalesce text deltas and per-(step, index) tool fragments between
+        barrier events so interleaved parallel tool streams shrink in place."""
+        out: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
+        runs: dict[tuple[Any, ...], tuple[int, int]] = {}
+        for item in drained:
+            if item is None or not _is_coalescable(item[0], item[1]):
+                runs.clear()
+                out.append(item)
+                continue
+            kind, payload = item
+            key: tuple[Any, ...] = (
+                ("text", payload.get("step"), payload.get("channel"))
+                if kind == "text_delta"
+                else ("tool", *_tool_segment_key(payload))
             )
-            if "ttft_ms" in item[1] and "ttft_ms" not in merged:
-                merged["ttft_ms"] = item[1]["ttft_ms"]
-            return ("text_delta", merged)
-        return (prev[0], _merge_tool_arg_payload(prev[1], item[1]))
+            nbytes = _stream_item_nbytes(kind, payload)
+            active = runs.get(key)
+            if active is not None and active[1] + nbytes <= _DELTA_BYTES_MAX:
+                idx, run_bytes = active
+                pk, pp = out[idx]  # type: ignore[misc]
+                merged = (
+                    self._merge_delta_payload(pp, payload)
+                    if pk == "text_delta"
+                    else _merge_tool_arg_payload(pp, payload)
+                )
+                out[idx] = (pk, merged)
+                runs[key] = (idx, run_bytes + nbytes)
+                continue
+            runs[key] = (len(out), nbytes)
+            out.append((kind, dict(payload)))
+        return out
 
     def _coalesce_into_full_queue(
         self, kind: OutputEventKind, payload: dict[str, Any]
     ) -> None:
-        """Bound memory under SQLite stalls by merging adjacent text deltas."""
-        drained: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
-        while True:
-            try:
-                item = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            # Paired with the re-enqueue of each surviving item below.
-            self._queue.task_done()
-            drained.append(item)
-        merged_any = False
-        out: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
-        for drained_item in drained:
-            prev = out[-1] if out else None
-            merged_pair = (
-                self._merge_full_queue_pair(prev, drained_item)
-                if prev is not None and drained_item is not None
-                else None
-            )
-            if merged_pair is not None:
-                out[-1] = merged_pair
-                merged_any = True
-            else:
-                out.append(drained_item)
-        for surviving in out:
-            self._queue.put_nowait(surviving)
-        if merged_any or not self._queue.full():
+        """Bound memory under SQLite stalls without spawning writer tasks."""
+        if not self._close_sentinel_queued:
+            drained: list[tuple[OutputEventKind, dict[str, Any]] | None] = []
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                self._queue.task_done()
+                drained.append(item)
+            for surviving in self._compact_full_queue(drained):
+                self._queue.put_nowait(surviving)
+        if not self._queue.full():
             self._queue.put_nowait((kind, payload))
-        else:
-            # Pathological all-barrier burst: FIFO async backpressure.
-            self._loop.create_task(self._put_when_drained(kind, payload))
+            return
+        self._overflow_items.append((kind, payload))
+        if len(self._overflow_items) > 256:
+            self._overflow_items = deque(
+                self._compact_full_queue(list(self._overflow_items))  # type: ignore[arg-type]
+            )
+
+    def _refill_queue_from_overflow(self) -> None:
+        """Feed older overflow items into the queue before newer items/sentinel."""
+        while self._overflow_items and not self._queue.full():
+            if self._close_sentinel_queued:
+                return
+            self._queue.put_nowait(self._overflow_items.popleft())
 
     def _arm_close_sentinel(self) -> None:
         if (
@@ -693,6 +702,7 @@ class UnifiedPreviewBridge:
     def _pop_ready_batch(
         self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
     ) -> bool:
+        self._refill_queue_from_overflow()
         while len(batch) < _BRIDGE_BATCH_MAX:
             try:
                 nxt = self._queue.get_nowait()
@@ -793,7 +803,10 @@ class UnifiedPreviewBridge:
         )
 
     async def _flush_unconsumed(self) -> None:
-        pending: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
+        pending: list[tuple[OutputEventKind, Mapping[str, Any]]] = list(
+            self._overflow_items
+        )
+        self._overflow_items.clear()
         popped = 0
         while True:
             try:
@@ -817,9 +830,13 @@ class UnifiedPreviewBridge:
                 batch: list[tuple[OutputEventKind, Mapping[str, Any]]] = []
                 stop = False
                 try:
+                    self._refill_queue_from_overflow()
                     first = await self._queue.get()
                     if first is None:
                         self._queue.task_done()
+                        self._refill_queue_from_overflow()
+                        if self._overflow_items:
+                            continue
                         return
                     batch.append(first)
                     try:
@@ -852,6 +869,7 @@ class UnifiedPreviewBridge:
                     # _collect_batch/_pop_ready_batch but not added to batch.
                     for _ in range(len(batch) + (1 if stop else 0)):
                         self._queue.task_done()
+                    self._refill_queue_from_overflow()
                     self._arm_close_sentinel()
                 if stop:
                     return
@@ -985,8 +1003,8 @@ class UnifiedPreviewBridge:
             if self._queue.empty() and self._tool_run_started_at is None:
                 self._tool_run_started_at = self._loop.time()
             key = (int(payload.get("step", 0)), int(payload.get("index", 0)))
-            resolved = _merge_tool_name(
-                self._tool_names.get(key, ""), str(payload.get("name", ""))
+            resolved = self._tool_names.get(key, "") + str(
+                payload.get("name", "")
             )
             if resolved:
                 if len(self._tool_names) >= 32:

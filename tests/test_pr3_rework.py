@@ -629,3 +629,189 @@ def test_repeated_substring_tool_name_fragments_are_not_deduped() -> None:
     out = _compact_tool_arg_items(items)
     assert len(out) == 1
     assert out[0][1]["name"] == "run_abab"
+
+
+async def test_prefix_repeating_tool_name_chunks_accumulate_verbatim(
+    tmp_path: Path,
+) -> None:
+    """Raw name_delta chunks 're'+'re'+'ad' -> 'reread' and
+    'mcp__'+'mcp__read' -> 'mcp__mcp__read' (pure append, no prefix heuristic)."""
+    ledger = NikaLedger(tmp_path / "tool_names.db")
+    bus = OutputEventBus(ledger)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_tn",
+                "web",
+                "web:tn",
+                "go",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        task = dec.task
+        bridge = UnifiedPreviewBridge(
+            bus=bus,
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist="coder",
+        )
+        seq = 0
+        for idx, chunks in ((0, ("re", "re", "ad")), (1, ("mcp__", "mcp__read"))):
+            for chunk in chunks:
+                seq += 1
+                bridge.publish(
+                    PreviewEvent(
+                        stream_id="s1",
+                        seq=seq,
+                        session_id=task.session_id,
+                        turn=1,
+                        step=1,
+                        attempt=1,
+                        kind=PreviewKind.DELTA,
+                        delta={
+                            "channel": "tool_call",
+                            "index": idx,
+                            "name_delta": chunk,
+                            "arguments_delta": "{}",
+                        },
+                    )
+                )
+        await bridge.flush()
+        rows = [
+            r
+            for r in await ledger.list_output_events(task.thread_key, limit=100)
+            if r.kind == "step" and r.payload.get("channel") == "tool_call"
+        ]
+        names = {int(r.payload["index"]): str(r.payload["name"]) for r in rows}
+        assert names.get(0) == "reread", names
+        assert names.get(1) == "mcp__mcp__read", names
+    finally:
+        await ledger.close()
+
+
+async def test_full_queue_interleaved_tools_and_close_keep_tail_bounded_tasks(
+    tmp_path: Path,
+) -> None:
+    """Stalled drainer + >4096 interleaved parallel tool fragments and barrier
+    bursts followed immediately by flush() must not lose tail events, must
+    coalesce full-queue fragments per (step, index), and must not spawn
+    unbounded _put_when_drained tasks."""
+    ledger = NikaLedger(tmp_path / "fullq.db")
+    bus = OutputEventBus(ledger)
+    try:
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_fq",
+                "web",
+                "web:fq",
+                "go",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec.task is not None
+        task = dec.task
+        bridge = UnifiedPreviewBridge(
+            bus=bus,
+            thread_key=task.thread_key,
+            task_id=task.task_id,
+            session_id=task.session_id,
+            specialist="coder",
+        )
+        bridge._queue = asyncio.Queue(maxsize=64)
+        gate = asyncio.Event()
+        entered = asyncio.Event()
+        orig_emit = bridge._emit_batch_safely
+
+        async def _blocked_emit(batch: list[Any]) -> None:
+            entered.set()
+            await gate.wait()
+            await orig_emit(batch)
+
+        bridge._emit_batch_safely = _blocked_emit  # type: ignore[method-assign]
+        base_tasks = len(asyncio.all_tasks())
+        seq = 0
+        # Prime the drainer so it blocks on the first batch.
+        seq += 1
+        bridge.publish(
+            PreviewEvent(
+                stream_id="s1",
+                seq=seq,
+                session_id=task.session_id,
+                turn=1,
+                step=1,
+                attempt=1,
+                kind=PreviewKind.DELTA,
+                delta={"channel": "tool_call", "index": 0, "name_delta": "read", "arguments_delta": "{"},
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        for i in range(3000):
+            for idx in (0, 1):
+                seq += 1
+                bridge.publish(
+                    PreviewEvent(
+                        stream_id="s1",
+                        seq=seq,
+                        session_id=task.session_id,
+                        turn=1,
+                        step=1,
+                        attempt=1,
+                        kind=PreviewKind.DELTA,
+                        delta={
+                            "channel": "tool_call",
+                            "index": idx,
+                            "name_delta": "",
+                            "arguments_delta": "a" if idx == 0 else "b",
+                        },
+                    )
+                )
+            if i % 100 == 0:
+                seq += 1
+                bridge.publish(
+                    PreviewEvent(
+                        stream_id="s1",
+                        seq=seq,
+                        session_id=task.session_id,
+                        turn=1,
+                        step=1 + (i % 2) + 2,
+                        attempt=1,
+                        kind=PreviewKind.ATTEMPT_STARTED,
+                        delta={},
+                    )
+                )
+        mid_tasks = len(asyncio.all_tasks())
+        assert mid_tasks - base_tasks < 30, (
+            f"unbounded overflow tasks spawned: {mid_tasks - base_tasks}"
+        )
+        seq += 1
+        bridge.publish(
+            PreviewEvent(
+                stream_id="s1",
+                seq=seq,
+                session_id=task.session_id,
+                turn=1,
+                step=99,
+                attempt=1,
+                kind=PreviewKind.ATTEMPT_STARTED,
+                delta={},
+            )
+        )
+        gate.set()
+        await bridge.flush()
+
+        rows = await ledger.list_output_events(task.thread_key, limit=10000)
+        assert rows, "no events persisted"
+        assert any(r.kind == "step" and r.payload.get("step") == 99 for r in rows), (
+            "tail event published before flush() was lost!",
+            rows[-1].payload if rows else None,
+        )
+        tool_texts: dict[int, list[str]] = {0: [], 1: []}
+        for r in rows:
+            if r.kind == "step" and r.payload.get("channel") == "tool_call":
+                tool_texts[int(r.payload["index"])].append(str(r.payload["args_delta"]))
+        assert "".join(tool_texts[0]).endswith("a" * 3000)
+        assert "".join(tool_texts[1]) == "b" * 3000
+    finally:
+        await ledger.close()
