@@ -72,12 +72,30 @@ def _fetch_events(
     session_id: str,
     where: str,
     params: Sequence[Any],
+    *,
+    tail_limit: int | None = None,
+    head_limit: int | None = None,
 ) -> list[Event]:
-    rows = conn.execute(
-        f"SELECT {_EVENT_COLUMNS} FROM session_events "
-        f"WHERE session_id = ? AND {where} ORDER BY seq",
-        (session_id, *params),
-    ).fetchall()
+    if tail_limit is not None:
+        rows = conn.execute(
+            "SELECT * FROM ("
+            f"SELECT {_EVENT_COLUMNS} FROM session_events "
+            f"WHERE session_id = ? AND {where} ORDER BY seq DESC LIMIT ?"
+            ") ORDER BY seq",
+            (session_id, *params, tail_limit),
+        ).fetchall()
+    elif head_limit is not None:
+        rows = conn.execute(
+            f"SELECT {_EVENT_COLUMNS} FROM session_events "
+            f"WHERE session_id = ? AND {where} ORDER BY seq LIMIT ?",
+            (session_id, *params, head_limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"SELECT {_EVENT_COLUMNS} FROM session_events "
+            f"WHERE session_id = ? AND {where} ORDER BY seq",
+            (session_id, *params),
+        ).fetchall()
     return [_row_to_event(row) for row in rows]
 
 
@@ -175,6 +193,7 @@ def reconstruct_compaction_case(
         session_id,
         "seq < ? AND surface_op = 'epoch'",
         (compaction_seq,),
+        tail_limit=1,
     )
     pre_surface: list[Event] = []
     prev_compaction_seq: int | None = None
@@ -210,7 +229,8 @@ def reconstruct_compaction_case(
         session_id,
         "seq < ? AND event_type = 'assistant/attempt'",
         (compaction_seq,),
-    )[-5:]
+        tail_limit=5,
+    )
     attempt = next(
         (
             a
@@ -224,7 +244,8 @@ def reconstruct_compaction_case(
         session_id,
         "seq > ? AND event_type = 'user/message'",
         (compaction_seq,),
-    )[:3]
+        head_limit=3,
+    )
     prior_ledger = latest_ledger(pre_surface)
     index = build_compaction_index(pre_surface, prior_ledger)
     retained_from_seq = target.payload.get("retained_from_seq")
