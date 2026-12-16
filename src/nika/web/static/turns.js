@@ -486,7 +486,9 @@ export class FeedView {
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
     this.board?.dispose();
+    const dock = this.doc.getElementById?.('dispatchBoardDock');
     this.board = new DispatchBoard(this.doc, {
+      dock,
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onLocate: (id) => this.locateTurn(id),
       onStopTask: (id) => this.hooks.onStopTask?.(id),
@@ -495,7 +497,7 @@ export class FeedView {
     });
     this.bootBanner = buildBootBanner(this.doc);
     this.inner.appendChild(this.bootBanner);
-    this.feedEl.appendChild(this.board.root);
+    dock?.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
     this.scroller.observeContent?.();
   }

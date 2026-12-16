@@ -142,13 +142,21 @@ def test_settle_gestures_tap_safety_unpin_and_drag_exit() -> None:
         "  unobserve() {}\n"
         "};\n"
         "const parent = new FakeEl('div');\n"
-        "const el = new FakeEl('main');\n"
-        "parent.appendChild(el);\n"
+        "const strip = new FakeEl('div');\n"
+        "strip.className = 'agent-strip';\n"
+        "const dock = new FakeEl('div');\n"
+        "dock.id = 'dispatchBoardDock';\n"
         "const board = new FakeEl('div');\n"
         "board.className = 'dispatch-board';\n"
+        "dock.appendChild(board);\n"
+        "strip.appendChild(dock);\n"
+        "const el = new FakeEl('main');\n"
+        "parent.append(strip, el);\n"
+        "const strayBoard = new FakeEl('div');\n"
+        "strayBoard.className = 'dispatch-board';\n"
         "const inner = new FakeEl('div');\n"
         "inner.className = 'feed-inner';\n"
-        "el.append(board, inner);\n"
+        "el.append(strayBoard, inner);\n"
         "el.isConnected = true;\n"
         "el.clientHeight = 600;\n"
         "el.scrollHeight = 9000;\n"
@@ -163,7 +171,7 @@ def test_settle_gestures_tap_safety_unpin_and_drag_exit() -> None:
         "const scKeydown = docListeners.get('keydown');\n"
         "sc.lastTop = 1000;\n"
         "sc.observeContent();\n"
-        "const observedBoard = observed.includes(board);\n"
+        "const observedBoard = observed.includes(board) || observed.includes(strayBoard);\n"
         "sc.pill.listeners.click();\n"
         "sc.follow();\n"
         "sc.scrollToBottom();\n"
@@ -283,7 +291,7 @@ def test_settle_gestures_tap_safety_unpin_and_drag_exit() -> None:
         "  modeAfterSpaceOnButton, pinnedAfterHomeInFileTree, beforeAltGesture, gestureAfterAltDown, modeAfterBodyPageUp,\n"
         "}));"
     )
-    assert out["observedBoard"] is True
+    assert out["observedBoard"] is False
     assert out["settleKeptByStreaming"] is True
     assert out["topAfterBoardGrowth"] >= 9000
     assert out["pinnedAfterHorizontalWheel"] is True
