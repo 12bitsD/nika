@@ -16,13 +16,14 @@ import httpx
 import pytest
 import uvicorn
 import websockets
-from support import STATIC_URI as _STATIC
-from support import init_git_repo
 
-from nika.auth import SingleUserAuth
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import init_git_repo
+from tests.support.browser import chromium_bin
 
 
 class _NoopSched:
@@ -62,7 +63,7 @@ async def _login(client: httpx.AsyncClient) -> None:
 
 
 def test_studio_removes_starters_and_cron_pocket_source_tabs() -> None:
-    root = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
+    root = Path(__file__).resolve().parents[1] / "src" / "nika" / "web" / "static"
     html = (root / "index.html").read_text(encoding="utf-8")
     assert 'id="guideFocusBtn"' not in html
     assert 'id="mStarterList"' not in html
@@ -282,7 +283,7 @@ async def test_history_returns_thread_metadata_for_archived_cron_thread(
 
 
 def test_dashboard_automation_filters_live_status_runs_and_delete() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
@@ -375,7 +376,7 @@ def test_dashboard_automation_filters_live_status_runs_and_delete() -> None:
 
 
 def test_dashboard_target_patch_refresh_race_and_memory_lazy() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
@@ -440,7 +441,7 @@ def test_dashboard_target_patch_refresh_race_and_memory_lazy() -> None:
 
 
 def test_history_thread_metadata_binds_title_for_offpage_cron_thread() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
@@ -541,7 +542,7 @@ async def test_watches_recent_runs_redacted_and_atomic_delete_guards(
 
 
 def test_dashboard_once_status_buckets_and_patch_rollback_latest_ref() -> None:
-    from support import run_web_module
+    from tests.support import run_web_module
 
     out = run_web_module(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
@@ -614,10 +615,11 @@ def test_dashboard_once_status_buckets_and_patch_rollback_latest_ref() -> None:
 def _spawn_cdp_chromium(profile: Path) -> tuple[subprocess.Popen[bytes], str]:
     proc = subprocess.Popen(
         [
-            "/usr/bin/chromium",
+            chromium_bin() or "chromium",
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
+            "--window-size=1440,900",
             "--remote-debugging-port=0",
             "--user-data-dir=" + str(profile),
             "about:blank",
@@ -627,7 +629,7 @@ def _spawn_cdp_chromium(profile: Path) -> tuple[subprocess.Popen[bytes], str]:
     )
     ver_file = profile / "DevToolsActivePort"
     ws_url = ""
-    for _ in range(100):
+    for _ in range(300):
         if ver_file.exists():
             lines = ver_file.read_text().splitlines()
             if len(lines) >= 2:
@@ -641,13 +643,13 @@ def _spawn_cdp_chromium(profile: Path) -> tuple[subprocess.Popen[bytes], str]:
 
 
 @pytest.mark.skipif(
-    not Path("/usr/bin/chromium").exists(), reason="chromium missing"
+    chromium_bin() is None, reason="chromium missing"
 )
 @pytest.mark.asyncio
 async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
     tmp_path: Path,
 ) -> None:
-    from test_dashboard import _CdpClient
+    from tests.test_dashboard import _CdpClient
 
     ledger = NikaLedger(tmp_path / "cdp.db")
     await ledger.create_schedule(
@@ -673,7 +675,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
         _spawn_cdp_chromium, tmp_path / "chrome"
     )
     try:
-        for _ in range(100):
+        for _ in range(300):
             if server.started:
                 break
             await asyncio.sleep(0.05)
@@ -722,7 +724,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
 
             await seval("void 0")
             await seval(f"location.href = 'http://127.0.0.1:{port}/'")
-            for _ in range(100):
+            for _ in range(300):
                 if await seval("document.readyState === 'complete'"):
                     break
                 await asyncio.sleep(0.05)
@@ -732,7 +734,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                 "body: JSON.stringify({password: 'pw'})}).then((r) => r.json())"
             )
             await seval("location.reload()")
-            for _ in range(100):
+            for _ in range(300):
                 ok = await seval(
                     "Boolean(document.getElementById('dashboardBtn')"
                     " && !document.getElementById('appView')"
@@ -742,7 +744,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                     break
                 await asyncio.sleep(0.05)
             await seval("document.getElementById('dashboardBtn').click()")
-            for _ in range(100):
+            for _ in range(300):
                 if await seval(
                     "Boolean(document.querySelector('#dashboardBody ."
                     "dash-kpi-grid'))"
@@ -753,7 +755,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                 "[...document.querySelectorAll('#dashTabs .dash-tab')]"
                 ".find((b) => b.textContent.trim() === '自动化').click()"
             )
-            for _ in range(100):
+            for _ in range(300):
                 if await seval(
                     "Boolean(document.querySelector('#dashboardBody ."
                     "dash-filter-types'))"
@@ -764,6 +766,14 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                 "[...document.querySelectorAll('.dash-filter-types button')]"
                 ".find((b) => b.textContent.includes('定时提醒')).click()"
             )
+            for _ in range(300):
+                if await seval(
+                    "[...document.querySelectorAll('#dashboardBody button')]"
+                    ".some((b) => b.textContent.includes('＋ 新建盯盘'))"
+                    " && !document.querySelector('#dashboardBody .dash-empty')"
+                ):
+                    break
+                await asyncio.sleep(0.05)
             sched_names = await seval(
                 "[...document.querySelectorAll('#dashboardBody .dash-"
                 "watch-name')]"
@@ -784,7 +794,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                     break
                 await asyncio.sleep(0.05)
             await seval("document.getElementById('dashboardBtn').click()")
-            for _ in range(100):
+            for _ in range(300):
                 ready = await seval(
                     "Boolean(document.querySelector('#dashboardBody ."
                     "dash-kpi-grid'))"
@@ -796,17 +806,30 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                 "[...document.querySelectorAll('#dashTabs .dash-tab')]"
                 ".find((b) => b.textContent.trim() === '自动化').click()"
             )
+            for _ in range(300):
+                if await seval(
+                    "Boolean(document.querySelector('#dashboardBody ."
+                    "dash-filter-types'))"
+                ):
+                    break
+                await asyncio.sleep(0.05)
             await seval(
                 "[...document.querySelectorAll('.dash-filter-types button')]"
                 ".find((b) => b.textContent.includes('全部')).click()"
             )
+            for _ in range(300):
+                if await seval(
+                    "Boolean(document.querySelector('[data-filter-key=\"status\"]'))"
+                ):
+                    break
+                await asyncio.sleep(0.05)
             await seval(
                 "(() => { const s = document.querySelector('[data-fil"
                 "ter-key=\"status\"]');"
                 " s.value = 'done'; s.dispatchEvent(new Event('change')); })()"
             )
             await seval("window.confirm = () => true")
-            for _ in range(100):
+            for _ in range(300):
                 has_del = await seval(
                     "[...document.querySelectorAll('#dashboardBody button')]"
                     ".some((b) => b.textContent.trim() === '删除')"
@@ -818,7 +841,7 @@ async def test_studio_automation_real_chromium_filter_delete_and_new_watch(
                 "[...document.querySelectorAll('#dashboardBody button')]"
                 ".find((b) => b.textContent.trim() === '删除').click()"
             )
-            for _ in range(100):
+            for _ in range(300):
                 still_there = await seval(
                     "[...document.querySelectorAll('#dashboardBody .d"
                     "ash-watch-name')]"

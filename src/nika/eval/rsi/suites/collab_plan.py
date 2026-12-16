@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ....wiki import git_head_sha
+from nika.memory.wiki import git_head_sha
+
 from ...fixtures import init_git_repo
 from ..harness_tools import MainSandboxState
 from ..schema import (

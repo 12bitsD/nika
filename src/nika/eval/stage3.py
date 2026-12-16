@@ -11,17 +11,26 @@ from pathlib import Path
 import httpx
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..contracts import SpecialistId, TaskKind, TaskStatus
-from ..db import NikaLedger
-from ..feishu import FeishuAdapter, FeishuInboundEvent, RecordedFeishuTransport
-from ..feishu_doc import register_feishu_doc_tools
-from ..packs import load_specialist_packs
-from ..pocket import PocketRpcClient, register_pocket_tools
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from ..sessions import register_session_tools
-from ..tools import NikaToolRuntime
-from ..wiki import WikiMount, register_wiki_tools
-from ..workspace import WorkspaceMount, register_workspace_tools
+from nika.contracts import SpecialistId, TaskKind, TaskStatus
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import (
+    FeishuAdapter,
+    FeishuInboundEvent,
+    RecordedFeishuTransport,
+)
+from nika.im.feishu_doc import register_feishu_doc_tools
+from nika.im.pocket import PocketRpcClient, register_pocket_tools
+from nika.memory.wiki import WikiMount, register_wiki_tools
+from nika.runtime.scheduler import (
+    ORCHESTRATION_TOOLS,
+    NikaScheduler,
+    SchedulerDeps,
+)
+from nika.runtime.sessions import register_session_tools
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+
 from .fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
@@ -93,8 +102,8 @@ def _setup_stage3_env(
 ) -> _Stage3Env:
     init_git_repo(tmp / "work", {"projects/a.md": "# A\n"})
     init_git_repo(tmp / "personal", {"notes/n.md": "# N\n"})
-    ledger = NikaLedger(tmp / "nika.db")
-    store = SQLiteEventStore(str(tmp / "nika.db"))
+    ledger = NikaLedger(tmp / "nika.storage.db")
+    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
     srv = LocalPocketContractServer(agent_token="pkt_tok")
     client = httpx.AsyncClient(
         transport=srv.asgi_transport(), base_url="http://pocket.local"

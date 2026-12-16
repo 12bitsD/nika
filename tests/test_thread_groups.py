@@ -7,13 +7,13 @@ from pathlib import Path
 
 import httpx
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION, ThreadRecord
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, ThreadRecord
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 class _NoopScheduler:

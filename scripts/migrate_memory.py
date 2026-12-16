@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from nika.config import load_nika_config, load_secrets_env
-from nika.dreaming import (
+from nika.daemon.dreaming import (
     DEFAULT_DREAMING_MAX_TOKENS,
     EPHEMERAL_RE,
     LANDMARK_RE,
@@ -41,7 +41,7 @@ from nika.dreaming import (
     run_conflict_lint,
     write_skill_proposals,
 )
-from nika.memory_store import (
+from nika.memory.memory_store import (
     CANONICAL_DOMAINS,
     atomic_write_text,
     is_injection_text,
@@ -49,7 +49,7 @@ from nika.memory_store import (
     render_l0,
 )
 from nika.model_routes import ModelRouteStore
-from nika.models import RoutingModelProvider
+from nika.models.models import RoutingModelProvider
 
 MIGRATOR_PROMPT = """You are Nika Memory Migrator. Distill durable \
 cross-session knowledge from EXISTING messy memory snippets (MEMORY.md \

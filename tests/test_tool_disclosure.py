@@ -32,49 +32,53 @@ from nika.contracts import (
     SpecialistId,
     TaskKind,
 )
+from nika.core.tool_actions import ActionSchema, ActionSpec
+from nika.core.tool_disclosure import DisclosureToolRuntime
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
     _apply_boot_grants,
     _assemble_serve_tool_runtime,
 )
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import InMemoryFeishuDocStore, LocalPocketContractServer
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import RecordedFeishuTransport
-from nika.feishu_doc import LarkCliFeishuDocTransport as LarkCliDocStore
-from nika.host_git import GIT_HOST_PUSH_SPEC
-from nika.lark_tools import LARK_FULL_SPEC, CliResult, register_lark_cli_tools
-from nika.packs import load_specialist_packs
-from nika.pocket import (
+from nika.im.feishu import RecordedFeishuTransport
+from nika.im.feishu_doc import LarkCliFeishuDocTransport as LarkCliDocStore
+from nika.im.lark_tools import (
+    LARK_FULL_SPEC,
+    CliResult,
+    register_lark_cli_tools,
+)
+from nika.im.pocket import (
     POCKET_ACTION_SCHEMA,
     POCKET_TOOL_SPEC,
     PocketRpcClient,
     register_pocket_tools,
 )
-from nika.scheduler import (
-    MESSAGE_PEER_SPEC,
-    SKILL_VIEW_SPEC,
-    NikaScheduler,
-)
-from nika.schedules import SCHEDULE_CTL_SPEC
-from nika.sessions import SESSION_CTL_SPEC, register_session_tools
-from nika.tool_actions import ActionSchema, ActionSpec
-from nika.tool_admin import (
-    ToolGrantStore,
-    apply_tool_grants,
-    register_tool_admin,
-)
-from nika.tool_compact import compact_parameters, select_disclosure_strategy
-from nika.tool_disclosure import DisclosureToolRuntime
-from nika.tools import NikaToolRuntime
-from nika.wiki import (
+from nika.memory.wiki import (
     WIKI_ACTION_SCHEMA,
     WIKI_TOOL_SPEC,
     WikiMount,
     register_wiki_tools,
 )
-from nika.workspace import BASH_SPEC, WRITE_SPEC
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.scheduler import (
+    MESSAGE_PEER_SPEC,
+    SKILL_VIEW_SPEC,
+    NikaScheduler,
+)
+from nika.runtime.sessions import SESSION_CTL_SPEC, register_session_tools
+from nika.skills.packs import load_specialist_packs
+from nika.skills.tool_admin import (
+    ToolGrantStore,
+    apply_tool_grants,
+    register_tool_admin,
+)
+from nika.storage.db import NikaLedger
+from nika.tool_compact import compact_parameters, select_disclosure_strategy
+from nika.watch.schedules import SCHEDULE_CTL_SPEC
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.host_git import GIT_HOST_PUSH_SPEC
+from nika.workspace.workspace import BASH_SPEC, WRITE_SPEC
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
