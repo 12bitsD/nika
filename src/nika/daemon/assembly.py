@@ -85,6 +85,7 @@ from nika.skills.packs import (
     load_specialist_packs,
     strip_custom_specialist_tools,
 )
+from nika.skills.plugin_market import PluginMarket
 from nika.skills.shard_merge import SHARD_MERGE_SPEC, register_shard_merge_tool
 from nika.skills.skill_admin import (
     SKILL_MANAGE_SPEC,
@@ -322,9 +323,7 @@ def _feishu_sender_and_message(
     raw_event = payload.get("event")
     event = raw_event if isinstance(raw_event, Mapping) else payload
     sender = event.get("sender")
-    sender_id = (
-        sender.get("sender_id") if isinstance(sender, Mapping) else None
-    )
+    sender_id = sender.get("sender_id") if isinstance(sender, Mapping) else None
     actor_id = (
         str(sender_id.get("open_id", "")).strip()
         if isinstance(sender_id, Mapping)
@@ -523,6 +522,7 @@ def _build_serve_http(
     workspace_roots: Sequence[Path] = (),
     worktree_root: Path | None = None,
     scratch_root: Path | None = None,
+    home_dir: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -556,9 +556,15 @@ def _build_serve_http(
             im_credential_probe=im_credential_probe,
             status_provider=status_provider,
             skill_admin=skill_admin,
+            plugin_market=(
+                PluginMarket(skill_admin.home_dir, skill_admin=skill_admin)
+                if skill_admin is not None and skill_admin.home_dir is not None
+                else None
+            ),
             workspace_roots=tuple(workspace_roots),
             worktree_root=worktree_root,
             scratch_root=scratch_root,
+            home_dir=home_dir,
         )
     )
 
@@ -598,6 +604,14 @@ def _unusable_backend_reason(
                 f"model '{alias}' references unknown provider "
                 f"'{entry.provider}' (check {config_path})"
             )
+        elif provider.auth.strip().lower() == "chatgpt":
+            from nika.models.chatgpt_auth import ChatGPTAuthStore
+
+            if not ChatGPTAuthStore(home).has_credentials():
+                reason = reason or (
+                    f"provider '{provider.name}' 尚未登录 ChatGPT"
+                    "（请在模型设置中点击「使用 ChatGPT 登录」）"
+                )
         elif not provider.api_key_env.strip():
             reason = reason or (
                 f"provider '{provider.name}' has no api_key_env configured "
@@ -618,6 +632,7 @@ def _build_routing_provider_graph(
 ) -> tuple[RoutingModelProvider, Callable[[str], ModelProvider]]:
     from nika.model_catalog import ModelCatalogStore
     from nika.model_routes import ModelRouteStore
+    from nika.models.chatgpt_auth import ChatGPTAuthStore
 
     main = RoutingModelProvider.from_config(
         config,
@@ -631,6 +646,7 @@ def _build_routing_provider_graph(
         catalog_store=ModelCatalogStore(
             config.runtime.home_dir / "model_catalog.toml"
         ),
+        auth_store=ChatGPTAuthStore(config.runtime.home_dir),
     )
     if not main.has_usable_backend():
         reason = _unusable_backend_reason(config, env)
@@ -668,9 +684,7 @@ def _register_configured_wiki_tools(
             runtime,
             WikiMount(
                 work=(
-                    cfg.wikis["work"].root_path
-                    if "work" in cfg.wikis
-                    else None
+                    cfg.wikis["work"].root_path if "work" in cfg.wikis else None
                 ),
                 personal=(
                     cfg.wikis["personal"].root_path
@@ -882,6 +896,7 @@ def _load_serve_packs(
         available_tools=ALL_DECLARED_TOOLS,
         shared_skills_dir=shared_skills_dir,
         home_dir=cfg.runtime.home_dir if cfg is not None else None,
+        wiki_repos=sorted(cfg.wikis) if cfg is not None else (),
     )
     default_roles: dict[str, set[str]] = {}
     narrowed: dict[Any, SpecialistPack] = {}
@@ -952,9 +967,7 @@ def _serve_specialist_tools(
     for name, route in cfg.specialists.items():
         if not route.tools:
             continue
-        configured = strip_custom_specialist_tools(
-            name, frozenset(route.tools)
-        )
+        configured = strip_custom_specialist_tools(name, frozenset(route.tools))
         missing = sorted(configured - available)
         if missing:
             hints = sorted({_tool_backend_hint(tool) for tool in missing})
