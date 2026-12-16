@@ -645,6 +645,7 @@ export class DashboardController {
     this.compactionsLoading = true;
     const requestedDays = this.days;
     this.compactionsLoadingDays = requestedDays;
+    let succeeded = false;
     try {
       const [compRes, casesRes] = await Promise.all([
         this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`),
@@ -657,6 +658,7 @@ export class DashboardController {
         compRes.json(),
         casesRes && casesRes.ok ? casesRes.json().catch(() => null) : null,
       ]);
+      succeeded = true;
       if (requestedDays === this.days) {
         this.compactions = compPayload || {};
         this.compactionsLoadedDays = requestedDays;
@@ -680,6 +682,8 @@ export class DashboardController {
     } finally {
       this.compactionsLoading = false;
       if (
+        succeeded &&
+        this.opened &&
         (this.compactionsPendingReload || this.compactionsLoadedDays !== this.days) &&
         this.tab === 'compactions'
       ) {

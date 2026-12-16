@@ -843,6 +843,7 @@ def test_compaction_api_lazy_loaded_only_when_tab_opened() -> None:
 
 
 def test_compaction_lazy_load_queues_reload_when_days_change_or_force_inflight() -> None:
+    # Reload-on-invalidation only fires while the dashboard is open.
     out = _run_node(
         f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
         "const resolvers = [];\n"
@@ -864,6 +865,7 @@ def test_compaction_lazy_load_queues_reload_when_days_change_or_force_inflight()
         "  },\n"
         "});\n"
         "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
         "dash.tab = 'compactions';\n"
         "// Scenario 1: switch days while 14-day request is in flight.\n"
         "const p1 = dash.ensureCompactionsLoaded();\n"
@@ -888,3 +890,43 @@ def test_compaction_lazy_load_queues_reload_when_days_change_or_force_inflight()
     assert out["afterSwitch"]["shown"] == 30
     assert out["afterSwitch"]["loadedDays"] == 30
     assert out["requested"] == ["14", "30", "30", "30"]
+
+
+def test_compaction_lazy_load_failure_does_not_storm_or_reload_when_closed() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let compCalls = 0;\n"
+        "const resolvers = [];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/compactions/cases')) {\n"
+        "      return Promise.resolve({ ok: true, status: 200, json: async () => ({ cases: [] }) });\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/compactions')) {\n"
+        "      compCalls += 1;\n"
+        "      if (resolvers.length > 0) {\n"
+        "        return new Promise((resolve) => resolvers.push(resolve));\n"
+        "      }\n"
+        "      return Promise.resolve({ ok: false, status: 503, json: async () => ({}) });\n"
+        "    }\n"
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });\n"
+        "  },\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "await dash.ensureCompactionsLoaded();\n"
+        "await new Promise((r) => setTimeout(r, 40));\n"
+        "const callsOn503 = compCalls;\n"
+        "// Mid-flight invalidation followed by close() must not re-fire after close.\n"
+        "resolvers.push(null);\n"
+        "const p = dash.ensureCompactionsLoaded({ force: true });\n"
+        "void dash.ensureCompactionsLoaded({ force: true });\n"
+        "dash.opened = false;\n"
+        "resolvers.shift()({ ok: true, status: 200, json: async () => ({ kpi: {}, recent: [] }) });\n"
+        "await p;\n"
+        "await new Promise((r) => setTimeout(r, 30));\n"
+        "process.stdout.write(JSON.stringify({ callsOn503, callsAfterClose: compCalls }));"
+    )
+    assert out == {"callsOn503": 1, "callsAfterClose": 2}
