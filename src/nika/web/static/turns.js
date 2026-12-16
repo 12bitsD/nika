@@ -654,6 +654,7 @@ export class FeedView {
     this.hideBoot();
     const view = new TurnView(this.doc, key, specialist);
     view.connLive = this.connStatus === 'live';
+    view.steps.syncPending = !view.connLive;
     view.feedEl = this.feedEl;
     view.onPreserveAnchor = (fn) => this.scroller.preserveAnchor(fn);
     view.steps.onPreserveAnchor = view.onPreserveAnchor;
@@ -1199,6 +1200,12 @@ export class FeedView {
         }
         const serverTerminal =
           TERMINAL.has(turn.status) || turn.status === 'blocked';
+        if (turn.status === 'need_decision' && !view.terminal) {
+          this.advancePhase(turn.task_id, 'approval', {
+            specialist: turn.specialist,
+          });
+          this.waitingTasks.add(turn.task_id);
+        }
         if (serverTerminal && !view.terminal) {
           if (turn.status === 'blocked') {
             view.isBlocked = true;
@@ -1281,7 +1288,9 @@ export class FeedView {
       this.frames.flushNow({ follow: false });
       this.activeSig = '';
       this.applyFilter();
-      this.syncApprovalQueue();
+      // Replay muted onApproval while applyFilter refreshed _approvalSig;
+      // force-push the reconciled queue so missed/revoked approvals update UI.
+      this.syncApprovalQueue({ force: true });
       this.syncRunning({ force: true });
       if (pinned) {
         this.scroller.scrollToBottom({ settle: true });
