@@ -1162,3 +1162,77 @@ def test_overflow_head_real_output_stays_local_tail_recovered_goes_prior(
         _RECOVERED_PREFIX + "turn 1 hanging"
     )
     assert out[a_idx[1] + 1].content == "t2 real output b.py"
+
+
+def test_partial_local_block_with_prior_turn_recovered_tail() -> None:
+    """A2 wrote call_0 locally; trailing recovered call_1 belongs to A1."""
+    msgs = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_1", "bash", '{"cmd":"deploy.sh"}'),),
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant",
+            tool_calls=(
+                ToolCall("call_0", "read", '{"p":"x"}'),
+                ToolCall("call_1", "bash", '{"cmd":"ls"}'),
+            ),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="contents of x",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_1",
+            name="bash",
+            content=_RECOVERED_PREFIX + "deploy.sh hanging",
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+    assert out[a_idx[0] + 1].content == _RECOVERED_PREFIX + "deploy.sh hanging"
+    assert out[a_idx[0] + 1].name == "bash"
+    assert out[a_idx[1] + 1].content == "contents of x"
+    assert out[a_idx[1] + 2].content == _INTERRUPTED
+
+
+def test_known_boundary_recovered_prefix_inside_overflow_block() -> None:
+    """Anchor: real file starting with the recovered prefix inside an overflow
+    block is classified as recovered and matched via Stage 2 FIFO."""
+    msgs = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"a"}'),),
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", '{"p":"b"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content=_RECOVERED_PREFIX + "first line of real file",
+        ),
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="read",
+            content="second real output",
+        ),
+    )
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+    assert out[a_idx[0] + 1].content == (
+        _RECOVERED_PREFIX + "first line of real file"
+    )
+    assert out[a_idx[1] + 1].content == "second real output"

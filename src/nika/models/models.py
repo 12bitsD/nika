@@ -164,32 +164,30 @@ _ROLE_TOOL = "tool"
 
 
 def _match_named_block_tools(
-    calls: Sequence[ToolCall], block: Sequence[Message], offset: int
+    calls: Sequence[ToolCall], items: Sequence[tuple[int, Message]]
 ) -> tuple[list[int], Counter[str]]:
     """Bind adjacent tools whose (call_id, name) match a call in this block."""
+    remaining = _call_quotas(calls)
     named: Counter[tuple[str, str]] = Counter(
         (c.call_id, c.name) for c in calls if c.call_id.strip()
     )
     hits: list[int] = []
-    for pos, tool in enumerate(block):
+    for t_idx, tool in items:
         key = (tool.tool_call_id or "", tool.name or "")
         if tool.name and named[key] > 0:
             named[key] -= 1
-            hits.append(offset + pos)
-    return hits, _call_quotas(calls) - Counter(
-        block[i - offset].tool_call_id or "" for i in hits
-    )
+            remaining[key[0]] -= 1
+            hits.append(t_idx)
+    return hits, remaining
 
 
 def _match_unnamed_block_tools(
-    block: Sequence[Message],
-    offset: int,
+    items: Sequence[tuple[int, Message]],
     remaining: Counter[str],
     taken: set[int],
 ) -> list[int]:
     hits: list[int] = []
-    for pos, tool in enumerate(block):
-        t_idx = offset + pos
+    for t_idx, tool in items:
         cid = tool.tool_call_id or ""
         if t_idx not in taken and not tool.name and remaining[cid] > 0:
             remaining[cid] -= 1
@@ -197,64 +195,68 @@ def _match_unnamed_block_tools(
     return hits
 
 
+def _bind_block_slice(
+    calls: Sequence[ToolCall], items: Sequence[tuple[int, Message]]
+) -> list[int]:
+    named_hits, left = _match_named_block_tools(calls, items)
+    return sorted(
+        named_hits + _match_unnamed_block_tools(items, left, set(named_hits))
+    )
+
+
+_PriorSlots = tuple[Counter[str], Counter[tuple[str, str]]]
+
+
+def _claim_prior_slot_for_tail(tool: Message, prior: _PriorSlots) -> bool:
+    """Reserve an earlier unfilled slot when a recovered tail matches it."""
+    cid = tool.tool_call_id or ""
+    key = (cid, tool.name or "")
+    if tool.name and prior[1][key] > 0:
+        prior[1][key] -= 1
+        prior[0][cid] -= 1
+        return True
+    if not tool.name and prior[0][cid] > 0:
+        prior[0][cid] -= 1
+        return True
+    return False
+
+
 _RECOVERED_HANGING_PREFIX = "[UNCERTAIN_EFFECT_HANGING]\n"
 
 
-def _bind_overflow_head(
-    calls: Sequence[ToolCall], block: Sequence[Message], offset: int
-) -> list[int]:
-    """Bind leading real outputs of an overflow block; defer recovered tail.
-
-    Synchronous tool outputs always precede any later Loop.recover()
-    placeholders appended at the stream tail. If the whole overflow block is
-    recovered placeholders (multiple turns interrupted before writing any
-    result), leave it entirely to Stage 2's chronological FIFO matcher.
-    """
-    head_len = 0
-    for tool in block:
+def _real_head_length(block: Sequence[Message]) -> int:
+    for pos, tool in enumerate(block):
         if (tool.content or "").startswith(_RECOVERED_HANGING_PREFIX):
-            break
-        head_len += 1
-    head = block[:head_len]
-    if not head:
-        return []
-    hits, left = _match_named_block_tools(calls, head, offset)
-    hits = hits[: len(calls)]
-    unnamed = _match_unnamed_block_tools(head, offset, left, set(hits))
-    hits.extend(unnamed[: len(calls) - len(hits)])
-    return sorted(hits)
+            return pos
+    return len(block)
 
 
-def _bind_adjacent_blocks(
-    messages: tuple[Message, ...],
-) -> tuple[dict[int, list[int]], set[int], dict[int, Counter[str]]]:
-    """Stage 1: bind local tool blocks and compute remaining call quotas."""
-    claimed: dict[int, list[int]] = {}
-    bound: set[int] = set()
-    quotas: dict[int, Counter[str]] = {}
-    i = 0
-    while i < len(messages):
-        msg = messages[i]
-        if msg.role != _ROLE_ASSISTANT or not msg.tool_calls:
-            i += 1
-            continue
-        end = i + 1
-        while end < len(messages) and messages[end].role == _ROLE_TOOL:
-            end += 1
-        block = messages[i + 1 : end]
-        if len(block) > len(msg.tool_calls):
-            hits = _bind_overflow_head(msg.tool_calls, block, i + 1)
-        else:
-            hits, left = _match_named_block_tools(msg.tool_calls, block, i + 1)
-            hits += _match_unnamed_block_tools(block, i + 1, left, set(hits))
-        left = _call_quotas(msg.tool_calls)
-        left.subtract(messages[t].tool_call_id or "" for t in hits)
-        quotas[i] = +left
-        if hits:
-            claimed[i] = hits
-            bound.update(hits)
-        i = end
-    return claimed, bound, quotas
+def _bind_with_recovery_split(
+    calls: Sequence[ToolCall],
+    block: Sequence[Message],
+    offset: int,
+    prior: _PriorSlots,
+) -> list[int]:
+    """Bind synchronous head outputs locally; defer recovered tail to priors.
+
+    When a block starts with recovered placeholders, keep normal-sized blocks
+    local (a single recovered turn or a real file starting with the prefix),
+    but defer whole overflow blocks (multiple interrupted turns recovered in
+    sequence) to Stage 2's chronological FIFO matcher.
+    """
+    head_len = _real_head_length(block)
+    if head_len == 0:
+        if len(block) > len(calls):
+            return []
+        items = list(enumerate(block, start=offset))
+        return _bind_block_slice(calls, items)
+    head = list(enumerate(block[:head_len], start=offset))
+    tail = [
+        (offset + pos, tool)
+        for pos, tool in enumerate(block[head_len:], start=head_len)
+        if not _claim_prior_slot_for_tail(tool, prior)
+    ]
+    return _bind_block_slice(calls, head + tail)
 
 
 def _unfilled_call_names(
@@ -268,6 +270,50 @@ def _unfilled_call_names(
             pushed[cid] += 1
             out.append((cid, c.name))
     return out
+
+
+def _tool_block_end(messages: tuple[Message, ...], start: int) -> int:
+    end = start
+    while end < len(messages) and messages[end].role == _ROLE_TOOL:
+        end += 1
+    return end
+
+
+def _bind_one_turn_block(
+    msg: Message, block: Sequence[Message], offset: int, prior: _PriorSlots
+) -> list[int]:
+    if not prior[0] and len(block) <= len(msg.tool_calls):
+        items = list(enumerate(block, start=offset))
+        return _bind_block_slice(msg.tool_calls, items)
+    return _bind_with_recovery_split(msg.tool_calls, block, offset, prior)
+
+
+def _bind_adjacent_blocks(
+    messages: tuple[Message, ...],
+) -> tuple[dict[int, list[int]], set[int], dict[int, Counter[str]]]:
+    """Stage 1: bind local tool blocks and compute remaining call quotas."""
+    claimed: dict[int, list[int]] = {}
+    bound: set[int] = set()
+    quotas: dict[int, Counter[str]] = {}
+    prior: _PriorSlots = (Counter(), Counter())
+    i = 0
+    while i < len(messages):
+        msg = messages[i]
+        if msg.role != _ROLE_ASSISTANT or not msg.tool_calls:
+            i += 1
+            continue
+        end = _tool_block_end(messages, i + 1)
+        hits = _bind_one_turn_block(msg, messages[i + 1 : end], i + 1, prior)
+        left = _call_quotas(msg.tool_calls)
+        left.subtract(messages[t].tool_call_id or "" for t in hits)
+        quotas[i] = +left
+        prior[0].update(quotas[i])
+        prior[1].update(_unfilled_call_names(i, msg.tool_calls, quotas))
+        if hits:
+            claimed[i] = hits
+            bound.update(hits)
+        i = end
+    return claimed, bound, quotas
 
 
 def _pop_prior_owner(
