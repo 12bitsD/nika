@@ -419,3 +419,49 @@ def test_redlines_packed_as_whole_lines_before_long_preferences(
     style_hits = sum("超长普通样式偏好" in ln for ln in bullets)
     assert security_hits >= 15, f"security={security_hits} style={style_hits}"
     assert security_hits > style_hits
+
+
+def test_migrated_manual_memory_composes_with_per_role_l0(
+    tmp_path: Path,
+) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    manual_lines = [
+        f"- 手写笔记第 {i:02d} 行：" + "项目背景与手工约定说明文字" * 4
+        for i in range(30)
+    ]
+    (mem / "MEMORY.md").write_text(
+        "# 旧手工索引\n\n" + "\n".join(manual_lines) + "\n", encoding="utf-8"
+    )
+    assert (mem / "MEMORY.md").stat().st_size > 2500
+    for role in ("main", "coder", "eval"):
+        ms.apply_ops(
+            mem,
+            "dev_env_toolchain",
+            [
+                {
+                    "op": "ADD",
+                    "kind": "lesson",
+                    "scope": role,
+                    "text": f"lesson_for_{role}：该角色专属工具链注意事项与排障步骤",
+                }
+            ],
+        )
+    ms.render_l0(mem, write=True)
+
+    assembler = FrozenPrefixAssembler(mem)
+    for role in ("main", "coder", "eval"):
+        sp = assembler.assemble(
+            session_id=f"s_comp_{role}",
+            base_system_prompt="BASE",
+            specialist=role,
+        )
+        assert "<!-- auto:" not in sp
+        assert "手写笔记第 00 行" in sp
+        assert "## 领域记忆索引（按需 read）" in sp
+        assert f"lesson_for_{role}" in sp
+        for other in ("main", "coder", "eval"):
+            if other != role:
+                assert f"lesson_for_{other}" not in sp
+        memory_part = sp.split("BASE\n\n", 1)[1]
+        assert len(memory_part.encode("utf-8")) <= 6000
