@@ -176,6 +176,7 @@ export class ThreadSession {
     if (!this.isCurrent(ctx)) {
       return false;
     }
+    this._endLoading(ctx);
     this.connect(ctx);
     return true;
   }

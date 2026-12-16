@@ -93,7 +93,7 @@ async def _is_manifest_current(path: str, response: Response) -> bool:
     expected = stamp.get(path)
     if expected is None:
         return False
-    st = getattr(response, "stat_result", None)
+    st: os.stat_result | None = getattr(response, "stat_result", None)
     if st is None:
         try:
             st = await asyncio.to_thread(os.stat, _STATIC_DIR / path)

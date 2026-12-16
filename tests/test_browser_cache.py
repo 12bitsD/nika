@@ -10,16 +10,16 @@ from pathlib import Path
 
 import httpx
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
-import nika.web_ui as web_ui
-from nika.auth import SingleUserAuth
+import nika.web.web_ui as web_ui
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 class _NoopScheduler:
@@ -52,7 +52,7 @@ def test_static_asset_rev_is_deterministic_and_tracks_content(
     shutil.copytree(src, dst)
     monkeypatch.setattr(web_ui, "_STATIC_DIR", dst)
     try:
-        web_ui.static_asset_rev.cache_clear()
+        web_ui._static_manifest.cache_clear()
         web_ui.render_index_html.cache_clear()
         web_ui.render_manifest.cache_clear()
         web_ui.load_web_asset.cache_clear()
@@ -64,15 +64,15 @@ def test_static_asset_rev_is_deterministic_and_tracks_content(
         target = dst / "session.js"
         original = target.read_bytes()
         target.write_bytes(original + b"\n// cache rev probe\n")
-        web_ui.static_asset_rev.cache_clear()
+        web_ui._static_manifest.cache_clear()
         rev2 = web_ui.static_asset_rev()
         assert rev2 != rev1
 
         target.write_bytes(original)
-        web_ui.static_asset_rev.cache_clear()
+        web_ui._static_manifest.cache_clear()
         assert web_ui.static_asset_rev() == rev1
     finally:
-        web_ui.static_asset_rev.cache_clear()
+        web_ui._static_manifest.cache_clear()
         web_ui.render_index_html.cache_clear()
         web_ui.render_manifest.cache_clear()
         web_ui.load_web_asset.cache_clear()
@@ -1211,7 +1211,7 @@ async def test_static_head_q0_and_inplace_edit_falls_back_to_no_cache(
     dst = tmp_path / "static"
     shutil.copytree(web_ui._STATIC_DIR, dst)
     monkeypatch.setattr(web_ui, "_STATIC_DIR", dst)
-    web_ui.static_asset_rev.cache_clear()
+    web_ui._static_manifest.cache_clear()
     web_ui.render_index_html.cache_clear()
     web_ui.render_manifest.cache_clear()
     web_ui.load_web_asset.cache_clear()
@@ -1256,7 +1256,7 @@ async def test_static_head_q0_and_inplace_edit_falls_back_to_no_cache(
             assert st.st_size != target.stat().st_size
     finally:
         await ledger.close()
-        web_ui.static_asset_rev.cache_clear()
+        web_ui._static_manifest.cache_clear()
         web_ui.render_index_html.cache_clear()
         web_ui.render_manifest.cache_clear()
         web_ui.load_web_asset.cache_clear()
@@ -1600,3 +1600,125 @@ def test_review_r2_oversized_put_drops_etag_and_catchup_no_pill() -> None:
         "pinnedDuringHold": False,
         "rePinned": True,
     }
+
+
+def test_cached_history_clears_initial_loading_state() -> None:
+    out = _run_node(
+        f"""
+        import {{ HistoryCache }} from '{_STATIC}history_cache.js';
+        import {{ ThreadSession }} from '{_STATIC}session.js';
+        (async () => {{
+          const cache = new HistoryCache({{ indexedDB: null }});
+          cache.put('web:a', {{
+            epoch: 'ep1', latest_seq: 10,
+            turns: [], events: [],
+          }}, '"v1"');
+          const loading = [];
+          const session = new ThreadSession({{
+            cache,
+            fetchImpl: async () => new Promise(() => {{}}),
+            eventSourceFactory: () => ({{ close() {{}} }}),
+          }});
+          session.open('web:a', {{
+            onHistory: () => {{}}, onEvent: () => {{}}, onConnState: () => {{}},
+            onError: () => {{}},
+            onLoadingChange: (active) => loading.push(active),
+          }});
+          await new Promise((r) => setTimeout(r, 0));
+          const beforeClose = [...loading];
+          session.close();
+          process.stdout.write(JSON.stringify({{ loading: beforeClose }}));
+        }})();
+        """
+    )
+    assert out["loading"] == [True, False]
+
+
+def test_revalidate_after_sse_catchup_finishes_catchup_hold() -> None:
+    out = _run_node(
+        f"""
+        import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';
+        (async () => {{
+          let finished = 0;
+          const feed = {{
+            domReady: true,
+            pendingCacheCatchUp: true,
+            catchUpTargetSeq: 0,
+            historyMeta: {{ lastReadSeq: 5 }},
+            activeTasks: new Map(),
+            finishCacheCatchUp() {{
+              finished += 1;
+              this.pendingCacheCatchUp = false;
+            }},
+            hooks: {{ onHistoryRendered: () => {{}} }},
+            setConnectionNotice: () => {{}},
+          }};
+          const session = {{ lastSeq: 20, epoch: 'ep1', noteSeq() {{}}, close() {{}} }};
+          const nav = new ThreadNavigator('web:a', {{
+            feed, session,
+            agentBar: {{ threadKey: 'web:a' }},
+            model: {{ byKey: new Map(), select: () => {{}} }},
+            renderLists: () => {{}},
+          }});
+          nav.curThread = 'web:a';
+          const handlers = nav.sessionHandlers();
+          handlers.onHistory({{
+            epoch: 'ep1', latest_seq: 20, activity_seq: 20,
+            last_read_seq: 5, turns: [], events: [],
+          }}, {{ revalidate: true }});
+          process.stdout.write(JSON.stringify({{
+            finished, pending: feed.pendingCacheCatchUp,
+          }}));
+        }})();
+        """
+    )
+    assert out == {"finished": 1, "pending": False}
+
+
+def test_unread_does_not_autoread_during_cache_catchup_hold() -> None:
+    out = _run_node(
+        f"""
+        import {{ UnreadController }} from '{_STATIC}unread.js';
+        (async () => {{
+          const readPosts = [];
+          const win = {{
+            localStorage: {{ getItem: () => null, setItem() {{}} }},
+            addEventListener() {{}},
+            requestAnimationFrame: (fn) => {{ fn(); return 1; }},
+          }};
+          const doc = {{
+            visibilityState: 'visible',
+            hasFocus: () => true,
+            addEventListener() {{}},
+            createElement: (t) => fakeDoc.createElement(t),
+          }};
+          const unread = new UnreadController({{
+            doc, win,
+            apiFetch: async (url, opt) => {{ readPosts.push({{ url, body: opt?.body }}); return {{ ok: true }}; }},
+            getCurrentThread: () => 'web:a',
+          }});
+          unread.ensureElements();
+          const view = {{ lastSeq: 50, firstSeq: 50 }};
+          const turnEl = fakeDoc.createElement('article');
+          turnEl.className = 'turn';
+          turnEl.dataset.taskId = 't_new';
+          const inner = fakeDoc.createElement('div');
+          inner.appendChild(turnEl);
+          const feedEl = fakeDoc.createElement('div');
+          feedEl.scrollHeight = 300;
+          feedEl.clientHeight = 800;
+          feedEl.scrollTop = 0;
+          const feed = {{
+            inner, feedEl, turns: new Map([['t_new', view]]), sysLines: [],
+            scroller: {{ pinned: false }},
+            pendingCacheCatchUp: true,
+            isTurnVisible: () => true,
+          }};
+          unread.threads.set('web:a', {{ readSeq: 10, hasMoreTurns: false }});
+          const autoReadDuringHold = unread.maybeAutoRead(feed);
+          const floorDuringHold = unread.getFloor('web:a');
+          process.stdout.write(JSON.stringify({{ autoReadDuringHold, floorDuringHold }}));
+        }})();
+        """
+    )
+    assert out == {"autoReadDuringHold": False, "floorDuringHold": 0}
