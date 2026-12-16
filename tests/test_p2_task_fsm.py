@@ -21,18 +21,8 @@ from nextloop import (
     TurnStatus,
     utc_now,
 )
-from nextloop.events.approval import (
-    ApprovalItem,
-    ApprovalRequest,
-    approval_requested_event,
-)
-from support import (
-    STATIC_URI,
-    StaticModelProvider,
-    build_ledger_store,
-    make_scheduler_deps,
-    run_web_module,
-)
+from nextloop.contracts import ApprovalItem, ApprovalRequest
+from nextloop.events.approval import approval_requested_event
 
 from nika.compact_ops import _busy_code, _session_has_open_task
 from nika.contracts import (
@@ -69,6 +59,13 @@ from nika.progress import (
 )
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    STATIC_URI,
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+    run_web_module,
+)
 
 RT = ReplyTarget(ReplyKind.FEISHU_CARD, "oc_p2_s2")
 
@@ -500,7 +497,7 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
                 "verification": ["curl /healthz"],
                 "risks": ["brief downtime"],
             },
-            SimpleNamespace(session_id=t.session_id),
+            SimpleNamespace(session_id=t.session_id),  # type: ignore[arg-type]
         )
         assert res.is_error is False
         row = await ledger.get_task(t.task_id)
@@ -513,8 +510,8 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
         async def _forbidden(*args: object, **kwargs: object) -> None:
             raise AssertionError("store IO must not run on snapshot hit")
 
-        store.load_surface = _forbidden  # type: ignore[method-assign]
-        store.load_recovery = _forbidden  # type: ignore[method-assign]
+        store.load_surface = _forbidden  # type: ignore[method-assign, method-assign, assignment]
+        store.load_recovery = _forbidden  # type: ignore[method-assign, method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert brief == snap
     finally:
@@ -711,7 +708,7 @@ async def test_delivery_entry_survives_compaction_and_zero_sql_scan(
                 scanned.append(len(rows))
             return rows
 
-        store._read_rows_locked = _spy  # type: ignore[method-assign]
+        store._read_rows_locked = _spy  # type: ignore[method-assign, method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert scanned == []
         assert brief.scope == "git_host_push"
@@ -1149,7 +1146,7 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
         app = create_http_app(
             HttpDaemonDeps(
                 feishu_adapter=FeishuAdapter(
-                    scheduler=SimpleNamespace(),  # type: ignore[arg-type]
+                    scheduler=SimpleNamespace(),
                     allowlist=frozenset({"ou_owner"}),
                 ),
                 auth=SingleUserAuth.from_plaintext("pw"),

@@ -806,6 +806,10 @@ def telemetry_from_traces(
     """Build telemetry from TurnTrace, or synthesize from call traces."""
     from nextloop import ModelCallTrace, ModelUsage
 
+    from .timing import observe_turn_traces
+
+    observe_turn_traces(traces)
+
     for trace in reversed(traces):
         if isinstance(trace, TurnTrace):
             return format_turn_telemetry(trace)

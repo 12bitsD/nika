@@ -37,8 +37,6 @@ from nextloop.events.project import (
     compaction_events,
 )
 from nextloop.execute.result_read import _read_handler
-from support import STATIC_URI as _STATIC
-from support import build_ledger_store, run_web_module
 
 from nika.attachments import AttachmentStore, format_attachments_block
 from nika.auth import SingleUserAuth
@@ -55,13 +53,11 @@ from nika.contracts import (
 )
 from nika.db import ChildTaskSpec, NikaLedger
 from nika.events import OutputEventBus
-from nika.fork_ops import (
+from nika.fork_ops import commit_fork, fork_thread, prepare_fork
+from nika.history_boundary import (
     ForkBoundaryError,
     ForkBusyError,
     ForkNotFoundError,
-    commit_fork,
-    fork_thread,
-    prepare_fork,
 )
 from nika.history_view import HISTORY_CACHE, compact_history_events
 from nika.http_app import HttpDaemonDeps, create_http_app
@@ -72,6 +68,8 @@ from nika.sessions import (
 )
 from nika.tools import NikaToolRuntime
 from nika.trace_tools import purge_eligible_threads
+from tests.support import STATIC_URI as _STATIC
+from tests.support import build_ledger_store, run_web_module
 
 _PAGED_SPEC = ToolSpec(
     name="bash",
@@ -1461,11 +1459,10 @@ class _RealDispatchProvider:
 async def _run_real_dispatch_thread(
     tmp_path: Path, *, turns: int = 2
 ) -> tuple[_Env, str, list[Any]]:
-    from support import load_integration_packs
-
     from nika.delivery import SchedulerDeps
     from nika.feishu import RecordedFeishuTransport
     from nika.scheduler import NikaScheduler
+    from tests.support import load_integration_packs
 
     env = _make_env(tmp_path)
     runtime = NikaToolRuntime()
@@ -1583,11 +1580,11 @@ async def test_child_card_anchor_rejected_and_never_slices_parent(
 ) -> None:
     """Regression: child consult anchors must not slice the parent turn."""
     from nextloop import FinishReason, ModelResponse
-    from support import load_integration_packs
 
     from nika.delivery import SchedulerDeps
     from nika.feishu import RecordedFeishuTransport
     from nika.scheduler import NikaScheduler
+    from tests.support import load_integration_packs
 
     class _ConsultProvider:
         async def complete(
@@ -1913,11 +1910,10 @@ async def test_daemon_assembly_injects_attachment_store_into_session_ctl(
     tmp_path: Path,
 ) -> None:
     """Production _assemble_serve_tool_runtime wires AttachmentStore into session_ctl."""
-    from support import write_minimal_config
-
     from nika.config import WorkspaceConfig, load_nika_config
     from nika.daemon.assembly import _assemble_serve_tool_runtime
     from nika.extensions import FilesystemExtensionEngine
+    from tests.support import write_minimal_config
 
     env = _make_env(tmp_path)
     cfg_path = tmp_path / "config.toml"

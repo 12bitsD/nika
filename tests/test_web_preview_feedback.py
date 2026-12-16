@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_bridge_hash_pinned_and_sandboxed_html_csp_modes() -> None:
@@ -512,11 +513,11 @@ async def _run_real_chrome_picker_flow(tmp_path: Path) -> None:
     import httpx
     import uvicorn
     import websockets
-    from test_dashboard import _CdpClient
 
     from nika.auth import SingleUserAuth
     from nika.db import NikaLedger
     from nika.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
 
     _write_fixture_site(tmp_path / "site")
     ledger = NikaLedger(tmp_path / "picker.db")

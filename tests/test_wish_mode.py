@@ -6,10 +6,12 @@ import asyncio
 import json
 import sqlite3
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 from nextloop import (
     CandidateRequest,
+    Completed,
     EventType,
     FinishReason,
     Message,
@@ -19,11 +21,6 @@ from nextloop import (
     ToolCall,
 )
 from nextloop.events.codec import message_to_data
-from support import (
-    build_ledger_store,
-    load_integration_packs,
-    register_integration_tools,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -61,6 +58,11 @@ from nika.wish_mode import (
     seed_wish_session,
     wish_mission_call_id,
     wish_requests_fix,
+)
+from tests.support import (
+    build_ledger_store,
+    load_integration_packs,
+    register_integration_tools,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -203,7 +205,7 @@ async def test_render_context_snapshot_strips_envelopes_and_tools() -> None:
             },
         ),
     ]
-    packed = render_context_snapshot(huge)
+    packed = render_context_snapshot(cast(Any, huge))
     assert len(packed) <= 8_000
     assert "目标文件 src/demo.py" in packed
     await storage.close()
@@ -292,7 +294,7 @@ async def test_feishu_picker_and_agent_switch_hide_wish(
             store=storage.store,
             provider=_WishFlowProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -479,7 +481,7 @@ async def test_wish_inherits_context_streams_tools_and_hands_to_main(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=tx,
             event_bus=OutputEventBus(storage.ledger),
         )
@@ -594,7 +596,7 @@ async def test_concurrent_wish_on_two_cards_not_blocked_by_worker_index(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -645,7 +647,7 @@ async def test_bare_wish_does_not_spawn_main_followup(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
             event_bus=OutputEventBus(storage.ledger),
         )
@@ -746,7 +748,7 @@ async def test_recovery_resumes_queued_wish_followup_after_crash(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -789,7 +791,7 @@ async def test_recovery_resumes_queued_wish_followup_after_crash(
             store=storage.store,
             provider=live_provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -821,7 +823,7 @@ async def test_recovery_sweep_creates_missing_wish_followup_idempotently(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -932,7 +934,7 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -970,6 +972,7 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
                     step=1,
                     cancel=asyncio.Event(),
                 )
+                assert isinstance(blocked, Completed)
                 assert blocked.is_error is True
                 assert "Read-only /wish" in blocked.content
         assert provider.coder_tools
@@ -994,7 +997,7 @@ async def test_wish_followup_message_context_tells_main_to_deliver_to_user(
             store=storage.store,
             provider=provider,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1145,6 +1148,7 @@ async def test_readonly_view_blocks_feishu_doc_writes_allows_read() -> None:
         step=1,
         cancel=asyncio.Event(),
     )
+    assert isinstance(out, Completed)
     assert out.is_error is True
     assert "Read-only /wish" in out.content
 
@@ -1226,7 +1230,7 @@ async def test_plan_mode_does_not_taint_or_strip_wish_specialist(
             store=storage.store,
             provider=_WishFlowProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1245,7 +1249,7 @@ async def test_plan_mode_does_not_taint_or_strip_wish_specialist(
         assert wish_dec.task is not None
         assert wish_dec.task.plan_taint is False
         wish_tools, _ = sched._assemble_runtime_and_config(
-            wish_dec.task, packs[WISH_SPECIALIST]
+            wish_dec.task, packs[cast(Any, WISH_SPECIALIST)]
         )
         names = {t.name for t in wish_tools.catalog()}
         assert "bash" in names
@@ -1329,7 +1333,7 @@ def test_wish_provider_uses_low_reasoning_overlay() -> None:
             store=storage.store,
             provider=param_provider,  # type: ignore[arg-type]
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1353,7 +1357,7 @@ def test_wish_provider_uses_low_reasoning_overlay() -> None:
         updated_at="",
     )
     out = sched._provider_for(wish_task)
-    assert out is param_provider
+    assert out is cast(Any, param_provider)
     assert param_provider.calls == [{"reasoning_effort": "low"}]
 
 
@@ -1404,6 +1408,7 @@ async def test_recovery_sweep_excludes_25h_old_wish(tmp_path: Path) -> None:
         old_ts = (datetime.now(UTC) - timedelta(hours=25)).isoformat()
 
         def _backdate(conn: object) -> None:
+            assert task.task is not None
             conn.execute(  # type: ignore[attr-defined]
                 "UPDATE tasks SET updated_at = ?, summary = 'mission' "
                 "WHERE task_id = ?",
@@ -1429,7 +1434,7 @@ async def test_wish_provider_invalidated_on_hot_swap(tmp_path: Path) -> None:
             store=storage.store,
             provider=p1,
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
         )
     )
@@ -1484,6 +1489,7 @@ async def test_readonly_catalog_and_execute_block_wiki_writes(
             step=1,
             cancel=asyncio.Event(),
         )
+        assert isinstance(out, Completed)
         assert out.is_error is True
         assert "Read-only /wish" in out.content
     finally:
@@ -1546,7 +1552,7 @@ async def test_wish_followup_preserves_running_main_card_and_binds_thread(
             store=storage.store,
             provider=_RaceProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=tx,
         )
     )
@@ -1608,12 +1614,11 @@ async def test_wish_followup_preserves_running_main_card_and_binds_thread(
 async def test_hidden_wish_excluded_from_rosters_handoff_and_plain_routing(
     tmp_path: Path,
 ) -> None:
-    from support import STATIC_URI as _STATIC
-    from support import run_web_module
-
     from nika.feishu_live import FeishuStateSyncListener
     from nika.http_client_api import _card_agents_payload
     from nika.orchestration import _OrchestrationHandlers
+    from tests.support import STATIC_URI as _STATIC
+    from tests.support import run_web_module
 
     storage = build_ledger_store(tmp_path / "hidden_roster.db")
     runtime = NikaToolRuntime()
@@ -1626,7 +1631,7 @@ async def test_hidden_wish_excluded_from_rosters_handoff_and_plain_routing(
             store=storage.store,
             provider=_WishFlowProvider(),
             runtime=runtime,
-            packs=packs,  # type: ignore[arg-type]
+            packs=packs,
             feishu_transport=RecordedFeishuTransport(),
             event_bus=bus,
         )

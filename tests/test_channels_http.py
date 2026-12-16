@@ -25,11 +25,6 @@ from nextloop import (
     ModelResponse,
     SQLiteEventStore,
 )
-from support import (
-    REPO_ROOT,
-    IntegrationStack,
-    integration_stack,
-)
 
 import nika.auth as auth_module
 import nika.http_app as http_module
@@ -55,6 +50,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
     _build_feishu_ws_bridge,
     _feishu_allowlist,
     _select_feishu_transport,
@@ -90,8 +86,13 @@ from nika.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
+from nika.scheduler import NikaScheduler, SchedulerDeps
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    REPO_ROOT,
+    IntegrationStack,
+    integration_stack,
+)
 
 
 class _m1_SlowOrEchoProvider:
@@ -131,20 +132,7 @@ async def _m1_wait_for_condition(predicate: Callable[[], bool]) -> None:
 def _m1_all_packs() -> dict[SpecialistId, Any]:
     return load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
 
 
@@ -171,6 +159,10 @@ class _m1_RecordingHttpScheduler:
     async def ingest(self, envelope: IngressEnvelope) -> str:
         self.envelopes.append(envelope)
         return "task-recorded"
+
+    async def run_btw_once(self, *, thread_key: str, question: str) -> str:
+        del thread_key, question
+        return ""
 
     async def ingest_with_outcome(
         self, envelope: IngressEnvelope

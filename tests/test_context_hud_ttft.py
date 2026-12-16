@@ -30,7 +30,6 @@ from nextloop import (
     SurfaceOp,
 )
 from nextloop.events.codec import message_to_data
-from support import build_ledger_store, make_scheduler_deps
 
 from nika.auth import SingleUserAuth
 from nika.config import ModelEntry
@@ -48,6 +47,7 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.models import RoutingModelProvider
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import build_ledger_store, make_scheduler_deps
 
 
 def _pw_hash(password: str) -> str:

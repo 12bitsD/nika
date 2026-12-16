@@ -11,8 +11,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 # ===========================================================================
 # PART 1A: OVERLAY / NAVIGATION FSM — EXHAUSTIVE BFS
@@ -361,12 +361,12 @@ def _preview_actions(
     out: list[tuple[tuple[object, ...], _PreviewState]] = []
     for k in _PREVIEW_KINDS:
         for t in (st.thread, "stale"):
-            if t != st.thread:
+            if t != st.thread or not st.thread:
                 out.append((("open", k, t), st))
                 continue
             shell = "docked" if st.wide else "overlay"
             dc = False if st.wide else st.docked_closed
-            view = "source" if k == "mermaid" else "rendered"
+            view = "rendered"
             out.append(
                 (
                     ("open", k, t),
@@ -631,8 +631,6 @@ def _assert_preview_invariants(st: _PreviewState) -> None:
         assert st.kind == "html" and st.owner_thread == st.thread, st
     if st.kind == "empty":
         assert st.owner_thread == "" and not st.scripts, st
-    if st.kind == "mermaid":
-        assert st.view == "source", st
     if st.shell == "docked":
         assert st.wide, st
     if st.shell == "overlay":
@@ -805,6 +803,7 @@ for (const trace of traces) {{
       versions: drawer.preview.snapshots.entries.size,
       blobs: drawer.preview._blobUrls.size,
       feedInert: Boolean(fakeDoc.getElementById('feed').inert),
+      previewPaneHidden: Boolean(fakeDoc.getElementById('wsPanePreview')?.classList.contains('hidden')),
     }});
   }}
   out.push(steps);
@@ -815,7 +814,7 @@ process.stdout.write(JSON.stringify(out));
     assert len(traces_out) == len(all_traces)
     for seq, observed in zip(all_traces, traces_out, strict=True):
         st = _PREVIEW_INIT
-        for act, got in zip(seq, observed, strict=True):
+        for act, got in zip(seq, observed, strict=True):  # type: ignore[call-overload]
             st = dict(_preview_actions(st))[tuple(act)]
             expected = {
                 "shell": st.shell,
@@ -839,13 +838,31 @@ process.stdout.write(JSON.stringify(out));
             # INV-2: switching thread / logout drops snapshots & blob URLs
             if act[0] in ("thread", "logout"):
                 assert got["versions"] == 0 and got["blobs"] == 0, got
-            # INV-4: any live iframe sandbox is strictly "" or "allow-scripts"
+            # INV-4: iframe lifecycle + sandbox ("", or "allow-scripts" for HTML).
+            # Design contract (artifact_preview.suspend/resume + test_web_preview):
+            # - Thread switch / logout / empty state unmounts all frames.
+            # - Active rendered HTML mounts exactly one frame; source view and
+            #   non-HTML kinds mount none.
+            # - Switching to another tab or collapsing the drawer suspends the
+            #   hidden preview pane, keeping at most one frame mounted so page
+            #   state and scroll offsets survive; the pane must be hidden when
+            #   a non-preview tab is active.
             assert len(got["frames"]) <= 1, got
-            if st.tab != "preview" or st.shell == "closed":
+            active_preview = st.tab == "preview" and st.shell != "closed"
+            if st.tab != "preview":
+                assert got["previewPaneHidden"] is True, (seq, act, got)
+            if st.owner_thread == "":
+                assert got["frames"] == [], (seq, act, got)
+            if active_preview:
+                want_frames = (
+                    1 if st.kind == "html" and st.view == "rendered" else 0
+                )
+                assert len(got["frames"]) == want_frames, (seq, act, got)
+            elif st.kind != "html" or st.view == "source":
                 assert got["frames"] == [], (seq, act, got)
             for frame in got["frames"]:
                 want = "allow-scripts" if st.scripts else ""
-                assert frame["sandbox"] == want, (act, frame)
+                assert frame["sandbox"] == want, (seq, act, frame, st)
                 assert frame["ref"] == "no-referrer", frame
                 assert "allow-same-origin" not in frame["sandbox"]
                 if frame["srcdoc"]:

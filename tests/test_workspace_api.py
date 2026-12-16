@@ -18,12 +18,12 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import EventType, NewEvent, SQLiteEventStore
-from support import assert_process_died
 
 from nika.auth import SingleUserAuth, write_auth_hash
 from nika.db import NikaLedger
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
+from tests.support import assert_process_died
 
 ROUTES = (
     "/workspace",
@@ -57,7 +57,7 @@ async def _ws_env(
     ledger = NikaLedger(db_dir / "nika.db")
     store = SQLiteEventStore(str(db_dir / "nika.db")) if init_store else None
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         auth=auth,
         ledger=ledger,
         workspace_roots=roots,
@@ -376,15 +376,19 @@ async def test_tree_and_index_omit_sensitive_names(tmp_path: Path) -> None:
 # ------------------------------------------------------------------ T-FS
 
 
-async def test_symlinks_hardlinks_fifo_socket_blocked(tmp_path: Path) -> None:
+async def test_symlinks_hardlinks_fifo_socket_blocked(short_tmp: Path) -> None:
+    tmp_path = short_tmp
     ws = tmp_path / "ws"
     ws.mkdir()
+    outside_dir = tmp_path / "outside_etc"
+    outside_dir.mkdir()
+    (outside_dir / "passwd").write_text("OUTSIDE_SECRET_BODY\n")
     outside = tmp_path / "outside_secret.txt"
     outside.write_text("OUTSIDE_SECRET_BODY\n")
     (ws / "real.txt").write_text("real\n")
     (ws / "out_link").symlink_to(outside)
     (ws / "in_link").symlink_to(ws / "real.txt")
-    (ws / "dir_link").symlink_to(Path("/etc"), target_is_directory=True)
+    (ws / "dir_link").symlink_to(outside_dir, target_is_directory=True)
     os.link(outside, ws / "hard.txt")
     os.mkfifo(ws / "pipe")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1630,7 +1634,7 @@ async def test_attachment_download_has_nosniff_and_sandbox_csp(
     )
     srv = NikaHttpServer(
         HttpDaemonDeps(
-            feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+            feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
             auth=auth,
             attachments=store,
         )

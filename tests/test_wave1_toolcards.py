@@ -21,11 +21,6 @@ from nextloop import (
     ToolCall,
     ToolContext,
 )
-from support import (
-    build_ledger_store,
-    make_minimal_packs,
-    make_scheduler_deps,
-)
 
 import nika.export as export_mod
 from nika.auth import SingleUserAuth
@@ -51,6 +46,11 @@ from nika.workspace import (
     WorkspaceMount,
     _edit_metadata,
     register_workspace_tools,
+)
+from tests.support import (
+    build_ledger_store,
+    make_minimal_packs,
+    make_scheduler_deps,
 )
 
 _FAKE_SK = "sk-" + "wave1_" + "a" * 32
@@ -869,6 +869,55 @@ def test_nika_own_python_sources_are_not_mangled_by_redaction() -> None:
     assert corrupted == [], corrupted[:10]
 
 
+def test_sk_redaction_tiers_spare_hyphenated_prose_and_mask_embedded_keys() -> None:
+    from nika import redaction as search_redaction
+
+    prose = (
+        "Render a <=2KB task-scoped snapshot from authorized active atoms.",
+        "session-scoped and repo-scoped caches stay disk-backed",
+        "risk-based desk-check mask-scoped flask-based whisk-away",
+        "ta" + "sk-" + "scoped-snapshot keeps hyphenated prose intact",
+                "ri" + "sk-" + "based-model-v2 and "
+        "di" + "sk-" + "backed-store-v1 stay readable",
+    )
+    for sample in prose:
+        assert redact_secrets(sample) == sample, sample
+        assert search_redaction.redact_secrets(sample) == sample, sample
+
+    fake_sk = "sk-" + "fakesecret1_" + "a" * 24
+    fake_ghp = "ghp_" + "FakeToken" + "2" * 24
+    fake_pat = "github_pat_" + "FakePat" + "3" * 20
+    fake_xox = "xoxb-" + "1234567890-" + "4" * 20
+    positives = (
+        # High-confidence key embedded directly in text without a delimiter.
+        "A" * 8170 + fake_sk,
+        "logprefix" + fake_sk + "logsuffix",
+        # Lowercase-only sk- body >=12 chars at a real token boundary.
+        "key: " + "sk-" + "shortlowervalue",
+        # Delimited credentials across other token families.
+        f'OPENAI_API_KEY="{fake_sk}"',
+        f"--token={fake_ghp}",
+        f"({fake_pat})",
+        f"['{fake_xox}']",
+        f'{{"pat":"{fake_pat}"}}',
+        f"https://user:{fake_ghp}@example.invalid/repo",
+        f"https://api.example.invalid/v1?api_key={fake_sk}&ok=1",
+        f"Authorization: Bearer {fake_sk}",
+    )
+    for sample in positives:
+        red = redact_secrets(sample)
+        sred = search_redaction.redact_secrets(sample)
+        assert "[REDACTED]" in red, sample
+        assert "[REDACTED]" in sred, sample
+        for fake in (fake_sk, fake_ghp, fake_pat, fake_xox):
+            if fake in sample:
+                assert fake not in red, sample
+                assert fake not in sred, sample
+    # error_view's shorter {6,} sk- tier still masks short standalone tokens.
+    short_fake = "sk-" + "1234567890"
+    assert short_fake not in redact_secrets("key: " + short_fake)
+
+
 def test_clip_preview_redacts_before_slicing_at_cut_boundary() -> None:
     from nika.dispatch_view import _clip_preview
 
@@ -933,11 +982,11 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import httpx
-    from support import build_ledger_store, make_scheduler_deps
 
     from nika.auth import SingleUserAuth
     from nika.feishu import FeishuAdapter, RecordedFeishuTransport
     from nika.http_app import HttpDaemonDeps, create_http_app
+    from tests.support import build_ledger_store, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "persist.db")
     provider = _DispatchFlowProvider("审计 src/nika/events.py")
@@ -1008,3 +1057,31 @@ async def test_dispatch_detail_uses_persisted_brief_without_surface_scan(
     finally:
         await sched.close()
         await storage.close()
+
+
+def test_redaction_preserves_string_prefixes_and_non_secret_patterns() -> None:
+    from nika.error_view import redact_display_text
+
+    # Synthetic-only fixtures: never real credentials.
+    assert (
+        redact_display_text('AUTH_TOKEN = "fictional-token-value-0001"')
+        == 'AUTH_TOKEN = "[REDACTED]"'
+    )
+    assert (
+        redact_display_text('AUTH_TOKEN = r"fictional-token-value-0002"')
+        == 'AUTH_TOKEN = r"[REDACTED]"'
+    )
+    assert (
+        redact_display_text('api_key: "fictional-key-value-0003"')
+        == 'api_key: "[REDACTED]"'
+    )
+    assert (
+        redact_display_text("https://example.test/cb?token=fictional-query-0004")
+        == "https://example.test/cb?token=[REDACTED]"
+    )
+
+    route_pattern = "_CHAT_ROUTE_PATTERN = r\"route[\\s:'\\\"]*chat_completions\\b\""
+    assert redact_display_text(route_pattern) == route_pattern
+    interpolated = 'WELCOME_TOKEN = f"hello-{user_id}"'
+    assert redact_display_text(interpolated) == interpolated
+    assert redact_display_text("max_tokens = 4096") == "max_tokens = 4096"

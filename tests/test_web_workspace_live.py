@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_code_viewer_highlight_uses_absolute_line_offset() -> None:
@@ -363,7 +363,7 @@ def test_tool_card_sibling_open_btn_and_markdown_external_image_gate() -> None:
 
 
 def test_styles_css_braces_balanced_and_split_rules_not_swallowed() -> None:
-    from support import REPO_ROOT
+    from tests.support import REPO_ROOT
 
     css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
     assert css.count("{") == css.count("}"), (

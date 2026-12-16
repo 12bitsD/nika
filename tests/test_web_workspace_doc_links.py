@@ -6,13 +6,13 @@ from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
 from nika.auth import SingleUserAuth, write_auth_hash
 from nika.db import NikaLedger
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_parse_workspace_href_accepts_relative_docs_and_rejects_unsafe() -> (

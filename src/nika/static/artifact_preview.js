@@ -574,7 +574,11 @@ export class ArtifactPreviewController {
     this._syncVisibility();
     if (wasSuspended && this.state && this._staleWhileSuspended) {
       this._staleWhileSuspended = false;
+      this._viewDirtyWhileSuspended = false;
       void this.refreshActive({ force: false });
+    } else if (wasSuspended && this.state && this._viewDirtyWhileSuspended) {
+      this._viewDirtyWhileSuspended = false;
+      this._renderAll();
     }
   }
 
@@ -617,6 +621,7 @@ export class ArtifactPreviewController {
     this._gen += 1;
     this.state = null;
     this._staleWhileSuspended = false;
+    this._viewDirtyWhileSuspended = false;
     this.snapshots.clear();
     this._versionSig = '';
     this._closeAllPopouts();
@@ -639,10 +644,13 @@ export class ArtifactPreviewController {
     if (!clean) {
       return Promise.resolve();
     }
+    const tk = this.api?.threadKey || '';
+    if (!tk) {
+      return Promise.resolve();
+    }
     this._pendingAnchor = String(anchor || '');
     this._ensureShell();
     const gen = ++this._gen;
-    const tk = this.api?.threadKey || '';
     const kind = kindForPath(clean);
     const effTarget = resolveBrowseTarget(target, this.api?.browseTarget);
     this._releaseImgBlob();
@@ -863,6 +871,13 @@ export class ArtifactPreviewController {
     st.picker = false;
     this._pickNote = '';
     st.view = view;
+    if (this._suspended) {
+      this._viewDirtyWhileSuspended = true;
+      if (view === 'source') {
+        this._unmountFrame();
+      }
+      return;
+    }
     this._renderAll();
   }
 
@@ -883,7 +898,12 @@ export class ArtifactPreviewController {
     st.errorsDismissed = false;
     this._gen += 1;
     this._renderToolbar();
-    if (!this._suspended && st.view === 'rendered') {
+    if (this._suspended) {
+      this._viewDirtyWhileSuspended = true;
+      this._unmountFrame();
+      return;
+    }
+    if (st.view === 'rendered') {
       this._renderStage();
     }
   }

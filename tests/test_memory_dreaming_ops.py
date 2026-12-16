@@ -32,15 +32,6 @@ from nextloop import (
     TurnStatus,
 )
 from nextloop.events.codec import message_to_data
-from support import (
-    REPO_ROOT,
-    chat_message_payload,
-    init_git_repo,
-    record_session_turn,
-    seed_dreamed_db,
-    wait_for_condition,
-    write_minimal_config,
-)
 
 import nika.dreaming as dreaming_module
 import nika.wiki_registry as wiki_module
@@ -92,6 +83,15 @@ from nika.wiki_registry import (
     distill_to_wiki,
     lint_wiki_repos,
     register_wiki_registry_tools,
+)
+from tests.support import (
+    REPO_ROOT,
+    chat_message_payload,
+    init_git_repo,
+    record_session_turn,
+    seed_dreamed_db,
+    wait_for_condition,
+    write_minimal_config,
 )
 
 
@@ -1572,7 +1572,7 @@ def test_memory_index_normalizes_multiline_facts(tmp_path: Path) -> None:
     assert "- line1 line2" in lines
     assert "- cr1 cr2" in lines
     dreaming_module._update_memory_index(
-        tmp_path, (f"extra {index}" for index in range(260)), rejected
+        tmp_path, [f"extra {index}" for index in range(260)], rejected
     )
     capped = tmp_path.joinpath("MEMORY.md").read_text(encoding="utf-8")
     assert len(capped.splitlines()) <= 200
@@ -1765,7 +1765,7 @@ async def test_serve_config_routing_sighup_reload_and_pid_cleanup(
         assert deps.specialist_mcp_configs is not None
         assert deps.specialist_mcp_configs["main"][0].namespace == "demo"
         async with httpx.AsyncClient(
-            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0
+            base_url=f"http://127.0.0.1:{ports[0]}", timeout=5.0, trust_env=False
         ) as http:
             login = await http.post(
                 "/auth/login", json={"password": "serve-pass-123"}
@@ -2555,7 +2555,9 @@ async def test_serve_sighup_reload_failure_keeps_live_skill_admin_bound(
 
     monkeypatch.setattr(nika_cli, "_wait_stop_signal", _wait_for_test_stop)
     built: list[Any] = []
-    real_build = nika_cli._build_configured_serve_runtime
+    from nika.daemon.assembly import (
+        build_configured_serve_runtime as real_build,
+    )
 
     def _record_build(**kwargs: Any) -> Any:
         out = real_build(**kwargs)

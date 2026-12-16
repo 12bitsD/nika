@@ -61,7 +61,7 @@ async def _live_client(
         write_auth_hash(tmp_path / "auth_live.json", "pass-123")
     )
     deps = HttpDaemonDeps(
-        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),  # type: ignore[arg-type]
         auth=auth,
         ledger=ledger,
         workspace_roots=roots,
@@ -454,7 +454,7 @@ async def test_cold_touched_scan_stays_fast(tmp_path: Path) -> None:
         t0 = time.perf_counter()
         out = await asyncio.to_thread(
             lambda: collect_touched_files(
-                ledger._conn,  # type: ignore[attr-defined]
+                ledger._conn,
                 thread_key="web:cold",
                 eff=eff,
                 tracker=tracker,
@@ -495,7 +495,7 @@ async def test_ws_hint_redacts_secret_paths_and_drops_redacted(
         )
         for i, p in enumerate(secret_paths)
     ]
-    formatted = _format_step_tools(items)
+    formatted = _format_step_tools(items)  # type: ignore[arg-type]
     for entry in formatted:
         assert "ws" not in entry, entry
 
@@ -734,7 +734,7 @@ async def test_cold_start_after_500_deltas_recovers_recent_write(
 async def test_session_events_scan_scoped_to_card_turns(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws_bleed"
     proj = root / "proj_a"
@@ -763,7 +763,7 @@ async def test_session_events_scan_scoped_to_card_turns(
                 )
             )
             await ls.ledger._run_write(
-                lambda conn, task_id=t.task_id: conn.execute(
+                lambda conn, task_id=t.task_id: conn.execute(  # type: ignore[misc]
                     "UPDATE tasks SET session_id = ? WHERE task_id = ?",
                     ("sess_shared", task_id),
                 )
@@ -901,7 +901,7 @@ def test_follow_root_helpers_work_without_dir_fd(
 async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
     tmp_path: Path,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws"
     proj = root / "proj"
@@ -927,7 +927,7 @@ async def test_shared_session_origin_call_id_and_unowned_turn_isolation(
                 )
             )
             await ls.ledger._run_write(
-                lambda conn, task_id=t.task_id: conn.execute(
+                lambda conn, task_id=t.task_id: conn.execute(  # type: ignore[misc]
                     "UPDATE tasks SET session_id = ? WHERE task_id = ?",
                     ("sess_shared_c", task_id),
                 )
@@ -1199,7 +1199,7 @@ async def test_touched_cache_consistency_new_events_and_external_fs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws_cache"
     proj = root / "proj"
@@ -1389,7 +1389,7 @@ async def test_touched_cache_thread_browse_target_and_rewind_isolation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from support import build_ledger_store
+    from tests.support import build_ledger_store
 
     root = tmp_path / "ws_iso"
     proj_a = root / "proj_a"

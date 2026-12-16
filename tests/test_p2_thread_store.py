@@ -8,8 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
 from nika.auth import SingleUserAuth
 from nika.contracts import (
@@ -22,6 +20,8 @@ from nika.events import OutputEventBus
 from nika.feishu import FeishuAdapter
 from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.http_sse import _global_activity_snapshot
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 class _NoopScheduler:
@@ -1212,7 +1212,7 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
                     task_id=tid,
                     session_id="s1",
                     specialist="main",
-                    items=items,
+                    items=items,  # type: ignore[arg-type]
                 )
                 await ledger.settle_delivered(tid, f"fm_{i}", "done")
 

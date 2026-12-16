@@ -16,14 +16,6 @@ from nextloop import (
     ModelResponse,
     ToolCall,
 )
-from support import (
-    LocalPocketContractServer,
-    build_ledger_store,
-    load_integration_packs,
-    pocket_http_client,
-    register_integration_tools,
-    wait_for_condition,
-)
 
 from nika.contracts import (
     ControlAction,
@@ -42,6 +34,14 @@ from nika.ledger_records import ChildTaskSpec, TaskRecord
 from nika.run_queue import RunQueue
 from nika.scheduler import NikaScheduler
 from nika.tools import NikaToolRuntime
+from tests.support import (
+    LocalPocketContractServer,
+    build_ledger_store,
+    load_integration_packs,
+    pocket_http_client,
+    register_integration_tools,
+    wait_for_condition,
+)
 
 
 def _child_spec(
@@ -1098,10 +1098,10 @@ async def test_startup_window_steer_ingest_returns_without_50ms_poll(
 
             async def _spy_sleep(
                 delay: float = 0, *args: object, **kwargs: object
-            ) -> object:
+            ) -> None:
                 if tracking_sleep and delay >= 0.05:
                     long_sleeps.append(delay)
-                return await real_sleep(  # type: ignore[arg-type]
+                await real_sleep(
                     delay, *args, **kwargs
                 )
 

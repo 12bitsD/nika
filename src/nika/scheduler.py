@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, assert_never, cast
 
 from nextloop import (
@@ -138,6 +139,7 @@ from .team_ops import (
     format_child_report_with_receipt,
     register_team_ops,
 )
+from .timing import observe, observe_ms
 from .tool_compact import normalize_disclosure_mode
 from .wish_mode import (
     WISH_SPECIALIST,
@@ -421,6 +423,7 @@ class NikaScheduler:
     """Async coordinator owning ingress routing, turn execution, and recovery."""
 
     def __init__(self, deps: SchedulerDeps) -> None:
+        self._recovery_task_ids: set[str] = set()
         verify_nextloop_version()
         self._deps = deps
         self._loop = AgentLoop()
@@ -1825,6 +1828,21 @@ class NikaScheduler:
         )
         if not started:
             return
+        created = datetime.fromisoformat(
+            task.created_at.replace("Z", "+00:00")
+        )
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        wait_stage = (
+            "turn.recovery_wait"
+            if task.task_id in self._recovery_task_ids
+            else "turn.queue_wait"
+        )
+        self._recovery_task_ids.discard(task.task_id)
+        observe_ms(
+            wait_stage,
+            max(0.0, (datetime.now(UTC) - created).total_seconds() * 1000.0),
+        )
         if (
             granted_scope
             and not granted_scope.startswith("native:")
@@ -2704,10 +2722,18 @@ class NikaScheduler:
 
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING/NEED_DECISION, then QUEUED."""
+        with observe("turn.recovery_settle"):
+            return await self._recover_impl(resume_queued=resume_queued)
+
+    async def _recover_impl(self, *, resume_queued: bool) -> RecoverySummary:
         await self._deps.ledger.reap_unfinalized_ingress_claims()
         await self._deps.ledger.clear_stale_async_reply_claims()
         await self._deps.ledger.clear_stale_outbox_claims()
         initial = await self._deps.ledger.list_unfinished_tasks()
+        if resume_queued:
+            self._recovery_task_ids.update(
+                t.task_id for t in initial if t.status == TaskStatus.QUEUED
+            )
         initial_ids = {t.task_id for t in initial}
         running = [t for t in initial if t.status == TaskStatus.RUNNING]
         running, child_outcomes = await self._defer_orchestrated_children(

@@ -11,12 +11,6 @@ from typing import Any
 
 import httpx
 import pytest
-from support import (
-    AckModelProvider,
-    build_ledger_store,
-    init_git_repo,
-    make_scheduler_deps,
-)
 
 from nika.contracts import SessionIdentity, TaskKind, TaskStatus
 from nika.db import NikaLedger
@@ -32,6 +26,13 @@ from nika.watches import (
     register_watch_tools,
 )
 from nika.workspace import WorkspaceMount, register_workspace_tools
+from tests.support import (
+    AckModelProvider,
+    build_ledger_store,
+    init_git_repo,
+    make_scheduler_deps,
+    require_rg,
+)
 
 
 def _tc(name: str, args: dict[str, Any]) -> Any:
@@ -196,6 +197,7 @@ def test_pr_only_bash_global_flag_bypasses_denied(cmd: str) -> None:
 async def test_watch_bash_isolates_credentials_but_allows_local_git(
     tmp_path: Path,
 ) -> None:
+    require_rg()
     repo = tmp_path / "repo"
     init_git_repo(repo, {"a.txt": "hello\n"})
     storage = build_ledger_store(tmp_path / "env.db")

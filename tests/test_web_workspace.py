@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _TREE_SHIM = r"""
 const SHOW_TEXT = 4;
@@ -715,7 +715,7 @@ def test_rollback_modal_sets_app_inert_and_traps_tab() -> None:
 def test_app_escape_layering_cmd_p_gate_and_mobile_drawer_cleanup() -> None:
     out = _run_node(
         "import fs from 'node:fs';\n"
-        "const src = fs.readFileSync('/Users/user/.nika/worktrees/ws-ux-100x-mustdo/src/nika/static/app.js', 'utf8');\n"
+        f"const src = fs.readFileSync(new URL('app.js', {_STATIC!r}), 'utf8');\n"
         "const grab = (sig) => { const s = src.indexOf(sig); let d = 0, i = src.indexOf('{', s); for (; i < src.length; i++) { if (src[i] === '{') d++; else if (src[i] === '}' && --d === 0) return src.slice(s, i + 1); } throw new Error(sig); };\n"
         "const IDS = { appView: 'appView' };\n"
         "const byId = (doc, id) => doc.getElementById(id);\n"

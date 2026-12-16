@@ -513,7 +513,7 @@ def _send_lark_message(
     content: str,
     uuid: str | None = None,
 ) -> Any:
-    import lark_oapi.api.im.v1 as im_v1  # type: ignore[import-untyped]
+    import lark_oapi.api.im.v1 as im_v1
 
     if channel_id.startswith("oc_"):
         body = (
@@ -688,7 +688,7 @@ class LarkApiFeishuTransport:
         cleaned = clean_comment_plain_text(text)
 
         def _reply() -> Any:
-            import lark_oapi.api.drive.v1 as drive_v1  # type: ignore
+            import lark_oapi.api.drive.v1 as drive_v1
 
             elements = [
                 drive_v1.ReplyElement.builder()
