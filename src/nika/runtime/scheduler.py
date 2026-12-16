@@ -213,6 +213,13 @@ MESSAGE_PEER_SPEC = ToolSpec(
                 "type": "string",
                 "description": "作废本卡某个仍在排队未执行的旧任务 task_id（可选）",
             },
+            "clear_context": {
+                "type": "boolean",
+                "description": (
+                    "派单前原地清空该分身历史上下文（仅目标分身空闲时生效；"
+                    "若分身忙或清空失败则直接报错、不派发任务，适合抛开旧历史做独立 Review）"
+                ),
+            },
         },
         "required": ["specialist"],
         "additionalProperties": False,
@@ -373,6 +380,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         else ()
     )
     raw_wait = args.get("wait", False)
+    raw_clear = args.get("clear_context", False)
     return PeerMessageRequest(
         specialist=parse_specialist(str(args["specialist"]).strip()),
         message=str(args.get("message") or ""),
@@ -381,6 +389,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         acceptance=str(args.get("acceptance") or ""),
         wait=raw_wait if isinstance(raw_wait, bool) else False,
         cancel_task_id=str(args.get("cancel_task_id") or ""),
+        clear_context=raw_clear if isinstance(raw_clear, bool) else False,
     )
 
 
@@ -577,6 +586,7 @@ class NikaScheduler:
             self._deps.ledger,
             self._deps.store,
             specialists=peers,
+            scheduler=self,
         )
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
@@ -759,6 +769,7 @@ class NikaScheduler:
         req: PeerMessageRequest,
         *,
         call_key: str,
+        precreated_child: TaskRecord | None = None,
     ) -> Completed:
         spec_id = req.specialist
         active_queue = await self._deps.ledger.list_specialist_queue(
@@ -782,42 +793,61 @@ class NikaScheduler:
             elif gate.open_detached_sibling:
                 detach_reason = "detached_sibling"
         detached_upfront = bool(detach_reason)
-        child = await self._deps.ledger.create_card_agent_task(
-            ChildTaskSpec(
-                parent_task_id=parent.task_id,
-                origin_event_id=parent.origin_event_id or parent.task_id,
-                origin_call_id=call_key,
-                thread_key=parent.thread_key,
-                kind=TaskKind.DISPATCH,
-                specialist=spec_id,
-                depth=0,
-                prompt=req.render_prompt(),
-                reply_target=None,
-                async_wait=not req.wait or detached_upfront,
+        if precreated_child is not None:
+            child = precreated_child
+            if detached_upfront and not child.async_wait:
+                await self._deps.ledger.promote_dispatch_async(child.task_id)
+        else:
+            child = await self._deps.ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=parent.task_id,
+                    origin_event_id=parent.origin_event_id or parent.task_id,
+                    origin_call_id=call_key,
+                    thread_key=parent.thread_key,
+                    kind=TaskKind.DISPATCH,
+                    specialist=spec_id,
+                    depth=0,
+                    prompt=req.render_prompt(),
+                    reply_target=None,
+                    async_wait=not req.wait or detached_upfront,
+                )
             )
-        )
-        rendered = req.render_prompt()
-        mode = "async" if (not req.wait or detached_upfront) else "sync"
-        await self._emit_task_started(
-            child,
-            dispatch=dispatch_preview(
-                req,
-                mode=mode,
-                truncated=len(rendered) > 800,
-            ),
-            dispatch_full=dispatch_brief_from_request(req, mode=mode),
-        )
-        position = await self._emit_queued_if_waiting(child, source="dispatch")
-        await self._emit_dispatch_boards_for_specialist(
-            str(spec_id), extra_thread=parent.thread_key
-        )
-        self._active_dispatches.setdefault(parent.thread_key, set()).add(
-            str(spec_id)
-        )
-        await self._emit_focus_switch(
-            parent.thread_key, child, specialist=str(spec_id), source="dispatch"
-        )
-        self._runs.ensure_task(child)
+        handed_to_runner = False
+        try:
+            rendered = req.render_prompt()
+            mode = "async" if (not req.wait or detached_upfront) else "sync"
+            await self._emit_task_started(
+                child,
+                dispatch=dispatch_preview(
+                    req,
+                    mode=mode,
+                    truncated=len(rendered) > 800,
+                ),
+                dispatch_full=dispatch_brief_from_request(req, mode=mode),
+            )
+            position = await self._emit_queued_if_waiting(child, source="dispatch")
+            await self._emit_dispatch_boards_for_specialist(
+                str(spec_id), extra_thread=parent.thread_key
+            )
+            self._active_dispatches.setdefault(parent.thread_key, set()).add(
+                str(spec_id)
+            )
+            await self._emit_focus_switch(
+                parent.thread_key, child, specialist=str(spec_id), source="dispatch"
+            )
+            self._runs.ensure_task(child)
+            handed_to_runner = True
+        except BaseException:
+            if not handed_to_runner:
+                # precreated_child was committed during clear_resident_session;
+                # never leave it stranded QUEUED if main is cancelled/errors out
+                # before RunQueue takes ownership.
+                await asyncio.shield(
+                    self._deps.ledger.cancel_dispatch_tree(
+                        child.task_id, thread_key=parent.thread_key
+                    )
+                )
+            raise
         if not req.wait:
             self._track_async_watcher(parent, child)
             return Completed(
@@ -1123,13 +1153,73 @@ class NikaScheduler:
         cancel_note = await self._cancel_peer_task(
             parent.thread_key, req.cancel_task_id
         )
-        if not req.message:
-            return Completed(cancel_note.strip())
+        clear_note = ""
         call_key = ctx.operation_id or f"message_{ctx.turn}_{ctx.step}"
+        precreated_child: TaskRecord | None = None
+        if req.clear_context:
+            from .clear_ops import clear_resident_session
+
+            if req.message and ctx.operation_id:
+                existing = await self._deps.ledger.get_child_by_call_id(
+                    parent.task_id, ctx.operation_id
+                )
+                if existing is not None:
+                    return Completed(
+                        f"{cancel_note}"
+                        f"[reused task_id={existing.task_id} | specialist={req.specialist} "
+                        f"| status={existing.status.value}]\n"
+                        "该工具调用已派发过子任务，复用原任务、未重复清空上下文。"
+                    )
+            if req.cancel_task_id:
+                await self._runs.wait_exit(req.cancel_task_id, timeout_s=5.0)
+            async with clear_resident_session(
+                self,
+                thread_key=parent.thread_key,
+                specialist=str(req.specialist),
+                allow_empty=True,
+            ) as cleared:
+                if not cleared.get("ok"):
+                    code = str(cleared.get("code") or "clear_failed")
+                    err = str(cleared.get("error") or "清空上下文失败")
+                    return Completed(
+                        f"{cancel_note}"
+                        f"[clear_context failed | specialist={req.specialist} "
+                        f"| code={code}] {err}\n未清空上下文，未派发新任务。"
+                    )
+                if cleared.get("already_empty"):
+                    clear_note = (
+                        f"[clear_context: {req.specialist} already empty]\n"
+                    )
+                else:
+                    before = int(cleared.get("before_tokens") or 0) / 1000
+                    after = int(cleared.get("after_tokens") or 0) / 1000
+                    clear_note = (
+                        f"[cleared {req.specialist} context: "
+                        f"{before:.1f}k -> {after:.1f}k tokens]\n"
+                    )
+                if req.message:
+                    # Enqueue while still holding the session maintenance lock
+                    # so no competing message slips between clear and dispatch.
+                    precreated_child = await self._deps.ledger.create_card_agent_task(
+                        ChildTaskSpec(
+                            parent_task_id=parent.task_id,
+                            origin_event_id=parent.origin_event_id or parent.task_id,
+                            origin_call_id=call_key,
+                            thread_key=parent.thread_key,
+                            kind=TaskKind.DISPATCH,
+                            specialist=req.specialist,
+                            depth=0,
+                            prompt=req.render_prompt(),
+                            reply_target=None,
+                            async_wait=not req.wait,
+                        )
+                    )
+        if not req.message:
+            return Completed(f"{cancel_note}{clear_note}".strip())
         result = await self._execute_peer_message_child(
-            parent, req, call_key=call_key
+            parent, req, call_key=call_key, precreated_child=precreated_child
         )
-        return Completed(f"{cancel_note}{result.content}")
+        return Completed(f"{clear_note}{cancel_note}{result.content}")
 
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Resolve the active (or freshly rotated) DM topic for one chat."""
@@ -1718,13 +1808,10 @@ class NikaScheduler:
         )
 
     @staticmethod
-    async def _await_compact_idle(session_id: str) -> None:
-        from .compact_ops import compact_lock_for
+    async def _await_maintenance_idle(session_id: str) -> None:
+        from .compact_ops import wait_maintenance_idle
 
-        lock = compact_lock_for(session_id)
-        if lock is not None and lock.locked():
-            async with lock:
-                pass
+        await wait_maintenance_idle(session_id)
 
     async def _deliver_wish_usage(
         self,
@@ -2003,7 +2090,7 @@ class NikaScheduler:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         self._live_prefix_sessions.add(ctx.session_id)
         try:
-            await self._await_compact_idle(ctx.session_id)
+            await self._await_maintenance_idle(ctx.session_id)
             if await self._stopped_before_loop(task_id):
                 return self._pre_loop_cancelled(ctx.session_id)
             start_fn = getattr(ctx.tools, "start", None)
@@ -2204,7 +2291,7 @@ class NikaScheduler:
             return "failed"
         owner = TaskDeliveryOwner(task, self._deps, bridge, offline=not online)
         try:
-            await self._await_compact_idle(task.session_id)
+            await self._await_maintenance_idle(task.session_id)
             outcome = await self._loop.recover(
                 task.session_id,
                 self._deps.store,
@@ -2293,7 +2380,7 @@ class NikaScheduler:
         bridge = self._with_event_bridge(task, card_bridge)
         try:
             if pending:
-                await self._await_compact_idle(task.session_id)
+                await self._await_maintenance_idle(task.session_id)
                 outcome = await self._loop.recover(
                     task.session_id,
                     self._deps.store,
@@ -3660,6 +3747,37 @@ class NikaScheduler:
         )
         return res
 
+    async def _control_clear(self, action: ControlAction) -> dict[str, Any]:
+        from nika.core.progress import specialist_label
+
+        from .clear_ops import clear_for_session
+
+        res = await clear_for_session(
+            self, thread_key=action.thread_key, specialist=action.target
+        )
+        role = str(res.get("specialist") or "main")
+        detail: dict[str, Any] = {"specialist": role}
+        if res.get("ok"):
+            before = int(res.get("before_tokens") or 0) / 1000
+            after = int(res.get("after_tokens") or 0) / 1000
+            detail["text"] = (
+                f"🧹 已清空 {specialist_label(role)} 上下文"
+                f"（{before:.1f}k → {after:.1f}k tokens）"
+            )
+            ctx = res.get("context")
+            if isinstance(ctx, dict):
+                detail["context"] = ctx
+        else:
+            detail["text"] = str(res.get("error") or "清空上下文失败")
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail=detail,
+        )
+        return res
+
     async def _control_resume(self, action: ControlAction) -> dict[str, Any]:
         tid = await self.resume_interrupted(action.thread_key, note=action.text)
         if tid is None:
@@ -4000,6 +4118,8 @@ class NikaScheduler:
                 return {**receipt, "duplicate": True}
         if action.action == ControlActionKind.COMPACT:
             res = await self._control_compact(action)
+        elif action.action == ControlActionKind.CLEAR:
+            res = await self._control_clear(action)
         else:
             handlers = {
                 ControlActionKind.STOP: self._control_stop,

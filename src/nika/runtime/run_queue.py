@@ -256,6 +256,21 @@ class RunQueue:
                 if not bucket:
                     self._settled_events.pop(task_id, None)
 
+    def is_session_executing(self, session_id: str) -> bool:
+        """True while any task coroutine for session_id is still unwinding."""
+        return any(
+            sid == session_id and not task.done()
+            for sid, task in self._executing.values()
+        )
+
+    async def wait_exit(self, task_id: str, *, timeout_s: float = 5.0) -> bool:
+        """Wait for a task's executing coroutine to unwind after cancellation."""
+        entry = self._executing.get(task_id)
+        if entry is None or entry[1].done():
+            return True
+        done, _ = await asyncio.wait((entry[1],), timeout=timeout_s)
+        return bool(done)
+
     def _mark_cancelled(self, task_id: str) -> None:
         if task_id in self._cancelled_ids:
             return
