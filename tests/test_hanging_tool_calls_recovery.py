@@ -1224,3 +1224,151 @@ async def test_session_ctl_inspect_reads_outcomes_from_real_sqlite_store(
         assert "[failed: OpenAI HTTP 400: invalid]" in out.content
     finally:
         await storage.close()
+
+
+async def test_session_ctl_reads_surface_first_and_only_fetches_silent_tail(
+    tmp_path: Path,
+) -> None:
+    """Healthy sessions skip load_recovery; crashed tails stay annotated."""
+    from nextloop import AgentLoop, NewEvent, SurfaceOp
+
+    from nika.runtime.sessions import register_session_tools
+
+    db_path = tmp_path / "inspect_perf.db"
+    storage = build_ledger_store(db_path)
+    runtime = NikaToolRuntime()
+    register_session_tools(runtime, storage.store, storage.ledger)
+    calls = {"surface": 0, "recovery": 0}
+    orig_surface = storage.store.load_surface
+    orig_recovery = storage.store.load_recovery
+
+    async def _surface(sid: str) -> Any:
+        calls["surface"] += 1
+        return await orig_surface(sid)
+
+    async def _recovery(sid: str) -> Any:
+        calls["recovery"] += 1
+        return await orig_recovery(sid)
+
+    storage.store.load_surface = _surface  # type: ignore[assignment]
+    storage.store.load_recovery = _recovery  # type: ignore[assignment]
+
+    async def _inspect(sid: str) -> str:
+        out = await runtime.execute(
+            ToolCall(call_id="c_i", name="session_ctl", arguments="{}"),
+            {"action": "inspect", "session_id": sid, "last_turns": 3},
+            session_id="sess_caller",
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert isinstance(out, Completed) and not out.is_error
+        return out.content
+
+    try:
+        # Healthy session: user + assistant reply in surface events.
+        dec_ok = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_ok_1",
+                "web",
+                "web:healthy_tail",
+                "healthy question",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec_ok.task is not None
+        sid_ok = dec_ok.task.session_id
+        epoch, seq, _ = await storage.store.attach_writer(sid_ok, force=True)
+        await storage.store.append(
+            sid_ok,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {
+                            "role": "user",
+                            "content": "healthy question",
+                        }
+                    },
+                ),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {
+                            "role": "assistant",
+                            "content": "healthy reply",
+                        }
+                    },
+                ),
+                NewEvent(
+                    EventType.TURN_END, 1, 1, payload={"status": "completed"}
+                ),
+            ],
+        )
+        await storage.ledger.settle_delivered(
+            dec_ok.task.task_id, "fm_ok", "healthy reply"
+        )
+
+        # Crashed session: tool call interrupted by restart, then recovered.
+        dec_bad = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_bad_1",
+                "web",
+                "web:crashed_tail",
+                "refactor",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert dec_bad.task is not None
+        sid_bad = dec_bad.task.session_id
+        await _seed_killed_tool_turn(
+            storage.store,
+            sid_bad,
+            input_id="ev_bad_1",
+            prompt="refactor",
+            calls=(("call_b1", "consult_peer"),),
+        )
+        class _Owner:
+            async def deliver(self, message: Any) -> None:
+                return None
+
+        await AgentLoop().recover(sid_bad, storage.store, _Owner(), force=True)
+        # Startup recovery settles crashed RUNNING tasks as INTERRUPTED,
+        # which binds last_session_id on the thread.
+        await storage.ledger.mark_task_running(dec_bad.task.task_id)
+        await storage.ledger.set_task_status(
+            dec_bad.task.task_id, TaskStatus.INTERRUPTED
+        )
+
+        calls["surface"] = calls["recovery"] = 0
+        healthy_text = await _inspect(sid_ok)
+        assert "healthy reply" in healthy_text
+        assert calls["surface"] == 1
+        assert calls["recovery"] == 0
+
+        crashed_text = await _inspect(sid_bad)
+        assert "[interrupted" in crashed_text
+        assert calls["recovery"] == 0
+
+        recent = await runtime.execute(
+            ToolCall(call_id="c_r", name="session_ctl", arguments="{}"),
+            {"action": "recent", "limit": 5},
+            session_id="sess_caller",
+            turn=1,
+            step=1,
+            cancel=asyncio.Event(),
+        )
+        assert isinstance(recent, Completed)
+        assert "[interrupted" in recent.content
+        assert "healthy reply" in recent.content
+        assert calls["recovery"] == 0
+    finally:
+        await storage.close()
