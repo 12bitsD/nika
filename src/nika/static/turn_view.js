@@ -34,37 +34,52 @@ export const USER_INPUT_SOURCE = Object.freeze({
   senderSpecialist: '',
 });
 
+const HUMAN_STEER_SOURCES = new Set([
+  '',
+  'web',
+  'feishu',
+  'feishu_dm',
+  'feishu_thread',
+  'feishu_comment',
+  'pocket',
+  'mcp',
+]);
+
 /**
- * Classify a turn from structured wire metadata (kind / sender / origin_call_id),
- * never from prompt text. Handoffs forward the user's own prompt; peer_reply,
- * dispatch, consult, and wish turns originate from specialists.
+ * Classify a turn from the backend's `sender` field, falling back to `kind`
+ * for legacy payloads. Only human `ingress` (`sender === 'user'`) belongs to
+ * "我的输入"; specialist-originated tasks (dispatch, peer_reply, consult,
+ * handoff, wish) render as callbacks/cards and live in the callback section.
  */
 export function resolveTurnSource(meta = {}) {
   const kind = String(meta.kind || '').trim();
-  const callId = String(meta.origin_call_id || '');
-  let sender = String(meta.sender || '').trim();
-  if (!sender) {
-    if (kind === 'consult') {
-      sender = 'consult';
-    } else if (kind === 'dispatch') {
-      if (callId.startsWith('peer_reply_')) {
-        sender = 'peer_reply';
-      } else if (
-        meta.parent_task_id &&
-        callId === 'handoff_' + String(meta.parent_task_id)
-      ) {
-        sender = 'handoff';
-      } else {
-        sender = 'agent';
-      }
-    } else if (kind === 'ingress') {
-      sender = 'user';
-    }
-  }
-  const role =
-    !sender || sender === 'user' || sender === 'handoff' ? 'user' : 'peer';
+  const rawSender = String(meta.sender || '').trim();
   const senderSpecialist = String(meta.sender_specialist || '').trim();
-  return { kind, sender, role, senderSpecialist };
+  if (rawSender) {
+    return {
+      kind,
+      sender: rawSender,
+      role: rawSender === 'user' ? 'user' : 'peer',
+      senderSpecialist,
+    };
+  }
+  if (kind && kind !== 'ingress') {
+    return { kind, sender: kind, role: 'peer', senderSpecialist };
+  }
+  return { kind, sender: rawSender, role: 'user', senderSpecialist };
+}
+
+export function resolveSteerSource(meta = {}) {
+  const channel = String(meta.source || '').trim().toLowerCase();
+  if (HUMAN_STEER_SOURCES.has(channel)) {
+    return USER_INPUT_SOURCE;
+  }
+  return {
+    kind: 'steer',
+    sender: channel,
+    role: 'peer',
+    senderSpecialist: String(meta.sender_specialist || '').trim(),
+  };
 }
 
 export class TurnView {
