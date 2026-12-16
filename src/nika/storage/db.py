@@ -802,7 +802,11 @@ class NikaLedger:
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="nika-ledger"
         )
+        self._read_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="nika-ledger-read"
+        )
         self._read_conn: sqlite3.Connection | None = None
+        self._read_lock = threading.Lock()
         self._snapshot_conn: sqlite3.Connection | None = None
         self._snapshot_lock = threading.Lock()
         self._daily_cost_cache: dict[str, float] = {}
@@ -830,10 +834,11 @@ class NikaLedger:
         except BaseException:
             self._conn.close()
             self._executor.shutdown(wait=False)
+            self._read_executor.shutdown(wait=False)
             raise
 
     def _open_fast_reader(self) -> sqlite3.Connection | None:
-        """Open a query_only WAL snapshot reader for in-loop bounded reads."""
+        """Open a query_only WAL snapshot reader for off-loop reads."""
         if str(self.path) == ":memory:":
             return None
         mode = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -885,8 +890,10 @@ class NikaLedger:
             and self._close_task is not asyncio.current_task()
         )
 
-    async def _submit(self, fn: Callable[[], _T]) -> _T:
-        """Run on the single ledger thread without wrap_future/context churn."""
+    async def _submit_to(
+        self, executor: ThreadPoolExecutor, fn: Callable[[], _T]
+    ) -> _T:
+        """Run on a ledger worker thread without wrap_future/context churn."""
         if self._is_closed_for_caller():
             raise RuntimeError("NikaLedger is closed")
         loop = asyncio.get_running_loop()
@@ -909,8 +916,12 @@ class NikaLedger:
             else:
                 loop.call_soon_threadsafe(_deliver, (True, res))
 
-        self._executor.submit(_work)
+        executor.submit(_work)
         return await fut
+
+    async def _submit(self, fn: Callable[[], _T]) -> _T:
+        """Run on the single ledger writer thread."""
+        return await self._submit_to(self._executor, fn)
 
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
@@ -967,13 +978,19 @@ class NikaLedger:
     async def _read_fast(
         self, fn: Callable[[sqlite3.Connection], _T]
     ) -> _T:
-        """Serve bounded reads on the in-loop WAL snapshot when available."""
+        """Serve reads on a dedicated WAL reader thread, never on the event loop."""
         with observe("ledger.read"):
             if self._is_closed_for_caller():
                 raise RuntimeError("NikaLedger is closed")
             if self._read_conn is not None:
+                conn = self._read_conn
+
+                def _run() -> _T:
+                    with self._read_lock:
+                        return fn(conn)
+
                 try:
-                    return fn(self._read_conn)
+                    return await self._submit_to(self._read_executor, _run)
                 except sqlite3.OperationalError as exc:
                     if not self._is_busy_error(exc):
                         raise
@@ -1454,8 +1471,14 @@ class NikaLedger:
             await self._locked(_close)
         finally:
             if self._read_conn is not None:
-                self._read_conn.close()
+                read_conn = self._read_conn
                 self._read_conn = None
+
+                def _close_read() -> None:
+                    with self._read_lock:
+                        read_conn.close()
+
+                await self._submit_to(self._read_executor, _close_read)
             if self._snapshot_conn is not None:
                 snap_conn = self._snapshot_conn
                 self._snapshot_conn = None
@@ -1465,6 +1488,7 @@ class NikaLedger:
                         snap_conn.close()
 
                 await asyncio.to_thread(_close_snap)
+            await asyncio.to_thread(self._read_executor.shutdown, wait=True)
             await asyncio.to_thread(self._executor.shutdown, wait=True)
 
     async def has_ingress_event(self, event_id: str) -> bool:
@@ -5623,6 +5647,25 @@ class NikaLedger:
         return await self._read_fast(
             lambda conn: watch_store.list_recent_output_events(
                 conn, after_seq=after_seq, limit=limit
+            )
+        )
+
+    async def list_lifecycle_output_events(
+        self,
+        kinds: Sequence[str],
+        *,
+        after_seq: int,
+        until_seq: int,
+        limit: int = 200,
+    ) -> tuple[OutputEvent, ...]:
+        """Read only matching lifecycle rows in (after_seq, until_seq]."""
+        return await self._read_fast(
+            lambda conn: watch_store.list_lifecycle_output_events(
+                conn,
+                kinds,
+                after_seq=after_seq,
+                until_seq=until_seq,
+                limit=limit,
             )
         )
 

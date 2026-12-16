@@ -3,6 +3,8 @@ import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
 const MAX_HISTORY_RETRIES = 5;
+const HISTORY_TIMEOUT_MS = 15000;
+const SSE_CONNECT_TIMEOUT_MS = 15000;
 
 function makeContext(session, threadKey, handlers) {
   return Object.freeze({
@@ -22,8 +24,16 @@ export class ThreadSession {
     this.abortController = null;
     this.source = null;
     this.reconnectTimer = null;
+    this.connectTimer = null;
     this.retryFailures = 0;
     this._loadingCtx = null;
+  }
+
+  _clearConnectTimer() {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 
   isCurrent(ctx) {
@@ -56,6 +66,7 @@ export class ThreadSession {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._clearConnectTimer();
     if (this.source) {
       const previous = this.source;
       this.source = null;
@@ -123,11 +134,23 @@ export class ThreadSession {
 
   async openHistory(ctx, isRetry) {
     ctx.handlers.onConnState('connecting…');
-    const signal = this.abortController.signal;
+    const sessionSignal = this.abortController.signal;
+    const reqAbort = new AbortController();
+    const onSessionAbort = () => reqAbort.abort();
+    let timedOut = false;
+    if (sessionSignal.aborted) {
+      reqAbort.abort();
+    } else {
+      sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      reqAbort.abort();
+    }, HISTORY_TIMEOUT_MS);
     try {
       const resp = await this.fetchImpl(
         threadApiUrl(ctx.threadKey, '/history'),
-        { signal },
+        { signal: reqAbort.signal },
       );
       if (!this.isCurrent(ctx)) {
         return;
@@ -150,20 +173,39 @@ export class ThreadSession {
       this.connect(ctx);
     } catch (err) {
       const aborted = err?.name === 'AbortError';
-      if (aborted || !this.isCurrent(ctx)) {
+      if (!this.isCurrent(ctx) || (!timedOut && aborted)) {
         return;
       }
       console.error('[nika] history load failed', err);
-      this.scheduleHistoryRetry(ctx, '历史加载失败，请重试', isRetry);
+      this.scheduleHistoryRetry(
+        ctx,
+        timedOut ? '历史加载超时，请重试' : '历史加载失败，请重试',
+        isRetry,
+      );
+    } finally {
+      clearTimeout(timeoutId);
+      sessionSignal.removeEventListener('abort', onSessionAbort);
     }
   }
 
   connect(ctx) {
+    this._clearConnectTimer();
     const path = '/events?after_seq=' + this.lastSeq;
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (!this.isCurrent(ctx) || source !== this.source) {
+        return;
+      }
+      source.close();
+      this.source = null;
+      ctx.handlers.onConnState('retry…');
+      this.scheduleReconnect(ctx);
+    }, SSE_CONNECT_TIMEOUT_MS);
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
+        this._clearConnectTimer();
         this.retryFailures = 0;
         ctx.handlers.onConnState('live');
       }
@@ -182,6 +224,7 @@ export class ThreadSession {
     };
     source.onerror = () => {
       const wasCurrent = source === this.source;
+      this._clearConnectTimer();
       source.close();
       if (wasCurrent) {
         this.source = null;

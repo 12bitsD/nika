@@ -294,7 +294,7 @@ session.open('web:silent', {{
 await Promise.resolve();
 await Promise.resolve();
 await Promise.resolve();
-timers.advance(40000);
+timers.advance(20000);
 await Promise.resolve();
 const firstClosed = sources[0]?.closed === true;
 const count = sources.length;
