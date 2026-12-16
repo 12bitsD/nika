@@ -271,3 +271,44 @@ async def test_dashboard_usage_cache_key_tracks_default_local_date(
     finally:
         dash_mod._USAGE_CACHE.clear()
         await ledger.close()
+
+
+async def test_resume_inside_collect_facts_window_is_not_rolled_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from nika.contracts import TaskStatus
+    from nika.watch import watches as watches_mod
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_facts(watch: object, env: object = None) -> dict[str, object]:
+        del watch, env
+        entered.set()
+        await release.wait()
+        return {"exit_code": 0, "count": 1}
+
+    monkeypatch.setattr(watches_mod, "collect_watch_facts", _gated_facts)
+    ledger = NikaLedger(tmp_path / "settle_race.db")
+    try:
+        runner, wid = await _seed_paused_watch(ledger)
+        await runner.control_watch(wid, "run_now")
+        w = await ledger.get_watch(wid)
+        assert w is not None and w.lease_task_id
+        await ledger.set_task_status(w.lease_task_id, TaskStatus.DONE)
+
+        settle_task = asyncio.create_task(runner.reconcile_watches())
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        # User explicitly resumes while _settle_watch is awaiting facts.
+        await runner.control_watch(wid, "resume")
+        release.set()
+        await settle_task
+
+        settled = await ledger.get_watch(wid)
+        assert settled is not None
+        assert settled.state == "sleeping", settled.state
+        assert settled.next_check_at is not None
+    finally:
+        await ledger.close()
