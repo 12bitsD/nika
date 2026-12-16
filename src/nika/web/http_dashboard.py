@@ -8,6 +8,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -395,14 +396,24 @@ def _usage_daily_series(
     days: int,
     today: str,
     by_day: dict[str, Any] | None = None,
+    tz_offset_min: int = 0,
 ) -> list[dict[str, Any]]:
     if by_day is None:
-        start_day = (
-            datetime.fromisoformat(today).replace(tzinfo=UTC)
-            - timedelta(days=days - 1)
-        ).strftime("%Y-%m-%d")
-        day_rows = conn.execute(SQL_USAGE_DAILY, (start_day,)).fetchall()
-        by_day = {str(r["day_utc"]): r for r in day_rows}
+        end_d = date.fromisoformat(today)
+        start_d = end_d - timedelta(days=days - 1)
+        start_utc, end_utc = _local_bounds_utc(start_d, end_d, tz_offset_min)
+        day_expr = _usage_day_expr(tz_offset_min)
+        day_rows = conn.execute(
+            f"SELECT {day_expr} AS day, "
+            "COALESCE(SUM(input_tokens), 0) AS input_tokens, "
+            "COALESCE(SUM(output_tokens), 0) AS output_tokens, "
+            "COALESCE(SUM(cached_tokens), 0) AS cached_tokens, "
+            "COALESCE(SUM(est_cost_usd), 0.0) AS est_cost_usd "
+            "FROM usage_stats u WHERE u.created_at >= ? AND u.created_at < ? "
+            "GROUP BY day ORDER BY day ASC",
+            (start_utc, end_utc),
+        ).fetchall()
+        by_day = {str(r["day"]): r for r in day_rows}
     usage_daily: list[dict[str, Any]] = []
     for offset in range(days - 1, -1, -1):
         day = (
@@ -1010,7 +1021,9 @@ def _build_summary_payload(
         },
         "abnormal_watches": abnormal_watches,
         "watches": watches_summary,
-        "usage_daily": _usage_daily_series(conn, 14, local_today.isoformat()),
+        "usage_daily": _usage_daily_series(
+            conn, 14, local_today.isoformat(), tz_offset_min=tz_offset_min
+        ),
     }
 
 
@@ -1033,11 +1046,19 @@ def _accum_group_row(bucket: dict[str, Any], row: Mapping[str, Any]) -> None:
     bucket["error_calls"] += max(0, int(row["err_calls"] or 0))
 
 
+def _usage_day_expr(tz_offset_min: int) -> str:
+    """Bucket usage_stats.created_at into the requester's local calendar day."""
+    tz = int(tz_offset_min)
+    return (
+        f"COALESCE(substr(datetime(u.created_at, '{tz:+d} minutes'), 1, 10), "
+        "NULLIF(u.day_local, ''), u.day_utc)"
+    )
+
+
 _USAGE_GROUP_SQL = (
-    "SELECT COALESCE(NULLIF(u.day_local, ''), u.day_utc) AS day, "
-    "u.model_id, u.provider_name, u.specialist, "
+    "SELECT u.model_id, u.provider_name, u.specialist, "
     "COALESCE(th.workspace, '') AS workspace, u.purpose, "
-    "CASE WHEN u.thread_key != '' THEN 1 ELSE 0 END AS has_thread, "
+    "CASE WHEN u.thread_key != '' OR u.task_id != '' THEN 1 ELSE 0 END AS has_thread, "
     "SUM(u.input_tokens) AS input_tokens, "
     "SUM(u.output_tokens) AS output_tokens, "
     "SUM(u.cached_tokens) AS cached_tokens, "
@@ -1050,8 +1071,7 @@ _USAGE_GROUP_SQL = (
 )
 
 _USAGE_TIMING_SQL = (
-    "SELECT COALESCE(NULLIF(u.day_local, ''), u.day_utc) AS day, "
-    "u.model_id, u.provider_name, u.specialist, "
+    "SELECT u.model_id, u.provider_name, u.specialist, "
     "COALESCE(th.workspace, '') AS workspace, u.purpose, "
     "u.ttft_ms, u.latency_ms "
     "FROM usage_stats u "
@@ -1063,10 +1083,13 @@ _USAGE_TIMING_SQL = (
 def _query_usage_fast(
     conn: sqlite3.Connection, flt: dict[str, Any], group_by: list[str]
 ) -> dict[str, Any]:
+    day_sql = _usage_day_expr(int(flt.get("tz_offset_min") or 0)) + " AS day, "
     group_rows = [
         dict(r)
         for r in conn.execute(
-            _USAGE_GROUP_SQL
+            "SELECT "
+            + day_sql
+            + _USAGE_GROUP_SQL.removeprefix("SELECT ")
             + flt["where"]
             + " GROUP BY day, u.model_id, u.provider_name, u.specialist, "
             "workspace, u.purpose, has_thread",
@@ -1076,7 +1099,10 @@ def _query_usage_fast(
     timing_rows = [
         dict(r)
         for r in conn.execute(
-            _USAGE_TIMING_SQL + flt["where"],
+            "SELECT "
+            + day_sql
+            + _USAGE_TIMING_SQL.removeprefix("SELECT ")
+            + flt["where"],
             flt["params"],
         ).fetchall()
     ]
@@ -1360,151 +1386,6 @@ _USAGE_SELECT_SQL = (
 )
 
 
-def _local_day_for_row(row: Mapping[str, Any], tz_offset_min: int) -> str:
-    ts = _parse_iso_ts(row["created_at"])
-    if ts is None:
-        return str(row["day_local"] or row["day_utc"] or "")
-    return (ts + timedelta(minutes=tz_offset_min)).date().isoformat()
-
-
-def _aggregate_usage_rows(
-    rows: list[dict[str, Any]],
-    flt: dict[str, Any],
-    group_by: list[str],
-) -> dict[str, Any]:
-    start_day: date = flt["start"]
-    end_day: date = flt["end"]
-    tz_offset: int = flt["tz_offset_min"]
-    by_day: dict[str, dict[str, Any]] = {}
-    day_models: dict[str, dict[str, dict[str, Any]]] = {}
-    day_specs: dict[str, dict[str, dict[str, Any]]] = {}
-    by_model: dict[tuple[str, str], dict[str, Any]] = {}
-    by_spec: dict[str, dict[str, Any]] = {}
-    by_ws: dict[str, dict[str, Any]] = {}
-    by_purpose: dict[str, dict[str, Any]] = {}
-    totals = _new_stat_bucket()
-    unlinked_cost = 0.0
-    unlinked_tokens = 0
-
-    want_model = "model" in group_by
-    want_spec = "specialist" in group_by
-    want_ws = "workspace" in group_by
-    want_purpose = "purpose" in group_by
-
-    for r in rows:
-        day = _local_day_for_row(r, tz_offset)
-        if day not in by_day:
-            by_day[day] = _new_stat_bucket()
-            day_models[day] = {}
-            day_specs[day] = {}
-        _accum_bucket(by_day[day], r)
-        _accum_bucket(totals, r)
-        model_id = str(r["model_id"] or "")
-        spec = str(r["specialist"] or "")
-        ws = str(r["workspace"] or "")
-        purpose = str(r["purpose"] or "inference")
-        has_thread_row = str(r["thread_key"] or "").strip() != ""
-        if not has_thread_row:
-            unlinked_cost += max(0.0, float(r["est_cost_usd"] or 0.0))
-            unlinked_tokens += int(r["input_tokens"] or 0) + int(
-                r["output_tokens"] or 0
-            )
-        if want_model:
-            mkey = (model_id, str(r["provider_name"] or ""))
-            mb = by_model.setdefault(mkey, _new_stat_bucket())
-            _accum_bucket(mb, r)
-            dmb = day_models[day].setdefault(
-                model_id, {"tokens": 0, "cost": 0.0}
-            )
-            dmb["tokens"] += int(r["input_tokens"] or 0) + int(
-                r["output_tokens"] or 0
-            )
-            dmb["cost"] += max(0.0, float(r["est_cost_usd"] or 0.0))
-        if want_spec:
-            sb = by_spec.setdefault(spec, _new_stat_bucket())
-            _accum_bucket(sb, r)
-            dsb = day_specs[day].setdefault(
-                spec, {"tokens": 0, "cost": 0.0}
-            )
-            dsb["tokens"] += int(r["input_tokens"] or 0) + int(
-                r["output_tokens"] or 0
-            )
-            dsb["cost"] += max(0.0, float(r["est_cost_usd"] or 0.0))
-        if want_ws:
-            wb = by_ws.setdefault(ws, _new_stat_bucket())
-            _accum_bucket(wb, r)
-        if want_purpose:
-            pb = by_purpose.setdefault(purpose, _new_stat_bucket())
-            _accum_bucket(pb, r)
-
-    series: list[dict[str, Any]] = []
-    cur = start_day
-    while cur <= end_day:
-        key = cur.isoformat()
-        bucket = _finalize_bucket(by_day.get(key, _new_stat_bucket()))
-        entry: dict[str, Any] = {"day": key, **bucket}
-        if want_model:
-            entry["by_model"] = {
-                m: {
-                    "tokens": v["tokens"],
-                    "est_cost_usd": round(v["cost"], 6),
-                }
-                for m, v in sorted(day_models.get(key, {}).items())
-            }
-        if want_spec:
-            entry["by_specialist"] = {
-                s: {
-                    "tokens": v["tokens"],
-                    "est_cost_usd": round(v["cost"], 6),
-                }
-                for s, v in sorted(day_specs.get(key, {}).items())
-            }
-        series.append(entry)
-        cur += timedelta(days=1)
-
-    def _sorted_rank(
-        mapping: dict[Any, dict[str, Any]], label_fn: Any
-    ) -> list[dict[str, Any]]:
-        out = []
-        for k, b in mapping.items():
-            fin = _finalize_bucket(b)
-            out.append({**label_fn(k), **fin})
-        out.sort(
-            key=lambda x: (x["est_cost_usd"], x["total_tokens"]),
-            reverse=True,
-        )
-        return out
-
-    rankings: dict[str, Any] = {}
-    if want_model:
-        rankings["models"] = _sorted_rank(
-            by_model,
-            lambda k: {"model_id": k[0], "provider_name": k[1]},
-        )
-    if want_spec:
-        rankings["specialists"] = _sorted_rank(
-            by_spec, lambda k: {"specialist": k}
-        )
-    if want_ws:
-        rankings["workspaces"] = _sorted_rank(
-            by_ws, lambda k: {"workspace": k, "unlinked": not bool(k)}
-        )
-    if want_purpose:
-        rankings["purposes"] = _sorted_rank(
-            by_purpose, lambda k: {"purpose": k}
-        )
-    fin_totals = _finalize_bucket(totals)
-    fin_totals["unlinked_cost"] = round(unlinked_cost, 6)
-    fin_totals["unlinked_tokens"] = unlinked_tokens
-    return {
-        "filters": flt["filters"],
-        "group_by": group_by,
-        "series": series,
-        "rankings": rankings,
-        "totals": fin_totals,
-    }
-
-
 def _build_usage_tasks_payload(
     conn: sqlite3.Connection,
     flt: dict[str, Any],
@@ -1548,6 +1429,8 @@ def _build_usage_tasks_payload(
         "MAX(COALESCE(th.custom_title, '')) AS thread_title, "
         "MAX(COALESCE(t.prompt, '')) AS task_prompt, "
         "MAX(COALESCE(t.status, '')) AS task_status, "
+        "MAX(COALESCE(NULLIF(u.specialist, ''), t.specialist, '')) AS specialist, "
+        "MAX(COALESCE(NULLIF(u.session_id, ''), t.session_id, '')) AS session_id, "
         "SUM(MAX(0, u.input_tokens)) AS input_tokens, "
         "SUM(MAX(0, u.output_tokens)) AS output_tokens, "
         "SUM(MAX(0, u.cached_tokens)) AS cached_tokens, "
@@ -1576,9 +1459,10 @@ def _build_usage_tasks_payload(
                 "key": str(r["grp_key"]),
                 "task_id": str(r["task_id"] or ""),
                 "thread_key": str(r["thread_key"] or ""),
-                "session_id": "",
-                "specialist": "",
+                "session_id": str(r["session_id"] or ""),
+                "specialist": str(r["specialist"] or ""),
                 "workspace": str(r["workspace"] or ""),
+                "unlinked": not bool(r["workspace"]),
                 "task_status": str(r["task_status"] or ""),
                 "input_tokens": inp,
                 "uncached_input_tokens": max(0, inp - cached),
@@ -1978,8 +1862,13 @@ class DashboardApi:
             flt = _parse_usage_filters(qp, datetime.now(UTC))
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
-        cache_key = f"{id(ledger)}:{request.url.query}"
-        now_mono = datetime.now(UTC).timestamp()
+        ledger_id = (
+            ledger.get_db_epoch()
+            if hasattr(ledger, "get_db_epoch")
+            else str(getattr(ledger, "path", ""))
+        )
+        cache_key = f"{ledger_id}:{request.url.query}"
+        now_mono = time.monotonic()
         with _USAGE_CACHE_LOCK:
             hit = _USAGE_CACHE.get(cache_key)
         if hit is not None and now_mono - hit[0] < _USAGE_CACHE_TTL_SEC:
@@ -1988,11 +1877,21 @@ class DashboardApi:
                 return JSONResponse(
                     hit[2], headers={"Cache-Control": CACHE_NO_CACHE}
                 )
-        built = await _read_usage_offloop(
-            ledger,
-            lambda conn: _query_usage_fast(conn, flt, group_by),
-        )
-        fp = await ledger.usage_cache_fingerprint()
+
+        def _query_snapshot(conn: sqlite3.Connection) -> tuple[Any, dict[str, Any]]:
+            # Read the fingerprint and usage aggregates inside one WAL snapshot
+            # so concurrent writes can never pair stale data with a fresh fp.
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            try:
+                fp = ledger.usage_cache_fingerprint_locked(conn)
+                built = _query_usage_fast(conn, flt, group_by)
+            finally:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+            return fp, built
+
+        fp, built = await _read_usage_offloop(ledger, _query_snapshot)
         with _USAGE_CACHE_LOCK:
             if len(_USAGE_CACHE) > 64:
                 _USAGE_CACHE.clear()

@@ -31,6 +31,7 @@ def test_dashboard_polling_bfs_invariants() -> None:
         const proto = Object.getPrototypeOf(fakeDoc.createElement('div'));
         const origQsa = proto.querySelectorAll;
         proto.querySelectorAll = function (sel) {{
+          if (sel === 'details[data-detail-key]') return walk(this, (e) => e.tagName === 'DETAILS' && Boolean(e.dataset?.detailKey));
           if (sel === 'details[open][data-detail-key]') return walk(this, (e) => e.tagName === 'DETAILS' && e.open && e.dataset?.detailKey);
           if (sel.startsWith('details[data-detail-key="')) return walk(this, (e) => e.tagName === 'DETAILS' && e.dataset?.detailKey === sel.slice(25, -2));
           if (sel === '[data-detail-key]') return walk(this, (e) => Boolean(e.dataset?.detailKey));
@@ -146,11 +147,14 @@ def test_dashboard_polling_bfs_invariants() -> None:
             inFlightModels: srv.requestedModels.slice(),
             savedWatches: clone(dash.watches),
             savedUsageData: clone(dash.usageData),
+            lastWatchesSig: dash._lastWatchesSig,
+            lastViewKey: dash._lastViewKey,
+            detailState: [...(dash.detailState || new Map()).entries()],
           }};
         }}
 
         function keyOf(L) {{
-          return JSON.stringify([L.tab, L.sumVer, L.srvWake, L.dashWatchesWake, L.chartsOpen, L.bodyScroll, L.usageFiltersModels, L.usageDataModels, L.inFlightUsage, L.inFlightModels]);
+          return JSON.stringify([L.tab, L.sumVer, L.srvWake, L.dashWatchesWake, L.chartsOpen, L.bodyScroll, L.usageFiltersModels, L.usageDataModels, L.inFlightUsage, L.inFlightModels, L.lastWatchesSig, L.lastViewKey, L.detailState]);
         }}
 
         async function restore(L) {{
@@ -162,13 +166,15 @@ def test_dashboard_polling_bfs_invariants() -> None:
           dash.watches = clone(L.savedWatches);
           dash.usageFilters = {{ ...dash.usageFilters, models: L.usageFiltersModels.slice() }};
           dash.usageData = clone(L.savedUsageData);
+          dash._lastWatchesSig = L.lastWatchesSig || '';
+          dash._lastViewKey = L.lastViewKey || '';
+          dash.detailState = new Map(L.detailState || []);
           dash.renderBody({{ quiet: true }});
           const body = fakeDoc.getElementById('dashboardBody');
           body.scrollTop = L.bodyScroll;
           const charts = chartsEl();
           if (charts && L.chartsOpen !== null) {{
             charts.open = L.chartsOpen;
-            dash.detailState?.set?.('overview-charts', L.chartsOpen);
           }}
           if (L.inFlightUsage) {{
             gateUsage = true;
@@ -251,7 +257,6 @@ def test_dashboard_polling_bfs_invariants() -> None:
               const c = chartsEl();
               if (c) {{
                 c.open = !c.open;
-                dash.detailState?.set?.('overview-charts', c.open);
               }}
             }});
             await step('poll_quiet_summary_changed', async (dash) => {{

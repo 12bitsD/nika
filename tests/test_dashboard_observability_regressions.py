@@ -287,3 +287,163 @@ async def test_usage_tasks_aggregates_in_sql_not_full_scan(
             assert any("GROUP BY" in s.upper() for s in task_sql), task_sql
     finally:
         await ledger.close()
+
+
+async def test_usage_cache_not_busted_by_unrelated_writes_and_stable_key(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+
+    ledger = NikaLedger(tmp_path / "cache_fp.db")
+    app = _make_app(ledger)
+    builds = 0
+    orig = http_dashboard._query_usage_fast
+
+    def _spy(conn: Any, flt: Any, group_by: Any) -> Any:
+        nonlocal builds
+        builds += 1
+        return orig(conn, flt, group_by)
+
+    http_dashboard._query_usage_fast = _spy
+    try:
+        await ledger.record_usage(
+            UsageEvent(
+                specialist="main", provider_name="p", model_id="m",
+                input_tokens=10, output_tokens=5, cached_tokens=0,
+                est_cost_usd=0.01,
+            )
+        )
+        with http_dashboard._USAGE_CACHE_LOCK:
+            http_dashboard._USAGE_CACHE.clear()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as client:
+            await _login(client)
+            for _ in range(2):
+                await client.get("/api/dashboard/usage")
+            assert builds == 1
+            # Unrelated write (ingress_events/tasks/output_events) must NOT
+            # invalidate the usage cache.
+            for i in range(3):
+                await ledger.accept_ingress(
+                    IngressEnvelope(
+                        f"ev-unrel-{i}", "web", "web:unrel", "hi",
+                        ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+            for _ in range(3):
+                await client.get("/api/dashboard/usage")
+            assert builds == 1, f"usage cache rebuilt {builds}x on unrelated writes"
+    finally:
+        http_dashboard._query_usage_fast = orig
+        await ledger.close()
+
+
+async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "tz.db")
+    app = _make_app(ledger)
+    try:
+        # 2026-05-07 00:30 UTC+8 == 2026-05-06T16:30:00+00:00.
+        # In America/New_York (UTC-4, tz_offset_min=-240) this is 2026-05-06 12:30.
+        def _seed(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT INTO threads(thread_key, source, workspace, updated_at) "
+                "VALUES ('web:tz', 'web', '/ws/tz', '2026-05-06T16:00:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO tasks(task_id, thread_key, session_id, kind, "
+                "specialist, depth, prompt, status, created_at, updated_at) "
+                "VALUES ('task_tz', 'web:tz', 'sess_tz', 'ingress', 'coder', "
+                "0, 'tz prompt', 'done', '2026-05-06T16:25:00+00:00', "
+                "'2026-05-06T16:30:00+00:00')"
+            )
+            conn.execute(
+                "INSERT INTO usage_stats(day_utc, day_local, specialist, "
+                "provider_name, model_id, input_tokens, output_tokens, "
+                "cached_tokens, est_cost_usd, purpose, status, ttft_ms, "
+                "latency_ms, thread_key, task_id, session_id, created_at) "
+                "VALUES ('2026-05-06', '2026-05-07', 'coder', 'prov', 'm1', "
+                "1000, 500, 100, 0.25, 'inference', 'success', 120.0, 800.0, "
+                "'web:tz', 'task_tz', 'sess_tz', '2026-05-06T16:30:00+00:00')"
+            )
+
+        await ledger._run_write(_seed)
+        with http_dashboard._USAGE_CACHE_LOCK:
+            http_dashboard._USAGE_CACHE.clear()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as client:
+            await _login(client)
+            usage = (
+                await client.get(
+                    "/api/dashboard/usage",
+                    params={
+                        "start": "2026-05-06",
+                        "end": "2026-05-06",
+                        "tz_offset_min": "-240",
+                    },
+                )
+            ).json()
+            assert usage["totals"]["total_tokens"] == 1500
+            assert usage["totals"]["calls"] == 1
+            assert round(usage["totals"]["est_cost_usd"], 2) == 0.25
+            assert usage["totals"]["ttft_p50"] == 120.0
+            # The single point in this one-day window must land on 2026-05-06
+            # (NOT 2026-05-07 from the hardcoded UTC+8 day_local column).
+            assert usage["series"][0]["day"] == "2026-05-06"
+            assert usage["series"][0]["total_tokens"] == 1500, usage["series"]
+            assert usage["series"][0]["by_specialist"]["coder"]["tokens"] == 1500
+
+            # Seed a row at 01:30 UTC today: in UTC-4 it belongs to yesterday
+            # 21:30, whereas UTC day_utc / hardcoded UTC+8 day_local say today.
+            from datetime import timedelta
+
+            now_utc = datetime.now(UTC)
+            early_utc = now_utc.replace(hour=1, minute=30, second=0, microsecond=0)
+            ny_yesterday = (
+                early_utc + timedelta(minutes=-240)
+            ).date().isoformat()
+            utc_today = early_utc.date().isoformat()
+            assert ny_yesterday != utc_today
+
+            def _seed_recent(conn: sqlite3.Connection) -> None:
+                conn.execute(
+                    "INSERT INTO usage_stats(day_utc, day_local, specialist, "
+                    "provider_name, model_id, input_tokens, output_tokens, "
+                    "cached_tokens, est_cost_usd, created_at) "
+                    "VALUES (?, ?, 'main', 'prov', 'm1', 777, 0, 0, 0.0, ?)",
+                    (utc_today, utc_today, early_utc.isoformat()),
+                )
+
+            await ledger._run_write(_seed_recent)
+            summary = (
+                await client.get(
+                    "/api/dashboard/summary",
+                    params={"tz_offset_min": "-240"},
+                )
+            ).json()
+            by_day = {d["day"]: d for d in summary["usage_daily"]}
+            assert by_day[ny_yesterday]["input_tokens"] == 777, summary["usage_daily"]
+            assert by_day[utc_today]["input_tokens"] == 0, summary["usage_daily"]
+
+            tasks = (
+                await client.get(
+                    "/api/dashboard/usage/tasks",
+                    params={
+                        "start": "2026-05-06",
+                        "end": "2026-05-06",
+                        "tz_offset_min": "-240",
+                    },
+                )
+            ).json()
+            assert tasks["total_groups"] == 1
+            item = tasks["items"][0]
+            assert item["specialist"] == "coder", item
+            assert item["session_id"] == "sess_tz", item
+            assert item["total_tokens"] == 1500
+            assert item["calls"] == 1
+            assert item["avg_ttft_ms"] == 120.0
+    finally:
+        await ledger.close()
