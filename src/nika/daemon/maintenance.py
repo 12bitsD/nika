@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from nextloop import ModelProvider, SQLiteEventStore
 
@@ -44,14 +45,30 @@ def _build_dreaming_engine(
 ) -> DreamingEngine | None:
     if memory_dir is None:
         return None
+<<<<<<< HEAD
     provider = fallback_provider
     if main_routing is not None:
         # Resolve via the shared routing graph (persisted dreaming route >
         # explicit [specialists.dreaming] > [models.dreaming] > catalog
         # default), matching GET /api/models/dreaming rather than pinning main.
         candidate = main_routing.for_specialist("dreaming")
+=======
+    def _resolve_provider() -> ModelProvider:
+        if main_routing is None:
+            return fallback_provider
+        alias = (
+            "dreaming"
+            if "dreaming" in cfg.models
+            and "dreaming" not in cfg.specialists
+            else configured_model_alias(cfg, "dreaming")
+        )
+        candidate = main_routing.for_specialist("dreaming", alias)
+>>>>>>> review/pr129-loop
         if candidate.has_usable_backend():
-            provider = candidate
+            return candidate
+        return fallback_provider
+
+    provider = _resolve_provider()
     use_session = bool(cfg.dreaming.session_pipeline)
     resolved_engine = engine_factory or (
         SessionDreamingEngine if use_session else DreamingEngine
@@ -59,13 +76,16 @@ def _build_dreaming_engine(
     resolved_analyzer = analyzer_factory or (
         make_session_analyzer if use_session else make_model_analyzer
     )
-    return resolved_engine(
-        ledger=ledger,
-        store=store,
-        memory_dir=memory_dir,
-        analyzer=resolved_analyzer(provider),
-        wiki_registry=wiki_registry,
-    )
+    kwargs: dict[str, Any] = {
+        "ledger": ledger,
+        "store": store,
+        "memory_dir": memory_dir,
+        "analyzer": resolved_analyzer(provider),
+        "wiki_registry": wiki_registry,
+    }
+    if resolved_engine is DreamingEngine:
+        kwargs["provider_factory"] = _resolve_provider
+    return resolved_engine(**kwargs)
 
 
 class _ServeMaintenance:

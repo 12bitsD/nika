@@ -995,6 +995,9 @@ class UnifiedPreviewBridge:
                 turn=event.turn,
                 step=event.step,
                 attempt=event.attempt,
+                includes_cached=getattr(
+                    event.snapshot.usage, "input_includes_cached", True
+                ),
             )
 
     def publish(self, event: PreviewEvent) -> None:
