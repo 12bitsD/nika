@@ -1002,3 +1002,83 @@ def test_compaction_refresh_does_not_double_fetch_or_wipe_focused_note() -> None
         "process.stdout.write(JSON.stringify({ initialCalls, rendersWhileTyping }));"
     )
     assert out == {"initialCalls": 1, "rendersWhileTyping": 0}
+
+
+async def test_archive_preserves_cli_exports_rejects_bad_seq_and_guards_index(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "archive_guard.db"
+    cases_dir = tmp_path / "cases"
+    cases_dir.mkdir(parents=True)
+    seeded = await _seed_compaction_db(db_path)
+    sid2 = seeded["sids"]["v2"]
+    seq2 = seeded["seqs"]["v2"]
+
+    # Simulate `scripts/eval_compaction.py export --out <cases_dir>` curated bundle.
+    curated = {"case_id": "C01", "session_id": "sess_curated", "pre_surface": []}
+    (cases_dir / "C01.json").write_text(json.dumps(curated), encoding="utf-8")
+    (cases_dir / "cases.jsonl").write_text(
+        json.dumps(curated) + "\n", encoding="utf-8"
+    )
+
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+
+            # 1. Unicode digits and >4300-digit strings must return 400, never 500.
+            for bad_seq in ("²", "①", "9" * 4400):
+                r = await client.get(
+                    f"/api/dashboard/compactions/detail?session_id={sid2}&seq={bad_seq}"
+                )
+                assert r.status_code == 400, (bad_seq[:8], r.status_code)
+                r2 = await client.post(
+                    "/api/dashboard/compactions/archive",
+                    json={"session_id": sid2, "seq": bad_seq},
+                )
+                assert r2.status_code == 400, (bad_seq[:8], r2.status_code)
+
+            # 2. Archiving with tags but empty notes still stamps metadata & keeps C01.
+            r = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid2, "seq": seq2, "notes": "", "tags": ["chain"]},
+            )
+            assert r.status_code == 200, r.text
+            bundle_ids = [
+                json.loads(ln)["case_id"]
+                for ln in (cases_dir / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            assert "C01" in bundle_ids
+            assert f"{sid2}_{seq2}" in bundle_ids
+            stamped = [
+                json.loads(ln)
+                for ln in (cases_dir / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+                if json.loads(ln)["case_id"] == f"{sid2}_{seq2}"
+            ][0]
+            assert stamped["tags"] == ["chain"]
+            assert stamped["notes"] == ""
+
+            listed = (await client.get("/api/dashboard/compactions/cases")).json()
+            listed_ids = {c["case_id"] for c in listed["cases"]}
+            assert "C01" in listed_ids
+            assert "--out " in listed["cli_command"]
+
+            # 3. Corrupted index.json must abort archive write instead of wiping metadata.
+            idx_path = cases_dir / "index.json"
+            before_bytes = idx_path.read_bytes()
+            idx_path.write_text("{corrupt", encoding="utf-8")
+            sid1 = seeded["sids"]["v1"]
+            seq1 = seeded["seqs"]["v1"]
+            r_bad = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid1, "seq": seq1},
+            )
+            assert r_bad.status_code == 400
+            assert idx_path.read_text(encoding="utf-8") == "{corrupt"
+            assert before_bytes != b""
+    finally:
+        await ledger.close()

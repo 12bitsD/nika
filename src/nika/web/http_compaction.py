@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import re
+import shlex
 import sqlite3
 import tempfile
 import threading
@@ -104,16 +105,23 @@ def _atomic_write_json(path: Path, data: Any, *, indent: int | None = 2) -> None
         raise
 
 
-def _safe_int(value: Any, default: int = 0) -> int:
+def _parse_ascii_int(value: Any) -> int | None:
     if isinstance(value, bool):
-        return default
+        return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float):
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isascii() and text.isdigit() and len(text) <= 19:
+            return int(text)
+    return None
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, float) and not isinstance(value, bool):
         return int(value)
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return default
+    parsed = _parse_ascii_int(value)
+    return default if parsed is None else parsed
 
 
 def _ledger_count(ledger: str) -> int:
@@ -144,16 +152,10 @@ def _validate_target(
     sid = str(session_id or "").strip()
     if not _SESSION_ID_RE.fullmatch(sid):
         return None
-    if isinstance(seq, bool):
+    parsed_seq = _parse_ascii_int(seq)
+    if parsed_seq is None:
         return None
-    if isinstance(seq, str):
-        if not seq.strip().isdigit():
-            return None
-        seq_num = int(seq.strip())
-    elif isinstance(seq, int):
-        seq_num = seq
-    else:
-        return None
+    seq_num = parsed_seq
     if seq_num < 1 or seq_num > 2**62:
         return None
     return sid, seq_num
@@ -183,14 +185,20 @@ class CompactionDashboardApi:
             return None
         return Path(raw)
 
-    def _read_archive_index(self) -> dict[str, dict[str, Any]]:
+    def _read_archive_index(self, *, strict: bool = False) -> dict[str, dict[str, Any]]:
         index_path = self._cases_dir() / "index.json"
         try:
             raw = json.loads(index_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            if strict:
+                raise ValueError("archive_index_unreadable") from exc
             return {}
         cases = raw.get("cases") if isinstance(raw, dict) else None
         if not isinstance(cases, dict):
+            if strict:
+                raise ValueError("archive_index_corrupted")
             return {}
         return {
             str(k): v for k, v in cases.items() if isinstance(v, dict)
@@ -500,7 +508,7 @@ class CompactionDashboardApi:
                 focus=notes,
             )
             size_bytes = target.stat().st_size
-            index = self._read_archive_index()
+            index = self._read_archive_index(strict=True)
             now_iso = datetime.now(UTC).isoformat()
             existing = index.get(case_id)
             entry: dict[str, Any] = {
@@ -528,21 +536,49 @@ class CompactionDashboardApi:
                 index.values(),
                 key=lambda item: str(item.get("archived_at") or ""),
             )[-200:]
-            lines: list[str] = []
+            bundle: dict[str, dict[str, Any]] = {}
+            jsonl_path = cases_dir / "cases.jsonl"
+            try:
+                existing_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                existing_lines = []
+            for line in existing_lines:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                cid = str(obj.get("case_id") or "") if isinstance(obj, dict) else ""
+                if cid and cid not in index:
+                    bundle[cid] = obj
             for item in ordered:
                 fname = str(item.get("file_name") or "")
-                if not _CASE_ID_RE.fullmatch(Path(fname).stem):
+                resolved = (cases_dir / fname).resolve()
+                if (
+                    not _CASE_ID_RE.fullmatch(fname[:-5] if fname.endswith(".json") else "")
+                    or resolved.parent != cases_dir.resolve()
+                ):
                     continue
-                fpath = cases_dir / fname
                 try:
-                    raw = fpath.read_text(encoding="utf-8")
+                    raw = resolved.read_text(encoding="utf-8")
                     obj = json.loads(raw)
                 except (OSError, ValueError):
                     continue
-                if notes and item.get("case_id") == case_id:
-                    obj["notes"] = entry["notes"]
-                    obj["tags"] = entry["tags"]
-                lines.append(json.dumps(obj, ensure_ascii=False) + "\n")
+                if not isinstance(obj, dict):
+                    continue
+                cid = str(item.get("case_id") or obj.get("case_id") or "")
+                if not cid:
+                    continue
+                obj["notes"] = redact_secrets(str(item.get("notes") or ""))
+                obj["tags"] = [
+                    redact_secrets(str(t))
+                    for t in (item.get("tags") or [])
+                    if isinstance(t, str)
+                ]
+                bundle[cid] = obj
+            lines = [
+                json.dumps(bundle[cid], ensure_ascii=False) + "\n"
+                for cid in sorted(bundle)
+            ]
             if lines:
                 fd, tmp = tempfile.mkstemp(dir=str(cases_dir), prefix=".cases.")
                 try:
@@ -721,15 +757,58 @@ class CompactionDashboardApi:
                     "size_bytes": size,
                 }
             )
+        indexed_ids = {str(e.get("case_id") or "") for e in index.values()}
+        try:
+            extra_files = sorted(cases_dir.glob("*.json"))[:200]
+        except OSError:
+            extra_files = []
+        for fpath in extra_files:
+            cid = fpath.stem
+            if (
+                fpath.name == "index.json"
+                or cid in indexed_ids
+                or not _CASE_ID_RE.fullmatch(cid)
+                or not fpath.is_file()
+            ):
+                continue
+            try:
+                size = fpath.stat().st_size
+                if size > _DOWNLOAD_CAP_BYTES:
+                    continue
+                obj = json.loads(fpath.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(obj, dict) or "pre_surface" not in obj:
+                continue
+            items.append(
+                {
+                    "case_id": redact_secrets(str(obj.get("case_id") or cid)),
+                    "session_id": str(obj.get("session_id") or ""),
+                    "seq": _safe_int(obj.get("seq")),
+                    "archived_at": "",
+                    "updated_at": "",
+                    "notes": redact_secrets(str(obj.get("notes") or "")),
+                    "tags": [],
+                    "summary_preview": redact_secrets(
+                        str(obj.get("scenario") or obj.get("summary_preview") or "")
+                    )[:200],
+                    "file_path": str(fpath.resolve()),
+                    "size_bytes": size,
+                    "source": "export",
+                }
+            )
         items.sort(key=lambda x: x["archived_at"], reverse=True)
         jsonl_path = cases_dir / "cases.jsonl"
+        report_out = cases_dir / "eval_report"
         return JSONResponse(
             {
                 "cases": items,
                 "cases_dir": str(cases_dir),
                 "jsonl_path": str(jsonl_path),
                 "cli_command": (
-                    f"python scripts/eval_compaction.py run --cases {jsonl_path}"
+                    "python scripts/eval_compaction.py run "
+                    f"--cases {shlex.quote(str(jsonl_path))} "
+                    f"--out {shlex.quote(str(report_out))}"
                 ),
             },
             headers={"Cache-Control": CACHE_NO_CACHE},
