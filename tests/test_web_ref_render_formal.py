@@ -98,7 +98,7 @@ function makeWorld(FeedView) {
 //   S1 / S1dup     : live SSE attachment event for turn 1 (and replay)
 //   S2             : live SSE attachment event for turn 2
 //   E1 / E2        : composer HTTP echo (appendUserMessage + attachments)
-const ACTIONS = ['H1', 'H2', 'Hall', 'Hrev', 'S1', 'S1dup', 'S2', 'E1', 'E1dup', 'E2'];
+const ACTIONS = ['H1', 'H2', 'Hall', 'Hrev', 'S1', 'S1dup', 'S2', 'E1', 'E1dup', 'E2', 'TS1', 'TS2'];
 
 function observeTurn(feed, tid) {
   const view = feed.turns.get(tid);
@@ -148,6 +148,14 @@ function apply(feed, action) {
   } else if (action === 'E2') {
     feed.historicalOnly = false;
     feed.appendUserMessage(PROMPT2, 't2', { specialist: 'main', sessionId: 's2', attachments: [ATT2] });
+  } else if (action === 'TS1' || action === 'TS2') {
+    const tid = action === 'TS1' ? 't1' : 't2';
+    const prompt = action === 'TS1' ? PROMPT1 : PROMPT2;
+    feed.historicalOnly = false;
+    feed.applyEvent({
+      kind: 'task_started', task_id: tid, specialist: 'main', session_id: 's_' + tid,
+      payload: { kind: 'ingress', prompt, status: 'running' },
+    });
   }
 }
 
@@ -177,12 +185,12 @@ function checkInvariants(feed, path) {
   const h2 = has('H2') || has('Hall') || has('Hrev');
   checkTurn(
     feed, 't1', 'att_img1', PROMPT1, 'agent:coder,file:scratch/diagram.png',
-    h1 || has('E1') || has('E1dup'),
+    h1 || has('E1') || has('E1dup') || has('TS1'),
     h1 || has('E1') || has('E1dup') || has('S1') || has('S1dup'), violations,
   );
   checkTurn(
     feed, 't2', 'att_img2', PROMPT2, 'agent:eval,file:scratch/chart.png',
-    h2 || has('E2'), h2 || has('E2') || has('S2'), violations,
+    h2 || has('E2') || has('TS2'), h2 || has('E2') || has('S2'), violations,
   );
   return violations;
 }
