@@ -928,14 +928,14 @@ async def test_real_git_clone_via_pinned_connect_proxy(
     orig_init = si._PinnedConnectProxy.__init__
 
     def _proxy_init(
-        self: object, hostname: str, ip: str, port: int = 443
+        self: si._PinnedConnectProxy, hostname: str, ip: str, port: int = 443
     ) -> None:
         orig_init(
             self,
             hostname,
             ip,
             port,
-            dial_port=port_override[0],  # type: ignore[arg-type]
+            dial_port=port_override[0],
         )
 
     monkeypatch.setattr(socket, "getaddrinfo", _fake_dns)
