@@ -250,9 +250,7 @@ def test_no_dir_fd_workspace_browser_maps_symlink_to_403(
     monkeypatch.setattr(Path, "lstat", _junction_dir_stat)
     monkeypatch.setattr(os, "lstat", _junction_dir_stat)
     monkeypatch.setattr(Path, "resolve", _junction_resolve)
-    monkeypatch.setattr(
-        os.path, "isjunction", lambda *_a: False, raising=False
-    )
+    monkeypatch.setattr(os.path, "isjunction", lambda *_a: False, raising=False)
     with pytest.raises(WorkspaceFsError) as junction_exc:
         read_raw_file(eff, "escape/secret.md")
     assert junction_exc.value.status == 403
@@ -268,7 +266,9 @@ async def test_windows_taskkill_failure_falls_back_to_proc_kill(
     calls: dict[str, Any] = {}
     killed: list[int] = []
 
-    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _fake_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
         calls["cmd"] = cmd
         calls["kwargs"] = kwargs
         if mode == "timeout":
