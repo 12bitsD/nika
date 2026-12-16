@@ -87,14 +87,19 @@ const SPECS = ['main', 'coder', 'eval'];
 const APPROVALS = [
   {{ id: 'a1', taskId: 't1', specialist: 'coder', text: '允许读取配置？', brief: {{ scope: 'file_read' }}, seq: 1 }},
   {{ id: 'a2', taskId: 't2', specialist: 'eval', text: '允许执行 rm -rf build？', brief: {{ scope: 'dangerous_bash' }}, seq: 2 }},
+  {{ id: 'a1b', taskId: 't1', specialist: 'coder', text: '允许写入配置？', brief: {{ scope: 'file_write' }}, seq: 3 }},
 ];
 function eventsFor(s) {{
   const evs = [
     ...APPROVALS.map((a) => ({{ type: 'raise', ...a, label: 'raise(' + a.id + ')' }})),
+    {{ type: 'raise', ...APPROVALS[0], label: 'replay(a1)' }},
     ...SPECS.map((sp) => ({{ type: 'switch_tab', specialist: sp, label: 'switch_tab(' + sp + ')' }})),
     {{ type: 'focus', zone: 'composer', label: 'focus(composer)' }},
     {{ type: 'focus', zone: 'decision', label: 'focus(decision)' }},
+    {{ type: 'focus', zone: 'note', label: 'focus(note)' }},
     {{ type: 'shortcut', key: 'Enter', metaKey: true, label: 'cmd_enter' }},
+    {{ type: 'shortcut', key: 'Enter', metaKey: true, repeat: true, zone: 'decision', label: 'cmd_enter_repeat' }},
+    {{ type: 'shortcut', key: 'Enter', metaKey: true, zone: 'note', allowApprove: false, label: 'cmd_enter_note' }},
     {{ type: 'cycle', delta: 1, label: 'cycle_next' }},
   ];
   if (s.items.length > 0) {{
@@ -110,6 +115,7 @@ function checkAll(s, opts) {{
   if (s.items.length > 0 && !s.items.some((i) => i.id === s.activeId)) return 'D2_DANGLING_ACTIVE_ID';
   if (s.items.length === 0 && s.activeId !== '') return 'D2_STALE_ACTIVE_ID_ON_EMPTY';
   if (view.current && view.current.risk === 'high' && !view.focusNoteByDefault) return 'D5_HIGH_RISK_NOT_FOCUSING_NOTE';
+  if (s.resolved.length > 128 || s.resolvedOrder.length > 128) return 'D9_UNBOUNDED_RESOLVED';
   return '';
 }}
 function run(opts) {{
@@ -120,19 +126,30 @@ function run(opts) {{
       const before = s;
       const next = stepDecision(s, ev, opts);
       // Stateful single-step invariants checked via transition wrapper
-      if (ev.type === 'raise' && before.items.length > 0) {{
-        for (const old of before.items) {{
-          if (!next.items.some((i) => i.id === old.id)) {{
-            return {{ ...next, __bad: 'D2_OVERWRITTEN_PENDING_APPROVAL' }};
+      if (ev.type === 'raise') {{
+        if (before.items.length > 0) {{
+          for (const old of before.items) {{
+            if (!next.items.some((i) => i.id === old.id)) {{
+              return {{ ...next, __bad: 'D2_OVERWRITTEN_PENDING_APPROVAL' }};
+            }}
           }}
+        }}
+        if ((before.resolvedSeq?.[ev.id] || 0) >= ev.seq && next.items.some((i) => i.id === ev.id)) {{
+          return {{ ...next, __bad: 'D6_REPLAY_RESURRECTED_APPROVAL' }};
         }}
       }}
       if (ev.type === 'shortcut') {{
+        if (ev.repeat && next.resolved.length !== before.resolved.length) {{
+          return {{ ...next, __bad: 'D7_KEY_REPEAT_APPROVED' }};
+        }}
+        if (ev.allowApprove === false && next.resolved.length !== before.resolved.length) {{
+          return {{ ...next, __bad: 'D8_NOTE_CMD_ENTER_APPROVED' }};
+        }}
         const zone = ev.zone || before.focusZone;
         if (zone !== 'decision' && (next.resolved.length !== before.resolved.length || next.items.length !== before.items.length)) {{
           return {{ ...next, __bad: 'D3_COMPOSER_SHORTCUT_APPROVED' }};
         }}
-        if (zone === 'decision' && before.items.length > 0) {{
+        if (zone === 'decision' && !ev.repeat && before.items.length > 0) {{
           const rec = next.resolved[next.resolved.length - 1];
           if (!rec || rec.id !== before.activeId) return {{ ...next, __bad: 'D4_SHORTCUT_TARGET_MISMATCH' }};
         }}
@@ -144,19 +161,20 @@ function run(opts) {{
       }}
       return next;
     }},
-    keyOf: (s) => JSON.stringify([s.items.map((i) => i.id), s.activeId, s.activeTab, s.focusZone]),
+    keyOf: (s) => JSON.stringify([s.items.map((i) => i.id), s.activeId, s.activeTab, s.focusZone, s.resolvedOrder]),
     check: (s) => s.__bad || checkAll(s, opts),
     opts,
   }});
 }}
 const clean = run({{}});
-// Mutant 1: legacy singleton #decisionBar (later approval overwrites earlier one).
 const mutSingleton = run({{ singleton: true }});
-// Mutant 2: legacy global Cmd+Enter intercepts from composer and approves.
 const mutGlobalKey = run({{ globalShortcut: true }});
-// Mutant 3: legacy tab-scoped bar hides coder's approval when main tab is focused.
 const mutTabScoped = run({{ tabScoped: true }});
-process.stdout.write(JSON.stringify({{ clean, mutSingleton, mutGlobalKey, mutTabScoped }}));
+const mutDedupByTask = run({{ dedupByTask: true }});
+const mutReplay = run({{ ignoreReplay: true }});
+const mutRepeat = run({{ allowRepeat: true }});
+const mutNoteApprove = run({{ allowNoteApprove: true }});
+process.stdout.write(JSON.stringify({{ clean, mutSingleton, mutGlobalKey, mutTabScoped, mutDedupByTask, mutReplay, mutRepeat, mutNoteApprove }}));
 """
     out = _node_json(script)
     assert out["clean"]["violation"] is None, out["clean"]["violation"]
@@ -167,6 +185,11 @@ process.stdout.write(JSON.stringify({{ clean, mutSingleton, mutGlobalKey, mutTab
     assert out["mutGlobalKey"]["violation"]["invariant"] == "D3_COMPOSER_SHORTCUT_APPROVED"
     assert len(out["mutGlobalKey"]["violation"]["trace"]) <= 3
     assert out["mutTabScoped"]["violation"]["invariant"] == "D1_BAR_HIDDEN_WHILE_PENDING"
+    assert out["mutDedupByTask"]["violation"]["invariant"] == "D2_OVERWRITTEN_PENDING_APPROVAL"
+    assert out["mutDedupByTask"]["violation"]["trace"] == ["raise(a1)", "raise(a1b)"]
+    assert out["mutReplay"]["violation"]["invariant"] == "D6_REPLAY_RESURRECTED_APPROVAL"
+    assert out["mutRepeat"]["violation"]["invariant"] == "D7_KEY_REPEAT_APPROVED"
+    assert out["mutNoteApprove"]["violation"]["invariant"] == "D8_NOTE_CMD_ENTER_APPROVED"
 
 
 def test_n1_decision_queue_ui_copy_and_auto_advance() -> None:
@@ -195,7 +218,7 @@ def test_n1_decision_queue_ui_copy_and_auto_advance() -> None:
     assert out["note2"] is True
     assert out["pos3"] == "待拍板 1/1"
     assert out["badge3"] == "[coder]"
-    assert out["resolved"] == [{"id": "a2", "taskId": "t2", "decision": "approve"}]
+    assert out["resolved"] == [{"id": "a2", "taskId": "t2", "decision": "approve", "seq": 2}]
 
 
 def test_n1_controls_shortcut_isolated_from_msg_input_and_textareas() -> None:
@@ -213,27 +236,76 @@ def test_n1_controls_shortcut_isolated_from_msg_input_and_textareas() -> None:
         "fakeDoc.addEventListener = (t, fn) => (fakeDoc.listeners[t] ||= []).push(fn);\n"
         "bindGlobalUi(fakeDoc, { addEventListener() {} }, { onDecide: (d) => decisions.push(d) });\n"
         "showApprovalUi(fakeDoc, { id: 'a1', taskId: 't1', specialist: 'coder', text: '高危操作', brief: { scope: 'dangerous_bash' } });\n"
-        "const highRiskFocusedNote = fakeDoc.activeElement === note;\n"
-        "const fire = (target, key = 'Enter', metaKey = true) => {\n"
+        "fakeDoc.activeElement = input;\n"
+        "showApprovalUi(fakeDoc, { id: 'a2', taskId: 't2', specialist: 'eval', text: '第二条审批' });\n"
+        "const composerKeptFocus = fakeDoc.activeElement === input;\n"
+        "const queuePosText = fakeDoc.getElementById('decisionPos').textContent;\n"
+        "const fire = (target, key = 'Enter', metaKey = true, repeat = false) => {\n"
         "  let prevented = false;\n"
         "  fakeDoc.activeElement = target;\n"
-        "  for (const fn of fakeDoc.listeners.keydown) fn({ target, key, metaKey, ctrlKey: false, preventDefault: () => { prevented = true; } });\n"
+        "  for (const fn of fakeDoc.listeners.keydown) fn({ target, key, metaKey, ctrlKey: false, repeat, preventDefault: () => { prevented = true; } });\n"
         "  return prevented;\n"
         "};\n"
         "const preventedInMsg = fire(input);\n"
         "const decisionsAfterMsg = decisions.length;\n"
         "const preventedInQueueEdit = fire(fakeDoc.getElementById('queueEditInput'));\n"
         "const preventedInNote = fire(note);\n"
+        "const preventedOnReject = fire(fakeDoc.getElementById('rejectBtn'));\n"
+        "const preventedOnRevise = fire(fakeDoc.getElementById('reviseBtn'));\n"
+        "const preventedOnRepeat = fire(fakeDoc.getElementById('approveBtn'), 'Enter', true, true);\n"
+        "const decisionsBeforeApprove = decisions.length;\n"
+        "const preventedOnApprove = fire(fakeDoc.getElementById('approveBtn'));\n"
+        "fakeDoc.getElementById('decisionPrevBtn').onclick?.();\n"
+        "const posAfterPrev = fakeDoc.getElementById('decisionPos').textContent;\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  highRiskFocusedNote, preventedInMsg, decisionsAfterMsg, preventedInQueueEdit, preventedInNote, decisions,\n"
+        "  composerKeptFocus, queuePosText, preventedInMsg, decisionsAfterMsg, preventedInQueueEdit,\n"
+        "  preventedInNote, preventedOnReject, preventedOnRevise, preventedOnRepeat,\n"
+        "  decisionsBeforeApprove, preventedOnApprove, decisions, posAfterPrev,\n"
         "}));"
     )
-    assert out["highRiskFocusedNote"] is True
+    assert out["composerKeptFocus"] is True
+    assert out["queuePosText"] == "待拍板 2/2"
     assert out["preventedInMsg"] is False
     assert out["decisionsAfterMsg"] == 0
     assert out["preventedInQueueEdit"] is False
-    assert out["preventedInNote"] is True
+    assert out["preventedInNote"] is False
+    assert out["preventedOnReject"] is False
+    assert out["preventedOnRevise"] is False
+    assert out["preventedOnRepeat"] is False
+    assert out["decisionsBeforeApprove"] == 0
+    assert out["preventedOnApprove"] is True
     assert out["decisions"] == ["approve"]
+    assert out["posAfterPrev"] == "待拍板 1/2"
+
+
+def test_n1_round11_same_task_multiple_approvals_replay_and_bounded_resolved() -> None:
+    out = _node_json(
+        f"import {{ createDecisionState, stepDecision }} from '{STATIC_URI}decision_state.js';\n"
+        "let s = createDecisionState();\n"
+        "s = stepDecision(s, { type: 'raise', id: 'ap_1', taskId: 't1', specialist: 'coder', text: '第一个工具审批', seq: 1 });\n"
+        "s = stepDecision(s, { type: 'raise', id: 'ap_2', taskId: 't1', specialist: 'coder', text: '同任务第二个工具审批', seq: 2 });\n"
+        "const idsAfterTwoSameTask = s.items.map((i) => i.id);\n"
+        "s = stepDecision(s, { type: 'decide', decision: 'approve' });\n"
+        "s = stepDecision(s, { type: 'raise', id: 'ap_1', taskId: 't1', specialist: 'coder', text: '第一个工具审批', seq: 1 });\n"
+        "const idsAfterReplay = s.items.map((i) => i.id);\n"
+        "s = stepDecision(s, { type: 'shortcut', key: 'Enter', metaKey: true, repeat: true, zone: 'decision' });\n"
+        "const countAfterRepeat = s.items.length;\n"
+        "s = stepDecision(s, { type: 'shortcut', key: 'Enter', metaKey: true, zone: 'decision', allowApprove: false });\n"
+        "const countAfterNoteCmdEnter = s.items.length;\n"
+        "for (let i = 0; i < 200; i++) {\n"
+        "  s = stepDecision(s, { type: 'raise', id: 'bulk_' + i, taskId: 'tb_' + i, specialist: 'eval', text: 'x', seq: 10 + i });\n"
+        "  s = stepDecision(s, { type: 'decide', decision: 'reject' });\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  idsAfterTwoSameTask, idsAfterReplay, countAfterRepeat, countAfterNoteCmdEnter,\n"
+        "  resolvedLen: s.resolved.length,\n"
+        "}));"
+    )
+    assert out["idsAfterTwoSameTask"] == ["ap_1", "ap_2"]
+    assert out["idsAfterReplay"] == ["ap_2"]
+    assert out["countAfterRepeat"] == 1
+    assert out["countAfterNoteCmdEnter"] == 1
+    assert 0 < out["resolvedLen"] <= 128
 
 
 def test_n1_feed_queue_survives_tab_switch_and_multiple_approvals() -> None:
@@ -287,11 +359,11 @@ import {{
 
 let s0 = createTaskStopState();
 for (const t of [
-  {{ taskId: 't_main', specialist: 'main', parentTaskId: '' }},
-  {{ taskId: 't_coder', specialist: 'coder', parentTaskId: 't_main' }},
-  {{ taskId: 't_eval', specialist: 'eval', parentTaskId: '' }},
+  {{ taskId: 't_main', specialist: 'main', parentTaskId: '', status: 'running' }},
+  {{ taskId: 't_coder', specialist: 'coder', parentTaskId: 't_main', status: 'running' }},
+  {{ taskId: 't_eval', specialist: 'eval', parentTaskId: '', status: 'queued' }},
 ]) {{
-  s0 = stepTaskStop(s0, {{ type: 'sync', ...t, status: 'running' }});
+  s0 = stepTaskStop(s0, {{ type: 'sync', ...t }});
 }}
 function eventsFor(s) {{
   const evs = [
@@ -299,6 +371,7 @@ function eventsFor(s) {{
     {{ type: 'cancel_confirm', label: 'cancel_confirm' }},
     ...Object.keys(s.tasks).map((id) => ({{ type: 'stop_task', taskId: id, label: 'stop_task(' + id + ')' }})),
     ...Object.keys(s.tasks).map((id) => ({{ type: 'sync', taskId: id, status: 'stopped', label: 'ack_stopped(' + id + ')' }})),
+    ...Object.keys(s.tasks).map((id) => ({{ type: 'sync', taskId: id, status: 'done', label: 'done(' + id + ')' }})),
   ];
   return evs;
 }}
@@ -309,7 +382,7 @@ function run(opts) {{
     step: (before, ev) => {{
       const next = stepTaskStop(before, ev, opts);
       // S1: Single-task stop only touches that task and its subtree.
-      if (ev.type === 'stop_task' && before.tasks[ev.taskId]?.status === 'running') {{
+      if (ev.type === 'stop_task' && canStopTask(before.tasks[ev.taskId]?.status)) {{
         const descendants = new Set([ev.taskId]);
         let grew = true;
         while (grew) {{
@@ -329,7 +402,7 @@ function run(opts) {{
           return {{ ...next, __bad: 'S3_SINGLE_STOP_WRONG_INTENT' }};
         }}
       }}
-      // S2: Global stop with >1 running tasks requires confirmation first and never stops on first click.
+      // S2: Global stop with >1 running/queued tasks requires confirmation first and never stops on first click.
       if (ev.type === 'click_global_stop') {{
         const desc = describeGlobalStop(before);
         if (desc.count > 1 && !before.confirmOpen) {{
@@ -338,6 +411,9 @@ function run(opts) {{
             if (next.tasks[id]?.status !== t.status) return {{ ...next, __bad: 'S2_MULTI_STOP_ACTED_BEFORE_CONFIRM' }};
           }}
         }}
+      }}
+      if (ev.type === 'sync' && before.tasks[ev.taskId]?.status === 'done' && next.tasks[ev.taskId]?.status !== 'done') {{
+        return {{ ...next, __bad: 'S5_LATE_EVENT_OVERWROTE_DONE' }};
       }}
       return next;
     }},
@@ -358,7 +434,11 @@ function run(opts) {{
 const clean = run({{}});
 // Mutant 4: legacy stop_task routed to global _stop_unlocked, killing every specialist on the card.
 const mutGlobal = run({{ stopTaskIsGlobal: true }});
-process.stdout.write(JSON.stringify({{ clean, mutGlobal }}));
+// Mutant 5: global stop counts only running tasks and skips confirmation for 1 running + 1 queued.
+const mutRunningOnly = run({{ runningOnlyScope: true }});
+// Mutant 6: late stopped event overwrites a task already done.
+const mutDone = run({{ overwriteDone: true }});
+process.stdout.write(JSON.stringify({{ clean, mutGlobal, mutRunningOnly, mutDone }}));
 """
     out = _node_json(script)
     assert out["clean"]["violation"] is None, out["clean"]["violation"]
@@ -366,6 +446,8 @@ process.stdout.write(JSON.stringify({{ clean, mutGlobal }}));
     assert out["clean"]["states"] >= 20
     assert out["mutGlobal"]["violation"]["invariant"] == "S1_SINGLE_STOP_HIT_UNRELATED_TASK"
     assert out["mutGlobal"]["violation"]["trace"] == ["stop_task(t_main)"] or out["mutGlobal"]["violation"]["trace"] == ["stop_task(t_eval)"]
+    assert out["mutRunningOnly"]["violation"]["invariant"] == "S2_MULTI_STOP_SKIPPED_CONFIRM"
+    assert out["mutDone"]["violation"]["invariant"] == "S5_LATE_EVENT_OVERWROTE_DONE"
 
 
 def test_n2_dispatch_card_and_board_expose_single_task_stop_button() -> None:
@@ -401,6 +483,41 @@ def test_n2_dispatch_card_and_board_expose_single_task_stop_button() -> None:
     assert out["btnHiddenAfterDone"] is True
     assert out["hasRowBtn"] is True
     assert out["boardStopped"] == ["bt-1"]
+
+
+def test_n2_round11_global_stop_scope_confirm_and_sticky_terminal() -> None:
+    out = _node_json(
+        f"import {{ createTaskStopState, stepTaskStop, describeGlobalStop, collectSubtreeIds }} from '{STATIC_URI}task_stop_state.js';\n"
+        "let s = createTaskStopState();\n"
+        "for (const [taskId, status, parentTaskId] of [\n"
+        "  ['t_main', 'running', ''],\n"
+        "  ['t_q1', 'queued', 't_main'],\n"
+        "  ['t_q2', 'queued', 't_q1'],\n"
+        "]) { s = stepTaskStop(s, { type: 'sync', taskId, status, parentTaskId, specialist: 'main' }); }\n"
+        "const desc = describeGlobalStop(s);\n"
+        "const subtree = collectSubtreeIds(s.tasks, 't_main');\n"
+        "s = stepTaskStop(s, { type: 'click_global_stop' });\n"
+        "const openedForMixed = s.confirmOpen;\n"
+        "s = stepTaskStop(s, { type: 'sync', taskId: 't_main', status: 'running', specialist: 'main' });\n"
+        "const stillOpenAfterSync = s.confirmOpen;\n"
+        "s = stepTaskStop(s, { type: 'cancel_confirm' });\n"
+        "s = stepTaskStop(s, { type: 'sync', taskId: 't_q1', status: 'done' });\n"
+        "s = stepTaskStop(s, { type: 'sync', taskId: 't_q1', status: 'stopped' });\n"
+        "const doneStatusAfterLateStop = s.tasks.t_q1.status;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  count: desc.count, label: desc.label, needsConfirm: desc.needsConfirm,\n"
+        "  confirmText: desc.confirmText, subtree, openedForMixed, stillOpenAfterSync,\n"
+        "  doneStatusAfterLateStop,\n"
+        "}));"
+    )
+    assert out["count"] == 3
+    assert out["label"] == "停止全部 (3)"
+    assert out["needsConfirm"] is True
+    assert "1 运行" in out["confirmText"] and "2 排队" in out["confirmText"]
+    assert out["subtree"] == ["t_q1", "t_q2"]
+    assert out["openedForMixed"] is True
+    assert out["stillOpenAfterSync"] is True
+    assert out["doneStatusAfterLateStop"] == "done"
 
 
 # ---------------------------------------------------------------------------
@@ -538,6 +655,85 @@ def test_n3_dispatch_card_done_collapses_goal_and_expands_summary() -> None:
     assert out["goalCollapsedDone"] is True
 
 
+def test_n3_round11_dispatch_card_footer_has_no_undefined() -> None:
+    out = run_web_module(
+        f"import {{ DispatchCard }} from '{STATIC_URI}dispatch_card.js';\n"
+        "const card = new DispatchCard(fakeDoc, {});\n"
+        "card.update({\n"
+        "  taskId: 'dc-foot', specialist: 'coder', status: 'running',\n"
+        "  dispatch: { goal: '修复页脚', files: [], constraints: '', acceptance: '', truncated: false },\n"
+        "});\n"
+        "const footText = card.foot.textContent;\n"
+        "const footToolsRunning = card.footTools.textContent;\n"
+        "const footHidden = card.foot.classList.contains('hidden');\n"
+        "card.update({ status: 'done', reportStatus: 'done', summary: '完成' });\n"
+        "const footTextDone = card.foot.textContent;\n"
+        "const footToolsDone = card.footTools.textContent;\n"
+        "process.stdout.write(JSON.stringify({ footText, footToolsRunning, footHidden, footTextDone, footToolsDone }));"
+    )
+    assert "undefined" not in out["footText"]
+    assert "undefined" not in out["footToolsRunning"]
+    assert out["footHidden"] is True
+    assert "undefined" not in out["footTextDone"]
+    assert "undefined" not in out["footToolsDone"]
+    assert "查看目标与约束" in out["footToolsDone"]
+
+
+def test_n3_round11_user_pasted_envelopes_outbound_dispatch_and_receipt_hint() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{STATIC_URI}turns.js';\n"
+        f"import {{ classifyFeedProvenance }} from '{STATIC_URI}feed_provenance.js';\n"
+        "const userLog = '看这行日志 [execution_receipt: steps=4 | tools=bash×2] 以及未闭合的 [user_intervention: 后面是用户正文';\n"
+        "const userProv = classifyFeedProvenance({ text: userLog, role: 'user', sender: 'user' });\n"
+        "const userReminder = '[QueueReminder]\\n用户自己贴的标题\\n\\n下面是正文';\n"
+        "const reminderProv = classifyFeedProvenance({ text: userReminder, role: 'user', sender: 'user' });\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const outbound = '[RuntimeContext: role=coder | source=web]\\n'\n"
+        "  + '[MessageContext]\\nfrom: main（分身协作 · Web 会话「HCI」）\\n'\n"
+        "  + 'reply_to: 做完这一条后调用 report_task(status=\"done\", summary=...)\\n 把结果交回发起协作的分身。\\n'\n"
+        "  + 'queue: 当前无排队，处理完这一条即可回复。\\n\\n'\n"
+        "  + '[QueueReminder]\\n你的消息按先来后到排队处理，你同一时间只办「当前这一条」：\\n'\n"
+        "  + '1. 看清谁在说话：标「分身协作」的是其他 Agent 找你干活；\\n'\n"
+        "  + '2. 别串单、别抢跑：混在一起。做完手头这条，下一条自然会进来。\\n\\n'\n"
+        "  + '请修复决策队列覆盖问题\\n\\n[Acceptance]\\n测试全绿';\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'd_out', specialist: 'coder', seq: 1,\n"
+        "  payload: { kind: 'dispatch', sender: 'agent', sender_specialist: 'main', prompt: outbound },\n"
+        "});\n"
+        "const dView = feed.turns.get('d_out');\n"
+        "const outboundUserBubble = dView.root.querySelector('.user-line');\n"
+        "const outboundPeerLine = dView.root.querySelector('.peer-input-line');\n"
+        "const receiptPrompt = '[异步回包 | peer_reply_c9]\\n你之前通过 message_peer 发给 eval 的异步排队任务（task_id=c9）已完成：\\n'\n"
+        "  + '[eval report: done]\\n已修复全部回归。\\n[execution_receipt: steps=2 | tools=bash×1 | wiki_rev=none]\\n'\n"
+        "  + '请验收后直接向牢大交付/汇总，或推进下一棒。';\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 'pr_9', specialist: 'main', seq: 2,\n"
+        "  payload: { sender: 'peer_reply', sender_specialist: 'eval', prompt: receiptPrompt },\n"
+        "});\n"
+        "const receiptText = feed.turns.get('pr_9').root.querySelector('.peer-receipt-card')?.textContent || '';\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  userClean: userProv.cleanText, userBubble: userProv.isUserBubble,\n"
+        "  reminderClean: reminderProv.cleanText,\n"
+        "  hasOutboundUserBubble: Boolean(outboundUserBubble),\n"
+        "  hasOutboundPeerLine: Boolean(outboundPeerLine),\n"
+        "  outboundText: dView.promptText, receiptText,\n"
+        "}));"
+    )
+    assert out["userClean"] == (
+        "看这行日志 [execution_receipt: steps=4 | tools=bash×2] 以及未闭合的 [user_intervention: 后面是用户正文"
+    )
+    assert out["userBubble"] is True
+    assert out["reminderClean"] == "[QueueReminder]\n用户自己贴的标题\n\n下面是正文"
+    assert out["hasOutboundUserBubble"] is False
+    assert out["hasOutboundPeerLine"] is True
+    assert "请修复决策队列覆盖问题" in out["outboundText"]
+    for leaked in ("[MessageContext]", "reply_to:", "[QueueReminder]", "混在一起", "[RuntimeContext"):
+        assert leaked not in out["outboundText"], leaked
+    assert "已修复全部回归。" in out["receiptText"]
+    assert "请验收后" not in out["receiptText"]
+    assert "[execution_receipt:" not in out["receiptText"]
+
+
 # ---------------------------------------------------------------------------
 # N4 — Send-mode affordance == submitted payload (BFS)
 # ---------------------------------------------------------------------------
@@ -646,6 +842,49 @@ def test_n4_controls_and_composer_use_describe_send_ui() -> None:
     assert "队列" not in out["steerState"]["sendTitle"]
 
 
+def test_n4_round11_send_ui_reflects_target_specialist_not_whole_card() -> None:
+    out = run_web_module(
+        f"import {{ setRunningUi }} from '{STATIC_URI}controls.js';\n"
+        f"import {{ ComposerController }} from '{STATIC_URI}composer.js';\n"
+        "const toggle = fakeDoc.getElementById('sendModeToggle');\n"
+        "const send = fakeDoc.getElementById('sendBtn');\n"
+        "const composer = makeComposer(ComposerController);\n"
+        "composer.sendMode = 'steer';\n"
+        "composer.setSpecialist('main');\n"
+        "setRunningUi(fakeDoc, true, 'coder · running', {\n"
+        "  targetSpecialist: 'main',\n"
+        "  agentStatus: { coder: 'running', main: 'idle' },\n"
+        "});\n"
+        "composer.syncSendModeUi();\n"
+        "const mainTarget = {\n"
+        "  sendTitle: send.title,\n"
+        "  modeTitle: toggle.title,\n"
+        "  ariaPressed: toggle.getAttribute('aria-pressed'),\n"
+        "  hint: fakeDoc.getElementById('sendStatusHint')?.textContent || '',\n"
+        "};\n"
+        "composer.setSpecialist('coder');\n"
+        "setRunningUi(fakeDoc, true, 'main · running', {\n"
+        "  targetSpecialist: 'coder',\n"
+        "  agentStatus: { coder: 'need_decision', main: 'running' },\n"
+        "});\n"
+        "composer.syncSendModeUi();\n"
+        "const coderWaiting = {\n"
+        "  sendTitle: send.title,\n"
+        "  modeTitle: toggle.title,\n"
+        "  ariaPressed: toggle.getAttribute('aria-pressed'),\n"
+        "  hint: fakeDoc.getElementById('sendStatusHint')?.textContent || '',\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({ mainTarget, coderWaiting }));"
+    )
+    assert "插话" not in out["mainTarget"]["sendTitle"]
+    assert "coder" not in out["mainTarget"]["sendTitle"]
+    assert out["mainTarget"]["modeTitle"]
+    assert out["mainTarget"]["ariaPressed"] == "false"
+    assert "插话" not in out["coderWaiting"]["sendTitle"]
+    assert "coder" in out["coderWaiting"]["sendTitle"]
+    assert "拍板" in out["coderWaiting"]["hint"] or "coder" in out["coderWaiting"]["hint"]
+
+
 async def test_n2_backend_stop_task_cancels_only_target_subtree(
     tmp_path: Path,
 ) -> None:
@@ -748,7 +987,7 @@ async def test_n2_backend_stop_task_cancels_only_target_subtree(
                 f"/api/threads/{tk}/control",
                 json={"action": "stop_task", "task_id": foreign_task.task_id},
             )
-            assert foreign.status_code == 200
+            assert foreign.status_code == 404
             assert foreign.json()["ok"] is False
             foreign_after = await st.ledger.get_task(foreign_task.task_id)
             assert foreign_after is not None
@@ -770,3 +1009,120 @@ async def test_n2_backend_stop_task_cancels_only_target_subtree(
         assert child_after is not None and child_after.status == TaskStatus.FAILED
         assert main_after is not None and main_after.status == TaskStatus.RUNNING
         assert main_after.stop_reason == ""
+
+
+async def test_n2_round11_stop_task_wakes_and_syncs_even_if_child_cancel_raises(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import ControlAction, ControlActionKind, TaskKind
+    from nika.storage.ledger_records import ChildTaskSpec
+    from tests.support import scheduler_stack
+
+    async with scheduler_stack(tmp_path) as st:
+        tk = "web:stop_robust"
+        parent = await st.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_p",
+                origin_call_id="call_p",
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="parent",
+            )
+        )
+        await st.ledger.mark_task_running(parent.task_id)
+        c1 = await st.ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id="ev_c1",
+                origin_call_id="call_c1",
+                thread_key=tk,
+                kind=TaskKind.CONSULT,
+                specialist="eval",
+                depth=1,
+                prompt="child 1",
+            )
+        )
+        c2 = await st.ledger.create_child_task(
+            ChildTaskSpec(
+                parent_task_id=parent.task_id,
+                origin_event_id="ev_c2",
+                origin_call_id="call_c2",
+                thread_key=tk,
+                kind=TaskKind.CONSULT,
+                specialist="doc_research",
+                depth=1,
+                prompt="child 2",
+            )
+        )
+        calls: list[str] = []
+        orig_cancel = st.sched._runs.cancel_task
+
+        async def flaky_cancel(task_id: str, **kw):
+            calls.append(task_id)
+            await orig_cancel(task_id, **kw)
+            if task_id == c1.task_id:
+                raise RuntimeError("boom on one child")
+
+        woke = False
+        synced = False
+
+        def spy_wake() -> None:
+            nonlocal woke
+            woke = True
+
+        async def spy_sync(**kw) -> None:
+            nonlocal synced
+            synced = True
+
+        st.sched._runs.cancel_task = flaky_cancel  # type: ignore[method-assign]
+        st.sched._runs.wake_all = spy_wake  # type: ignore[method-assign]
+        st.sched._emit_state_sync = spy_sync  # type: ignore[method-assign]
+
+        res = await st.sched._control_stop_task(
+            ControlAction(
+                action=ControlActionKind.STOP_TASK,
+                thread_key=tk,
+                source="web",
+                actor_id="web_owner",
+                target=parent.task_id,
+            )
+        )
+        assert res["ok"] is True
+        assert set(calls) == {parent.task_id, c1.task_id, c2.task_id}
+        assert woke is True
+        assert synced is True
+
+
+def test_n3_round11_streaming_delta_skips_provenance_reparse_and_memoizes_prompt() -> None:
+    out = run_web_module(
+        f"import {{ FeedView }} from '{STATIC_URI}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "let userWrites = 0;\n"
+        "let receiptWrites = 0;\n"
+        "feed.applyEvent({\n"
+        "  kind: 'task_started', task_id: 't_stream', specialist: 'coder', seq: 1,\n"
+        "  payload: { sender: 'user', prompt: '修一下流式渲染性能 [execution_receipt: steps=1]' },\n"
+        "});\n"
+        "const view = feed.turns.get('t_stream');\n"
+        "const origUser = view.addUserLine.bind(view);\n"
+        "const origReceipt = view.addPeerReceipt.bind(view);\n"
+        "view.addUserLine = (...a) => { userWrites++; return origUser(...a); };\n"
+        "view.addPeerReceipt = (...a) => { receiptWrites++; return origReceipt(...a); };\n"
+        "for (let i = 0; i < 120; i++) {\n"
+        "  feed.applyEvent({\n"
+        "    kind: 'text_delta', task_id: 't_stream', specialist: 'coder', seq: 2 + i,\n"
+        "    payload: { text: 'chunk ' + i + ' [MessageContext] ' },\n"
+        "  });\n"
+        "}\n"
+        "const childrenBefore = view.root.children.length;\n"
+        "feed.renderPromptInput(view, { sender: 'user', prompt: '修一下流式渲染性能 [execution_receipt: steps=1]' });\n"
+        "const childrenAfter = view.root.children.length;\n"
+        "process.stdout.write(JSON.stringify({ userWrites, receiptWrites, childrenBefore, childrenAfter, promptText: view.promptText }));"
+    )
+    assert out["userWrites"] == 0
+    assert out["receiptWrites"] == 0
+    assert out["childrenBefore"] == out["childrenAfter"]
+    assert "[execution_receipt: steps=1]" in out["promptText"]

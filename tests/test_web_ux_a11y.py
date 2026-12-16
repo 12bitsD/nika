@@ -255,12 +255,25 @@ def test_approval_keyboard_shortcut_triggers_decide_once() -> None:
         "  key: 'Enter', metaKey: true,\n"
         "  preventDefault() { composerPrevented = true; },\n"
         "});\n"
-        "let prevented = false;\n"
+        "let notePrevented = false;\n"
         "listeners.keydown({\n"
         "  target: note,\n"
         "  key: 'Enter', metaKey: true,\n"
+        "  preventDefault() { notePrevented = true; },\n"
+        "});\n"
+        "const decisionsAfterNote = decisions.length;\n"
+        "let prevented = false;\n"
+        "listeners.keydown({\n"
+        "  target: doc.getElementById('approveBtn'),\n"
+        "  key: 'Enter', metaKey: true,\n"
         "  preventDefault() { prevented = true; },\n"
         "});\n"
-        "process.stdout.write(JSON.stringify({ decisions, prevented, composerPrevented }));"
+        "process.stdout.write(JSON.stringify({ decisions, prevented, composerPrevented, notePrevented, decisionsAfterNote }));"
     )
-    assert out == {"decisions": ["approve"], "prevented": True, "composerPrevented": False}
+    assert out == {
+        "decisions": ["approve"],
+        "prevented": True,
+        "composerPrevented": False,
+        "notePrevented": False,
+        "decisionsAfterNote": 0,
+    }

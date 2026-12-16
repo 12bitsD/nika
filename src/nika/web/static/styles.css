@@ -4255,3 +4255,35 @@ mark.find-hit.active,
 .dispatch-board-stop:hover { border-color: var(--danger); }
 .dispatch-foot-tools { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
 .dispatch-goal-body-btn { padding: 1px 0; font-size: 11px; }
+
+/* Wave 1.1: target-specialist status hint + peer/dispatch input lane (distinct from human .user-line) */
+.send-status-hint {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--warn, var(--fg-dim));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+.peer-input-line {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--dispatch-fg, var(--accent));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-2) 45%, var(--surface));
+  color: var(--fg-dim, var(--fg));
+  font-size: 13px;
+  line-height: 1.65;
+  letter-spacing: var(--tracking-cjk);
+}
+.peer-input-line .prompt-sign-origin {
+  flex-shrink: 0;
+  font: 600 11.5px/1.6 var(--font-mono);
+  color: var(--dispatch-fg, var(--accent));
+}
+.peer-input-line-text { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }

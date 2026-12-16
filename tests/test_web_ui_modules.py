@@ -2757,7 +2757,8 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "feed.applyEvent(ev);\n"
         "feed.applyEvent({ ...ev, seq: 2 });\n"
         "const view = feed.turns.get('c1');\n"
-        "const lines = view.root.querySelectorAll('.user-line');\n"
+        "const lines = view.root.querySelectorAll('.peer-input-line');\n"
+        "const userLines = view.root.querySelectorAll('.user-line');\n"
         "const sign = view.root.querySelector('.prompt-sign')?.textContent;\n"
         "feed.applyEvent({\n"
         "  kind: 'agent_report', task_id: 'c1', specialist: 'eval',\n"
@@ -2794,7 +2795,8 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "const queuedNote = feed.sysLines.map((el) => el.textContent)\n"
         "  .find((t) => t.includes('排队')) || '';\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  lineCount: lines.length, sign, consultSign, replySign, replyUserBubble, queuedNote,\n"
+        "  lineCount: lines.length, userLineCount: userLines.length,\n"
+        "  sign, consultSign, replySign, replyUserBubble, queuedNote,\n"
         "  hasTurn: Boolean(view),\n"
         "  bodyText: view.body?.innerHTML || '',\n"
         "  running: feed.activeTasks.has('c1'),\n"
@@ -2802,6 +2804,7 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
     )
     assert out["hasTurn"] is True
     assert out["lineCount"] == 1
+    assert out["userLineCount"] == 0
     assert out["sign"] == "来自 main"
     assert out["consultSign"] == "来自 main · 盲审"
     assert out["replySign"] == "[coder] 回执"
