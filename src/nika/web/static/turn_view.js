@@ -865,6 +865,77 @@ export class TurnView {
     return !matched;
   }
 
+  addPeerReceipt(prov, opts = {}) {
+    if (this.promptRendered) {
+      return false;
+    }
+    this.promptRendered = true;
+    const card = this.doc.createElement('div');
+    card.className = 'peer-receipt-card';
+    card.dataset.status = prov.reportStatus || 'done';
+    card.dataset.sender = prov.senderSpecialist || 'main';
+
+    const head = this.doc.createElement('div');
+    head.className = 'peer-receipt-head';
+    const who = this.doc.createElement('span');
+    who.className = 'peer-receipt-agent';
+    who.textContent = `[${prov.senderSpecialist || 'main'}] 回执`;
+    const status = this.doc.createElement('span');
+    status.className = 'peer-receipt-status';
+    status.textContent = prov.statusLabel || '已完成';
+    head.append(who, status);
+    if (prov.receiptText) {
+      const meta = this.doc.createElement('span');
+      meta.className = 'peer-receipt-meta';
+      meta.textContent = prov.receiptText;
+      head.appendChild(meta);
+    }
+    if (prov.interventions && prov.interventions.length > 0) {
+      const intr = this.doc.createElement('span');
+      intr.className = 'peer-receipt-intervention';
+      intr.textContent = '含本人插话';
+      intr.title = prov.interventions.join('\n');
+      head.appendChild(intr);
+    }
+    card.appendChild(head);
+
+    const summary = String(prov.summary || '');
+    const body = this.doc.createElement('div');
+    body.className = 'peer-receipt-summary';
+    body.textContent = summary;
+    card.appendChild(body);
+
+    if (summary.length > 160) {
+      body.classList.add('is-collapsed');
+      const toggle = this.doc.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'peer-receipt-toggle';
+      toggle.textContent = '展开全文';
+      toggle.setAttribute('aria-expanded', 'false');
+      toggle.onclick = (e) => {
+        e?.stopPropagation?.();
+        const collapsed = body.classList.toggle('is-collapsed');
+        toggle.textContent = collapsed ? '展开全文' : '收起';
+        toggle.setAttribute('aria-expanded', String(!collapsed));
+      };
+      card.appendChild(toggle);
+    }
+
+    this.root.insertBefore(card, this.steps.box);
+    this.userInputs.push({
+      el: card,
+      text: summary,
+      isSteer: false,
+      copyBtn: null,
+      source: opts.source ? { ...opts.source } : { ...this.source },
+      explicitSource: Boolean(opts.source),
+    });
+    if (this.terminal) {
+      this.markSettled();
+    }
+    return true;
+  }
+
   addUserLine(text, opts = {}) {
     const {
       isSteer = false, isEcho = false, skipBalance = false, origin = '',

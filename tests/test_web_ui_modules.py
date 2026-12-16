@@ -1970,7 +1970,7 @@ def test_feed_view_filters_turns_and_approvals_by_focused_session() -> None:
         "}));"
     )
     assert out["beforeSwitch"] == {"mainHidden": False, "coderHidden": True}
-    assert out["approvalsOnMain"] == 0
+    assert out["approvalsOnMain"] == 1
     assert out["afterSwitch"] == {"mainHidden": True, "coderHidden": False}
     assert out["approvals"] == [None, "ap_c"]
 
@@ -2783,7 +2783,9 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "  },\n"
         "});\n"
         "const replySign = feed.turns.get('c4')\n"
-        "  .root.querySelector('.prompt-sign')?.textContent;\n"
+        "  .root.querySelector('.peer-receipt-agent')?.textContent;\n"
+        "const replyUserBubble = Boolean(feed.turns.get('c4')\n"
+        "  .root.querySelector('.user-line'));\n"
         "feed.applyEvent({\n"
         "  kind: 'state_sync', task_id: 'c3', specialist: 'coder',\n"
         "  session_id: 'sess_c', seq: 5,\n"
@@ -2792,7 +2794,7 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
         "const queuedNote = feed.sysLines.map((el) => el.textContent)\n"
         "  .find((t) => t.includes('排队')) || '';\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  lineCount: lines.length, sign, consultSign, replySign, queuedNote,\n"
+        "  lineCount: lines.length, sign, consultSign, replySign, replyUserBubble, queuedNote,\n"
         "  hasTurn: Boolean(view),\n"
         "  bodyText: view.body?.innerHTML || '',\n"
         "  running: feed.activeTasks.has('c1'),\n"
@@ -2802,7 +2804,8 @@ def test_feed_live_task_started_renders_prompt_and_origin_badge() -> None:
     assert out["lineCount"] == 1
     assert out["sign"] == "来自 main"
     assert out["consultSign"] == "来自 main · 盲审"
-    assert out["replySign"] == "来自 coder · 异步回包"
+    assert out["replySign"] == "[coder] 回执"
+    assert out["replyUserBubble"] is False
     assert out["queuedNote"] == "⏳ 排队 #2：等分身忙完手头的事"
     assert "API looks good" in out["bodyText"]
     assert out["running"] is False

@@ -12,12 +12,14 @@ import {
   byId,
   postControl,
   showApprovalUi,
+  showStopConfirmUi,
   threadFromHash, copyText,
 } from './controls.js';
 import { FindBar } from './find_bar.js';
 import { hydrateIcons, setIconText } from './icons.js';
 import { ModelSettingsController, switchSettingsTab } from './model_settings.js';
 import { NotificationController } from './notifications.js';
+import { buildStopTaskControlBody } from './task_stop_state.js';
 import { threadStore } from './thread_store.js';
 import { UnreadController } from './unread.js';
 import { SkillSettingsController } from './skill_settings.js';
@@ -84,7 +86,7 @@ class NikaApp {
         this.model.rememberTitle(this.nav.curThread, text);
         this.nav.syncTitlebar();
       },
-      onRunning: (running, label) => this.nav.syncRunningUi(running, label),
+      onRunning: (running, label, ctx) => this.nav.syncRunningUi(running, label, ctx),
       onWaitingFirstToken: () => {
         this.feed?.syncRunning();
       },
@@ -92,6 +94,12 @@ class NikaApp {
         this.ctxHud?.applyLive(sid, ctx, opts);
       },
       onApproval: (approval) => showApprovalUi(doc, approval),
+      onStopTask: (taskId) => {
+        const body = buildStopTaskControlBody(taskId);
+        return body
+          ? postControl(this.nav.curThread, body, this.api)
+          : undefined;
+      },
       onRetry: () => this.actions.runControl({ action: 'retry' }, '重试'),
       onFork: (taskId) => this.nav.forkThread(this.nav.curThread, taskId),
       onRegenerate: (taskId, model) =>
@@ -759,11 +767,29 @@ class NikaApp {
       currentThread: () => this.nav.curThread,
       generation: () => this.session.generation,
       togglePlanMode: () => this.togglePlanMode(),
-      stopCurrent: () => postControl(
-        this.nav.curThread,
-        { action: 'stop' },
-        this.api,
-      ),
+      stopCurrent: () => {
+        const summary = this.doc.__stopSummary;
+        if (summary?.multi && showStopConfirmUi(this.doc, summary)) {
+          return;
+        }
+        return postControl(
+          this.nav.curThread,
+          { action: 'stop' },
+          this.api,
+        );
+      },
+      confirmStopAll: () => {
+        byId(this.doc, 'stopConfirmBar')?.classList.add('hidden');
+        return postControl(
+          this.nav.curThread,
+          { action: 'stop' },
+          this.api,
+        );
+      },
+      cancelStopAll: () => {
+        byId(this.doc, 'stopConfirmBar')?.classList.add('hidden');
+      },
+      cycleDecision: (delta) => this.feed.cycleApproval(delta),
       decide: (d) => this.actions.decide(d),
     });
     bindNavEvents(this.doc, {
@@ -1056,7 +1082,10 @@ class NikaApp {
   }
 
   handleEscape() {
-    if (this.wsDrawer?.isRollbackOpen()) {
+    const stopConfirm = byId(this.doc, 'stopConfirmBar');
+    if (stopConfirm && !stopConfirm.classList.contains('hidden')) {
+      stopConfirm.classList.add('hidden');
+    } else if (this.wsDrawer?.isRollbackOpen()) {
       this.wsDrawer.closeOverlay();
     } else if (this.ctxHud?.popoverOpen) {
       this.ctxHud.closePopover();

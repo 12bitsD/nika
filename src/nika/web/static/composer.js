@@ -1,6 +1,7 @@
 import {
   canApplySlashOutcome,
   captureSubmitSnapshot,
+  describeSendUi,
   planSlashOutcome,
   shouldClearDraft,
   shouldDedupSubmit,
@@ -73,18 +74,27 @@ export class ComposerController {
   }
 
   syncSendModeUi() {
+    const isRunning = !this.doc
+      .getElementById('stopBtn')
+      ?.classList?.contains('hidden');
+    const ui = describeSendUi({
+      sendMode: this.sendMode,
+      isRunning,
+      targetSpecialist: this.specialist,
+    });
     const btn = this.modeToggle;
-    if (!btn) {
-      return;
+    if (btn) {
+      btn.textContent = ui.modeLabel;
+      btn.dataset.mode = ui.sendMode;
+      btn.setAttribute('aria-pressed', ui.modeAriaPressed);
+      btn.classList.toggle('is-queue', ui.isQueue);
+      btn.title = ui.modeTitle;
     }
-    const isQueue = this.sendMode === 'queue';
-    btn.textContent = isQueue ? '排队' : '插话';
-    btn.dataset.mode = this.sendMode;
-    btn.setAttribute('aria-pressed', isQueue ? 'true' : 'false');
-    btn.classList.toggle('is-queue', isQueue);
-    const other = isQueue ? '插话' : '排队';
-    btn.title = '当前：' + (isQueue ? '排队（等当前任务收尾执行）' : '插话（立即注入）')
-      + ' · Enter 发送，Cmd/Ctrl+Enter 切换为' + other + '发送';
+    const sendBtn = this.doc.getElementById('sendBtn');
+    if (sendBtn) {
+      sendBtn.title = ui.sendTitle;
+      sendBtn.setAttribute('aria-label', ui.sendAriaLabel);
+    }
   }
 
   get specialist() {
@@ -95,6 +105,7 @@ export class ComposerController {
     const role = spec || 'main';
     this.specSel.value = role;
     this.mSpecSel.value = role;
+    this.syncSendModeUi();
   }
 
   setWorkspace(repo, { notify = true } = {}) {

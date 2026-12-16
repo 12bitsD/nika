@@ -124,16 +124,18 @@ def test_dispatch_card_duration_states_and_empty_sections() -> None:
         "updatedAt: '2026-12-11T00:00:25Z', summary: '修好了' });\n"
         "const doneDur = card.durationEl.textContent;\n"
         "const collapsedFootHidden = card.foot.classList.contains('hidden');\n"
-        "const collapsedPreview = card.previewEl.textContent;\n"
+        "const doneGoalHidden = card.body.classList.contains('hidden');\n"
+        "const doneSummary = card._mdSource.summary;\n"
         "card.headToggle.onclick();\n"
         "const footHidden = card.foot.classList.contains('hidden');\n"
+        "const collapsedPreview = card.previewEl.textContent;\n"
         "// Late queued sync must not clobber terminal done.\n"
         "card.update({ status: 'queued' });\n"
         "const finalStatus = card.state.status;\n"
         "process.stdout.write(JSON.stringify({\n"
         "  queuedDur, emptyBodyHidden, emptyFootHidden, queuedSub,\n"
         "  runningDur, runningSub, doneDur, collapsedFootHidden,\n"
-        "  collapsedPreview, footHidden, finalStatus,\n"
+        "  doneGoalHidden, doneSummary, collapsedPreview, footHidden, finalStatus,\n"
         "}));"
     )
     assert out["queuedDur"] == "—"
@@ -143,9 +145,11 @@ def test_dispatch_card_duration_states_and_empty_sections() -> None:
     assert out["runningDur"] == "12.0s"
     assert "Step 1" in out["runningSub"]
     assert out["doneDur"] == "15.0s"
-    assert out["collapsedFootHidden"] is True
+    assert out["collapsedFootHidden"] is False
+    assert out["doneGoalHidden"] is True
+    assert out["doneSummary"] == "修好了"
+    assert out["footHidden"] is True
     assert out["collapsedPreview"] == "修好了"
-    assert out["footHidden"] is False
     assert out["finalStatus"] == "done"
 
 
