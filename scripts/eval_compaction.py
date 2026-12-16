@@ -471,9 +471,12 @@ def _is_transient_error(exc: BaseException) -> bool:
     if exc.retryable:
         return True
     code = str(exc.code or "").strip()
-    if not code:
+    if not (len(code) == 3 and code.isdigit()):
         match = re.search(
-            r"\bHTTP(?:/\d(?:\.\d)?)?[:\s]+(\d{3})\b", str(exc), re.IGNORECASE
+            r"(?:\bHTTP(?:/\d(?:\.\d)?)?(?:\s+Error)?[:\s]+"
+            r"|\bError\s+code[:\s]+|^)(\d{3})\b",
+            str(exc),
+            re.IGNORECASE,
         )
         code = match.group(1) if match else ""
     return code in ("408", "409", "429") or (
