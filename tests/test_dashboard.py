@@ -51,8 +51,6 @@ def _seed_dashboard_db(db_path: Path) -> dict[str, int]:
     seed._conn.close()
     for conn in seed._read_conns:
         conn.close()
-    if seed._snapshot_conn is not None:
-        seed._snapshot_conn.close()
     raw = sqlite3.connect(db_path)
     now = datetime.now(UTC)
     today = now.strftime("%Y-%m-%d")

@@ -3842,9 +3842,14 @@ class NikaScheduler:
         spec = str(queued.specialist)
         session_busy = await self._session_busy(action.thread_key, spec)
         position = await self._queue_position(queued)
-        self._runs.ensure_task(queued)
-        self._runs.wake_all()
         waiting = session_busy or position > 1
+        # Waking an idle session while `queued` sits behind earlier rows
+        # would make RunQueue start the head row as a side effect of
+        # steering #2. Only start the runner when this row is at the head,
+        # or when the session is already busy (runner drains FIFO after).
+        if session_busy or position <= 1:
+            self._runs.ensure_task(queued)
+            self._runs.wake_all()
         await self._emit_queue_updated(
             action,
             spec,

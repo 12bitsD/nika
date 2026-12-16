@@ -815,8 +815,6 @@ class NikaLedger:
         self._pending_reads: set[Future[Any]] = set()
         self._pending_reads_lock = threading.Lock()
         self._read_closed = False
-        self._snapshot_conn: sqlite3.Connection | None = None
-        self._snapshot_lock = threading.Lock()
         self._daily_cost_cache: dict[str, float] = {}
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
@@ -843,25 +841,16 @@ class NikaLedger:
                         self._read_conns.append(extra)
                     for reader in self._read_conns:
                         self._read_pool.put(reader)
-                self._snapshot_conn = (
-                    self._open_fast_reader(busy_timeout_ms=250)
-                    if self._read_conns
-                    else None
-                )
         except BaseException:
             for reader in self._read_conns:
                 reader.close()
-            if self._snapshot_conn is not None:
-                self._snapshot_conn.close()
             self._conn.close()
             self._executor.shutdown(wait=False)
             self._read_executor.shutdown(wait=False)
             raise
 
-    def _open_fast_reader(
-        self, *, busy_timeout_ms: int = 0
-    ) -> sqlite3.Connection | None:
-        """Open a query_only WAL snapshot reader for off-loop reads."""
+    def _open_fast_reader(self) -> sqlite3.Connection | None:
+        """Open a query_only WAL reader and warm its WAL/shm descriptors."""
         if str(self.path) == ":memory:":
             return None
         mode = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -872,7 +861,10 @@ class NikaLedger:
         )
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
-        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        conn.execute("PRAGMA busy_timeout=250")
+        # SQLite opens -wal lazily on first read; touch the schema now so
+        # steady-state fd usage is established at init, not under load.
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         return conn
 
     def _secure_db_files(self) -> None:
@@ -948,10 +940,12 @@ class NikaLedger:
         cfut = executor.submit(_work)
         if track_read:
             with self._pending_reads_lock:
-                if self._read_closed:
-                    cfut.cancel()
-                    raise RuntimeError("NikaLedger is closed")
-                self._pending_reads.add(cfut)
+                closed = self._read_closed
+                if not closed:
+                    self._pending_reads.add(cfut)
+            if closed:
+                cfut.cancel()
+                raise RuntimeError("NikaLedger is closed")
 
             def _untrack(done: Future[Any]) -> None:
                 with self._pending_reads_lock:
@@ -963,6 +957,17 @@ class NikaLedger:
             if done.cancelled():
                 cfut.cancel()
 
+        def _propagate_exec_cancel() -> None:
+            if not fut.done():
+                fut.cancel()
+
+        def _on_exec_done(done: Future[Any]) -> None:
+            # A PENDING Future cancelled before _work starts never calls
+            # _deliver; wake the awaiting coroutine instead of hanging it.
+            if done.cancelled():
+                loop.call_soon_threadsafe(_propagate_exec_cancel)
+
+        cfut.add_done_callback(_on_exec_done)
         fut.add_done_callback(_cancel_queued)
         return await fut
 
@@ -1092,30 +1097,6 @@ class NikaLedger:
         return await self._read_fast(
             lambda conn: self._pin_snapshot(conn, fn)
         )
-
-    async def read_snapshot_locked(
-        self,
-        fn: Callable[[sqlite3.Connection, int], _T],
-    ) -> tuple[int, _T]:
-        """Pin a WAL snapshot off-loop without blocking the writer lock."""
-        with observe("ledger.read"):
-            if self._is_closed_for_caller():
-                raise RuntimeError("NikaLedger is closed")
-            if self._snapshot_conn is not None:
-                conn = self._snapshot_conn
-
-                def _run() -> tuple[int, _T]:
-                    with self._snapshot_lock:
-                        return self._pin_snapshot(conn, fn)
-
-                try:
-                    return await asyncio.to_thread(_run)
-                except sqlite3.OperationalError as exc:
-                    if not self._is_busy_error(exc):
-                        raise
-            return await self._locked(
-                lambda: self._pin_snapshot(self._conn, fn)
-            )
 
     def _insert_task_locked(
         self,
@@ -1525,29 +1506,22 @@ class NikaLedger:
         try:
             await self._locked(_close)
         finally:
+            # Snapshot and clear under the lock, then cancel outside it:
+            # Future.cancel() synchronously runs _untrack, which re-acquires
+            # _pending_reads_lock and mutates the set.
             with self._pending_reads_lock:
                 self._read_closed = True
-                for cfut in self._pending_reads:
-                    cfut.cancel()
+                pending_reads = tuple(self._pending_reads)
                 self._pending_reads.clear()
+            for cfut in pending_reads:
+                cfut.cancel()
             read_conns = self._read_conns
             self._read_conns = []
             for reader in read_conns:
                 reader.interrupt()
-            if self._snapshot_conn is not None:
-                self._snapshot_conn.interrupt()
             await asyncio.to_thread(self._read_executor.shutdown, wait=True)
             for reader in read_conns:
                 reader.close()
-            if self._snapshot_conn is not None:
-                snap_conn = self._snapshot_conn
-                self._snapshot_conn = None
-
-                def _close_snap() -> None:
-                    with self._snapshot_lock:
-                        snap_conn.close()
-
-                await asyncio.to_thread(_close_snap)
             await asyncio.to_thread(self._executor.shutdown, wait=True)
 
     async def has_ingress_event(self, event_id: str) -> bool:
@@ -6070,28 +6044,25 @@ class NikaLedger:
         self, task_id: str, kind: OutputEventKind
     ) -> bool:
         """Check whether an output event of kind was already emitted."""
+        if not task_id:
+            return False
 
-        def _read(conn: sqlite3.Connection) -> sqlite3.Row | None:
+        def _read(conn: sqlite3.Connection) -> bool:
             # Resolve thread_key via tasks' primary key first so output_events
-            # uses (thread_key, task_id, seq) instead of a full-table scan.
+            # uses (thread_key, task_id, seq); never fall back to a table scan.
             t_row = conn.execute(
                 "SELECT thread_key FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-            if t_row is not None:
-                row: sqlite3.Row | None = conn.execute(
-                    "SELECT 1 FROM output_events "
-                    "WHERE thread_key = ? AND task_id = ? AND kind = ? LIMIT 1",
-                    (str(t_row[0]), task_id, kind),
-                ).fetchone()
-                return row
-            fallback: sqlite3.Row | None = conn.execute(
+            if t_row is None:
+                return False
+            row = conn.execute(
                 "SELECT 1 FROM output_events "
-                "WHERE task_id = ? AND kind = ? LIMIT 1",
-                (task_id, kind),
+                "WHERE thread_key = ? AND task_id = ? AND kind = ? LIMIT 1",
+                (str(t_row[0]), task_id, kind),
             ).fetchone()
-            return fallback
+            return row is not None
 
-        return await self._read_fast(_read) is not None
+        return await self._read_fast(_read)
 
     async def find_task_by_final_message(
         self, session_id: str, final_message_id: str

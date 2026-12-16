@@ -2,6 +2,7 @@ import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_SSE_RECONNECT_MS = 15000;
 const MAX_RETRY_MS = 30000;
 const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
@@ -27,6 +28,7 @@ export class ThreadSession {
     this.reconnectTimer = null;
     this.connectTimer = null;
     this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this._loadingCtx = null;
   }
 
@@ -80,6 +82,7 @@ export class ThreadSession {
     this.threadKey = threadKey;
     this.lastSeq = 0;
     this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -217,6 +220,7 @@ export class ThreadSession {
       if (this.isCurrent(ctx) && source === this.source) {
         this._clearConnectTimer();
         this.retryFailures = 0;
+        this.sseRetryFailures = 0;
         ctx.handlers.onConnState('live');
       }
     };
@@ -251,11 +255,14 @@ export class ThreadSession {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
+    const backoff = Math.min(this.sseRetryFailures, 4);
+    this.sseRetryFailures += 1;
+    const delay = Math.min(MAX_SSE_RECONNECT_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.isCurrent(ctx) && !this.source) {
         this.connect(ctx);
       }
-    }, RECONNECT_MS);
+    }, delay);
   }
 }
