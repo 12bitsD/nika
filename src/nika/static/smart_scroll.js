@@ -35,6 +35,8 @@ export class SmartScrollController {
     this._progTimer = null;
     this._touchY = null;
     this._touchStartY = null;
+    this._touchX = null;
+    this._touchStartX = null;
     this._settle = { active: false };
     this._settleRaf = 0;
     this._observedChildren = new Set();
@@ -123,25 +125,46 @@ export class SmartScrollController {
       'touchstart',
       (e) => {
         endDrag();
-        const y = e.touches?.[0]?.clientY ?? null;
+        const touch = e.touches?.[0];
+        const y = touch?.clientY ?? null;
+        const x = touch?.clientX ?? null;
         this._touchY = y;
         this._touchStartY = y;
+        this._touchX = x;
+        this._touchStartX = x;
       },
       { passive: true },
     );
     el.addEventListener(
       'touchmove',
       (e) => {
-        const y = e.touches?.[0]?.clientY;
+        const touch = e.touches?.[0];
+        const y = touch?.clientY;
+        const x = touch?.clientX;
         if (y === undefined || this._touchY === null) {
           return;
         }
         const dy = y - this._touchY;
+        const dx =
+          x !== undefined && this._touchX !== null ? x - this._touchX : 0;
         this._touchY = y;
+        if (x !== undefined) {
+          this._touchX = x;
+        }
         // Require deliberate downward finger travel (>6px cumulative) so tap
         // micro-jitter plus layout/scroll-anchoring shifts never unpin.
         const totalUp =
           this._touchStartY === null ? 0 : y - this._touchStartY;
+        const totalX =
+          x !== undefined && this._touchStartX !== null
+            ? x - this._touchStartX
+            : 0;
+        if (
+          Math.abs(dx) >= Math.abs(dy) ||
+          Math.abs(totalX) >= Math.abs(totalUp)
+        ) {
+          return;
+        }
         if (dy > 0 && totalUp > 6) {
           this.cancelAnchorSettle();
           this._clearProgrammatic();
@@ -157,6 +180,8 @@ export class SmartScrollController {
     const endTouch = () => {
       this._touchY = null;
       this._touchStartY = null;
+      this._touchX = null;
+      this._touchStartX = null;
     };
     el.addEventListener('touchend', endTouch, { passive: true });
     el.addEventListener('touchcancel', endTouch, { passive: true });
