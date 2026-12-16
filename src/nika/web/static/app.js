@@ -418,7 +418,10 @@ class NikaApp {
         switchSettingsTab(this.doc, tab);
         this.syncInert();
       },
-      onClose: () => this.syncInert(),
+      onClose: () => {
+        this.syncInert();
+        void this.pluginSettings?.discardAll?.();
+      },
       getSpecialist: () => this.composer.specialist || 'main',
       notify: (msg) => this.feed.appendSystem(
         msg,

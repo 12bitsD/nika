@@ -18,7 +18,11 @@ from nika.workspace.workspace import write_text_atomic
 
 from .plugin_convert import ConversionManager
 from .plugin_types import PackageSnapshot
-from .skill_install import _assert_public_dns
+from .skill_install import (
+    _assert_public_dns,
+    _PinnedConnectProxy,
+    _resolve_public_git_ip,
+)
 
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
 _MAX_PACKAGE_BYTES = 32 * 1024 * 1024
@@ -51,7 +55,11 @@ def _read_local(source: str, limit: int) -> bytes:
     path = Path(source)
     if not path.is_file() or path.stat().st_size > limit:
         raise ValueError("市场索引不存在或超过大小限制")
-    return path.read_bytes()
+    with path.open("rb") as fp:
+        raw = fp.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError("下载内容超过大小限制")
+    return raw
 
 
 def _valid_source(source: str) -> str:
@@ -88,15 +96,36 @@ def _market_plugin(item: Any) -> dict[str, Any]:
     }
 
 
+async def _stream_bounded(
+    response: Any, limit: int, hasher: Any | None = None
+) -> bytes:
+    if response.status_code != 200:
+        raise ValueError(f"下载失败: HTTP {response.status_code}")
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in response.aiter_bytes(65_536):
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("下载内容超过大小限制")
+        if hasher is not None:
+            hasher.update(chunk)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class PluginMarket:
     """Expose market discovery and package inspection through one small seam."""
 
     def __init__(
-        self, home_dir: Path, *, http_client: httpx.AsyncClient | None = None
+        self,
+        home_dir: Path,
+        *,
+        http_client: Any | None = None,
+        skill_admin: Any | None = None,
     ) -> None:
         self._home = home_dir.expanduser().resolve()
         self._client = http_client
-        self._converter = ConversionManager(self._home)
+        self._converter = ConversionManager(self._home, skill_admin=skill_admin)
 
     def sources(self) -> list[str]:
         path = self._home / "plugin_sources.json"
@@ -116,22 +145,40 @@ class PluginMarket:
             )
         return sources
 
-    async def _read_bytes(self, source: str, limit: int) -> bytes:
+    async def _read_bytes(
+        self, source: str, limit: int, *, hasher: Any | None = None
+    ) -> bytes:
         if not source.startswith(_HTTPS):
             return await asyncio.to_thread(_read_local, source, limit)
         hostname = urlsplit(source).hostname or ""
         if hostname not in _PUBLIC_MARKET_HOSTS:
             _assert_public_dns(hostname)
         if self._client is not None:
+            if hasattr(self._client, "stream"):
+                async with self._client.stream(
+                    "GET", source, follow_redirects=False
+                ) as response:
+                    return await _stream_bounded(response, limit, hasher)
             response = await self._client.get(source, follow_redirects=False)
-        else:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                response = await client.get(source, follow_redirects=False)
-        if response.status_code != 200:
-            raise ValueError(f"下载失败: HTTP {response.status_code}")
-        if len(response.content) > limit:
-            raise ValueError("下载内容超过大小限制")
-        return response.content
+            if response.status_code != 200:
+                raise ValueError(f"下载失败: HTTP {response.status_code}")
+            content: bytes = response.content
+            if len(content) > limit:
+                raise ValueError("下载内容超过大小限制")
+            if hasher is not None:
+                hasher.update(content)
+            return content
+        ip = await _resolve_public_git_ip(hostname)
+        async with (
+            _PinnedConnectProxy(hostname, ip) as proxy,
+            httpx.AsyncClient(
+                proxy=f"http://127.0.0.1:{proxy.port}",
+                timeout=15.0,
+                follow_redirects=False,
+            ) as client,
+            client.stream("GET", source) as response,
+        ):
+            return await _stream_bounded(response, limit, hasher)
 
     async def market(self, source: str) -> dict[str, Any]:
         cleaned = _valid_source(source)
@@ -163,13 +210,14 @@ class PluginMarket:
         integrity = str(dist.get("integrity") or "")
         if not tarball.startswith(_HTTPS) or not integrity:
             raise ValueError("npm 包缺少 HTTPS 下载地址或完整性校验")
-        archive = await self._read_bytes(tarball, _MAX_PACKAGE_BYTES)
         algorithm, _, expected = integrity.partition("-")
         if algorithm not in ("sha256", "sha384", "sha512") or not expected:
             raise ValueError("不支持的 npm 完整性算法")
-        actual = base64.b64encode(
-            hashlib.new(algorithm, archive).digest()
-        ).decode()
+        hasher = hashlib.new(algorithm)
+        archive = await self._read_bytes(
+            tarball, _MAX_PACKAGE_BYTES, hasher=hasher
+        )
+        actual = base64.b64encode(hasher.digest()).decode()
         if actual != expected:
             raise ValueError("npm 包完整性校验失败")
         files = _archive_files(archive)
@@ -206,8 +254,13 @@ class PluginMarket:
     def install(self, plan_id: str, roles: list[str]) -> dict[str, Any]:
         return self._converter.install(plan_id, roles)
 
+    def discard(self, plan_id: str = "") -> dict[str, Any]:
+        return self._converter.discard(plan_id)
+
 
 def _archive_key(member: tarfile.TarInfo) -> str:
+    if "\\" in member.name:
+        raise ValueError("npm 包包含不安全路径")
     path = PurePosixPath(member.name)
     parts = path.parts
     if path.is_absolute() or ".." in parts:
@@ -230,13 +283,25 @@ def _archive_files(archive: bytes) -> dict[str, bytes]:
             key = _archive_key(member)
             if not key or key in files:
                 continue
+            if len(files) >= _MAX_ARCHIVE_FILES:
+                raise ValueError("npm 包解压后超过大小或文件数限制")
+            if member.size > _MAX_ARCHIVE_BYTES - total:
+                raise ValueError("npm 包解压后超过大小或文件数限制")
             data = bundle.extractfile(member)
             if data is None:
                 continue
-            raw = data.read()
+            parts: list[bytes] = []
+            remaining = _MAX_ARCHIVE_BYTES - total
+            while True:
+                chunk = data.read(min(65_536, remaining + 1))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("npm 包解压后超过大小或文件数限制")
+                parts.append(chunk)
+            raw = b"".join(parts)
             total += len(raw)
-            if len(files) >= _MAX_ARCHIVE_FILES or total > _MAX_ARCHIVE_BYTES:
-                raise ValueError("npm 包解压后超过大小或文件数限制")
             files[key] = raw
     if "package.json" not in files:
         raise ValueError("npm 包缺少 package.json")

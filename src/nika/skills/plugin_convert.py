@@ -1,27 +1,52 @@
-"""Bounded DSH package classification, conversion staging, and installation."""
+"""Bounded DSH package classification, conversion review, and installation."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import re
 import secrets
+import shutil
 import tempfile
+import time
 import tomllib
 from collections.abc import Mapping, Sequence
-from contextlib import suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from nika.workspace.workspace import write_text_atomic
 
 from .plugin_types import ConversionPlan, PackageSnapshot
-from .skill_install import _validate_skill_md
+from .skill_install import _SCRIPT_SUFFIXES, _validate_skill_md
 
 _CODE_SUFFIXES = frozenset(
     {".py", ".js", ".ts", ".mjs", ".cjs", ".sh", ".ps1", ".exe", ".cmd", ".bat"}
 )
-_ROLES = frozenset({"main", "coder", "doc_research", "eval", "top_talent"})
+_DOC_SUFFIXES = frozenset(
+    {
+        ".md",
+        ".markdown",
+        ".txt",
+        ".rst",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".csv",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+    }
+)
+_EXEC_MAGIC = (b"#!", b"\x7fELF", b"MZ")
+_DSH_EXPR_RE = re.compile(r"!!(?:js|dsh)(?:[/\s]|$)|<!(?:sh|js)>", re.IGNORECASE)
+_ROLE_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_PLAN_TTL_SECONDS = 600.0
+_MAX_PENDING_PLANS = 32
+_MAX_PENDING_BYTES = 64 * 1024 * 1024
 _MCP_JSON = "mcp.json"
 _SKILL_MD = "SKILL.md"
 
@@ -35,6 +60,11 @@ def _platform_argv(argv: Sequence[str]) -> list[str]:
 def _namespace(name: str) -> str:
     cleaned = re.sub(r"[^a-z0-9_]", "_", name.lower()).strip("_")
     return cleaned or "plugin"
+
+
+def _check_no_dsh(text: str) -> None:
+    if _DSH_EXPR_RE.search(text):
+        raise ValueError("插件包含不支持的 DSH 表达式")
 
 
 def _mcp_server(candidate: Any) -> Mapping[str, Any] | None:
@@ -74,7 +104,7 @@ def _mcp_argv(server: Mapping[str, Any]) -> list[str] | None:
 
 def _static_mcp(
     snapshot: PackageSnapshot,
-) -> tuple[list[str], tuple[str, ...]] | None:
+) -> tuple[list[str], tuple[str, ...], Mapping[str, Any]] | None:
     candidates: list[Any] = [
         snapshot.manifest.get("mcpServers"),
         snapshot.manifest.get("mcp"),
@@ -88,28 +118,63 @@ def _static_mcp(
         if server is None:
             continue
         argv = _mcp_argv(server)
-        if argv is not None:
-            warnings = (
-                ("环境变量与凭证未自动迁移，请在 secrets.env 中显式配置",)
-                if server.get("env")
-                else ()
-            )
-            return argv, warnings
+        if argv is None:
+            continue
+        try:
+            for part in argv:
+                _check_no_dsh(part)
+        except ValueError:
+            return None
+        raw_env = server.get("env")
+        env: Mapping[str, Any] = raw_env if isinstance(raw_env, Mapping) else {}
+        warnings: tuple[str, ...] = (
+            ("环境变量与凭证未自动迁移，请在 secrets.env 中显式配置",)
+            if env
+            else ()
+        )
+        return argv, warnings, env
     return None
 
 
-def _pure_skill(snapshot: PackageSnapshot) -> str | None:
+def _select_pure_skill_files(
+    snapshot: PackageSnapshot, skill_path: str
+) -> dict[str, bytes]:
     if "dsh.client" in snapshot.manifest:
-        return None
+        raise ValueError("包含宿主脚本的插件不能作为纯 Skill 安装")
+    if not skill_path.endswith(_SKILL_MD) or skill_path not in snapshot.files:
+        raise ValueError("未找到受支持的 SKILL.md")
+    prefix = skill_path[: -len(_SKILL_MD)]
+    selected: dict[str, bytes] = {}
+    for name, data in snapshot.files.items():
+        if name != skill_path and not name.startswith(prefix):
+            continue
+        rel = name[len(prefix) :]
+        if "\\" in rel or ".." in PurePosixPath(rel).parts:
+            raise ValueError("Skill 包含不安全路径")
+        base = PurePosixPath(rel).name
+        suffix = Path(base).suffix.lower()
+        if suffix in _CODE_SUFFIXES or suffix in _SCRIPT_SUFFIXES:
+            raise ValueError(f"纯 Skill 不允许包含代码文件: {base}")
+        if suffix not in _DOC_SUFFIXES and base not in ("LICENSE", "NOTICE"):
+            raise ValueError(f"纯 Skill 仅允许文档与静态资源: {base}")
+        if data.startswith(_EXEC_MAGIC):
+            raise ValueError(f"纯 Skill 不允许包含可执行文件: {base}")
+        if suffix in {".md", ".markdown", ".txt", ".json", ".yaml", ".yml", ".toml"}:
+            _check_no_dsh(data.decode("utf-8", errors="replace"))
+        selected[rel] = data
+    text = snapshot.files[skill_path].decode("utf-8")
+    if re.search(r"(?m)^disable-model-invocation\s*:\s*true\s*$", text):
+        raise ValueError("不支持 disable-model-invocation 的 Skill")
+    return selected
+
+
+def _pure_skill(snapshot: PackageSnapshot) -> str | None:
     skills = [name for name in snapshot.files if name.endswith(_SKILL_MD)]
     if len(skills) != 1:
         return None
-    if any(
-        Path(name).suffix.lower() in _CODE_SUFFIXES for name in snapshot.files
-    ):
-        return None
-    text = snapshot.files[skills[0]].decode("utf-8")
-    if re.search(r"(?m)^disable-model-invocation\s*:\s*true\s*$", text):
+    try:
+        _select_pure_skill_files(snapshot, skills[0])
+    except (ValueError, UnicodeDecodeError):
         return None
     return skills[0]
 
@@ -129,63 +194,111 @@ def _unsupported(
 
 
 class ConversionManager:
-    """Own staged plans and apply only explicitly supported conversions."""
+    """Hold bounded, expiring in-memory plans and install once confirmed."""
 
-    def __init__(self, home_dir: Path) -> None:
+    def __init__(self, home_dir: Path, *, skill_admin: Any | None = None) -> None:
         self._home = home_dir.expanduser().resolve()
+        self._skill_admin = skill_admin
         self._plans: dict[str, ConversionPlan] = {}
-        self._snapshots: dict[str, PackageSnapshot] = {}
+        self._payloads: dict[str, dict[str, Any]] = {}
+        self._created: dict[str, float] = {}
 
-    def _stage_dir(self) -> Path:
-        return self._home / "staging" / "plugins" / secrets.token_hex(12)
+    def _prune(self) -> None:
+        now = time.monotonic()
+        expired = [
+            pid
+            for pid, ts in self._created.items()
+            if now - ts > _PLAN_TTL_SECONDS
+        ]
+        for pid in expired:
+            self._drop(pid)
+        if len(self._plans) > _MAX_PENDING_PLANS:
+            oldest = sorted(self._created, key=lambda pid: self._created[pid])
+            for pid in oldest[: len(self._plans) - _MAX_PENDING_PLANS]:
+                self._drop(pid)
+        total = sum(
+            sum(len(v) for v in p.get("files", {}).values())
+            for p in self._payloads.values()
+        )
+        if total > _MAX_PENDING_BYTES:
+            for pid in sorted(self._created, key=lambda k: self._created[k]):
+                total -= sum(
+                    len(v) for v in self._payloads.get(pid, {}).get("files", {}).values()
+                )
+                self._drop(pid)
+                if total <= _MAX_PENDING_BYTES:
+                    break
+
+    def _drop(self, plan_id: str) -> None:
+        self._plans.pop(plan_id, None)
+        self._payloads.pop(plan_id, None)
+        self._created.pop(plan_id, None)
+
+    def _register(self, plan: ConversionPlan, payload: dict[str, Any]) -> dict[str, Any]:
+        self._plans[plan.plan_id] = plan
+        self._payloads[plan.plan_id] = payload
+        self._created[plan.plan_id] = time.monotonic()
+        self._prune()
+        return plan.as_dict()
+
+    def discard(self, plan_id: str = "") -> dict[str, Any]:
+        if plan_id:
+            self._drop(plan_id)
+        else:
+            self._plans.clear()
+            self._payloads.clear()
+            self._created.clear()
+        return {"ok": True}
 
     def _stage_mcp(
         self,
         snapshot: PackageSnapshot,
         argv: list[str],
         warnings: tuple[str, ...],
+        env: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        stage = self._stage_dir()
+        for part in argv:
+            _check_no_dsh(part)
+        plan_id = secrets.token_hex(12)
+        command = tuple(_platform_argv(argv))
+        env_keys = tuple(sorted(str(k) for k in (env or {})))
         plan = ConversionPlan(
-            plan_id=stage.name,
+            plan_id=plan_id,
             kind="mcp_stdio",
             name=snapshot.name,
             version=snapshot.version,
             summary="静态 stdio MCP 配置可转换为 Nika MCP 服务",
             warnings=warnings,
-            stage_dir=stage,
+            stage_dir=self._home / "staging" / "plugins" / plan_id,
+            command=command,
+            env_keys=env_keys,
         )
         payload = {
             "namespace": _namespace(snapshot.name),
-            "command": _platform_argv(argv),
+            "command": list(command),
         }
-        stage.mkdir(parents=True, exist_ok=False)
-        (stage / _MCP_JSON).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        self._plans[plan.plan_id] = plan
-        return plan.as_dict()
+        return self._register(plan, payload)
 
     def _stage_skill(
         self, snapshot: PackageSnapshot, skill_path: str
     ) -> dict[str, Any]:
-        stage = self._stage_dir()
-        stage.mkdir(parents=True, exist_ok=False)
-        target = stage / _SKILL_MD
-        target.write_bytes(snapshot.files[skill_path])
-        spec = _validate_skill_md(target)
+        files = _select_pure_skill_files(snapshot, skill_path)
+        with tempfile.TemporaryDirectory(prefix="nika-plugin-check-") as tmp:
+            target = Path(tmp) / _SKILL_MD
+            target.write_bytes(files[_SKILL_MD])
+            spec = _validate_skill_md(target)
+        plan_id = secrets.token_hex(12)
         plan = ConversionPlan(
-            plan_id=stage.name,
+            plan_id=plan_id,
             kind="skill_doc",
             name=snapshot.name,
             version=snapshot.version,
             summary=f"纯 Skill 文档可安装为 {spec.name}",
             warnings=(),
-            stage_dir=stage,
+            stage_dir=self._home / "staging" / "plugins" / plan_id,
+            extra={"skill": spec.name},
         )
-        self._plans[plan.plan_id] = plan
-        self._snapshots[plan.plan_id] = snapshot
-        return plan.as_dict()
+        return self._register(plan, {"skill": spec.name, "files": files})
 
     def review_override(
         self, snapshot: PackageSnapshot, override: Mapping[str, Any]
@@ -202,16 +315,7 @@ class ConversionManager:
         if kind == "skill_doc":
             skill_path = str(override.get("skill_path") or "")
             if skill_path in snapshot.files:
-                prefix = skill_path[: -len(_SKILL_MD)]
-                files = {
-                    name: data
-                    for name, data in snapshot.files.items()
-                    if name == skill_path or name.startswith(prefix)
-                }
-                selected = PackageSnapshot(
-                    snapshot.name, snapshot.version, snapshot.manifest, files
-                )
-                return self._stage_skill(selected, skill_path)
+                return self._stage_skill(snapshot, skill_path)
         raise ValueError("迁移清单没有提供受支持的转换内容")
 
     def review(self, snapshot: PackageSnapshot) -> dict[str, Any]:
@@ -235,17 +339,15 @@ class ConversionManager:
 
     @staticmethod
     def _roles(raw: Sequence[str]) -> tuple[str, ...]:
-        roles = tuple(dict.fromkeys(raw))
-        if not roles or any(role not in _ROLES for role in roles):
+        roles = tuple(dict.fromkeys(r.strip() for r in raw))
+        if not roles or any(not _ROLE_RE.fullmatch(role) for role in roles):
             raise ValueError("roles 必须包含有效的 Nika 分身名称")
         return roles
 
     def _install_mcp(
-        self, plan: ConversionPlan, roles: Sequence[str]
+        self, plan: ConversionPlan, payload: Mapping[str, Any], roles: Sequence[str]
     ) -> dict[str, Any]:
-        payload = json.loads(
-            (plan.stage_dir / _MCP_JSON).read_text(encoding="utf-8")
-        )
+        checked_roles = self._roles(roles)
         namespace = str(payload["namespace"])
         command = payload["command"]
         config_path = self._home / "config.toml"
@@ -254,18 +356,27 @@ class ConversionManager:
             if config_path.is_file()
             else ""
         )
-        current = tomllib.loads(text) if text.strip() else {}
-        if namespace in current.get("mcp", {}):
+        current: dict[str, Any] = tomllib.loads(text) if text.strip() else {}
+        mcp_table = current.setdefault("mcp", {})
+        if not isinstance(mcp_table, dict):
+            raise ValueError("config.toml 中 [mcp] 必须是表")
+        if namespace in mcp_table:
             raise ValueError(f"MCP 服务已存在: {namespace}")
-        text = _append_mcp_server(text, namespace=namespace, command=command)
-        for role in self._roles(roles):
-            existing = (
-                current.get("specialists", {}).get(role, {}).get("mcp", [])
-            )
-            text = _update_specialist_mcp(
-                text, role=role, servers=[*existing, namespace]
-            )
-        write_text_atomic(config_path, text)
+        mcp_table[namespace] = {"command": list(command)}
+        specialists = current.setdefault("specialists", {})
+        if not isinstance(specialists, dict):
+            raise ValueError("config.toml 中 [specialists] 必须是表")
+        for role in checked_roles:
+            entry = specialists.setdefault(role, {})
+            if not isinstance(entry, dict):
+                raise ValueError(f"config.toml 中 [specialists.{role}] 必须是表")
+            existing = entry.get("mcp", [])
+            if not isinstance(existing, list):
+                raise ValueError(f"specialists.{role}.mcp 必须是数组")
+            entry["mcp"] = sorted({*existing, namespace})
+        rendered = _render_toml(current)
+        tomllib.loads(rendered)
+        write_text_atomic(config_path, rendered)
         return {
             "ok": True,
             "kind": plan.kind,
@@ -276,40 +387,64 @@ class ConversionManager:
         }
 
     def _install_skill(
-        self, plan: ConversionPlan, roles: Sequence[str]
+        self, plan: ConversionPlan, payload: Mapping[str, Any], roles: Sequence[str]
     ) -> dict[str, Any]:
-        self._roles(roles)
-        snapshot = self._snapshots[plan.plan_id]
-        spec = _validate_skill_md(plan.stage_dir / _SKILL_MD)
-        skill_path = next(
-            name for name in snapshot.files if name.endswith(_SKILL_MD)
-        )
-        prefix = skill_path[: -len("SKILL.md")]
-        destination = self._home / "skills" / spec.name
+        checked_roles = self._roles(roles)
+        skill_name = str(payload["skill"])
+        files: Mapping[str, bytes] = payload["files"]
+        skills_root = self._home / "skills"
+        skills_root.mkdir(parents=True, exist_ok=True)
+        destination = skills_root / skill_name
         if destination.exists():
-            raise ValueError(f"Skill 已存在: {spec.name}")
-        for name, data in snapshot.files.items():
-            if not name.startswith(prefix):
-                continue
-            relative = name[len(prefix) :]
-            _write_binary_atomic(destination / relative, data)
+            raise ValueError(f"Skill 已存在: {skill_name}")
+        tmp_parent = Path(tempfile.mkdtemp(prefix=".plugin-skill-", dir=skills_root))
+        try:
+            stage_dir = tmp_parent / skill_name
+            stage_dir.mkdir()
+            for rel, data in files.items():
+                parts = PurePosixPath(rel).parts
+                if "\\" in rel or ".." in parts or PurePosixPath(rel).is_absolute():
+                    raise ValueError("Skill 包含不安全路径")
+                _write_binary_atomic(stage_dir.joinpath(*parts), data)
+            try:
+                os.replace(stage_dir, destination)
+            except OSError as exc:
+                raise ValueError(f"Skill 安装失败: {skill_name}") from exc
+        finally:
+            shutil.rmtree(tmp_parent, ignore_errors=True)
+        warnings: list[str] = []
+        if self._skill_admin is not None:
+            refresh = getattr(self._skill_admin, "refresh", None)
+            if callable(refresh):
+                refresh()
+            set_enabled = getattr(self._skill_admin, "set_enabled", None)
+            if callable(set_enabled):
+                for role in checked_roles:
+                    try:
+                        set_enabled(name=skill_name, role=role, enabled=True)
+                    except ValueError as exc:
+                        warnings.append(str(exc))
         return {
             "ok": True,
             "kind": plan.kind,
             "name": plan.name,
             "version": plan.version,
-            "skill": spec.name,
+            "skill": skill_name,
             "destination": str(destination),
+            "warnings": warnings,
         }
 
     def install(self, plan_id: str, roles: Sequence[str]) -> dict[str, Any]:
+        self._prune()
         plan = self._plans.get(plan_id)
-        if plan is None:
+        payload = self._payloads.get(plan_id)
+        if plan is None or payload is None:
             raise ValueError("转换计划不存在或已过期，请重新检查插件")
+        self._drop(plan_id)
         if plan.kind == "mcp_stdio":
-            return self._install_mcp(plan, roles)
+            return self._install_mcp(plan, payload, roles)
         if plan.kind == "skill_doc":
-            return self._install_skill(plan, roles)
+            return self._install_skill(plan, payload, roles)
         raise ValueError(f"不支持安装的类型: {plan.kind}")
 
 
@@ -323,33 +458,44 @@ def _write_binary_atomic(target: Path, content: bytes) -> None:
         temp_name = ""
     finally:
         if temp_name:
-            with suppress(FileNotFoundError):
-                os.unlink(temp_name)
+            Path(temp_name).unlink(missing_ok=True)
 
 
-def _append_mcp_server(
-    text: str, *, namespace: str, command: Sequence[str]
-) -> str:
-    if re.search(rf"(?m)^\[mcp\.{re.escape(namespace)}\]\s*$", text):
-        raise ValueError(f"MCP 服务已存在: {namespace}")
-    section = f"[mcp.{namespace}]\ncommand = {json.dumps(list(command), ensure_ascii=False)}\n"
-    return text.rstrip() + "\n\n" + section if text.strip() else section
+def _toml_key(key: str) -> str:
+    return key if re.fullmatch(r"[A-Za-z0-9_-]+", key) else json.dumps(key, ensure_ascii=False)
 
 
-def _update_specialist_mcp(
-    text: str, *, role: str, servers: Sequence[str]
-) -> str:
-    unique = sorted(set(servers))
-    value = json.dumps(unique, ensure_ascii=False)
-    pattern = re.compile(
-        rf"(?ms)^\[specialists\.{re.escape(role)}\]\s*\n(.*?)(?=^\[|\Z)"
-    )
-    match = pattern.search(text)
-    if match is None:
-        return text.rstrip() + f"\n\n[specialists.{role}]\nmcp = {value}\n"
-    body = match.group(1)
-    if re.search(r"(?m)^mcp\s*=", body):
-        body = re.sub(r"(?m)^mcp\s*=.*$", f"mcp = {value}", body, count=1)
-    else:
-        body = body.rstrip() + f"\nmcp = {value}\n"
-    return text[: match.start(1)] + body + text[match.end(1) :]
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return "[" + ", ".join(_toml_value(v) for v in value) + "]"
+    if isinstance(value, Mapping):
+        items = ", ".join(f"{_toml_key(str(k))} = {_toml_value(v)}" for k, v in value.items())
+        return "{" + items + "}"
+    raise ValueError(f"Unsupported TOML value type: {type(value).__name__}")
+
+
+def _render_toml(data: Mapping[str, Any]) -> str:
+    lines: list[str] = []
+
+    def emit_table(table: Mapping[str, Any], path: tuple[str, ...]) -> None:
+        scalars = [(k, v) for k, v in table.items() if not isinstance(v, Mapping)]
+        children = [(k, v) for k, v in table.items() if isinstance(v, Mapping)]
+        if path and (scalars or not children):
+            if lines:
+                lines.append("")
+            lines.append("[" + ".".join(_toml_key(p) for p in path) + "]")
+        for key, value in scalars:
+            lines.append(f"{_toml_key(str(key))} = {_toml_value(value)}")
+        for key, child in children:
+            emit_table(child, (*path, str(key)))
+
+    emit_table(data, ())
+    return "\n".join(lines) + "\n"
