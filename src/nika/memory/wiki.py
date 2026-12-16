@@ -216,21 +216,18 @@ _ATOM_SCOPE_RE = re.compile(
 _TRAILING_SCOPE_RE = re.compile(
     r"<!--\s*scope\s*:\s*([\w.:+-]+)\s*-->\s*$", re.IGNORECASE
 )
+_ATOM_KIND_RE = re.compile(
+    r"<!--[^>]*?\|\s*kind\s*:\s*([a-z]+)\s*\|", re.IGNORECASE
+)
 _INLINE_CODE_RE = re.compile(r"`[^`]*`")
 
 
-def _explicit_memory_scope(line: str) -> str | None:
-    clean = _INLINE_CODE_RE.sub("", line)
-    m = _ATOM_SCOPE_RE.search(clean) or _TRAILING_SCOPE_RE.search(clean)
-    return m.group(1).lower() if m else None
-
-
-def _memory_file_scopes(fp: Path) -> dict[int, str]:
-    """Map 1-based LF lines to Nika Memory scope (atoms + trailing tags).
+def _memory_file_scopes(fp: Path) -> dict[int, tuple[str, str]]:
+    """Map 1-based LF lines to ``(scope, atom_kind)`` for Nika Memory files.
 
     Matches ``memory_prefix._read_scoped_memory``: untagged top-level lines are
     ``global``; indented continuation lines (and blank lines) inherit the most
-    recent tagged line's scope until the next untagged top-level line.
+    recent tagged line's scope/kind until the next untagged top-level line.
     """
     from nika.memory.kb_search import _split_lf_lines
 
@@ -238,15 +235,19 @@ def _memory_file_scopes(fp: Path) -> dict[int, str]:
         raw = fp.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return {}
-    scopes: dict[int, str] = {}
-    current = "global"
+    scopes: dict[int, tuple[str, str]] = {}
+    scope = "global"
+    kind = ""
     for idx, line in enumerate(_split_lf_lines(raw), start=1):
-        explicit = _explicit_memory_scope(line)
-        if explicit is not None:
-            current = explicit
+        clean = _INLINE_CODE_RE.sub("", line)
+        sm = _ATOM_SCOPE_RE.search(clean) or _TRAILING_SCOPE_RE.search(clean)
+        km = _ATOM_KIND_RE.search(clean)
+        if sm or km:
+            scope = sm.group(1).lower() if sm else "global"
+            kind = km.group(1).lower() if km else ""
         elif line.strip() and not line[0].isspace():
-            current = "global"
-        scopes[idx] = current
+            scope, kind = "global", ""
+        scopes[idx] = (scope, kind)
     return scopes
 
 
@@ -303,10 +304,13 @@ def _memory_source(
         mapping = file_scopes.get(resolved)
         if mapping is None:
             return False
-        scope = mapping.get(lno)
-        if scope is None:
+        entry = mapping.get(lno)
+        if entry is None:
             return False
-        return _scope_allowed(scope, allowed_scopes, hint_lower)
+        scope, kind = entry
+        if _scope_allowed(scope, allowed_scopes, hint_lower):
+            return True
+        return role == "main" and kind == "preference"
 
     return SearchSource(
         label="memory",
