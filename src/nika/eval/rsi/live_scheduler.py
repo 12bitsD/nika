@@ -18,7 +18,8 @@ from nextloop import (
     project_traces,
 )
 
-from ...contracts import (
+from nika.contracts import (
+    ALL_DECLARED_TOOLS,
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
@@ -27,19 +28,19 @@ from ...contracts import (
     TaskKind,
     TaskStatus,
 )
-from ...daemon.assembly import ALL_DECLARED_TOOLS
-from ...db import ChildTaskSpec, NikaLedger, TaskRecord
-from ...delivery import SchedulerDeps
-from ...feishu import RecordedFeishuTransport
-from ...feishu_doc import register_feishu_doc_tools
-from ...packs import load_specialist_packs
-from ...pocket import PocketRpcClient, register_pocket_tools
-from ...scheduler import NikaScheduler
-from ...sessions import register_session_tools
-from ...team_ops import extract_turn_telemetry
-from ...tools import NikaToolRuntime
-from ...wiki import WikiMount, register_wiki_tools
-from ...workspace import WorkspaceMount, register_workspace_tools
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.im.feishu_doc import register_feishu_doc_tools
+from nika.im.pocket import PocketRpcClient, register_pocket_tools
+from nika.memory.wiki import WikiMount, register_wiki_tools
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.scheduler import NikaScheduler
+from nika.runtime.sessions import register_session_tools
+from nika.runtime.team_ops import extract_turn_telemetry
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import ChildTaskSpec, NikaLedger, TaskRecord
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+
 from ..fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,

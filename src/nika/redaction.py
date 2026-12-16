@@ -99,7 +99,11 @@ _URI_CREDENTIAL_RE = re.compile(
 )
 
 _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"sk-[A-Za-z0-9_-]{12,}"),
+    re.compile(
+        r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}"
+        r"|sk-(?=[A-Za-z0-9_-]{12,})(?=[A-Za-z0-9_-]{0,11}[A-Z0-9_])"
+        r"[A-Za-z0-9_-]{12,}"
+    ),
     re.compile(r"\bsk[-_](?:live|test)[_:][A-Za-z0-9]{8,}"),
     re.compile(r"gh[pousr]?_[A-Za-z0-9_]{16,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{16,}"),

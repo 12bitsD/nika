@@ -8,7 +8,8 @@ from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
 from typing import Any, Protocol
 
-from ..ops import _CliEnv, _resolve_db_path
+from nika.config import _CliEnv, _resolve_db_path
+
 from .lifecycle import ServeSpec, serve_async
 
 

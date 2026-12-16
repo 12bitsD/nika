@@ -9,29 +9,30 @@ import os
 import signal
 import socket
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 import uvicorn
-from support import (
+
+from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import (
     build_ledger_store,
     make_minimal_packs,
     make_scheduler_deps,
     run_web_module,
 )
+from tests.support.browser import chromium_bin
+from tests.support.wait import wait_until
 
-from nika.auth import SingleUserAuth
-from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-
-STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
+STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "web" / "static"
 STATIC = STATIC_DIR.as_uri() + "/"
 
 
@@ -319,6 +320,7 @@ class _Cdp:
         self.seq = 0
         self.exceptions: list[str] = []
         self.console_errors: list[str] = []
+        self.emitted: list[str] = []
 
     async def cmd(self, method: str, params: dict[str, Any] | None = None) -> Any:
         self.seq += 1
@@ -354,38 +356,68 @@ class _Cdp:
             raise RuntimeError(str(res["exceptionDetails"]))
         return res.get("result", {}).get("value")
 
-    async def wait_for(self, expr: str, max_wait: float = 8.0) -> Any:
-        deadline = time.monotonic() + max_wait
-        while time.monotonic() < deadline:
+    async def wait_for(self, expr: str, max_wait: float = 40.0) -> Any:
+        async def _probe() -> Any:
             try:
-                val = await self.eval(expr)
-                if val:
-                    return val
+                return await self.eval(expr)
             except RuntimeError:
-                pass
-            await asyncio.sleep(0.05)
-        diag = ""
+                return None
+
         try:
-            diag = str(await self.eval(
-                "JSON.stringify({url: location.href, ready: document.readyState, "
-                "hasApp: Boolean(document.getElementById('appView')), "
-                "loginHidden: document.getElementById('loginView')?.className, "
-                "appCls: document.getElementById('appView')?.className, "
-                "conn: document.getElementById('connState')?.textContent, "
-                "runState: document.getElementById('runState')?.textContent, "
-                "turns: document.querySelectorAll('.turn').length, "
-                "sys: [...document.querySelectorAll('.sys-line')].map(e => e.textContent)})"
-            ))
-        except Exception as exc:
-            diag = str(exc)
-        raise AssertionError(
-            f"CDP wait_for timed out: {expr} | diag={diag} "
-            f"| exc={self.exceptions} | console={self.console_errors}"
+            return await wait_until(
+                _probe, timeout_sec=max_wait, interval=0.05, desc=expr
+            )
+        except TimeoutError:
+            diag = ""
+            try:
+                diag = str(await self.eval(
+                    "JSON.stringify({url: location.href, ready: document.readyState, "
+                    "loginCls: document.getElementById('loginView')?.className, "
+                    "appCls: document.getElementById('appView')?.className, "
+                    "conn: document.getElementById('connState')?.textContent, "
+                    "runState: document.getElementById('runState')?.textContent, "
+                    "activeTab: document.querySelector('.agent-tab.active')?.dataset?.agent, "
+                    "steps: [...document.querySelectorAll('.steps-toggle')].map(e => e.textContent), "
+                    "turns: document.querySelectorAll('.turn').length, "
+                    "sys: [...document.querySelectorAll('.sys-line')].slice(-8).map(e => e.textContent)})"
+                ))
+            except Exception as exc:
+                diag = str(exc)
+            raise AssertionError(
+                f"CDP wait_for timed out ({max_wait}s): {expr} | diag={diag} "
+                f"| emitted={self.emitted[-12:]} "
+                f"| exc={self.exceptions} | console={self.console_errors}"
+            ) from None
+
+
+async def _focus_coder_tab(cdp: _Cdp) -> None:
+    """Activate the coder specialist tab and wait until focus sticks on it."""
+    await cdp.wait_for(
+        "Boolean(document.querySelector('.agent-tab[data-agent=coder]'))"
+    )
+
+    async def _focused() -> bool:
+        active = await cdp.eval(
+            "document.querySelector('.agent-tab.active')?.dataset?.agent || ''"
         )
+        if active == "coder":
+            return True
+        await cdp.eval(
+            "document.querySelector('.agent-tab[data-agent=coder]')?.click(); true"
+        )
+        return False
+
+    focused: bool = await wait_until(
+        _focused,
+        timeout_sec=30.0,
+        interval=0.05,
+        desc="coder agent tab active",
+    )
+    assert focused
 
 
 @pytest.mark.skipif(
-    not Path("/usr/bin/chromium").exists(), reason="chromium missing"
+    chromium_bin() is None, reason="chromium missing"
 )
 async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -467,7 +499,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
     chrome = await asyncio.to_thread(
         subprocess.Popen,
         [
-            "/usr/bin/chromium",
+            chromium_bin() or "chromium",
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
@@ -550,6 +582,9 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "true"
             )
 
+            emitted: list[str] = []
+            cdp.emitted = emitted
+
             async def emit(
                 kind: str,
                 payload: dict[str, Any],
@@ -557,12 +592,15 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 task_id: str = "",
                 specialist: str = "coder",
             ) -> None:
+                emitted.append(
+                    f"{specialist}:{kind}:{json.dumps(payload, ensure_ascii=False)[:120]}"
+                )
                 await bus.emit(
                     thread_key=tk,
                     task_id=task_id or cdp_child.task_id,
                     session_id="sess_cdp",
                     specialist=specialist,
-                    kind=kind,
+                    kind=kind,  # type: ignore[arg-type]
                     payload=payload,
                 )
 
@@ -577,7 +615,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     "queue_position": 2,
                     "dispatch": {
                         "goal": "只读审计 scheduler.py",
-                        "files": ["src/nika/scheduler.py"],
+                        "files": ["src/nika/runtime/scheduler.py"],
                         "constraints": "只读",
                         "acceptance": "",
                         "mode": "async",
@@ -589,7 +627,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "state_sync",
                 {"state": "queued", "mode": "async", "queue_position": 2},
             )
-            await asyncio.sleep(0.25)
+            await cdp.wait_for(
+                "document.getElementById('runState').textContent.includes('main · running')",
+                max_wait=30.0,
+            )
             main_view_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -598,12 +639,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "state_sync",
                 {"state": "switched", "specialist": "coder", "source": "dispatch"},
             )
-            await cdp.wait_for(
-                "Boolean(document.querySelector('.agent-tab[data-agent=coder]'))"
-            )
-            await cdp.eval(
-                "document.querySelector('.agent-tab[data-agent=coder]').click(); true"
-            )
+            await _focus_coder_tab(cdp)
             await cdp.wait_for(
                 "document.getElementById('runState').textContent.includes('全局排队 #2')"
             )
@@ -613,7 +649,11 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             assert "—" in queued_dur
             assert "0.1s" not in queued_dur
             q1 = await cdp.eval("document.getElementById('runState').textContent")
-            await asyncio.sleep(1.1)
+            await cdp.wait_for(
+                "Number(document.getElementById('runState').textContent.match('([0-9.]+)s')?.[1] || 0) > "
+                f"{_elapsed(q1)}",
+                max_wait=30.0,
+            )
             q2 = await cdp.eval("document.getElementById('runState').textContent")
             assert _elapsed(q2) > _elapsed(q1), (q1, q2)
 
@@ -622,7 +662,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "state_sync",
                 {"state": "queued", "mode": "async", "queue_position": 2},
             )
-            await asyncio.sleep(0.1)
+            await cdp.wait_for(
+                "!document.getElementById('runState').textContent.includes('全局排队')",
+                max_wait=30.0,
+            )
             late_label = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -694,15 +737,14 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 {"state": "switched", "specialist": "coder", "source": "dispatch"},
                 task_id=cdp_child.task_id,
             )
-            await cdp.wait_for(
-                "Boolean(document.querySelector('.agent-tab[data-agent=coder]'))"
-            )
-            await cdp.eval(
-                "document.querySelector('.agent-tab[data-agent=coder]').click(); true"
-            )
+            await _focus_coder_tab(cdp)
             await emit(
                 "state_sync", {"state": "running"},
                 task_id=cdp_child.task_id,
+            )
+            await cdp.wait_for(
+                "document.querySelector('.agent-tab.active')?.dataset?.agent === 'coder'"
+                " && document.getElementById('runState').textContent.includes('coder')"
             )
             await emit(
                 "step", {"step": 1, "channel": "tool_call", "name": "bash"},
@@ -721,7 +763,11 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 ".observe(document.getElementById('sendBtn'), { attributes: true });"
                 "true"
             )
-            await asyncio.sleep(1.1)
+            await cdp.wait_for(
+                "/执行工具/.test(document.getElementById('runState').textContent) && "
+                "Number(document.getElementById('runState').textContent.match('([0-9.]+)s')?.[1] || 0) > 0",
+                max_wait=30.0,
+            )
             reconn_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
             )
@@ -745,7 +791,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     "text_delta", {"step": 1, "delta": "token "},
                     task_id=cdp_child.task_id,
                 )
-            await asyncio.sleep(0.3)
+            await cdp.wait_for(
+                "document.body.innerText.includes('token')",
+                max_wait=30.0,
+            )
             m1 = await cdp.cmd("Performance.getMetrics")
             mut1 = await cdp.eval("window.__attrMuts")
             layouts = _metric(m1, "LayoutCount") - _metric(m0, "LayoutCount")
@@ -766,7 +815,10 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     "deviceScaleFactor": 2, "mobile": True,
                 },
             )
-            await asyncio.sleep(0.2)
+            await cdp.wait_for(
+                "document.querySelector('.dispatch-card').getBoundingClientRect().width <= window.innerWidth",
+                max_wait=30.0,
+            )
             mobile = await cdp.eval(
                 "(() => { const c = document.querySelector('.dispatch-card');"
                 "const r = c.getBoundingClientRect();"
