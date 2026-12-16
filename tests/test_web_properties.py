@@ -194,7 +194,7 @@ def test_prop_slash_router_preserves_typos_and_sends_absolute_paths() -> None:
 
 
 def test_prop_feed_multi_session_interleavings_keep_state_consistent() -> None:
-    """Task-card sessions: approvals stay scoped to focus; steers dedupe."""
+    """Task-card sessions: approval queue persists across focus; steers dedupe."""
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
         "let seed = 42;\n"
@@ -232,11 +232,9 @@ def test_prop_feed_multi_session_interleavings_keep_state_consistent() -> None:
         "  } else {\n"
         "    feed.applyEvent({ ...base, kind: 'step', payload: { step: 1, status: 'running' } });\n"
         "  }\n"
-        "  const visibleView = [...feed.turns.values()].find(\n"
-        "    (v) => v.sessionId === activeSession && v.approval);\n"
-        "  const visiblePending = visibleView?.approval || null;\n"
-        "  if (Boolean(currentApproval) !== Boolean(visiblePending)) { violations++; }\n"
-        "  if (currentApproval && visiblePending && currentApproval.id !== visiblePending.id) { violations++; }\n"
+        "  const pendingItems = feed.decisionState.items;\n"
+        "  if (Boolean(currentApproval) !== (pendingItems.length > 0)) { violations++; }\n"
+        "  if (currentApproval && !pendingItems.some((it) => it.id === currentApproval.id)) { violations++; }\n"
         "  for (const v of feed.turns.values()) {\n"
         "    const shouldHide = Boolean(activeSession && v.sessionId && v.sessionId !== activeSession);\n"
         "    if (v.root.classList.contains('hidden') !== shouldHide) { violations++; }\n"

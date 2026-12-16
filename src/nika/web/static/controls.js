@@ -1,8 +1,17 @@
+import { describeSendUi } from './composer_state.js';
+import {
+  createDecisionState,
+  describeDecisionQueue,
+  shouldRouteDecisionShortcut,
+  stepDecision,
+} from './decision_state.js';
 import { headingSlug } from './escape.js';
+import { describeGlobalStop } from './task_stop_state.js';
 import {
   DEFAULT_THREAD,
   IDS,
   STORAGE_KEYS,
+  readSendMode,
   readText,
   threadApiUrl,
 } from './store.js';
@@ -92,35 +101,148 @@ function setClassIfChanged(el, name, force) {
   }
 }
 
-export function setRunningUi(doc, running, label) {
+const BUSY_TARGET_STATUSES = new Set(['running', 'queued', 'ttft', 'tool']);
+
+export function resolveTargetSendContext(doc, ctx = {}, specialist = '') {
+  const spec = String(
+    specialist || ctx.targetSpecialist || doc?.getElementById?.(IDS.specSel)?.value || 'main',
+  );
+  const agentStatus = ctx.agentStatus || doc?.__sendUiCtx?.agentStatus || null;
+  let targetStatus;
+  let targetRunning;
+  if (agentStatus && typeof agentStatus === 'object') {
+    targetStatus = String(agentStatus[spec] || 'idle');
+    targetRunning = BUSY_TARGET_STATUSES.has(targetStatus);
+  } else if (ctx.targetStatus) {
+    targetStatus = String(ctx.targetStatus);
+    targetRunning = BUSY_TARGET_STATUSES.has(targetStatus);
+  } else {
+    const stopEl = doc?.getElementById?.(IDS.stopBtn);
+    const running = Boolean(stopEl && !stopEl.classList.contains('hidden'));
+    targetStatus = running ? 'running' : 'idle';
+    targetRunning = running;
+  }
+  return { targetSpecialist: spec, targetStatus, isRunning: targetRunning, agentStatus };
+}
+
+function applySendAffordance(doc, ui) {
+  const send = doc.getElementById(IDS.sendBtn);
+  setClassIfChanged(send, 'hidden', false);
+  if (send.title !== ui.sendTitle) {
+    send.title = ui.sendTitle;
+  }
+  if (send.getAttribute('aria-label') !== ui.sendAriaLabel) {
+    send.setAttribute('aria-label', ui.sendAriaLabel);
+  }
+  const modeToggle = doc.getElementById('sendModeToggle');
+  if (modeToggle) {
+    if (modeToggle.textContent !== ui.modeLabel) {
+      modeToggle.textContent = ui.modeLabel;
+    }
+    if (modeToggle.title !== ui.modeTitle) {
+      modeToggle.title = ui.modeTitle;
+    }
+    if (modeToggle.getAttribute('aria-pressed') !== ui.modeAriaPressed) {
+      modeToggle.setAttribute('aria-pressed', ui.modeAriaPressed);
+    }
+    if (modeToggle.dataset) {
+      modeToggle.dataset.mode = ui.sendMode;
+    }
+    modeToggle.classList.toggle('is-queue', ui.isQueue);
+  }
+  const hint = doc.getElementById('sendStatusHint');
+  if (hint) {
+    if (hint.textContent !== ui.statusHint) {
+      hint.textContent = ui.statusHint;
+    }
+    setClassIfChanged(hint, 'hidden', !ui.statusHint);
+  }
+}
+
+export function setRunningUi(doc, running, label, ctx = {}) {
   const stop = doc.getElementById(IDS.stopBtn);
   setClassIfChanged(stop, 'hidden', !running);
+  const tasks = Array.isArray(ctx.runningTasks)
+    ? Object.fromEntries(
+        ctx.runningTasks
+          .filter((t) => t && t.taskId)
+          .map((t) => [t.taskId, t]),
+      )
+    : null;
+  const stopUi = tasks
+    ? describeGlobalStop({ tasks, confirmOpen: false })
+    : describeGlobalStop({
+        tasks: running
+          ? {
+              __active: {
+                taskId: '__active',
+                specialist: String(ctx.targetSpecialist || 'main'),
+                parentTaskId: '',
+                status: 'running',
+              },
+            }
+          : {},
+        confirmOpen: false,
+      });
+  doc.__stopSummary = stopUi;
   if (stop) {
-    const multi = running && /\+\d+/.test(String(label || ''));
-    const stopLabel = multi ? '停止当前会话全部运行任务' : '停止运行';
+    const multi = stopUi.multi || (running && /\+\d+/.test(String(label || '')));
+    const stopLabel = stopUi.multi
+      ? stopUi.title
+      : multi
+        ? '停止当前会话全部运行任务'
+        : '停止运行';
     if (stop.title !== stopLabel) {
       stop.title = stopLabel;
     }
     if (stop.getAttribute('aria-label') !== stopLabel) {
       stop.setAttribute('aria-label', stopLabel);
     }
+    const stopTextEl = doc.getElementById('stopBtnLabel');
+    if (stopTextEl) {
+      const nextStopText = running && stopUi.multi ? stopUi.label : '';
+      if (stopTextEl.textContent !== nextStopText) {
+        stopTextEl.textContent = nextStopText;
+      }
+      setClassIfChanged(stopTextEl, 'hidden', !nextStopText);
+    }
   }
-  const send = doc.getElementById(IDS.sendBtn);
-  setClassIfChanged(send, 'hidden', false);
-  const title = running ? '插话 (Enter)' : '发送 (Enter)';
-  if (send.title !== title) {
-    send.title = title;
-  }
-  const aria = running ? '向运行中的任务插话' : '发送消息';
-  if (send.getAttribute('aria-label') !== aria) {
-    send.setAttribute('aria-label', aria);
-  }
+  const modeToggle = doc.getElementById('sendModeToggle');
+  const sendMode =
+    ctx.sendMode || modeToggle?.dataset?.mode || readSendMode();
+  const target = resolveTargetSendContext(doc, ctx);
+  doc.__sendUiCtx = target;
+  const sendUi = describeSendUi({
+    sendMode,
+    isRunning: target.isRunning,
+    targetSpecialist: target.targetSpecialist,
+    targetStatus: target.targetStatus,
+  });
+  applySendAffordance(doc, sendUi);
   const state = doc.getElementById(IDS.runState);
   const next = running ? label || 'running' : '';
   if (state.textContent !== next) {
     state.textContent = next;
   }
   setClassIfChanged(state, 'running', running);
+}
+
+export function showStopConfirmUi(doc, summary) {
+  const bar = doc.getElementById('stopConfirmBar');
+  if (!bar) {
+    return false;
+  }
+  if (!summary || !summary.multi) {
+    bar.classList.add('hidden');
+    return false;
+  }
+  const textEl = doc.getElementById('stopConfirmText');
+  if (textEl) {
+    textEl.textContent = summary.confirmText;
+  }
+  bar.classList.remove('hidden');
+  doc.getElementById('stopConfirmOk')?.focus?.();
+  return true;
 }
 
 function renderApprovalBrief(briefEl, brief) {
@@ -139,7 +261,7 @@ function renderApprovalBrief(briefEl, brief) {
   briefEl.classList.toggle('hidden', parts.length === 0);
 }
 
-function syncPlanDecisionChrome(doc, approval) {
+function syncPlanDecisionChrome(doc, approval, highRisk) {
   const isPlan = approval.brief?.kind === 'plan';
   const approveBtn = doc.getElementById('approveBtn');
   if (approveBtn) {
@@ -156,9 +278,11 @@ function syncPlanDecisionChrome(doc, approval) {
   }
   const noteEl = doc.getElementById(IDS.decisionNote);
   if (noteEl) {
-    noteEl.placeholder = isPlan
-      ? '填写修改意见后点击「补充修改意见」'
-      : '可选：补充要求或拒绝原因';
+    noteEl.placeholder = highRisk
+      ? '高风险操作：请确认影响，可填写拍板意见（可选）'
+      : isPlan
+        ? '填写修改意见后点击「补充修改意见」'
+        : '可选：补充要求或拒绝原因';
   }
   const briefEl = doc.getElementById(IDS.decisionBrief);
   if (briefEl) {
@@ -166,26 +290,107 @@ function syncPlanDecisionChrome(doc, approval) {
   }
 }
 
+function resolveApprovalQueueState(doc, approval) {
+  const prev = doc.__decisionState || createDecisionState();
+  if (!approval) {
+    doc.__decisionState = createDecisionState();
+    return doc.__decisionState;
+  }
+  if (approval.queue && Array.isArray(approval.queue.items)) {
+    doc.__decisionState = approval.queue;
+    return approval.queue;
+  }
+  if (approval.state && Array.isArray(approval.state.items)) {
+    doc.__decisionState = approval.state;
+    return approval.state;
+  }
+  if (approval.cleared) {
+    const next = approval.taskId
+      ? stepDecision(prev, { type: 'clear_task', taskId: approval.taskId })
+      : createDecisionState();
+    doc.__decisionState = next;
+    return next;
+  }
+  if (approval.id || approval.text) {
+    const next = stepDecision(prev, {
+      type: 'raise',
+      id: approval.id,
+      taskId: approval.taskId || approval.task_id || approval.id,
+      specialist: approval.specialist || 'main',
+      text: approval.text,
+      brief: approval.brief,
+      seq: approval.seq || 0,
+      focus: true,
+    });
+    doc.__decisionState = next;
+    return next;
+  }
+  return prev;
+}
+
 export function showApprovalUi(doc, approval) {
   const bar = doc.getElementById(IDS.decisionBar);
+  if (!bar) {
+    return;
+  }
   const briefEl = doc.getElementById(IDS.decisionBrief);
   const noteEl = doc.getElementById(IDS.decisionNote);
-  if (!approval) {
-    bar.classList.add('hidden');
-    if (noteEl) {
+  const notes = approval?.notes || doc.__decisionNotes || (doc.__decisionNotes = {});
+  const state = resolveApprovalQueueState(doc, approval);
+  for (const [id, delta] of [['decisionPrevBtn', -1], ['decisionNextBtn', 1]]) {
+    const navBtn = doc.getElementById(id);
+    if (navBtn && !navBtn.onclick) {
+      navBtn.onclick = () => {
+        const next = stepDecision(doc.__decisionState || state, { type: 'cycle', delta });
+        showApprovalUi(doc, { state: next, notes });
+      };
+    }
+  }
+  const view = state ? describeDecisionQueue(state) : null;
+  if (!view || !view.visible || !view.current) {
+    if (!bar.classList.contains('hidden')) bar.classList.add('hidden');
+    if (bar.dataset.approvalId) bar.dataset.approvalId = '';
+    if (noteEl && noteEl.value) {
       noteEl.value = '';
     }
     return;
   }
-  if (bar.dataset.approvalId !== String(approval.id || '') && noteEl) {
-    noteEl.value = '';
+  const cur = view.current;
+  const prevId = bar.dataset.approvalId || '';
+  if (prevId !== cur.id && noteEl) {
+    if (prevId) {
+      notes[prevId] = noteEl.value || '';
+    }
+    noteEl.value = notes[cur.id] || '';
   }
-  bar.dataset.approvalId = String(approval.id || '');
-  doc.getElementById(IDS.decisionPrompt).textContent = approval.text;
-  renderApprovalBrief(briefEl, approval.brief);
-  syncPlanDecisionChrome(doc, approval);
+  bar.dataset.approvalId = cur.id;
+  bar.dataset.specialist = cur.specialist;
+  bar.classList.toggle('is-high-risk', cur.risk === 'high');
+  const posEl = doc.getElementById('decisionPos');
+  if (posEl) {
+    posEl.textContent = view.positionText;
+    posEl.classList.toggle('hidden', !view.positionText);
+  }
+  const agentEl = doc.getElementById('decisionAgent');
+  if (agentEl) {
+    agentEl.textContent = view.badgeText ? view.badgeText + ' ' : '';
+  }
+  for (const id of ['decisionPrevBtn', 'decisionNextBtn']) {
+    const navBtn = doc.getElementById(id);
+    if (navBtn) {
+      navBtn.classList.toggle('hidden', !view.canCycle);
+    }
+  }
+  doc.getElementById(IDS.decisionPrompt).textContent = cur.text;
+  renderApprovalBrief(briefEl, cur.brief);
+  syncPlanDecisionChrome(doc, cur, cur.risk === 'high');
   bar.classList.remove('hidden');
-  announceStatus(doc, '需要人工拍板：' + approval.text);
+  if (prevId !== cur.id) {
+    announceStatus(
+      doc,
+      `${view.positionText} ${view.badgeText} 需要人工拍板：${cur.text}`,
+    );
+  }
 }
 
 function bindLoginForm(doc, onSuccess) {
@@ -247,10 +452,6 @@ export function isFindShortcut(event) {
     !event.altKey &&
     event.key.toLowerCase() === 'f'
   );
-}
-
-function isApproveShortcut(event) {
-  return (event.metaKey || event.ctrlKey) && event.key === 'Enter';
 }
 
 function bindDropZone(doc, appView, onDropFiles, win) {
@@ -320,13 +521,12 @@ export function bindGlobalUi(doc, win, handlers) {
     } else if (e.key === 'Escape') {
       resetDropOverlay?.();
       handlers.onEscape();
-    } else if (isApproveShortcut(e)) {
-      if (e.defaultPrevented || e.target?.closest?.('.queue-edit-wrap')) return;
-      const bar = doc.getElementById(IDS.decisionBar);
-      if (bar && !bar.classList.contains('hidden')) {
-        e.preventDefault();
-        handlers.onDecide?.('approve');
-      }
+    } else if (
+      !e.defaultPrevented &&
+      shouldRouteDecisionShortcut(e, doc.getElementById(IDS.decisionBar), doc)
+    ) {
+      e.preventDefault();
+      handlers.onDecide?.('approve');
     }
   });
   win.addEventListener('hashchange', () => {

@@ -1,8 +1,17 @@
 import { CodePreviewController } from './code_preview.js';
 import { announceStatus, bindInternalAnchors } from './controls.js';
+import {
+  createDecisionState,
+  describeDecisionQueue,
+  stepDecision,
+} from './decision_state.js';
 import { buildBootBanner } from './sidebar.js';
 import { summarizeStepActivity } from './dispatch_card.js';
 import { DispatchBoard } from './dispatch_board.js';
+import {
+  FEED_LANE,
+  classifyFeedProvenance,
+} from './feed_provenance.js';
 import { SmartScrollController } from './smart_scroll.js';
 import {
   READING,
@@ -119,6 +128,8 @@ export class FeedView {
     this.retiredQueueTasks = new Set();
     this.approvalId = '';
     this.approvalSeq = 0;
+    this.decisionState = createDecisionState();
+    this.decisionNotes = {};
     this.replaying = false;
     this.historicalOnly = false;
     this.backfillOpen = false;
@@ -384,6 +395,9 @@ export class FeedView {
     this.sysLines = [];
     this.lastTaskId = '';
     this.approvalId = '';
+    this._approvalSig = '';
+    this.decisionState = createDecisionState();
+    this.decisionNotes = {};
     this.hooks.onApproval(null);
     this.stopStopwatch();
     this.frames.clear();
@@ -410,6 +424,7 @@ export class FeedView {
     this.board = new DispatchBoard(this.doc, {
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onLocate: (id) => this.locateTurn(id),
+      onStopTask: (id) => this.hooks.onStopTask?.(id),
       fetchBoard: () => this.fetchDispatchBoard(),
       onBoardTasks: (list) => this.applyDispatchBoardTasks(list, true),
     });
@@ -677,6 +692,35 @@ export class FeedView {
     }
   }
 
+  syncApprovalQueue({ force = false } = {}) {
+    const cur = describeDecisionQueue(this.decisionState).current;
+    const nextId = cur ? cur.id : '';
+    const sig = cur ? `${cur.id}:${this.decisionState.items.length}` : '';
+    const changed = sig !== this._approvalSig;
+    this.approvalId = nextId;
+    this._approvalSig = sig;
+    if (changed || force) {
+      this.hooks.onApproval(
+        cur
+          ? { ...cur, queue: this.decisionState, notes: this.decisionNotes }
+          : null,
+      );
+      this.syncRegenGate();
+    }
+  }
+
+  pendingApprovalIds() {
+    return this.decisionState.items.map((it) => it.taskId);
+  }
+
+  cycleApproval(delta) {
+    this.decisionState = stepDecision(this.decisionState, {
+      type: 'cycle',
+      delta,
+    });
+    this.syncApprovalQueue({ force: true });
+  }
+
   applyFilter() {
     this.filterDirty = false;
     const notices = this.inner?.querySelectorAll?.('.conn-notice') || [];
@@ -686,7 +730,6 @@ export class FeedView {
         setHidden(el, Boolean(owner && owner !== this.viewKey));
       }
     }
-    let pending = null;
     let visibleCount = 0;
     const activeAgent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
     for (const view of new Set(this.turns.values())) {
@@ -695,9 +738,6 @@ export class FeedView {
       setHidden(view.root, !visible);
       if (visible) {
         visibleCount += 1;
-        if (view.approval) {
-          pending = view.approval;
-        }
       }
     }
     for (const el of this.sysLines) {
@@ -708,13 +748,11 @@ export class FeedView {
       }
     }
     this.syncEmptyState(visibleCount);
-    const nextId = pending ? pending.id : '';
-    const changed = nextId !== this.approvalId;
-    this.approvalId = nextId;
-    if (changed) {
-      this.hooks.onApproval(pending);
-      this.syncRegenGate();
-    }
+    this.decisionState = stepDecision(this.decisionState, {
+      type: 'switch_tab',
+      specialist: activeAgent || 'main',
+    });
+    this.syncApprovalQueue();
     this.board?.setAgent(activeAgent);
     if (!this.replaying) {
       if (!this._finishingHistory) {
@@ -725,6 +763,10 @@ export class FeedView {
   }
 
   taskIdForApproval(approvalId) {
+    const queued = this.decisionState.items.find((it) => it.id === approvalId);
+    if (queued) {
+      return queued.taskId;
+    }
     for (const [key, view] of this.turns) {
       if (view.approval && view.approval.id === approvalId) {
         return key;
@@ -926,6 +968,7 @@ export class FeedView {
     this.frames.flushNow({ follow: false });
     this.activeSig = '';
     this.approvalId = '';
+    this._approvalSig = '';
     // Defer the prompt-index notification to the end of finishHistory (after
     // restoreViewScroll) so a full replay rebuilds the rail DOM exactly once.
     this._finishingHistory = true;
@@ -964,6 +1007,7 @@ export class FeedView {
         this.hooks.currentThread ? this.hooks.currentThread() : '',
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onFileChip: (file, taskId) => this.hooks.onFileChip?.(file, taskId),
+      onStopTask: (taskId) => this.hooks.onStopTask?.(taskId),
       onPreserveAnchor: (fn) => this.scroller.preserveAnchor(fn),
     };
   }
@@ -1067,15 +1111,60 @@ export class FeedView {
       );
       this.board?.upsertFromCard(view.dispatchCard);
     } else if (prompt) {
-      view.addUserLine(prompt, {
-        origin: this.originForKind(turn.kind, turn),
-        source: resolveTurnSource(turn),
-      });
+      this.renderPromptInput(view, turn);
     }
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
       view.markSettled();
     }
     return view;
+  }
+
+  renderPromptInput(view, meta) {
+    const prompt = meta.prompt;
+    if (!prompt) {
+      return;
+    }
+    const source = resolveTurnSource(meta);
+    const memoKey = [prompt, source.sender, source.kind, meta.origin_call_id || ''].join('\u0000');
+    if (view._provMemoKey === memoKey) {
+      return;
+    }
+    const prov = classifyFeedProvenance({
+      text: prompt,
+      kind: meta.kind || source.kind,
+      role: meta.role || source.role,
+      sender: source.sender || meta.sender,
+      senderSpecialist: source.senderSpecialist || meta.sender_specialist,
+      originCallId: meta.origin_call_id,
+      isAgent:
+        view.isAgent ||
+        source.sender === 'agent' ||
+        source.sender === 'consult' ||
+        source.sender === 'handoff',
+      specialist: view.spec,
+    });
+    if (prov.lane === FEED_LANE.RECEIPT) {
+      view.promptText = prov.summary;
+      if (view.addPeerReceipt(prov, { source })) {
+        view._provMemoKey = memoKey;
+      }
+      return;
+    }
+    const displayText = prov.cleanText || String(prompt);
+    view.promptText = displayText;
+    if (prov.lane === FEED_LANE.PEER) {
+      const origin = this.originForKind(meta.kind, meta) || `来自 ${prov.senderSpecialist || 'main'}`;
+      if (view.addPeerLine(displayText, { origin, source })) {
+        view._provMemoKey = memoKey;
+      }
+      return;
+    }
+    if (view.addUserLine(displayText, {
+      origin: this.originForKind(meta.kind, meta),
+      source,
+    })) {
+      view._provMemoKey = memoKey;
+    }
   }
 
   originForKind(_kind, meta = {}) {
@@ -1114,10 +1203,7 @@ export class FeedView {
         return;
       }
       if (p.prompt) {
-        view.addUserLine(p.prompt, {
-          origin: this.originForKind(p.kind, p),
-          source: resolveTurnSource(p),
-        });
+        this.renderPromptInput(view, p);
       }
       return;
     }
@@ -1164,10 +1250,7 @@ export class FeedView {
       );
       this.board?.upsertFromCard(view.dispatchCard);
     } else if (p.prompt) {
-      view.addUserLine(p.prompt, {
-        origin: this.originForKind(p.kind, p),
-        source: resolveTurnSource(p),
-      });
+      this.renderPromptInput(view, p);
     }
     if (p.status === 'queued' || p.status === 'running') {
       this.advancePhase(ev.task_id, p.status, {
@@ -1269,16 +1352,16 @@ export class FeedView {
   }
 
   clearApproval(taskId = '') {
-    if (taskId) {
-      const view = this.turns.get(taskId);
+    const owner = taskId || this.taskIdForApproval(this.approvalId);
+    if (owner) {
+      const view = this.turns.get(owner);
       if (view) {
         view.approval = null;
       }
-    } else {
-      const owner = this.taskIdForApproval(this.approvalId);
-      if (owner && this.turns.has(owner)) {
-        this.turns.get(owner).approval = null;
-      }
+      this.decisionState = stepDecision(this.decisionState, {
+        type: 'clear_task',
+        taskId: owner,
+      });
     }
     this.applyFilter();
   }
@@ -1415,6 +1498,34 @@ export class FeedView {
     }
   }
 
+  cardRunningTasks() {
+    const out = new Map();
+    for (const id of this.activeTasks) {
+      const prog = this.taskProgress.get(id);
+      if (!prog?.phase || prog.phase === 'terminal' || prog.phase === 'approval') {
+        continue;
+      }
+      const view = this.turns.get(id);
+      out.set(id, {
+        taskId: id,
+        specialist: view?.spec || prog.specialist || 'main',
+        parentTaskId: '',
+        status: prog.phase === 'queued' ? 'queued' : 'running',
+      });
+    }
+    for (const [id, item] of this.board?.items || []) {
+      if (item?.status === 'running' || item?.status === 'queued') {
+        out.set(id, {
+          taskId: id,
+          specialist: item.specialist || 'main',
+          parentTaskId: item.parent_task_id || '',
+          status: item.status,
+        });
+      }
+    }
+    return [...out.values()];
+  }
+
   syncRunning({ force = false } = {}) {
     this.syncContentVisibility();
     this.syncRegenGate();
@@ -1447,7 +1558,11 @@ export class FeedView {
       }
       this.activeSig = 'idle';
       this.activeSpec = '';
-      this.hooks.onRunning(false, '');
+      this.hooks.onRunning(false, '', {
+        agentStatus: this.agentStatusMap(),
+        targetSpecialist: focused || 'main',
+        targetStatus: 'idle',
+      });
       return;
     }
     const idsKey = running.length
@@ -1506,14 +1621,61 @@ export class FeedView {
         ? ` +${ids.length - 1}`
         : '';
     const label = spec + extra + ' · ' + stateText;
-    const sig = idsKey + '|' + label;
+    const cardRunning = this.cardRunningTasks();
+    const sig = idsKey + '|' + label + '|N:' + cardRunning.length;
     this.syncStopwatch(running);
     if (!force && sig === this.activeSig) {
       return;
     }
     this.activeSpec = spec;
     this.activeSig = sig;
-    this.hooks.onRunning(true, label);
+    const agentStatus = this.agentStatusMap();
+    this.hooks.onRunning(true, label, {
+      runningTasks: cardRunning,
+      agentStatus,
+      targetSpecialist: focused || spec,
+      targetStatus:
+        (focused && agentStatus[focused]) ||
+        (phase === 'approval' ? 'need_decision' : phase),
+    });
+  }
+
+  agentStatusMap() {
+    const rankMap = new Map();
+    const mark = (spec, rank, status) => {
+      const s = spec || 'main';
+      if ((rankMap.get(s)?.rank || 0) < rank) {
+        rankMap.set(s, { rank, status });
+      }
+    };
+    for (const [id, prog] of this.taskProgress) {
+      if (!prog || prog.phase === 'terminal') continue;
+      const spec = this.turns.get(id)?.spec || prog.specialist || 'main';
+      if (prog.phase === 'approval') {
+        mark(spec, 3, 'need_decision');
+      } else if (prog.phase === 'queued') {
+        mark(spec, 1, 'queued');
+      } else {
+        mark(spec, 2, 'running');
+      }
+    }
+    const out = {};
+    for (const [spec, v] of rankMap) {
+      out[spec] = v.status;
+    }
+    return out;
+  }
+
+  confirmStopAll() {
+    this.taskStopState = stepTaskStop(this.taskStopState, { type: 'confirm_global_stop' });
+    const bar = this.doc?.getElementById?.('stopConfirmBar');
+    bar?.classList?.add('hidden');
+  }
+
+  cancelStopConfirm() {
+    this.taskStopState = stepTaskStop(this.taskStopState, { type: 'cancel_confirm' });
+    const bar = this.doc?.getElementById?.('stopConfirmBar');
+    bar?.classList?.add('hidden');
   }
 
   progressFor(taskId, specialist) {
@@ -1890,11 +2052,21 @@ export class FeedView {
     this.approvalSeq += 1;
     const id = p.approval_id || ev.task_id || 'default';
     view.promptRendered = false;
+    view._provMemoKey = '';
     view.approval = {
       id,
       text: p.text || '需要拍板',
       brief: p.approval_brief || null,
     };
+    this.decisionState = stepDecision(this.decisionState, {
+      type: 'raise',
+      id,
+      taskId: ev.task_id || id,
+      specialist: ev.specialist || view.spec || 'main',
+      text: p.text || '需要拍板',
+      brief: p.approval_brief || null,
+      seq: ev.seq,
+    });
     view.dispatchCard?.update({
       status: 'need_decision',
       updatedAt: ev.created_at,
@@ -2072,6 +2244,11 @@ export class FeedView {
         view.decidedAt = Date.now();
         const key = view.sessionId || specialist || 'main';
         this.awaitingResume.set(key, view);
+        this.decisionState = stepDecision(this.decisionState, {
+          type: 'clear_task',
+          taskId: id,
+        });
+        this.syncApprovalQueue();
       }
       this.waitingTasks.delete(id);
       this.advancePhase(id, 'running', {
@@ -2105,6 +2282,11 @@ export class FeedView {
           view.isBlocked = true;
         }
       }
+      this.decisionState = stepDecision(this.decisionState, {
+        type: 'clear_task',
+        taskId: id,
+      });
+      this.syncApprovalQueue();
       this.settleTurn(view, { label: p.state, terminal: true }, evCreatedAt);
       this.markInactive(id);
       this.hooks.onTurnSettled?.(id || '');

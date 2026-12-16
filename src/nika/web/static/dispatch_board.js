@@ -4,6 +4,7 @@ import {
   registerDispatchTicker,
   unregisterDispatchTicker,
 } from './dispatch_card.js';
+import { canStopTask } from './task_stop_state.js';
 
 const STATUS_ORDER = Object.freeze({
   running: 0,
@@ -274,7 +275,17 @@ export class DispatchBoard {
     const right = el(doc, 'div', 'dispatch-board-right');
     const badge = el(doc, 'span', 'dispatch-board-badge');
     const dur = el(doc, 'span', 'dispatch-board-dur');
-    right.append(badge, dur);
+    const stopBtn = el(doc, 'button', 'dispatch-board-stop hidden', '⏹ 停止');
+    stopBtn.type = 'button';
+    stopBtn.title = '只停止该任务（不影响同卡其他分身，文件改动不丢失）';
+    stopBtn.onclick = (e) => {
+      e?.stopPropagation?.();
+      const cur = this.items.get(item.task_id);
+      if (cur && canStopTask(cur.status)) {
+        this.hooks.onStopTask?.(cur.task_id);
+      }
+    };
+    right.append(badge, dur, stopBtn);
     root.append(dot, spec, main, right);
     const locate = () => this.hooks.onLocate?.(item.task_id);
     root.onclick = () => locate();
@@ -284,7 +295,7 @@ export class DispatchBoard {
         locate();
       }
     };
-    row = { root, dot, spec, title, meta, badge, dur };
+    row = { root, dot, spec, title, meta, badge, dur, stopBtn };
     this.rows.set(item.task_id, row);
     return row;
   }
@@ -338,6 +349,11 @@ export class DispatchBoard {
       row.spec.setAttribute('aria-label', `切换到 ${item.specialist}`);
       row.title.textContent = item.title || '（未命名派单任务）';
       row.badge.textContent = ROW_LABELS[item.status] || item.status;
+      const stoppable = canStopTask(item.status);
+      row.stopBtn.classList.toggle('hidden', !stoppable);
+      row.stopBtn.dataset.stopTask = item.task_id;
+      row.stopBtn.setAttribute('data-stop-task', item.task_id);
+      row.stopBtn.setAttribute('aria-label', `停止 ${item.specialist} 的该任务`);
 
       let meta = '';
       if (item.status === 'running') {
