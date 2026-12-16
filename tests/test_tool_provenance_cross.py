@@ -1128,6 +1128,368 @@ async def test_attach_session_writer_fast_path_and_approval_pending_guard(
         await store.close()
 
 
+async def test_attach_session_writer_fast_path_after_evict_keeps_provenance(
+    tmp_path: Path,
+) -> None:
+    """After turn-1 evict bumps generation, turn-2 fast attach must still seed."""
+    reg = ToolProvenanceRegistry()
+    sid = "s_fast_after_evict"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "fast_evict.db")), reg
+    )
+    try:
+        a1 = await store.attach_session_writer(
+            sid, input_id="in_1", content="q1"
+        )
+        assert a1 is not None
+        ep, sq, _ = await store.attach_writer(sid)
+        t1 = _seed_events(
+            [
+                (
+                    1,
+                    [
+                        ("call_0", "read", "op_1", "t1 sync"),
+                        ("call_1", "read", "op_1b", None),
+                    ],
+                )
+            ]
+        )[2:]
+        await store.append(sid, ep, sq + 1, t1)
+        a2 = await store.attach_session_writer(
+            sid, input_id="in_2", content="q2"
+        )
+        assert a2 is not None
+        ep, sq, _ = await store.attach_writer(sid)
+        t2 = _seed_events(
+            [
+                (
+                    2,
+                    [
+                        ("call_0", "read", "op_2", "t2 real"),
+                        ("call_1", "read", "op_3", None),
+                    ],
+                )
+            ]
+        )[2:]
+        await store.append(sid, ep, sq + 1, t2)
+        # Scheduler releases prefix at turn end -> evict bumps generation.
+        reg.evict(sid)
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            [
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    2,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_1",
+                        "operation_id": "op_3",
+                        "origin_turn": 2,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": "t2 late recovered",
+                            "name": "read",
+                            "tool_call_id": "call_1",
+                        },
+                        "outcome": {
+                            "kind": "completed",
+                            "content": "t2 late recovered",
+                        },
+                    },
+                ),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    2,
+                    3,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "input_id": "in_steer",
+                        "message": {"role": "user", "content": "queued steer"},
+                    },
+                ),
+            ],
+        )
+        # Turn 3 starts via fast attach without calling load_surface first.
+        a3 = await store.attach_session_writer(
+            sid, input_id="in_3", content="q3"
+        )
+        assert a3 is not None
+        assert reg.get(sid) is not None
+        msgs = _project(sid, a3.surface, turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        t1_block = [
+            m.content
+            for m in out[
+                out.index(assistants[0]) + 1 : out.index(assistants[0]) + 3
+            ]
+        ]
+        t2_block = [
+            m.content
+            for m in out[
+                out.index(assistants[1]) + 1 : out.index(assistants[1]) + 3
+            ]
+        ]
+        assert t1_block == ["t1 sync", INTERRUPTED_TOOL_RESULT]
+        assert t2_block == ["t2 real", "t2 late recovered"]
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_null_origin_metadata_does_not_crash_and_pairs_locally(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_null_origin"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "null_origin.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (
+                    1,
+                    [
+                        ("c1", "read", None, None),
+                        ("c2", "read", None, None),
+                    ],
+                )
+            ]
+        )
+        evs.append(
+            NewEvent(
+                EventType.TOOL_RESULT,
+                1,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "c2",
+                    "origin_turn": None,
+                    "origin_step": None,
+                    "message": {
+                        "role": "tool",
+                        "content": "result with null origin",
+                        "name": "read",
+                        "tool_call_id": "c2",
+                    },
+                    "outcome": {
+                        "kind": "completed",
+                        "content": "result with null origin",
+                    },
+                },
+            )
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=2)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assert "result with null origin" in [
+            m.content for m in out if m.role == "tool"
+        ]
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_missing_origin_or_message_only_call_id_falls_back_locally(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_missing_meta"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "missing_meta.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (1, [("c1", "read", None, None), ("c2", "read", None, None)]),
+                (2, []),
+            ]
+        )
+        # a) call_id only in message.tool_call_id; b) late recovery at (2,1)
+        # without origin_turn/origin_step or operation_id.
+        evs.extend(
+            [
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {
+                            "role": "tool",
+                            "content": "c2 message-only id result",
+                            "name": "read",
+                            "tool_call_id": "c2",
+                        },
+                        "outcome": {"kind": "completed", "content": "x"},
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    2,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "c1",
+                        "message": {
+                            "role": "tool",
+                            "content": "c1 recovered without origin",
+                            "name": "read",
+                            "tool_call_id": "c1",
+                        },
+                        "outcome": {"kind": "completed", "content": "y"},
+                    },
+                ),
+            ]
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        block = {
+            m.tool_call_id: m.content
+            for m in out[
+                out.index(assistants[0]) + 1 : out.index(assistants[0]) + 3
+            ]
+        }
+        assert block == {
+            "c1": "c1 recovered without origin",
+            "c2": "c2 message-only id result",
+        }
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_text_retry_replaces_tool_call_step_without_shifting_coords(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_text_retry"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "retry.db")), reg
+    )
+    try:
+        evs = _seed_events([(1, [("old_cid", "read", None, None)])])[:-1]
+        # Retry in the same (turn=1, step=2) emits plain text only.
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                attempt=1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "direct reply"},
+                },
+            )
+        )
+        evs.extend(
+            _seed_events(
+                [
+                    (
+                        2,
+                        [
+                            ("new_c1", "read", None, "new real output"),
+                            ("new_c2", "read", None, None),
+                        ],
+                    )
+                ]
+            )
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        # nextloop projects both attempts at (1, 2); turn-2's real output must
+        # never be misattributed to the superseded attempt's old_cid slot.
+        assert len(assistants) == 2
+        old_result = out[out.index(assistants[0]) + 1]
+        assert old_result.content == INTERRUPTED_TOOL_RESULT
+        a_pos = out.index(assistants[1])
+        assert out[a_pos + 1].content == "new real output"
+        assert out[a_pos + 1].tool_call_id == "new_c1"
+        assert out[a_pos + 2].content == INTERRUPTED_TOOL_RESULT
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_bootstrap_few_shot_tool_calls_do_not_shift_coord_slots(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_bootstrap"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "bootstrap.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (
+                    1,
+                    [
+                        ("real_c1", "read", None, None),
+                        ("real_c2", "read", None, "real c2 body"),
+                    ],
+                )
+            ]
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(
+                system_prompt="sys",
+                bootstrap_messages=(
+                    Message(
+                        role="assistant",
+                        tool_calls=(ToolCall("fs_call", "read", "{}"),),
+                    ),
+                    Message(
+                        role="tool",
+                        tool_call_id="fs_call",
+                        name="read",
+                        content="few shot body",
+                    ),
+                ),
+            ),
+            tools=(),
+            turn=2,
+        )
+        proj.seed(await store.load_surface(sid))
+        msgs = proj.project(turn=2, step=1).request.messages
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assistants = [m for m in out if m.tool_calls]
+        assert len(assistants) == 2
+        fs_pos = out.index(assistants[0])
+        assert out[fs_pos + 1].content == "few shot body"
+        real_pos = out.index(assistants[1])
+        # F* keeps adjacent real anchors first, then fills missing slots.
+        assert out[real_pos + 1].content == "real c2 body"
+        assert out[real_pos + 1].tool_call_id == "real_c2"
+        assert out[real_pos + 2].content == INTERRUPTED_TOOL_RESULT
+        assert out[real_pos + 2].tool_call_id == "real_c1"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
 # 6. event_id quoted in body must not steal ownership + store wiring (P2)
 async def test_event_id_in_later_tool_body_does_not_hijack_ownership(
     tmp_path: Path,

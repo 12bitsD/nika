@@ -45,7 +45,7 @@ _HEADER_EVENT_ID_RE = re.compile(
     r"^\[(?:Folded tool result|Tool result page|Tool result preview):"
     r" event_id=([^\s\]]+)"
 )
-_Fingerprint = tuple[int, bytes, str]
+_UnknownOrigin = (-1, -1, -1)
 
 
 @dataclass(slots=True)
@@ -81,11 +81,6 @@ class _CallStep(NamedTuple):
     calls: tuple[tuple[str, str, str], ...]
 
 
-def _content_fp(content: str) -> _Fingerprint:
-    raw = content.encode("utf-8", errors="replace")
-    return (len(raw), hashlib.sha256(raw).digest(), content[:96])
-
-
 def _header_event_id(content: str) -> str:
     if not content.startswith(_RESULT_HEADER_PREFIXES):
         return ""
@@ -94,12 +89,10 @@ def _header_event_id(content: str) -> str:
 
 
 def _same_fingerprint(content: str, p: _ResultEntry) -> bool:
+    if content[:96] != p.head:
+        return False
     raw = content.encode("utf-8", errors="replace")
-    return (
-        len(raw) == p.size
-        and content[:96] == p.head
-        and hashlib.sha256(raw).digest() == p.digest
-    )
+    return len(raw) == p.size and hashlib.sha256(raw).digest() == p.digest
 
 
 def _matches_event(m: Message, p: _ResultEntry) -> bool:
@@ -112,15 +105,17 @@ def _matches_event(m: Message, p: _ResultEntry) -> bool:
     return bool(p.event_id) and _header_event_id(content) == p.event_id
 
 
-def _epoch_cut(e: Event | NewEvent) -> int:
-    retained = e.payload.get("retained_from_seq")
-    if (
-        isinstance(retained, int)
-        and not isinstance(retained, bool)
-        and retained >= 0
-    ):
-        return retained
-    return getattr(e, "seq", 0) + 1
+def _int_or(value: object, fallback: int) -> int:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool)
+        else fallback
+    )
+
+
+def _epoch_cut(e: Event) -> int:
+    retained = _int_or(e.payload.get("retained_from_seq"), -1)
+    return retained if retained >= 0 else e.seq + 1
 
 
 class _SessionToolIndex:
@@ -131,34 +126,25 @@ class _SessionToolIndex:
         self._steps: list[_CallStep] = []
         self._step_pos: dict[tuple[int, int], int] = {}
         self._consumed: dict[tuple[int, int], set[int]] = {}
-
-    def _reindex_steps(self) -> None:
-        self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
+        self._rejected: set[tuple[int, int]] = set()
 
     def _drop_step(self, origin: tuple[int, int]) -> None:
+        self._rejected.add(origin)
         self._consumed.pop(origin, None)
         pos = self._step_pos.pop(origin, None)
         if pos is not None:
             self._steps.pop(pos)
-            self._reindex_steps()
+            self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
 
-    def _apply_epoch(self, e: Event | NewEvent, seq: int) -> None:
-        if isinstance(e, Event):
-            cut = _epoch_cut(e)
-        else:
-            retained = e.payload.get("retained_from_seq")
-            cut = (
-                retained
-                if isinstance(retained, int)
-                and not isinstance(retained, bool)
-                and retained >= 0
-                else seq + 1
-            )
+    def _apply_epoch(self, e: Event) -> None:
+        cut = _epoch_cut(e)
         self.results = [r for r in self.results if r.seq >= cut]
         self._steps = [s for s in self._steps if s.seq >= cut]
-        self._reindex_steps()
+        self._step_pos = {s.origin: i for i, s in enumerate(self._steps)}
         live = set(self._step_pos)
         self._consumed = {o: c for o, c in self._consumed.items() if o in live}
+        min_turn = self._steps[0].origin[0] if self._steps else 1 << 30
+        self._rejected = {o for o in self._rejected if o[0] >= min_turn}
 
     @staticmethod
     def _take_call_slot(
@@ -177,39 +163,51 @@ class _SessionToolIndex:
                 fallback = k
         return fallback
 
+    def _consume_step_slot(
+        self, origin: tuple[int, int], cid: str, name: str | None
+    ) -> tuple[str, tuple[int, int, int]] | None:
+        calls = self._steps[self._step_pos[origin]].calls
+        used = self._consumed.setdefault(origin, set())
+        k = self._take_call_slot(calls, used, cid, name)
+        if k is not None:
+            used.add(k)
+            if calls[k][2]:
+                return (f"op:{calls[k][2]}", _UnknownOrigin)
+            return ("", (origin[0], origin[1], k))
+        if cid and any(c[0] == cid for c in calls):
+            return ("", (origin[0], origin[1], -1))  # duplicate for taken slot
+        return None
+
     def _owner_ref(
-        self, e: Event | NewEvent, name: str | None
+        self, e: Event, cid: str, name: str | None
     ) -> tuple[str, tuple[int, int, int]]:
-        """Return (op_key, immutable_origin) without freezing mutable list pos."""
+        """Return (op_key, immutable_origin); (-1,-1,-1) = unknown metadata."""
         op = str(e.payload.get("operation_id") or "")
         if op:
-            return (f"op:{op}", (-1, -1, -1))
-        origin = (
-            int(e.payload.get("origin_turn", e.turn)),
-            int(e.payload.get("origin_step", e.step)),
-        )
-        cid = str(e.payload.get("call_id") or "")
-        pos = self._step_pos.get(origin)
-        if pos is not None:
-            calls = self._steps[pos].calls
-            used = self._consumed.setdefault(origin, set())
-            k = self._take_call_slot(calls, used, cid, name)
-            if k is not None:
-                used.add(k)
-                step_op = calls[k][2]
-                if step_op:
-                    return (f"op:{step_op}", (-1, -1, -1))
-                return ("", (origin[0], origin[1], k))
-        return ("", (origin[0], origin[1], -1))
+            return (f"op:{op}", _UnknownOrigin)
+        raw_turn = e.payload.get("origin_turn")
+        raw_step = e.payload.get("origin_step")
+        origin = (_int_or(raw_turn, e.turn), _int_or(raw_step, e.step))
+        if origin in self._step_pos:
+            return self._consume_step_slot(origin, cid, name) or (
+                "",
+                _UnknownOrigin,
+            )
+        explicit = raw_turn is not None or raw_step is not None
+        compacted = bool(self._steps and origin[0] < self._steps[0].origin[0])
+        if explicit or compacted or origin in self._rejected:
+            return ("", (origin[0], origin[1], -1))
+        return ("", _UnknownOrigin)
 
     def _record_assistant(
-        self, seq: int, e: Event | NewEvent, msg: Mapping[str, object]
+        self, seq: int, e: Event, msg: Mapping[str, object]
     ) -> None:
+        origin = (e.turn, e.step)
+        self._drop_step(origin)
         calls = msg.get("tool_calls")
         if not calls or not isinstance(calls, Sequence):
             return
-        origin = (e.turn, e.step)
-        self._drop_step(origin)
+        self._rejected.discard(origin)
         self._step_pos[origin] = len(self._steps)
         self._steps.append(
             _CallStep(
@@ -227,59 +225,57 @@ class _SessionToolIndex:
             )
         )
 
-    def _record_result(
-        self, seq: int, e: Event | NewEvent, msg: Mapping[str, object]
-    ) -> None:
-        size, digest, head = _content_fp(str(msg.get("content") or ""))
+    def _record_result(self, e: Event, msg: Mapping[str, object]) -> None:
+        content = str(msg.get("content") or "")
+        raw = content.encode("utf-8", errors="replace")
         raw_name = msg.get("name")
         name = str(raw_name) if raw_name else None
-        cid = e.payload.get("call_id") or msg.get("tool_call_id") or ""
-        owner_key, origin = self._owner_ref(e, name)
+        cid = str(e.payload.get("call_id") or msg.get("tool_call_id") or "")
+        owner_key, origin = self._owner_ref(e, cid, name)
         self.results.append(
             _ResultEntry(
-                seq,
+                e.seq,
                 e.event_id,
                 owner_key,
                 origin,
-                str(cid),
+                cid,
                 name,
-                size,
-                digest,
-                head,
+                len(raw),
+                hashlib.sha256(raw).digest(),
+                content[:96],
             )
         )
 
-    def _feed_surface(self, seq: int, e: Event | NewEvent) -> None:
+    def _feed_surface(self, e: Event) -> None:
         msg = e.payload.get("message")
         if not isinstance(msg, Mapping):
             return
         role = msg.get("role")
         if e.event_type == EventType.ASSISTANT_MESSAGE:
             if role == _ROLE_ASSISTANT:
-                self._record_assistant(seq, e, msg)
+                self._record_assistant(e.seq, e, msg)
         elif (
             e.event_type
             in (EventType.TOOL_RESULT, EventType.RECONCILIATION_RESULT)
             and role == _ROLE_TOOL
         ):
-            self._record_result(seq, e, msg)
+            self._record_result(e, msg)
 
-    def feed(
-        self, events: Sequence[Event | NewEvent], *, base_seq: int = 0
-    ) -> None:
-        for offset, e in enumerate(events):
-            seq = getattr(e, "seq", base_seq + offset + 1)
+    def feed(self, events: Sequence[Event]) -> None:
+        for e in events:
             if e.surface_op == SurfaceOp.EPOCH:
-                self._apply_epoch(e, seq)
+                self._apply_epoch(e)
             elif e.event_type == EventType.TOOL_BATCH_REJECTED:
                 self._drop_step((e.turn, e.step))
             elif e.surface_op == SurfaceOp.APPEND:
-                self._feed_surface(seq, e)
+                self._feed_surface(e)
 
     def _resolve_key(self, p: _ResultEntry) -> str:
         if p.owner_key:
             return p.owner_key
         turn, step, k = p.origin
+        if turn < 0:
+            return ""
         ord_n = self._step_pos.get((turn, step))
         if ord_n is not None and k >= 0:
             return f"coord:{ord_n}:{k}"
@@ -304,7 +300,6 @@ class _SessionToolIndex:
 class _LoadGuard:
     generation: int = 0
     pending: list[Event] = field(default_factory=list)
-    invalidated: bool = False
 
 
 class ToolProvenanceRegistry:
@@ -317,7 +312,12 @@ class ToolProvenanceRegistry:
         self._generations: dict[str, int] = {}
 
     def _bump(self, session_id: str) -> None:
-        self._generations[session_id] = self._generations.get(session_id, 0) + 1
+        if session_id in self._loads:
+            self._generations[session_id] = (
+                self._generations.get(session_id, 0) + 1
+            )
+        else:
+            self._generations.pop(session_id, None)
 
     def get(self, session_id: str | None) -> _SessionToolIndex | None:
         if not session_id:
@@ -339,7 +339,6 @@ class ToolProvenanceRegistry:
         self._by_session.pop(session_id, None)
         self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
-            guard.invalidated = True
             guard.pending.clear()
 
     def begin_load(self, session_id: str) -> _LoadGuard:
@@ -357,8 +356,6 @@ class ToolProvenanceRegistry:
     def apply_load(
         self, session_id: str, guard: _LoadGuard, events: Sequence[Event]
     ) -> None:
-        if guard.invalidated:
-            return
         snapshot_seq = events[-1].seq if events else 0
         tail = [e for e in guard.pending if e.seq > snapshot_seq]
         epoch_ev = next(
@@ -368,11 +365,11 @@ class ToolProvenanceRegistry:
         if stale and epoch_ev is None:
             return  # evicted/deleted during the read with no EPOCH to replay
         idx = self.reset(session_id)
-        if epoch_ev is not None:
-            cut = _epoch_cut(epoch_ev)
-            idx.feed([e for e in events if e.seq >= cut])
-        else:
-            idx.feed(events)
+        idx.feed(
+            [e for e in events if e.seq >= _epoch_cut(epoch_ev)]
+            if epoch_ev is not None
+            else events
+        )
         if tail:
             idx.feed(tail)
 
@@ -388,8 +385,7 @@ class ToolProvenanceRegistry:
         if has_epoch:
             self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
-            if not guard.invalidated:
-                guard.pending.extend(events)
+            guard.pending.extend(events)
         if not keep_index and has_epoch:
             self._by_session.pop(session_id, None)
             last_epoch = max(
@@ -404,9 +400,6 @@ class ToolProvenanceRegistry:
         idx = self._by_session.get(session_id)
         if idx is not None:
             idx.feed(events)
-
-    def record_delete(self, session_id: str) -> None:
-        self.evict(session_id)
 
 
 TOOL_PROVENANCE = ToolProvenanceRegistry()
@@ -477,7 +470,7 @@ class ProvenanceEventStore(EventStoreWrapper):
             and attached.replayed is None
             and not attached.approval_pending
         ):
-            self._prov.apply_load(session_id, _LoadGuard(), attached.surface)
+            self._prov.reset(session_id).feed(attached.surface)
             if attached.initial_committed:
                 self._prov.notify_committed(
                     session_id, attached.initial_committed
@@ -559,7 +552,7 @@ class ProvenanceEventStore(EventStoreWrapper):
         return epoch, last_seq, last_turn, history
 
     async def delete_session(self, session_id: str) -> None:
-        self._prov.record_delete(session_id)
+        self._prov.evict(session_id)
         await super().delete_session(session_id)
 
 
@@ -645,12 +638,22 @@ class _Pairing:
             self.slots[key].result_idx = j
             self.bound.add(j)
 
+    @staticmethod
+    def _coord_compatible(m: Message, slot: _Slot) -> bool:
+        cid = m.tool_call_id or ""
+        return not (cid and slot.raw_call_id and cid != slot.raw_call_id)
+
     def _bind_indexed(self, provenance: dict[int, str]) -> None:
         for j, key in provenance.items():
             slot = self.slots.get(key)
-            if slot is not None and slot.result_idx is None:
-                slot.result_idx = j
-                self.bound.add(j)
+            if slot is None or slot.result_idx is not None:
+                continue
+            if key.startswith("coord:") and not self._coord_compatible(
+                self.messages[j], slot
+            ):
+                continue
+            slot.result_idx = j
+            self.bound.add(j)
         # Only exact op: keys or proven-compacted raw: origins are treated as
         # orphans/duplicates when unbound; coord: fallbacks and store-unmatched
         # messages fall back to local pairing rather than dropping real output.
