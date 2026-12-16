@@ -16,7 +16,6 @@ Spec / Ownership:
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -42,7 +41,11 @@ from nika.core.context_meter import CONTEXT_METERS, DEFAULT_OVERHEAD_BYTES
 from nika.skills.packs import is_hidden_specialist
 from nika.workspace.plan_mode import invalidate_plan_cache
 
-from .compact_ops import compact_lock_for, surface_message_bytes
+from .compact_ops import (
+    _COMPACT_CANCELS,
+    maintenance_lock_for,
+    surface_message_bytes,
+)
 
 if TYPE_CHECKING:
     from .scheduler import NikaScheduler
@@ -57,15 +60,12 @@ CLEAR_ERROR_TEXT: dict[str, str] = {
     "session_busy": "该分身正在运行或有排队任务，请先停止/取消旧任务或等完成后再清空",
     "clear_in_progress": "正在清空上下文，请稍候",
     "compact_in_progress": "正在整理上下文，请稍候",
-    "approval_pending": "有待拍板的工具调用或计划，请先批准或拒绝",
+    "approval_pending": "该分身有待拍板的审批或决策，请先处理或停止后再清空",
     "pending_inputs": "有尚未处理的消息，请等本轮开始后再清空",
     "interrupted_turn": "上次执行意外中断且未能自动闭合，请先续跑恢复后再清空",
     "concurrent_update": "会话已有新进展，已取消本次清空",
 }
 
-# Resident per-session locks: never pop on release, so a queued waiter waking
-# from `lock` can never race a subsequent /clear on a freshly created lock.
-_CLEAR_LOCKS: dict[str, asyncio.Lock] = {}
 _SUBSTANTIVE_TYPES = frozenset(
     {
         EventType.USER_MESSAGE,
@@ -74,11 +74,6 @@ _SUBSTANTIVE_TYPES = frozenset(
         EventType.RECONCILIATION_RESULT,
     }
 )
-
-
-def clear_lock_for(session_id: str) -> asyncio.Lock | None:
-    """Return the resident per-session maintenance lock, if one exists."""
-    return _CLEAR_LOCKS.get(session_id)
 
 
 def _fail(code: str, *, specialist: str = "") -> dict[str, Any]:
@@ -334,13 +329,10 @@ async def clear_resident_session(
         yield _fail("empty_session", specialist=role)
         return
     sid = agent_task.session_id
-    lock = _CLEAR_LOCKS.setdefault(sid, asyncio.Lock())
+    lock = maintenance_lock_for(sid)
     if lock.locked():
-        yield _fail("clear_in_progress", specialist=role)
-        return
-    compact_lock = compact_lock_for(sid)
-    if compact_lock is not None and compact_lock.locked():
-        yield _fail("compact_in_progress", specialist=role)
+        code = "compact_in_progress" if sid in _COMPACT_CANCELS else "clear_in_progress"
+        yield _fail(code, specialist=role)
         return
     await lock.acquire()
     try:

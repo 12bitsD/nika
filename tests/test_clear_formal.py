@@ -10,7 +10,7 @@ Verification scopes:
   faults into transition semantics, and every mutant must trip an invariant.
 - [本次轨迹已核验] Production co-simulation against real `NikaScheduler`,
   `NikaLedger`, `RunQueue`, and `SQLiteEventStore`, calling the shipped
-  `clear_for_session`, `scheduler._await_compact_idle`, and runner cancel/wait
+  `clear_for_session`, `scheduler._await_maintenance_idle`, and runner cancel/wait
   paths, with 7 `monkeypatch`-injected production mutants (including lock-pop
   on release and retained `SessionActor.inbox`) that must all fail.
 """
@@ -61,7 +61,8 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.core.tools import NikaToolRuntime
-from nika.runtime.clear_ops import clear_for_session, clear_lock_for
+from nika.runtime.clear_ops import clear_for_session
+from nika.runtime.compact_ops import maintenance_lock_for
 from nika.runtime.run_queue import RunQueue
 from nika.runtime.scheduler import NikaScheduler
 from nika.storage.db import ChildTaskSpec
@@ -849,8 +850,8 @@ async def _cosim_turn_start_during_clear(
                 # then appends TURN_START; without lock-wait + pre-CAS recheck,
                 # clear commits EPOCH in between and fences out T2's writer_epoch.
                 await sched._deps.ledger.mark_task_running(t2.task_id)
-                await sched._await_compact_idle(sid)
-                if clear_lock_for(sid) is not None and clear_lock_for(sid).locked():  # type: ignore[union-attr]
+                await sched._await_maintenance_idle(sid)
+                if maintenance_lock_for(sid).locked():
                     ep, sq, _ = await storage.store.attach_writer(sid)
                     turn_lease.append((ep, sq))
                 turn_attached.set()
@@ -1033,19 +1034,14 @@ async def test_production_mutant_injection_breaks_invariants(
             await _cosim_main_running_clears_idle_peer(tmp_path / "m3")
 
     elif mutant == "no_clear_lock_wait_for_turn":
-        from nika.runtime.compact_ops import compact_lock_for
-
         async def _old_await_compact_idle(session_id: str) -> None:
-            lock = compact_lock_for(session_id)
-            if lock is not None and lock.locked():
-                async with lock:
-                    pass
+            return None
 
         async def _no_guard(*_a: Any, **_kw: Any) -> str | None:
             return None
 
         monkeypatch.setattr(
-            NikaScheduler, "_await_compact_idle", staticmethod(_old_await_compact_idle)
+            NikaScheduler, "_await_maintenance_idle", staticmethod(_old_await_compact_idle)
         )
         monkeypatch.setattr(clear_ops_mod, "_target_session_state_code", _no_guard)
         with pytest.raises(AssertionError):
@@ -1070,10 +1066,12 @@ async def test_production_mutant_injection_breaks_invariants(
             async with real_cm(*args, **kwargs) as res:
                 yield res
             # Defect: release-then-pop while waiters may still be queued.
-            for sid in list(clear_ops_mod._CLEAR_LOCKS):
-                lock = clear_ops_mod._CLEAR_LOCKS[sid]
+            import nika.runtime.compact_ops as compact_ops_mod
+
+            for sid in list(compact_ops_mod._MAINTENANCE_LOCKS):
+                lock = compact_ops_mod._MAINTENANCE_LOCKS[sid]
                 if not lock.locked():
-                    clear_ops_mod._CLEAR_LOCKS.pop(sid, None)
+                    compact_ops_mod._MAINTENANCE_LOCKS.pop(sid, None)
 
         monkeypatch.setattr(clear_ops_mod, "clear_resident_session", _popping_cm)
         from tests.test_clear_ops import (
