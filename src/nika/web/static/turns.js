@@ -832,15 +832,11 @@ export class FeedView {
     if (this._atHistoryStart) {
       return { hasMore: false, cursor: this.nextBeforeTurn };
     }
-    if (!incomingHasMore) {
-      this._atHistoryStart = true;
-      return { hasMore: false, cursor: incomingCursor };
-    }
-    const curTurn = this.nextBeforeTurn
-      ? this.turns.get(this.nextBeforeTurn)
-      : null;
-    const incTurn = incomingCursor ? this.turns.get(incomingCursor) : null;
-    if (curTurn && (!incTurn || incTurn.firstSeq > curTurn.firstSeq)) {
+    if (this.nextBeforeTurn) {
+      // Backfill fetches the newest tail window (no before_turn), so its cursor
+      // never advances past the user's explicit 'load earlier' position. Avoid
+      // comparing TurnView.firstSeq: approval-resume turns alias one TurnView,
+      // and eventless cancelled turns keep firstSeq === Infinity.
       return { hasMore: this.hasMoreTurns, cursor: this.nextBeforeTurn };
     }
     return { hasMore: incomingHasMore, cursor: incomingCursor };
