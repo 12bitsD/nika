@@ -171,21 +171,35 @@ def test_settle_gestures_tap_safety_unpin_and_drag_exit() -> None:
         "el.scrollHeight = 9600;\n"
         "roCallback();\n"
         "const topAfterBoardGrowth = el.scrollTop;\n"
-        "// Stationary touch tap (e.g. copy button / step header) must NOT unpin.\n"
+        "// Horizontal trackpad swipe with sub-pixel deltaY jitter must NOT unpin.\n"
         "sc.pill.listeners.click();\n"
         "el.scrollTop = el.scrollHeight - el.clientHeight;\n"
+        "el.listeners.wheel({ deltaX: 80, deltaY: -0.4 });\n"
+        "const pinnedAfterHorizontalWheel = sc.pinned;\n"
+        "const settleAfterHorizontalWheel = sc._settle.active;\n"
+        "// Tap with 1.5px finger micro-jitter must NOT cancel settle or unpin.\n"
         "el.listeners.touchstart({ touches: [{ clientY: 300 }] });\n"
+        "el.listeners.touchmove({ touches: [{ clientY: 301.5 }] });\n"
         "const pinnedAfterTap = sc.pinned;\n"
         "const settleAfterTap = sc._settle.active;\n"
-        "// Real upward finger move (even 1px during settle) cancels follow.\n"
-        "el.listeners.touchmove({ touches: [{ clientY: 301 }] });\n"
+        "el.listeners.touchend();\n"
+        "// Slow upward-scroll drag in 3px frames (>6px cumulative) cancels follow.\n"
+        "el.listeners.touchstart({ touches: [{ clientY: 300 }] });\n"
+        "el.listeners.touchmove({ touches: [{ clientY: 303 }] });\n"
+        "const pinnedMidSlowDrag = sc.pinned;\n"
+        "el.listeners.touchmove({ touches: [{ clientY: 306 }] });\n"
+        "el.listeners.touchmove({ touches: [{ clientY: 308 }] });\n"
+        "el.listeners.touchend();\n"
         "const settleAfterTouchMove = sc._settle.active;\n"
         "const modeAfterTouchMove = sc.mode;\n"
         "sc.pill.listeners.click();\n"
         "el.scrollTop = el.scrollHeight - el.clientHeight;\n"
-        "el.listeners.wheel({ deltaY: -0.4 });\n"
+        "el.listeners.wheel({ deltaX: 0, deltaY: -0.4 });\n"
         "const modeAfterSlowWheel = sc.mode;\n"
         "const settleAfterSlowWheel = sc._settle.active;\n"
+        "// Space already handled by DispatchBoard (defaultPrevented) must not re-pin.\n"
+        "docListeners.get('keydown')({ key: ' ', defaultPrevented: true, target: null });\n"
+        "const modeAfterPreventedSpace = sc.mode;\n"
         "// Explicit unpin via locateTurn / #anchor must not re-pin on smooth glide.\n"
         "const feed = makeFeedView(FeedView, {}, el);\n"
         "feed.scroller.doc = doc;\n"
@@ -225,7 +239,9 @@ def test_settle_gestures_tap_safety_unpin_and_drag_exit() -> None:
         "const modeAfterDocPointerUp = scDrag.mode;\n"
         "process.stdout.write(JSON.stringify({\n"
         "  observedBoard, settleKeptByStreaming, topAfterBoardGrowth,\n"
-        "  pinnedAfterTap, settleAfterTap, settleAfterTouchMove, modeAfterTouchMove,\n"
+        "  pinnedAfterHorizontalWheel, settleAfterHorizontalWheel,\n"
+        "  pinnedAfterTap, settleAfterTap, pinnedMidSlowDrag,\n"
+        "  settleAfterTouchMove, modeAfterTouchMove, modeAfterPreventedSpace,\n"
         "  modeAfterSlowWheel, settleAfterSlowWheel, lastGestureAfterLocate,\n"
         "  pinnedAfterGlideNearBottom, pinnedAfterHash, modeNoOverflow, modeOnTrack,\n"
         "  modeAfterBlur, modeAfterDocPointerUp,\n"
@@ -234,12 +250,16 @@ def test_settle_gestures_tap_safety_unpin_and_drag_exit() -> None:
     assert out["observedBoard"] is True
     assert out["settleKeptByStreaming"] is True
     assert out["topAfterBoardGrowth"] >= 9000
+    assert out["pinnedAfterHorizontalWheel"] is True
+    assert out["settleAfterHorizontalWheel"] is True
     assert out["pinnedAfterTap"] is True
     assert out["settleAfterTap"] is True
+    assert out["pinnedMidSlowDrag"] is True
     assert out["settleAfterTouchMove"] is False
     assert out["modeAfterTouchMove"] == "READING"
     assert out["modeAfterSlowWheel"] == "READING"
     assert out["settleAfterSlowWheel"] is False
+    assert out["modeAfterPreventedSpace"] == "READING"
     assert out["lastGestureAfterLocate"] == "NONE"
     assert out["pinnedAfterGlideNearBottom"] is False
     assert out["pinnedAfterHash"] is False
