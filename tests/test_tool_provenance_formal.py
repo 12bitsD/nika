@@ -1093,13 +1093,8 @@ def _ab_retry(
     if retry_kind != "tool_call":
         return []
     op_retry = _ab_op("retry", op_mode)
-    if op_retry is not None:
-        want.append(("att1", "out_att1"))
-    else:
-        # Without operation_id, one unannotated result in (1, 2) fills the
-        # first attempt FIFO.
-        want[0] = ("att0", "out_att1")
-        want.append(("att1", "lost"))
+    # Latest attempt committed before the result owns the dispatched slot.
+    want.append(("att1", "out_att1"))
     return [
         _ab_asst(1, 1, "att1", op_retry),
         _ab_result(1, 1, "att1", op_retry),
@@ -1202,3 +1197,84 @@ async def test_multi_attempt_and_bootstrap_reused_call_id_differential(
     finally:
         await store.close()
     assert cases == 84
+
+
+async def test_bootstrap_identical_few_shot_idempotency_differential(
+    tmp_path: Path,
+) -> None:
+    """Few-shot tool bodies equal to real results must stay pinned and f=f∘f."""
+    reg = ToolProvenanceRegistry()
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "boot_idem.db")), reg
+    )
+    cases = 0
+    try:
+        for op_mode, n_boot, f_t1, f_t2 in itertools.product(
+            ("no_op", "with_op"),
+            (1, 2),
+            ("sync", "late", "lost"),
+            ("sync", "late", "lost"),
+        ):
+            cases += 1
+            sid = f"s_bid_{cases}"
+            op_1, op_2 = _ab_op("1", op_mode), _ab_op("2", op_mode)
+            evs = [
+                _ab_user(1, "q1"),
+                _ab_asst(1, 0, "t1", op_1),
+            ]
+            if f_t1 == "sync":
+                evs.append(_ab_result(1, 1, "t1", op_1))
+            evs.extend([_ab_user(2, "q2"), _ab_asst(2, 0, "t2", op_2)])
+            if f_t2 == "sync":
+                evs.append(_ab_result(2, 2, "t2", op_2))
+            evs.append(_ab_user(3, "q3"))
+            if f_t1 == "late":
+                evs.append(_ab_result(3, 1, "t1", op_1))
+            if f_t2 == "late":
+                evs.append(_ab_result(3, 2, "t2", op_2))
+            ep, sq, _ = await store.attach_writer(sid, force=True)
+            await store.append(sid, ep, sq + 1, evs)
+            boot: list[Message] = []
+            for _ in range(n_boot):
+                boot.extend(
+                    [
+                        Message(
+                            role="assistant",
+                            tool_calls=(ToolCall("call_0", "read", "{}"),),
+                        ),
+                        Message(
+                            role="tool",
+                            tool_call_id="call_0",
+                            name="read",
+                            content="out_t1",  # identical to real T1 output
+                        ),
+                    ]
+                )
+            proj = ProjectionState(
+                session_id=sid,
+                config=LoopConfig(
+                    system_prompt="sys", bootstrap_messages=tuple(boot)
+                ),
+                tools=(),
+                turn=4,
+            )
+            proj.seed(await store.load_surface(sid))
+            raw = proj.project(turn=4, step=1).request.messages
+            out = pair_with_provenance(sid, raw, registry=reg)
+            assert pair_with_provenance(sid, out, registry=reg) is out, sid
+            _validate_all_protocols(out)
+            # Bootstrap messages at the head must be untouched objects.
+            for idx in range(1, 1 + len(boot)):
+                assert out[idx] is raw[idx], sid
+            asst_pos = [i for i, m in enumerate(out) if m.tool_calls][n_boot:]
+            assert len(asst_pos) == 2
+            for pos, fate, tag in (
+                (asst_pos[0], f_t1, "out_t1"),
+                (asst_pos[1], f_t2, "out_t2"),
+            ):
+                want = INTERRUPTED_TOOL_RESULT if fate == "lost" else tag
+                assert out[pos + 1].content == want, sid
+            reg.evict(sid)
+    finally:
+        await store.close()
+    assert cases == 36

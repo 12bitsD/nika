@@ -2072,3 +2072,272 @@ async def test_empty_call_id_late_result_falls_back_to_local_pairing(
         assert pair_with_provenance(sid, out, registry=reg) is out
     finally:
         await store.close()
+
+
+# 9. Round-5 review: bootstrap few-shot idempotency, multi-attempt retry slot
+# consumption, and LRU seed-token cleanup.
+async def test_bootstrap_same_content_few_shot_never_steals_or_oscillates(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_boot_osc"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "boot_osc.db")), reg
+    )
+    try:
+        # T1: call_0 -> "ok" (identical to bootstrap few-shot output).
+        # T2: call_0 interrupted; T3: user message, then late result "done".
+        evs = _seed_events(
+            [
+                (1, [("call_0", "read", "op_1", "ok")]),
+                (2, [("call_0", "read", "op_2", None)]),
+                (3, []),
+            ]
+        )
+        evs.insert(
+            len(evs) - 1,
+            NewEvent(
+                EventType.TOOL_RESULT,
+                3,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_2",
+                    "origin_turn": 2,
+                    "origin_step": 2,
+                    "message": {
+                        "role": "tool",
+                        "content": "done",
+                        "name": "read",
+                        "tool_call_id": "call_0",
+                    },
+                    "outcome": {"kind": "completed", "content": "done"},
+                },
+            ),
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        boot = (
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", "{}"),),
+            ),
+            Message(
+                role="tool",
+                tool_call_id="call_0",
+                name="read",
+                content="ok",
+            ),
+        )
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+            tools=(),
+            turn=4,
+        )
+        proj.seed(await store.load_surface(sid))
+        msgs = proj.project(turn=4, step=1).request.messages
+        first = pair_with_provenance(sid, msgs, registry=reg)
+        second = pair_with_provenance(sid, first, registry=reg)
+        third = pair_with_provenance(sid, second, registry=reg)
+        assert second is first
+        assert third is first
+        _validate_all_protocols(first)
+        asst_pos = [i for i, m in enumerate(first) if m.tool_calls]
+        assert len(asst_pos) == 3
+        # Bootstrap keeps its own few-shot message object (index 1 in msgs).
+        boot_block = first[asst_pos[0] + 1]
+        assert boot_block is msgs[2]
+        t1_block = first[asst_pos[1] + 1]
+        t2_block = first[asst_pos[2] + 1]
+        assert t1_block.content == "ok"
+        assert t1_block is not boot_block
+        assert t2_block.content == "done"
+    finally:
+        await store.close()
+
+
+async def test_multi_attempt_retry_result_binds_to_latest_attempt_without_op(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_retry_latest"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "retry_latest.db")), reg
+    )
+    try:
+        # Attempt 0 streamed malformed JSON tool call and broke before dispatch;
+        # attempt 1 in the same step retried with valid args and executed.
+        evs = _seed_events([(1, [("call_0", "read", None, None)])])[:-1]
+        evs[5].payload["message"]["tool_calls"][0]["arguments"] = (
+            '{"path":"bad.txt"}'
+        )
+        evs.extend(
+            [
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    2,
+                    attempt=1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "call_id": "call_0",
+                                    "name": "read",
+                                    "arguments": '{"path":"README.md"}',
+                                }
+                            ],
+                        },
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "origin_turn": 1,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": "README content",
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {
+                            "kind": "completed",
+                            "content": "README content",
+                        },
+                    },
+                ),
+                NewEvent(
+                    EventType.TURN_END, 1, 2, payload={"status": "completed"}
+                ),
+            ]
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=2)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 2
+        att0, att1 = out[asst_pos[0]], out[asst_pos[1]]
+        assert att0.tool_calls[0].arguments == '{"path":"bad.txt"}'
+        assert att1.tool_calls[0].arguments == '{"path":"README.md"}'
+        assert out[asst_pos[0] + 1].content == INTERRUPTED_TOOL_RESULT
+        assert out[asst_pos[1] + 1].content == "README content"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+def test_lru_eviction_also_drops_seed_tokens() -> None:
+    reg = ToolProvenanceRegistry(max_sessions=2)
+    for i in range(5):
+        sid = f"s_{i}"
+        guard = reg.begin_load(sid)
+        reg.end_load(sid, guard)
+        reg.apply_load(sid, guard, [], high_water=0)
+    assert set(reg._seeded) <= {"s_3", "s_4"}
+
+
+async def test_tool_call_dispatch_pins_owner_attempt_without_operation_id(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_dispatch_pin"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "dispatch_pin.db")), reg
+    )
+    try:
+        # Attempt 0 dispatched call_0 (TOOL_CALL recorded), then attempt 1
+        # emitted a text-only or unexecuted retry before the late result landed.
+        evs = _seed_events([(1, [("call_0", "read", None, None)])])[:-1]
+        evs.append(
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "name": "read",
+                    "arguments": "{}",
+                    "resources": [],
+                },
+            )
+        )
+        evs.extend(
+            [
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    2,
+                    attempt=1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "call_id": "call_0",
+                                    "name": "read",
+                                    "arguments": '{"retry":1}',
+                                }
+                            ],
+                        },
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "origin_turn": 1,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": "dispatched body",
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {
+                            "kind": "completed",
+                            "content": "dispatched body",
+                        },
+                    },
+                ),
+            ]
+        )
+        attached = await store.attach_session_writer(
+            sid, input_id="in_1", content="q1"
+        )
+        assert attached is not None
+        await store.append(sid, attached.epoch, attached.last_seq + 1, evs)
+        # Project from live surface events without reseeding via load_surface
+        # (which only returns APPEND/EPOCH rows, not TOOL_CALL dispatches).
+        surf = [
+            e
+            for e in await store.load_recovery(sid)
+            if e.surface_op == SurfaceOp.APPEND
+        ]
+        msgs = _project(sid, surf, turn=2)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert out[asst_pos[0] + 1].content == "dispatched body"
+        assert out[asst_pos[1] + 1].content == INTERRUPTED_TOOL_RESULT
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
