@@ -724,18 +724,20 @@ async def test_close_with_queued_pending_reads_does_not_deadlock(
         await asyncio.gather(*workers, *queued, return_exceptions=True)
 
 
+_FD_DIR = "/proc/self/fd" if Path("/proc/self/fd").is_dir() else "/dev/fd"
+
+
 async def test_pooled_readers_open_wal_descriptors_upfront(
     tmp_path: Path,
 ) -> None:
     import os
 
-    fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
     ledger = NikaLedger(tmp_path / "fds.db")
     try:
         await ledger.ensure_thread("web:fd", "web")
-        before = len(os.listdir(fd_dir))
+        before = len(os.listdir(_FD_DIR))
         await asyncio.gather(*(ledger.get_thread("web:fd") for _ in range(24)))
-        after = len(os.listdir(fd_dir))
+        after = len(os.listdir(_FD_DIR))
         assert after - before <= 1, (
             f"Pooled readers opened {after - before} fds lazily on first "
             "concurrent read instead of at ledger init"
@@ -802,16 +804,6 @@ async def test_history_bundle_uses_read_pool_and_concurrent_snapshots(
         )
         import httpx
 
-        orig_locked = getattr(ledger, "read_snapshot_locked", None)
-        called_locked = False
-
-        async def _fail_locked(*_a: Any, **_k: Any) -> Any:
-            nonlocal called_locked
-            called_locked = True
-            raise AssertionError("/history used serialized read_snapshot_locked")
-
-        if orig_locked is not None:
-            ledger.read_snapshot_locked = _fail_locked  # type: ignore[method-assign]
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test.local"
         ) as client:
@@ -820,7 +812,7 @@ async def test_history_bundle_uses_read_pool_and_concurrent_snapshots(
             )
             r = await client.get("/api/threads/web:hp/history")
             assert r.status_code == 200
-        assert not called_locked
+        assert not hasattr(ledger, "read_snapshot_locked")
     finally:
         await ledger.close()
 
