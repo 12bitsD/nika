@@ -48,7 +48,12 @@ def _fake_venv(tmp_path: Path, missing: frozenset[str]) -> Path:
         if tool not in missing:
             _write_executable(
                 venv_bin / tool,
-                f'printf "{tool}%s\\n" "${{*:+ $*}}" >> "$CALL_LOG"\n',
+                f'printf "{tool}%s\\n" "${{*:+ $*}}" >> "$CALL_LOG"\n'
+                + (
+                    "echo 'Success: no issues found in 1 source file'\n"
+                    if tool == "mypy"
+                    else ""
+                ),
             )
     return venv_bin
 
@@ -146,7 +151,7 @@ def test_verify_fast_runs_static_gates_and_selected_pytest(
     _write_executable(
         bits_stub,
         f'echo "bits $*" >> "{bits_log}"\n'
-        "echo '{\"results\": [], \"scan_errors\": []}'\n",
+        "echo '{\"results\": [], \"scan_errors\": [], \"summary\": {\"files_scanned\": 1}}'\n",
     )
     proc = _run_verify(
         venv_bin,
@@ -188,7 +193,7 @@ def test_verify_renders_localized_bits_baseline_when_present(
         "severity": "violation",
     }
     scan_file = tmp_path / "scan.json"
-    scan_file.write_text(json.dumps({"results": [known]}), encoding="utf-8")
+    scan_file.write_text(json.dumps({"results": [known], "scan_errors": [], "summary": {"files_scanned": 1}}), encoding="utf-8")
     _write_executable(bits_stub, f'cat "{scan_file}"\nexit 1\n')
     proc = _run_verify(
         venv_bin,
@@ -216,7 +221,8 @@ def _fake_bits_bin(root: Path) -> str:
     stub = root / "fake-bits"
     _write_executable(
         stub,
-        'cat <<\'EOF\'\n{"results": [], "scan_errors": []}\nEOF\nexit 0\n',
+        "echo '{\"results\": [], \"scan_errors\": [], "
+        "\"summary\": {\"files_scanned\": 1}}'\nexit 0\n",
     )
     return str(stub)
 
@@ -327,12 +333,14 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "severity": "violation",
     }
     (amp_root / "bits-baseline.json").write_text(
-        json.dumps({"results": [baseline_violation]}), encoding="utf-8"
+        json.dumps({"results": [baseline_violation], "scan_errors": [], "summary": {"files_scanned": 1}}), encoding="utf-8"
     )
     _write_executable(
         amp_root / ".venv" / "bin" / "python", "/usr/bin/env true"
     )
-    venv_bin = _fake_mypy_venv(amp_root, "", mypy_rc=0)
+    venv_bin = _fake_mypy_venv(
+        amp_root, "Success: no issues found in 1 source file", mypy_rc=0
+    )
     bits_out = tmp_path / "bits_scan.json"
     shifted = {
         **baseline_violation,
@@ -340,7 +348,14 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "range": {"start": {"line": 42, "column": 81}},
     }
     bits_out.write_text(
-        json.dumps({"results": [shifted], "scan_errors": []}), encoding="utf-8"
+        json.dumps(
+            {
+                "results": [shifted],
+                "scan_errors": [],
+                "summary": {"files_scanned": 1},
+            }
+        ),
+        encoding="utf-8",
     )
     bits_stub = tmp_path / "bits-stub"
     _write_executable(
@@ -373,7 +388,7 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "range": {"start": {"line": 3, "column": 81}},
     }
     bits_out.write_text(
-        json.dumps({"results": [shifted, new_violation]}), encoding="utf-8"
+        json.dumps({"results": [shifted, new_violation], "scan_errors": [], "summary": {"files_scanned": 1}}), encoding="utf-8"
     )
     proc2 = subprocess.run(
         ["bash", str(amp_root / "scripts" / "verify.sh")],
@@ -567,6 +582,7 @@ def test_bits_gate_fails_when_scan_errors_present(tmp_path: Path) -> None:
         {
             "results": [],
             "scan_errors": ["src/nika/db.py: failed to parse"],
+            "summary": {"files_scanned": 1},
         }
     )
     for rc in (0, 1):
@@ -582,9 +598,68 @@ def test_bits_gate_passes_clean_json_and_fails_on_exit_gt1(
 ) -> None:
     clean = tmp_path / "bits_clean"
     _write_executable(
-        clean, 'printf \'{"results": [], "scan_errors": []}\\n\'\nexit 0\n'
+        clean,
+        'echo \'{"results": [], "scan_errors": [], '
+        '"summary": {"files_scanned": 1}}\'\nexit 0\n',
     )
     assert _run_bits_gate(str(clean)).returncode == 0
     fatal = tmp_path / "bits_fatal"
     _write_executable(fatal, "exit 2\n")
     assert _run_bits_gate(str(fatal)).returncode == 2
+
+
+def test_mypy_gate_fails_closed_on_internal_crash_after_known_error(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    entries = json.loads(
+        (REPO_ROOT / "scripts" / "mypy-baseline.json").read_text(
+            encoding="utf-8"
+        )
+    )["entries"]
+    first = entries[0]
+    known = f"{REPO_ROOT}/{first['file']}:12: error: {first['message']}  [{first['code']}]"
+    crash_stub = tmp_path / "mypy-crash"
+    _write_executable(
+        crash_stub,
+        "cat <<'EOF'\n"
+        f"{known}\n"
+        "EOF\n"
+        "echo 'Traceback (most recent call last):' >&2\n"
+        "echo 'AssertionError: internal crash' >&2\n"
+        "exit 1\n",
+    )
+    no_summary_stub = tmp_path / "mypy-nosummary"
+    _write_executable(no_summary_stub, f"echo '{known}'\nexit 1\n")
+    for stub in (crash_stub, no_summary_stub):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(REPO_ROOT / "scripts" / "check_mypy_baseline.py"),
+                "--root",
+                str(REPO_ROOT),
+                "--mypy-bin",
+                str(stub),
+                "--baseline",
+                str(REPO_ROOT / "scripts" / "mypy-baseline.json"),
+                "--",
+                "src",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, (stub, proc.stdout, proc.stderr)
+
+
+def test_bits_gate_fails_closed_when_zero_files_scanned(tmp_path: Path) -> None:
+    stub = tmp_path / "bits_zero_files"
+    _write_executable(
+        stub,
+        'echo \'{"results": [], "scan_errors": [], '
+        '"summary": {"files_scanned": 0}}\'\nexit 0\n',
+    )
+    proc = _run_bits_gate(str(stub))
+    assert proc.returncode != 0, (proc.stdout, proc.stderr)
+    assert "files_scanned" in (proc.stdout + proc.stderr)
