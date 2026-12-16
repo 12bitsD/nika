@@ -2288,3 +2288,82 @@ def test_running_retry_attempt_history_revalidate_then_merged_sse_no_duplicate()
     assert out["afterHistory"] == "abab", out
     assert out["afterSse"] == "ababef", out
     assert out["prefixes"] == {"1:1": "ab", "2:1": "abef"}, out
+
+
+def test_reconcile_history_fills_unseen_suffix_per_step_and_attempt() -> None:
+    """SSE reconnect reconcileHistory must not drop unseen suffixes on multi-step or retried turns."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, TaskKind, TaskStatus
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, tid, sid = "web:a", "t_rec", "s_t_rec"
+
+    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq,
+            thread_key=tk,
+            task_id=tid,
+            session_id=sid,
+            specialist="main",
+            kind=kind,
+            payload=payload,
+            created_at="2026-05-06T00:00:00+00:00",
+        )
+
+    # Server-side full history through seq 28 (step 1 done, step 2 retried).
+    server_raw = [
+        _ev(20, "task_started", {"prompt": "q", "kind": "ingress"}),
+        _ev(21, "step", {"step": 1, "status": "running", "attempt": 1}),
+        _ev(22, "text_delta", {"step": 1, "attempt": 1, "delta": "First."}),
+        _ev(23, "step", {"step": 2, "status": "running", "attempt": 1}),
+        _ev(24, "text_delta", {"step": 2, "attempt": 1, "delta": "ab"}),
+        _ev(25, "step", {"step": 2, "status": "retry", "attempt": 2}),
+        _ev(26, "text_delta", {"step": 2, "attempt": 2, "delta": "Sec"}),
+        _ev(27, "text_delta", {"step": 2, "attempt": 2, "delta": "ond."}),
+        _ev(28, "text_delta", {"step": 2, "attempt": 2, "delta": " More."}),
+    ]
+    HISTORY_CACHE.clear()
+    task = SimpleNamespace(
+        task_id=tid,
+        kind=TaskKind.INGRESS,
+        status=TaskStatus.RUNNING,
+        updated_at="2026-05-06T00:00:10+00:00",
+    )
+    hist_events = merge_windowed_events([task], server_raw)
+    HISTORY_CACHE.clear()
+    turn = {
+        "task_id": tid,
+        "kind": "ingress",
+        "specialist": "main",
+        "session_id": sid,
+        "status": "running",
+        "prompt": "q",
+        "first_seq": 20,
+        "last_seq": 28,
+    }
+    # Client saw live SSE only through seq 26 ("Sec"); seq 27..28 arrived while hidden.
+    from nika.runtime.events import _event_wire_dict
+
+    live_events = [_event_wire_dict(e) for e in server_raw[:7]]
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        (async () => {{
+          const feed = makeFeedView(FeedView, {{ currentThread: () => {json.dumps(tk)} }});
+          const live = {json.dumps(live_events)};
+          for (const ev of live) feed.applyEvent(ev);
+          const before = feed.turns.get({json.dumps(tid)})._rawText;
+          feed.reconcileHistory({{
+            latest_seq: 28,
+            turns: [{json.dumps(turn)}],
+            events: {json.dumps(hist_events)},
+            has_more_turns: false,
+          }}, {{}});
+          const after = feed.turns.get({json.dumps(tid)})._rawText;
+          process.stdout.write(JSON.stringify({{ before, after }}));
+        }})();
+        """
+    )
+    assert out["before"] == "First.\n\nabSec", out
+    assert out["after"] == "First.\n\nabSecond. More.", out
