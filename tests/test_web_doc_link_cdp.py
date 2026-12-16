@@ -17,7 +17,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+
+from tests.support.browser import chromium_bin, spawn_chromium
+from tests.support.wait import wait_until
 
 websockets = pytest.importorskip("websockets")
 
@@ -35,30 +39,11 @@ DOC_BODY = """# Memory、Wiki、Watch：同一套运行框架怎么交接、怎�
 """
 
 
-def _find_browser() -> str | None:
-    candidates = [
-        os.environ.get("NIKA_CHROMIUM_BIN", ""),
-        "/usr/bin/chromium",
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        str(
-            Path.home()
-            / "Library/Caches/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell"
-        ),
-        str(
-            Path.home()
-            / "Library/Caches/ms-playwright/chromium-1255/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-        ),
-    ]
-    for c in candidates:
-        if c and Path(c).is_file() and os.access(c, os.X_OK):
-            return c
-    return shutil.which("chromium") or shutil.which("google-chrome")
-
-
-BROWSER = _find_browser()
+BROWSER = chromium_bin()
 pytestmark = pytest.mark.skipif(
     not BROWSER, reason="headless Chromium/Chrome unavailable"
 )
+
 
 _SERVER_SCRIPT = r"""
 import asyncio
@@ -167,9 +152,6 @@ def _http_status(url: str) -> int:
         return int(exc.code)
 
 
-def _fetch_json(url: str) -> Any:
-    with urllib.request.urlopen(url, timeout=5) as resp:
-        return json.loads(resp.read())
 
 
 class _Cdp:
@@ -224,13 +206,28 @@ def _save_screenshot(data_b64: str) -> Path:
     return shot_path
 
 
-async def _run_browser_flow(port: int, debug_port: int) -> dict[str, Any]:
+async def _run_browser_flow(
+    port: int, chrome: subprocess.Popen[str], browser_ws: str
+) -> dict[str, Any]:
     base = f"http://127.0.0.1:{port}/"
     cookie = await asyncio.to_thread(_login_cookie, base)
-    targets = await asyncio.to_thread(
-        _fetch_json, f"http://127.0.0.1:{debug_port}/json"
+    http_base = browser_ws.split("/devtools/", 1)[0].replace("ws://", "http://")
+
+    async def _page_target() -> dict[str, Any]:
+        if chrome.poll() is not None:
+            raise RuntimeError(f"Chromium exited early (rc={chrome.returncode})")
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=5.0) as hc:
+                targets = (await hc.get(f"{http_base}/json/list")).json()
+        except (httpx.HTTPError, ValueError):
+            return {}
+        return next((t for t in targets if t.get("type") == "page"), {})
+
+    page: dict[str, Any] = await wait_until(
+        _page_target,
+        timeout_sec=30.0,
+        desc=f"Chromium page target at {http_base}/json/list",
     )
-    page = next(t for t in targets if t.get("type") == "page")
     async with websockets.connect(
         page["webSocketDebuggerUrl"], max_size=32 * 1024 * 1024
     ) as ws:
@@ -360,21 +357,8 @@ def test_chromium_click_relative_doc_link_opens_preview() -> None:
         text=True,
         start_new_session=True,
     )
-    chrome = subprocess.Popen(
-        [
-            str(BROWSER),
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--remote-debugging-port=0",
-            f"--user-data-dir={tmp / 'profile'}",
-            "--window-size=1440,900",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
+    chrome, browser_ws = spawn_chromium(
+        tmp / "profile", window_size="1440,900", timeout_sec=30.0
     )
     try:
         for _ in range(150):
@@ -385,15 +369,7 @@ def test_chromium_click_relative_doc_link_opens_preview() -> None:
                 raise RuntimeError(f"server exited {srv.returncode}: {err}")
             time.sleep(0.1)
         port = int((tmp / "port").read_text())
-        debug_line = ""
-        for _ in range(150):
-            line = chrome.stderr.readline() if chrome.stderr else ""
-            if "DevTools listening on ws://" in line:
-                debug_line = line
-                break
-        assert "DevTools listening on" in debug_line
-        debug_port = int(debug_line.split("ws://127.0.0.1:")[1].split("/")[0])
-        result = asyncio.run(_run_browser_flow(port, debug_port))
+        result = asyncio.run(_run_browser_flow(port, chrome, browser_ws))
     finally:
         for proc in (chrome, srv):
             try:
