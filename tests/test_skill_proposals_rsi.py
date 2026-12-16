@@ -92,6 +92,30 @@ class _RealRsiScriptedProvider:
                 finish_reason=FinishReason.STOP,
             )
         has_tool_result = any(m.role == "tool" for m in request.messages)
+        first_user = next(
+            (str(m.content) for m in request.messages if m.role == "user"), ""
+        )
+        if not has_tool_result and "billing" in first_user:
+            return ModelResponse(
+                content="",
+                tool_calls=(
+                    ToolCall(
+                        call_id="call_disp_1",
+                        name="message_peer",
+                        arguments=json.dumps(
+                            {
+                                "specialist": "coder",
+                                "message": (
+                                    "修改 src/billing.py 与 src/invoice.py，"
+                                    "用 Decimal 处理税率精度，并补齐 pytest 回归测试。"
+                                ),
+                            }
+                        ),
+                        operation_id="op_disp_1",
+                    ),
+                ),
+                finish_reason=FinishReason.TOOL_CALLS,
+            )
         if not has_tool_result:
             return ModelResponse(
                 content="",
@@ -109,6 +133,11 @@ class _RealRsiScriptedProvider:
         if "# Skill: config-quick-check" in sys_msg:
             self.skill_prompts_seen += 1
             tag = " SKILL_FOLLOWED"
+        if "billing" in first_user:
+            return ModelResponse(
+                content="已派 coder 用 Decimal 改造税率计算并补齐回归测试。",
+                finish_reason=FinishReason.STOP,
+            )
         return ModelResponse(
             content=f"retry_max = 4，timeout_sec = 18。{tag}".strip(),
             finish_reason=FinishReason.STOP,

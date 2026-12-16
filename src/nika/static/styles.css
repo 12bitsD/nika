@@ -2557,6 +2557,23 @@ button.health-badge:hover { background: var(--surface-2); border-color: var(--li
   color: var(--fg-dim);
 }
 .dash-watch-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: auto; padding-top: 4px; min-width: 0; }
+.dash-skill-card { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.dash-skill-editor {
+  width: 100%;
+  min-height: 160px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--fg);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.dash-skill-eval { display: flex; flex-direction: column; gap: 4px; }
+.dash-skill-sources { margin: 6px 0 0; padding-left: 18px; font-size: 11.5px; color: var(--fg-dim); }
 
 .dash-spec-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
 .dash-spec-card {
