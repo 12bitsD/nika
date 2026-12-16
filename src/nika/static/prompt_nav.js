@@ -287,7 +287,7 @@ export class PromptNavigator {
     return true;
   }
 
-  syncPeerSection() {
+  syncPeerSection(findEntry = () => -1) {
     const peers = this.peerItems;
     this.peerSection.classList.toggle('hidden', peers.length === 0);
     if (!peers.length) {
@@ -300,18 +300,30 @@ export class PromptNavigator {
       this.peerList.classList.add('hidden');
       return;
     }
+    const prevScroll = this.peerList.scrollTop;
+    const peerButtons = Array.from(this.peerList.children || []);
+    const focusedIdx = peerButtons.indexOf(this.doc.activeElement);
+    const focusedEntry =
+      focusedIdx >= 0 ? this._renderedPeerEntries?.[focusedIdx] : null;
     this.peerCount.textContent = String(peers.length);
     this.peerChevron.textContent = this.peerExpanded ? '▾' : '▸';
     this.peerToggle.setAttribute('aria-expanded', String(this.peerExpanded));
     this.peerToggle.title = this.peerExpanded ? '收起分身回调' : '展开分身回调';
     this.peerList.classList.toggle('hidden', !this.peerExpanded);
     this.peerList.replaceChildren();
+    this._renderedPeerEntries = [];
     if (this.peerExpanded) {
       peers.forEach((entry, idx) => {
         const btn = this.buildPeerItem(entry, idx);
         btn.classList.toggle('active', idx === this.activePeerIdx);
         this.peerList.appendChild(btn);
+        this._renderedPeerEntries.push(entry);
       });
+      this.peerList.scrollTop = prevScroll;
+      if (focusedEntry) {
+        const nextIdx = findEntry(peers, focusedEntry);
+        this.peerList.children[nextIdx]?.focus?.({ preventScroll: true });
+      }
     }
   }
 
@@ -345,8 +357,17 @@ export class PromptNavigator {
       (e) => e.flashEl && e.flashEl.isConnected === false,
     );
     if (sig === this.sig && inner === prevInner && !detached) {
+      // restoreViewScroll() may leave scrollTop at 0 (emitting no scroll
+      // event) when switching back to a thread parked at the top.
+      if (feed?.domReady) {
+        this.updateSpy();
+      }
       return;
     }
+    const prevScroll = this.list.scrollTop;
+    const listButtons = Array.from(this.list.children || []);
+    const focusedIdx = listButtons.indexOf(this.doc.activeElement);
+    const focusedEntry = focusedIdx >= 0 ? this.items[focusedIdx] : null;
     const prevUserEntry = this.items[this.activeIdx] || null;
     const prevPeerEntry = this.peerItems[this.activePeerIdx] || null;
     // Prefer live DOM identity so identical steer texts ("继续", "继续")
@@ -374,10 +395,15 @@ export class PromptNavigator {
     user.forEach((entry, idx) => {
       this.list.appendChild(this.buildUserItem(entry, idx));
     });
+    this.list.scrollTop = prevScroll;
+    if (focusedEntry) {
+      const nextIdx = findEntry(user, focusedEntry);
+      this.list.children[nextIdx]?.focus?.({ preventScroll: true });
+    }
     if (prevPeerEntry) {
       this.activePeerIdx = findEntry(peer, prevPeerEntry);
     }
-    this.syncPeerSection();
+    this.syncPeerSection(findEntry);
     if (!user.length) {
       this.activeIdx = -1;
     } else if (inner !== prevInner || this.feed?.scroller?.pinned) {
@@ -388,17 +414,18 @@ export class PromptNavigator {
         : this.activeIdx;
       this.setActive(Math.min(idx, user.length - 1), { scrollList: false });
     }
+    if (feed?.domReady) {
+      this.updateSpy();
+    } else {
+      this.scheduleSpy();
+    }
   }
 
   flash(el) {
+    // Only clear our own previous target; FindBar may be highlighting other
+    // nodes with the same class.
     if (this.flashedEl) {
       this.flashedEl.classList.remove(ANCHOR_TARGET_CLASS);
-    }
-    for (const item of this.items) {
-      item.flashEl.classList.remove(ANCHOR_TARGET_CLASS);
-    }
-    for (const item of this.peerItems) {
-      item.flashEl.classList.remove(ANCHOR_TARGET_CLASS);
     }
     void el.offsetWidth;
     el.classList.add(ANCHOR_TARGET_CLASS);

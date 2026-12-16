@@ -1251,3 +1251,36 @@ async def test_web_attachment_echo_redacts_and_matches_sse_and_history(
         provider.gate.set()
         await sched.close()
         await storage.close()
+
+
+async def test_watch_steer_state_sync_carries_origin_event_id(
+    tmp_path: Path,
+) -> None:
+    storage = build_ledger_store(tmp_path / "watch_steer_origin.db")
+    provider = _GateProvider()
+    deps = make_scheduler_deps(storage, provider, NikaToolRuntime())
+    sched = NikaScheduler(deps)
+    try:
+        tid = await sched.ingest(_env("ev_watch_base", "T1_RUNNING"))
+        await asyncio.wait_for(provider.first_started.wait(), timeout=2)
+        async with deps.event_bus.subscribe("web:q24") as bus:
+            outcome = await sched.ingest(
+                _env("watch_notify:w42:3", "Watch 触发：目标已更新")
+            )
+            assert outcome.steered is True
+            assert outcome.task_id == tid
+            payload = None
+            while not bus.empty():
+                ev = bus.get_nowait()
+                if (
+                    ev.kind == "state_sync"
+                    and ev.payload.get("state") == "steered"
+                ):
+                    payload = ev.payload
+                    break
+            assert payload is not None
+            assert payload["origin_event_id"] == "watch_notify:w42:3"
+    finally:
+        provider.gate.set()
+        await sched.close()
+        await storage.close()
