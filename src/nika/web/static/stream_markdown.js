@@ -357,6 +357,7 @@ export class MarkdownStreamView {
         }
       }
       const el = buildBlockElement(this.doc, block.html);
+      this.onBlockMounted?.(el);
       const prevEpoch = prev?.state?.domEpoch ?? -1;
       if (prev) {
         preserveInteractiveState(prev.el, el);

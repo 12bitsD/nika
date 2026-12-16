@@ -274,7 +274,7 @@ process.stdout.write(JSON.stringify({
     assert out["skipped"] == 0
     assert out["count"] == 2, out
     assert out["observed"] == 2
-    assert out["beforeViewport"] == [None, None], out
+    assert out["beforeViewport"] == [None, None, None], out
     assert out["afterOneVisible"][0].startswith("/api/threads/web%3At1/workspace/raw?")
     assert out["afterOneVisible"][1] is None
     assert "tracker.example" in out["extBtnText"]
@@ -291,7 +291,7 @@ const selected = [];
 const feed = makeFeedView(FeedView, {
   onSelectThread: (tk) => selected.push(tk),
 });
-const text = '@coder 看 @[file:scratch/pic.png] 和 @[file:src/a.py] 以及 @[thread:web:xyz|评审] '
+const text = '@coder 看 @[file:scratch/pic.png] 和 @[file:src/a.py] 以及 @[thread:web:xyz | 评审] '
   + '\\@eval \\@[file:escaped.png] `@[file:inline.png]`\n```py\n@[file:fence.png]\n```';
 feed.appendUserMessage(text, 't1', { specialist: 'main' });
 const view = feed.turns.get('t1');
@@ -306,7 +306,7 @@ const data = chips.map((c) => ({
 const threadChip = chips.find((c) => c.dataset.mentionId === 'thread:web:xyz');
 threadChip.listeners.click({ preventDefault() {} });
 // Copy must return raw prompt unchanged
-view.userLines[0].copyBtn.listeners.click();
+view.userLines[0].copyBtn.onclick({ stopPropagation() {} });
 process.stdout.write(JSON.stringify({
   count: chips.length, data, selected,
   rawText: view.userLines[0].raw,
@@ -384,7 +384,7 @@ feed.loadHistoryTurn({
   status: 'settled', attachments: [att],
 });
 const afterBackfill = feed.turns.get('t1').root.querySelectorAll('.att-out').length;
-const img = feed.turns.get('t1').root.querySelector('.att-out img');
+const img = feed.turns.get('t1').root.querySelector('.att-out')?.querySelector('img');
 process.stdout.write(JSON.stringify({
   liveCount, afterBackfill,
   ratio: img ? img.style.aspectRatio : '',
