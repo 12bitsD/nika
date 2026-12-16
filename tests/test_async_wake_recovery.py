@@ -577,12 +577,21 @@ async def test_resume_interrupted_wake_no_double_count_or_budget_bypass(
         assert await ledger.list_unwoken_detached_children() == ()
 
         # Exhaust budget via real status transitions.
-        for _ in range(MAX_ASYNC_WAKE_RETRIES):
-            await ledger.set_task_status(resumed.task_id, TaskStatus.QUEUED)
-            await ledger.set_task_status(resumed.task_id, TaskStatus.RUNNING)
-            await ledger.set_task_status(
-                resumed.task_id, TaskStatus.INTERRUPTED
+        for _ in range(MAX_ASYNC_WAKE_RETRIES - 1):
+            assert await ledger.set_task_status(
+                resumed.task_id, TaskStatus.QUEUED
             )
+            assert await ledger.set_task_status(
+                resumed.task_id, TaskStatus.RUNNING
+            )
+            assert await ledger.set_task_status(
+                resumed.task_id, TaskStatus.FAILED
+            )
+        assert await ledger.set_task_status(resumed.task_id, TaskStatus.QUEUED)
+        assert await ledger.set_task_status(resumed.task_id, TaskStatus.RUNNING)
+        assert await ledger.set_task_status(
+            resumed.task_id, TaskStatus.INTERRUPTED
+        )
         exhausted = await ledger.get_task(resumed.task_id)
         assert exhausted is not None
         assert exhausted.wake_retries == MAX_ASYNC_WAKE_RETRIES + 1
