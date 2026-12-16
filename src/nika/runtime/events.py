@@ -808,6 +808,9 @@ class UnifiedPreviewBridge:
                 turn=event.turn,
                 step=event.step,
                 attempt=event.attempt,
+                includes_cached=getattr(
+                    event.snapshot.usage, "input_includes_cached", True
+                ),
             )
         mapped = self._map_preview(event)
         if mapped is None:

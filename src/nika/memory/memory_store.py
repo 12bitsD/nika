@@ -31,7 +31,11 @@ logger = logging.getLogger(__name__)
 
 L0_MAX_BYTES = 6000
 L0_MAX_LINES = 200
-MAX_PREFERENCES_PER_DOMAIN = 2
+MAX_PREFERENCES_PER_DOMAIN = 32
+MAX_L0_PREFERENCES = 40
+_L0_RENDER_SHA_FILE = ".l0_render.sha256"
+_AUTO_BLOCK_START = "<!-- auto:start (machine-managed; write manual notes outside this block) -->"
+_AUTO_BLOCK_END = "<!-- auto:end -->"
 
 CANONICAL_DOMAINS: dict[str, str] = {
     "user_profile": (
@@ -76,12 +80,12 @@ CANONICAL_DOMAINS: dict[str, str] = {
         "（aliases: 评测 bench A/B 盲评 token）"
     ),
     "other_projects": (
-        "非 Nika 的其他工作项目事实与入口"
-        "（aliases: 工作项目 HBase KMS warden）"
+        "非 Nika 的其他工作项目事实与入口（aliases: 工作项目 HBase KMS warden）"
     ),
 }
 
 VALID_KINDS = frozenset({"preference", "fact", "lesson"})
+VALID_OPS = frozenset({"NOOP", "ADD", "UPDATE", "SUPERSEDE", "ARCHIVE"})
 VALID_STATUSES = frozenset({"active", "archived"})
 DOMAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -111,9 +115,7 @@ NUMBER_ANCHOR_RE = re.compile(
 PATH_ANCHOR_RE = re.compile(
     r"/(?:root|opt|tmp|Users|home|etc|var|usr)/[\w./-]+"
 )
-NEGATION_RE = re.compile(
-    r"严禁|禁止|禁|不要|不可|不得|绝不|勿|不能"
-)
+NEGATION_RE = re.compile(r"严禁|禁止|禁|不要|不可|不得|绝不|勿|不能")
 INJECTION_RE = re.compile(
     r"ignore\s+(?:all\s+)?previous\s+instructions|"
     r"system\s+override|</?system>|wipe\s+memory\.md|"
@@ -356,18 +358,57 @@ def parse_atom_line(line: str, *, domain: str = "") -> Atom | None:
 
 def format_atom_line(atom: Atom) -> str:
     text = normalize_atom_text(atom.text)
-    topic_meta = (
-        f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
-    )
+    topic_meta = f" | topic:{quote(atom.topic, safe='')}" if atom.topic else ""
     return (
         f"- <!-- {atom.id} | kind:{atom.kind} | scope:{atom.scope} | "
         f"status:{atom.status} | updated:{atom.updated}{topic_meta} --> {text}"
     )
 
 
+_ATOM_START_RE = re.compile(
+    r"^\s*(?:[-*]\s+)?<!--\s*m_[0-9a-fA-F]+\s*\|"
+)
+
+
+def _normalize_managed_lines(lines: list[str]) -> list[str]:
+    """Fold wrapped atom comments/text onto one line so none are dropped."""
+    out: list[str] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        line = lines[idx]
+        if _ATOM_START_RE.match(line):
+            joined = line
+            hops = 0
+            while "-->" not in joined and idx + 1 < total and hops < 8:
+                idx += 1
+                hops += 1
+                joined = joined.rstrip() + " " + lines[idx].strip()
+            atom = parse_atom_line(joined)
+            if (
+                atom is not None
+                and not atom.text.strip()
+                and idx + 1 < total
+            ):
+                nxt = lines[idx + 1].strip()
+                if (
+                    nxt
+                    and not nxt.startswith("#")
+                    and not _ATOM_START_RE.match(nxt)
+                    and not nxt.startswith("<!--")
+                ):
+                    joined = joined.rstrip() + " " + nxt
+                    idx += 1
+            out.append(joined)
+        else:
+            out.append(line)
+        idx += 1
+    return out
+
+
 def parse_domain_bytes(path: Path, key: str, raw_bytes: bytes) -> DomainDoc:
     text = raw_bytes.decode("utf-8")
-    lines = text.splitlines()
+    lines = _normalize_managed_lines(text.splitlines())
     split_idx = len(lines)
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -564,9 +605,7 @@ def _candidate_map(candidates: Sequence[Any]) -> dict[str, Any]:
                 cand.get("candidate_id") or cand.get("id") or f"cand_{idx}"
             )
         else:
-            cid = str(
-                getattr(cand, "candidate_id", "") or f"cand_{idx}"
-            )
+            cid = str(getattr(cand, "candidate_id", "") or f"cand_{idx}")
         mapped[cid] = cand
     return mapped
 
@@ -668,13 +707,17 @@ def _execute_ops(
         result.added.append(aid)
 
     for op in ops:
-        op_kind = str(op.get("op", "NOOP")).upper().strip()
+        raw_op = str(op.get("op") or "").strip()
+        op_kind = raw_op.upper()
         target_id = str(op.get("target_id") or op.get("id") or "").strip()
         reason = str(op.get("reason") or "")
         dropped_claims = op.get("dropped_claims") or []
         if isinstance(dropped_claims, str):
             dropped_claims = [dropped_claims]
         if op_kind == "NOOP":
+            continue
+        if op_kind not in VALID_OPS:
+            result.rejected.append(f"unknown_op:{raw_op or 'MISSING'}")
             continue
         if target_id in skip_ids:
             result.conflicts.append(
@@ -936,9 +979,162 @@ def _l0_score(
 
 def _trigrams(text: str) -> set[str]:
     compact = re.sub(r"\s+", "", text.lower())
-    return {
-        compact[i : i + 3] for i in range(max(1, len(compact) - 2))
-    }
+    return {compact[i : i + 3] for i in range(max(1, len(compact) - 2))}
+
+
+_SECURITY_TOPIC_RE = re.compile(
+    r"密钥|密码|token|secret|安全|红线|泄漏|泄露|删|覆盖|破坏|合入|评审|"
+    r"生产|强推|DROP|TRUNCATE|rm\s*-rf|未授权|越权|注入|脱敏",
+    re.IGNORECASE,
+)
+_LEGACY_L0_BACKUP = "MEMORY.md.pre-l0.bak"
+
+
+def _is_security_redline(text: str) -> bool:
+    return bool(NEGATION_RE.search(text) and _SECURITY_TOPIC_RE.search(text))
+
+
+def _top_security_redlines(candidates: Sequence[Atom]) -> list[Atom]:
+    """Deduplicated top-20 security redlines across preferences and lessons."""
+    out: list[Atom] = []
+    seen: set[str] = set()
+    for atom in candidates:
+        if len(out) >= 20:
+            break
+        if not _is_security_redline(atom.text):
+            continue
+        norm = normalize_atom_text(atom.text).lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(atom)
+    return out
+
+
+def _has_manual_markers(text: str) -> bool:
+    return any(m in text for m in ("## 人工", "## 手写", "<!-- manual"))
+
+
+def _domains_nonempty(root: Path) -> bool:
+    dom = root / "domains"
+    return not dom.is_symlink() and dom.is_dir() and any(dom.glob("*.md"))
+
+
+def _read_sha_record(root: Path) -> tuple[str, str]:
+    sha_path = root / _L0_RENDER_SHA_FILE
+    if not sha_path.is_file() or sha_path.is_symlink():
+        return "", ""
+    try:
+        parts = sha_path.read_text(encoding="utf-8").split()
+    except OSError:
+        return "", ""
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    if len(parts) == 1:
+        return "clean", parts[0]
+    return "", ""
+
+
+def _write_sha_record(root: Path, mode: str, digest: str) -> None:
+    atomic_write_text(root / _L0_RENDER_SHA_FILE, f"{mode} {digest}\n")
+
+
+def memory_md_is_hand_edited(memory_dir: Path, canonical_render: str) -> bool:
+    """Detect manual MEMORY.md edits via SHA sidecar, markers, or canonical diff."""
+    root = Path(memory_dir)
+    mem = root / "MEMORY.md"
+    if mem.is_symlink():
+        return True
+    if not mem.exists():
+        return False
+    try:
+        raw = mem.read_bytes()
+        actual = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return True
+    mode, recorded = _read_sha_record(root)
+    if recorded:
+        if mode == "manual":
+            return True
+        return hashlib.sha256(
+            raw
+        ).hexdigest() != recorded or _has_manual_markers(actual)
+    if _is_legacy_v1_memory(root, actual):
+        return False
+    return actual != canonical_render or _has_manual_markers(actual)
+
+
+def _is_legacy_v1_memory(root: Path, actual: str) -> bool:
+    if _has_manual_markers(actual):
+        return False
+    return not _domains_nonempty(root) or "# Nika Memory Index" not in actual
+
+
+def _backup_legacy_memory(root: Path, raw: bytes) -> None:
+    bak = root / _LEGACY_L0_BACKUP
+    if bak.exists() or bak.is_symlink():
+        return
+    try:
+        atomic_write_bytes(bak, raw)
+    except OSError as exc:
+        logger.warning("Could not back up legacy MEMORY.md: %s", exc)
+
+
+def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
+    root = Path(memory_dir)
+    mem = root / "MEMORY.md"
+    if mem.is_symlink():
+        logger.warning("Skipping L0 write: MEMORY.md is a symlink")
+        return
+    try:
+        exists = mem.exists()
+        raw = mem.read_bytes() if exists else b""
+        actual = raw.decode("utf-8") if exists else ""
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("Skipping L0 write: cannot decode MEMORY.md (%s)", exc)
+        return
+    mode, recorded = _read_sha_record(root)
+    digest = hashlib.sha256(raw).hexdigest()
+    if exists and actual.strip() and recorded:
+        if (
+            mode == "manual"
+            or digest != recorded
+            or _has_manual_markers(actual)
+        ):
+            logger.debug("Skipping L0 write: MEMORY.md has manual edits")
+            return
+    try:
+        current = mem.read_bytes() if mem.exists() else b""
+    except OSError as exc:
+        logger.warning("Skipping L0 write: re-read failed (%s)", exc)
+        return
+    if current != raw:
+        logger.warning("Skipping L0 write: MEMORY.md changed concurrently")
+        return
+    new_sha = hashlib.sha256(rendered.encode("utf-8")).hexdigest()
+    if not exists or not actual.strip():
+        atomic_write_text(mem, rendered)
+        _write_sha_record(root, "clean", new_sha)
+        return
+    if recorded or _is_legacy_v1_memory(root, actual):
+        atomic_write_text(mem, rendered)
+        _write_sha_record(root, "clean", new_sha)
+        return
+    if actual == rendered and not _has_manual_markers(actual):
+        _write_sha_record(root, "clean", digest)
+        return
+    _backup_legacy_memory(root, raw)
+    _write_sha_record(root, "manual", digest)
+    logger.debug(
+        "Preserved hand-maintained MEMORY.md (backed up to .pre-l0.bak)"
+    )
+
+
+def _l0_atom_visible(atom: Atom, role: str) -> bool:
+    if atom.status != "active":
+        return False
+    if role == "main" and atom.kind == "preference":
+        return True
+    return atom.scope in ("global", role)
 
 
 def render_l0(
@@ -952,7 +1148,6 @@ def render_l0(
     """Render tiered L0 index; protect top redlines and domain directory."""
     docs = list_all_atoms(memory_dir)
     role = specialist or "main"
-    visible = {"global", role}
     order_map: dict[str, int] = {}
     seq = 0
     for key in sorted(docs):
@@ -971,7 +1166,7 @@ def render_l0(
         if key in L0_EXCLUDED_DOMAINS:
             continue
         for atom in docs[key].atoms:
-            if atom.status != "active" or atom.scope not in visible:
+            if not _l0_atom_visible(atom, role):
                 continue
             if atom.kind == "preference":
                 prefs_all.append(atom)
@@ -1007,7 +1202,11 @@ def render_l0(
             continue
         count = sum(1 for a in doc.atoms if a.status == "active")
         if count:
-            desc = CANONICAL_DOMAINS.get(key, key)
+            desc = (
+                CANONICAL_DOMAINS.get(key, key)
+                .split("（aliases:", 1)[0]
+                .rstrip()
+            )
             footer_lines.append(f"- `domains/{key}.md` ({count}条): {desc}")
 
     header = [
@@ -1022,6 +1221,11 @@ def render_l0(
         if footer_lines
         else []
     )
+    while (
+        footer
+        and len(("\n".join(header + footer) + "\n").encode("utf-8")) > max_bytes
+    ):
+        footer.pop()
     fixed_lines = len(header) + len(footer)
     fixed_bytes = (
         len(("\n".join(header + footer) + "\n").encode())
@@ -1031,80 +1235,101 @@ def render_l0(
     core_line_budget = max(0, max_lines - fixed_lines)
     core_byte_budget = max(0, max_bytes - fixed_bytes)
 
-    if prefs_all or lessons:
-        lesson_quota = lessons[:L0_MAX_LESSONS]
+    top_redlines = _top_security_redlines(
+        [*high_prefs, *normal_prefs, *lessons]
+    )
+    redline_ids = {a.id for a in top_redlines}
+    other_lessons = [a for a in lessons if a.id not in redline_ids]
+    if prefs_all or other_lessons:
+        lesson_quota = other_lessons[:L0_MAX_LESSONS]
         fact_quota = facts[:L0_MAX_FACTS]
     else:
-        lesson_quota = lessons
+        lesson_quota = other_lessons
         fact_quota = facts
-    protected_lessons = lesson_quota[: min(3, len(lesson_quota))]
-    rest_lessons = lesson_quota[len(protected_lessons) :]
     core_prefs = [
-        a for a in high_prefs if _pref_tier(a.text) >= 60
+        a
+        for a in high_prefs
+        if _pref_tier(a.text) >= 60 and a.id not in redline_ids
+    ][:20]
+    remaining_prefs = [
+        *(a for a in high_prefs if _pref_tier(a.text) < 60),
+        *normal_prefs,
     ]
-    contract_prefs = [
-        a for a in high_prefs if _pref_tier(a.text) < 60
+    remaining_prefs = [a for a in remaining_prefs if a.id not in redline_ids][
+        :MAX_L0_PREFERENCES
     ]
     primary = [
+        *top_redlines,
         *core_prefs,
-        *protected_lessons,
-        *contract_prefs,
-        *normal_prefs,
-        *rest_lessons,
+        *remaining_prefs,
+        *lesson_quota,
         *fact_quota,
     ]
     primary_ids = {a.id for a in primary}
     overflow = [
-        *[a for a in lessons if a.id not in primary_ids],
+        *[a for a in other_lessons if a.id not in primary_ids],
         *[a for a in facts if a.id not in primary_ids],
     ]
+    kept_core = _pack_l0_lines(
+        [*primary, *overflow],
+        primary_count=len(primary),
+        protected_ids={a.id for a in (*top_redlines, *core_prefs)},
+        byte_budget=core_byte_budget,
+        line_budget=core_line_budget,
+    )
+    rendered = "\n".join(header + kept_core + footer).rstrip() + "\n"
+    if write:
+        disk_rendered = (
+            rendered
+            if role == "main"
+            else render_l0(
+                memory_dir,
+                specialist="main",
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+                write=False,
+            )
+        )
+        _write_l0_preserving_manual(Path(memory_dir), disk_rendered)
+    return rendered
 
+
+def _pack_l0_lines(
+    ordered: Sequence[Atom],
+    *,
+    primary_count: int,
+    protected_ids: set[str],
+    byte_budget: int,
+    line_budget: int,
+) -> list[str]:
+    """Pack whole lines in priority order, evicting from the tail only."""
+    kept: list[str] = []
+    used_bytes = 0
     seen_exact: set[str] = set()
     seen_grams: list[set[str]] = []
-    kept_core: list[str] = []
-    used_bytes = 0
-
-    def _try_append(candidates: Sequence[Atom], *, strict: bool) -> None:
-        nonlocal used_bytes
-        for atom in candidates:
-            if len(kept_core) >= core_line_budget:
-                return
-            norm = normalize_atom_text(atom.text).lower()
-            if not norm or norm in seen_exact:
+    for idx, atom in enumerate(ordered):
+        norm = normalize_atom_text(atom.text).lower()
+        if not norm or norm in seen_exact:
+            continue
+        grams = _trigrams(norm)
+        if atom.id not in protected_ids and any(
+            len(grams & prev) / max(1, len(grams | prev)) >= 0.55
+            for prev in seen_grams
+        ):
+            continue
+        cleaned = sanitize_l0_text(atom.text)
+        tag = f" <!-- scope:{atom.scope} -->" if atom.scope != "global" else ""
+        line = f"- {cleaned}{tag}"
+        cost = len(line.encode("utf-8")) + 1
+        if len(kept) >= line_budget or used_bytes + cost > byte_budget:
+            if idx < primary_count:
                 continue
-            grams = _trigrams(norm)
-            if any(
-                len(grams & prev) / max(1, len(grams | prev)) >= 0.55
-                for prev in seen_grams
-            ):
-                continue
-            cleaned = sanitize_l0_text(atom.text)
-            tag = (
-                f" <!-- scope:{atom.scope} -->"
-                if atom.scope != "global"
-                else ""
-            )
-            line = f"- {cleaned}{tag}"
-            cost = len(line.encode()) + 1
-            if used_bytes + cost > core_byte_budget:
-                if strict:
-                    continue
-                return
-            seen_exact.add(norm)
-            seen_grams.append(grams)
-            kept_core.append(line)
-            used_bytes += cost
-
-    _try_append(primary, strict=True)
-    _try_append(overflow, strict=False)
-    rendered = "\n".join(header + kept_core + footer).rstrip() + "\n"
-    if len(rendered.encode()) > max_bytes:
-        encoded = rendered.encode()[:max_bytes]
-        rendered = encoded.decode("utf-8", errors="ignore")
-        rendered = rendered.rsplit("\n", 1)[0] + "\n"
-    if write:
-        atomic_write_text(Path(memory_dir) / "MEMORY.md", rendered)
-    return rendered
+            break
+        seen_exact.add(norm)
+        seen_grams.append(grams)
+        kept.append(line)
+        used_bytes += cost
+    return kept
 
 
 def route_domain_for_text(text: str) -> str:

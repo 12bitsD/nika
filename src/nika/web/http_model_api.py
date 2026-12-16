@@ -23,9 +23,27 @@ from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON
 
 _MAX_MODEL_JSON_BYTES = 65_536
+_DEFAULT_ROUTE_ROLES = (
+    "main",
+    "coder",
+    "eval",
+    "doc_research",
+    "top_talent",
+    "dreaming",
+)
 
 if TYPE_CHECKING:
     from .http_app import HttpDaemonDeps
+
+
+def _route_roles(router: Any) -> tuple[str, ...]:
+    configured = getattr(getattr(router, "_graph", None), "configured_aliases", {})
+    extras = (
+        sorted(str(r) for r in configured if r not in _DEFAULT_ROUTE_ROLES)
+        if isinstance(configured, dict)
+        else []
+    )
+    return (*_DEFAULT_ROUTE_ROLES, *extras)
 
 
 def _resolve_model_router(deps: HttpDaemonDeps) -> Any | None:
@@ -61,11 +79,21 @@ async def _json_payload(
     return dict(payload), None
 
 
-def _float_field(payload: dict[str, Any], key: str) -> float:
+def _optional_float_field(
+    payload: dict[str, Any], key: str
+) -> float | None:
+    if key not in payload or payload[key] is None or payload[key] == "":
+        return None
+    raw = payload[key]
+    if isinstance(raw, bool):
+        raise ValueError(f"invalid number for {key}")
     try:
-        return float(payload.get(key, 0.0) or 0.0)
+        val = float(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"invalid number for {key}") from exc
+    if not (val == val and abs(val) != float("inf")) or val < 0.0:
+        raise ValueError(f"invalid number for {key}")
+    return val
 
 
 def _context_window_field(payload: dict[str, Any]) -> int:
@@ -122,16 +150,38 @@ class ModelCatalogApi:
             return err or _unavailable()
         provider = request.query_params.get("provider", "")
         try:
-            models = await router.fetch_remote_models(provider)
+            if hasattr(router, "fetch_remote_models_detailed"):
+                details = await router.fetch_remote_models_detailed(provider)
+                models = [str(d["id"]) for d in details]
+            else:
+                models = await router.fetch_remote_models(provider)
+                details = [
+                    {
+                        "id": m,
+                        "display_name": m,
+                        "context_window": None,
+                        "vision": False,
+                    }
+                    for m in models
+                ]
         except ValueError as exc:
+            raw_status = getattr(exc, "status_code", 400)
+            status = (
+                raw_status
+                if isinstance(raw_status, int) and 400 <= raw_status < 600
+                else 400
+            )
             return JSONResponse(
-                {"ok": False, "error": str(exc)}, status_code=400
+                {"ok": False, "error": str(exc)}, status_code=status
             )
         except Exception:  # noqa: BLE001
             return JSONResponse(
                 {"ok": False, "error": "gateway_unreachable"}, status_code=502
             )
-        return JSONResponse({"ok": True, "models": models})
+        return JSONResponse(
+            {"ok": True, "models": models, "details": details},
+            headers={"Cache-Control": "no-store"},
+        )
 
     async def upsert_model(self, request: Request) -> Response:
         router, err = self._guard(request)
@@ -149,8 +199,15 @@ class ModelCatalogApi:
                 provider=_str_field(payload, "provider"),
                 vision=bool(payload.get("vision", False)),
                 fallback=_str_field(payload, "fallback"),
-                input_cost_per_1m=_float_field(payload, "input_cost_per_1m"),
-                output_cost_per_1m=_float_field(payload, "output_cost_per_1m"),
+                input_cost_per_1m=_optional_float_field(
+                    payload, "input_cost_per_1m"
+                ),
+                output_cost_per_1m=_optional_float_field(
+                    payload, "output_cost_per_1m"
+                ),
+                cached_input_cost_per_1m=_optional_float_field(
+                    payload, "cached_input_cost_per_1m"
+                ),
                 context_window=_context_window_field(payload),
                 max_output_tokens=cap,
             )
@@ -244,8 +301,132 @@ class ModelCatalogApi:
             )
         return JSONResponse({"ok": True, **info})
 
+    async def list_providers(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        return JSONResponse(
+            router.list_providers(), headers={"Cache-Control": "no-store"}
+        )
+
+    async def upsert_provider(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        payload, bad = await _json_payload(request)
+        if bad is not None:
+            return bad
+        name = str(request.path_params["name"])
+        raw_timeout = payload.get("timeout_seconds")
+        try:
+            timeout = (
+                None if raw_timeout in (None, "") else float(raw_timeout)
+            )
+            params = payload.get("parameters")
+            saved = await router.upsert_provider(
+                name,
+                protocol=_str_field(payload, "protocol"),
+                base_url=_str_field(payload, "base_url"),
+                api_key=(
+                    str(payload["api_key"])
+                    if payload.get("api_key") is not None
+                    else None
+                ),
+                api_key_env=(
+                    str(payload["api_key_env"])
+                    if payload.get("api_key_env") is not None
+                    else None
+                ),
+                auth=_str_field(payload, "auth"),
+                timeout_seconds=timeout,
+                parameters=params if isinstance(params, dict) else None,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        return JSONResponse({"ok": True, "saved": saved})
+
+    async def remove_provider(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        name = str(request.path_params["name"])
+        try:
+            await router.remove_provider(name)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        return JSONResponse({"ok": True})
+
+    async def test_model(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        payload, bad = await _json_payload(request)
+        if bad is not None:
+            return bad
+        alias = _str_field(payload, "alias")
+        if not alias:
+            return JSONResponse(
+                {"ok": False, "error": "alias is required"}, status_code=400
+            )
+        try:
+            result = await router.test_model(alias)
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        return JSONResponse(result)
+
+    async def get_model_routes(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        return JSONResponse(
+            {"ok": True, "routes": router.routes_info(_route_roles(router))},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def set_model_route(self, request: Request) -> Response:
+        router, err = self._guard(request)
+        if err is not None or router is None:
+            return err or _unavailable()
+        payload, bad = await _json_payload(request)
+        if bad is not None:
+            return bad
+        specialist = _str_field(payload, "specialist")
+        if not specialist:
+            return JSONResponse(
+                {"ok": False, "error": "specialist is required"},
+                status_code=400,
+            )
+        try:
+            routes = router.set_specialist_route(
+                specialist,
+                _str_field(payload, "alias"),
+                _route_roles(router),
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        return JSONResponse({"ok": True, "routes": routes})
+
     def routes(self) -> list[Route]:
         return [
+            Route("/api/providers", self.list_providers, methods=["GET"]),
+            Route(
+                "/api/providers/{name}",
+                self.upsert_provider,
+                methods=["PUT"],
+            ),
+            Route(
+                "/api/providers/{name}",
+                self.remove_provider,
+                methods=["DELETE"],
+            ),
             Route("/api/models", self.list_models, methods=["GET"]),
             Route(
                 "/api/models/remote",
@@ -267,6 +448,13 @@ class ModelCatalogApi:
                 self.set_dreaming_model,
                 methods=["POST"],
             ),
+            Route(
+                "/api/models/routes", self.get_model_routes, methods=["GET"]
+            ),
+            Route(
+                "/api/models/routes", self.set_model_route, methods=["POST"]
+            ),
+            Route("/api/models/test", self.test_model, methods=["POST"]),
             Route(
                 "/api/models/{alias}",
                 self.upsert_model,

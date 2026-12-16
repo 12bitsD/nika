@@ -191,15 +191,14 @@ async def test_scheduler_main_and_specialist_share_compact_catalog(
         )
         task = dec.task
         assert task is not None
-        thread = await storage.ledger.get_thread("web:cat")
         main_pack = next(
             p for p in admin._packs.values() if str(p.specialist) == "main"
         )
         coder_pack = next(
             p for p in admin._packs.values() if str(p.specialist) == "coder"
         )
-        main_block = sched._turn_skills_prefix(task, main_pack, thread)
-        coder_block = sched._turn_skills_prefix(task, coder_pack, thread)
+        main_block = sched._skills_prompt_block(main_pack)
+        coder_block = sched._skills_prompt_block(coder_pack)
 
         for block in (main_block, coder_block):
             assert block.startswith("Available Skills:\n- ")
