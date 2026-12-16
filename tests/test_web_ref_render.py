@@ -9,6 +9,7 @@ import zlib
 from pathlib import Path
 
 import httpx
+import pytest
 
 from nika.contracts import (
     IngressEnvelope,
@@ -102,7 +103,9 @@ async def test_bitmap_attachment_served_inline_with_etag_and_304(
         assert r1.headers["x-content-type-options"] == "nosniff"
         etag = r1.headers.get("etag", "")
         assert etag.startswith('"') and etag.endswith('"')
-        assert "max-age" in r1.headers.get("cache-control", "")
+        assert "no-cache" in r1.headers.get("cache-control", "")
+        assert "private" in r1.headers.get("cache-control", "")
+        assert "Cookie" in r1.headers.get("vary", "")
 
         r2 = await client.get(
             f"/api/attachments/{png_ref.attachment_id}",
@@ -409,3 +412,290 @@ process.stdout.write(JSON.stringify({
     assert out["afterBackfill"] == 1, out
     assert out["ratio"] == "200 / 100"
     assert out["lazy"] == "lazy"
+
+
+def test_task_started_before_post_echo_still_hydrates_attachments() -> None:
+    """A1: task_started SSE renders prompt before POST echo returns attachments."""
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        + r"""
+const att = {
+  attachment_id: 'att_race', filename: 'shot.png', mime_type: 'image/png',
+  width: 100, height: 50, url: '/api/attachments/att_race',
+};
+const prompt = '看图 @[file:scratch/a.png]';
+const feed = makeFeedView(FeedView, { currentThread: () => 'web:t' });
+// 1. SSE task_started arrives BEFORE HTTP POST /messages resolves
+feed.applyEvent({
+  kind: 'task_started', task_id: 't_race', specialist: 'main', session_id: 's1',
+  payload: { kind: 'ingress', prompt, status: 'running' },
+});
+// 2. HTTP POST resolves -> appendUserMessage with attachments
+feed.appendUserMessage(prompt, 't_race', {
+  specialist: 'main', sessionId: 's1', attachments: [att],
+});
+const view = feed.turns.get('t_race');
+const attsBeforeHistory = view.root.querySelectorAll('.att-out').length;
+// 3. Duplicate history backfill & SSE attachment must not duplicate
+feed.historicalOnly = true;
+feed.loadHistoryTurn({
+  task_id: 't_race', kind: 'ingress', specialist: 'main', session_id: 's1',
+  status: 'settled', prompt, attachments: [att],
+});
+process.stdout.write(JSON.stringify({
+  attsBeforeHistory,
+  atts: view.root.querySelectorAll('.att-out').length,
+  lines: view.root.querySelectorAll('.user-line').length,
+}));
+"""
+    )
+    assert out == {"attsBeforeHistory": 1, "atts": 1, "lines": 1}, out
+
+
+def test_user_line_selection_copy_preserves_raw_mention_tokens() -> None:
+    """A2: selecting a sent user line and pressing Cmd+C copies raw @[...] text."""
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        + r"""
+const feed = makeFeedView(FeedView, { currentThread: () => 'web:t' });
+const raw = '@coder 看 @[file:scratch/flow.png]';
+feed.appendUserMessage(raw, 't1', { specialist: 'main' });
+const line = feed.turns.get('t1').root.querySelector('.user-line');
+const content = line.querySelector('.user-line-text');
+fakeDoc.getSelection = () => ({
+  isCollapsed: false, anchorNode: content, focusNode: content,
+});
+const clip = {};
+let prevented = false;
+const handler = line.listeners?.copy || line.oncopy;
+handler({
+  clipboardData: { setData: (t, v) => { clip[t] = v; } },
+  preventDefault: () => { prevented = true; },
+});
+process.stdout.write(JSON.stringify({ clip, prevented }));
+"""
+    )
+    assert out["prevented"] is True, out
+    assert out["clip"]["text/plain"] == "@coder 看 @[file:scratch/flow.png]", out
+
+
+def test_streaming_tail_preserves_inflight_chat_image_node() -> None:
+    """A3: streaming deltas in the same paragraph must not recreate <img>."""
+    out = _run_node(
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        + f"import {{ mountChatImages, createChatImageLazyLoader }} from '{_STATIC}ref_render.js';\n"
+        + r"""
+const observed = [];
+globalThis.IntersectionObserver = class {
+  observe(el) { observed.push(el); }
+  unobserve() {}
+  disconnect() {}
+};
+const lazy = createChatImageLazyLoader();
+const host = fakeDoc.createElement('div');
+function buildDom(md) {
+  const p = fakeDoc.createElement('p');
+  const m = md.match(/!\[([^\]]*)\]\(([^)]+)\)/);
+  if (m) {
+    const idx = md.indexOf(m[0]);
+    if (idx > 0) p.appendChild(fakeDoc.createTextNode(md.slice(0, idx)));
+    const im = fakeDoc.createElement('img');
+    im.setAttribute('alt', m[1]);
+    im.setAttribute('src', m[2]);
+    p.appendChild(im);
+    const rest = md.slice(idx + m[0].length);
+    if (rest) p.appendChild(fakeDoc.createTextNode(rest));
+  } else {
+    p.textContent = md;
+  }
+  return [{ key: JSON.stringify([['paragraph', md]]), html: '', dom: p }];
+}
+const fakeRender = (text) => buildDom(text);
+const view = new MarkdownStreamView(fakeDoc, host, { render: fakeRender });
+view.onBlockMounted = (el) => mountChatImages(el, fakeDoc, {
+  threadKey: 'web:t1', observeImage: (im) => lazy.observe(im), lazyLoader: lazy,
+});
+view.update('前文 ![图](scratch/flow.png)', true);
+const firstImg = host.querySelector('img');
+lazy.cb([{ target: firstImg, isIntersecting: true }]);
+firstImg.complete = false; // slow image still downloading
+const srcAfterFirst = firstImg.getAttribute('src');
+view.update('前文 ![图](scratch/flow.png) 后续 delta 1', true);
+const secondImg = host.querySelector('img');
+view.update('前文 ![图](scratch/flow.png) 后续 delta 1 delta 2', true);
+const thirdImg = host.querySelector('img');
+process.stdout.write(JSON.stringify({
+  sameNode1: firstImg === secondImg,
+  sameNode2: firstImg === thirdImg,
+  srcKept: thirdImg.getAttribute('src') === srcAfterFirst,
+  observedCount: observed.length,
+}));
+"""
+    )
+    assert out["sameNode1"] is True and out["sameNode2"] is True, out
+    assert out["srcKept"] is True, out
+    assert out["observedCount"] == 1, out
+
+
+def test_mount_chat_images_idempotent_on_repeated_mount() -> None:
+    """B4: calling mountChatImages twice on the same host is a no-op."""
+    out = _run_node(
+        f"import {{ mountChatImages, createChatImageLazyLoader }} from '{_STATIC}ref_render.js';\n"
+        + r"""
+const observed = [];
+globalThis.IntersectionObserver = class {
+  observe(el) { observed.push(el); }
+  unobserve() {}
+  disconnect() {}
+};
+const host = fakeDoc.createElement('p');
+for (const [alt, src] of [['懒图', 'scratch/a.png'], ['外链', 'https://x.example/b.png']]) {
+  const im = fakeDoc.createElement('img');
+  im.setAttribute('alt', alt);
+  im.setAttribute('src', src);
+  host.appendChild(im);
+}
+const lazy = createChatImageLazyLoader();
+const opts = { threadKey: 'web:t1', observeImage: (im) => lazy.observe(im), lazyLoader: lazy };
+const first = mountChatImages(host, fakeDoc, opts);
+const imgBefore = host.querySelector('img');
+const second = mountChatImages(host, fakeDoc, opts);
+const imgAfter = host.querySelector('img');
+process.stdout.write(JSON.stringify({
+  first, second, observed: observed.length,
+  sameNode: imgBefore === imgAfter,
+  blocked: host.querySelectorAll('.chat-img-blocked').length,
+  extBtns: host.querySelectorAll('.chat-img-external').length,
+  lazyKept: imgAfter?.dataset?.lazySrc || '',
+}));
+"""
+    )
+    assert out["first"] == 1 and out["second"] == 0, out
+    assert out["observed"] == 1 and out["sameNode"] is True, out
+    assert out["blocked"] == 0 and out["extBtns"] == 1, out
+    assert "workspace/raw" in out["lazyKept"], out
+
+
+async def test_history_corrupt_image_header_does_not_500(
+    tmp_path: Path,
+) -> None:
+    """B5: malformed image headers fall back to unknown dimensions, never 500."""
+    store, ledger, client = await _authed_client(tmp_path)
+    try:
+        tk = "web:corrupt_att"
+        await ledger.ensure_thread(thread_key=tk, source="web")
+        # Valid WebP signature prefix but truncated VP8X payload
+        corrupt = b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00"
+        ref = store.save_bytes(f"{tk}:s1", "bad.webp", "image/webp", corrupt)
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id=f"{tk}:1",
+                source=IngressSource.WEB,
+                thread_key=tk,
+                prompt="坏图\n\n" + format_attachments_block([ref]),
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        r = await client.get(f"/api/threads/{tk}/history")
+        assert r.status_code == 200
+        atts = r.json()["turns"][0]["attachments"]
+        assert len(atts) == 1 and "width" not in atts[0]
+    finally:
+        await client.aclose()
+        await ledger.close()
+
+
+def test_probe_attachment_dims_swallows_decoder_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import struct
+
+    from nika.web import http_client_api as api
+
+    img = tmp_path / "bad.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+    def _boom(_head: bytes) -> tuple[int, int]:
+        raise ValueError("corrupt header")
+
+    monkeypatch.setattr(api, "probe_image_dimensions", _boom)
+    assert api._probe_attachment_dims(str(tmp_path), "bad.png", 40) is None
+
+    def _boom_struct(_head: bytes) -> tuple[int, int]:
+        raise struct.error("unpack failed")
+
+    monkeypatch.setattr(api, "probe_image_dimensions", _boom_struct)
+    assert api._probe_attachment_dims(str(tmp_path), "bad.png", 40) is None
+
+
+async def test_attachment_weird_mime_falls_back_to_octet_stream(
+    tmp_path: Path,
+) -> None:
+    """B6: non-token or non-latin1 MIME never crashes FileResponse headers."""
+    store, ledger, client = await _authed_client(tmp_path)
+    try:
+        bad1 = store.save_bytes("web:t1", "a.png", "image/图", b"x")
+        bad2 = store.save_bytes("web:t1", "b.png", "image/png; charset=utf-8", b"x")
+        for ref in (bad1, bad2):
+            r = await client.get(f"/api/attachments/{ref.attachment_id}")
+            assert r.status_code == 200
+            assert r.headers["content-type"].startswith("application/octet-stream")
+            assert r.headers["content-disposition"].startswith("attachment")
+            assert "no-cache" in r.headers["cache-control"]
+            assert "Cookie" in r.headers.get("vary", "")
+    finally:
+        await client.aclose()
+        await ledger.close()
+
+
+def test_two_failed_images_in_same_paragraph_each_show_note() -> None:
+    """B7: every failed image gets its own adjacent error note."""
+    out = _run_node(
+        f"import {{ mountChatImages }} from '{_STATIC}ref_render.js';\n"
+        + r"""
+const p = fakeDoc.createElement('p');
+const imgs = ['甲图', '乙图'].map((alt, i) => {
+  const im = fakeDoc.createElement('img');
+  im.setAttribute('alt', alt);
+  im.setAttribute('src', 'scratch/missing_' + i + '.png');
+  p.appendChild(im);
+  return im;
+});
+mountChatImages(p, fakeDoc, { threadKey: 'web:t1' });
+for (const im of imgs) im.listeners.error();
+const notes = p.querySelectorAll('.chat-img-error').map((n) => n.textContent);
+process.stdout.write(JSON.stringify({ notes }));
+"""
+    )
+    assert len(out["notes"]) == 2, out
+    assert "甲图" in out["notes"][0] and "乙图" in out["notes"][1], out
+
+
+def test_agent_chip_display_only_and_preview_mime_inferred() -> None:
+    """B7: agent chips have no stray click handler; preview MIME matches ext."""
+    out = _run_node(
+        f"import {{ renderUserMessageText, mountChatImages }} from '{_STATIC}ref_render.js';\n"
+        + r"""
+const switched = [];
+const host = fakeDoc.createElement('span');
+renderUserMessageText(host, '@coder hi', fakeDoc, {
+  onSwitchAgent: (s) => switched.push(s),
+});
+const agentChip = host.querySelector('.ref-agent');
+if (agentChip.listeners?.click) agentChip.listeners.click({});
+const p = fakeDoc.createElement('p');
+const im = fakeDoc.createElement('img');
+im.setAttribute('alt', 'photo.webp');
+im.setAttribute('src', '/api/attachments/att_webp');
+p.appendChild(im);
+const opened = [];
+mountChatImages(p, fakeDoc, { onOpenAttachment: (a) => opened.push(a) });
+im.listeners.click({ preventDefault() {}, stopPropagation() {} });
+process.stdout.write(JSON.stringify({
+  hasClick: Boolean(agentChip.listeners?.click || agentChip.onclick),
+  switched, opened,
+}));
+"""
+    )
+    assert out["hasClick"] is False and out["switched"] == [], out
+    assert out["opened"][0]["mime"] == "image/webp", out
