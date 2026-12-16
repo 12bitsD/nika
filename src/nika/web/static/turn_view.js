@@ -146,6 +146,7 @@ export class TurnView {
     this.waitTimer = null;
     this.waitTick = null;
     this.onWaitingTick = null;
+    this.connLive = true;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -1058,10 +1059,25 @@ export class TurnView {
     }
   }
 
+  setConnectionLive(live) {
+    const next = Boolean(live);
+    if (this.connLive === next) {
+      return;
+    }
+    this.connLive = next;
+    this.steps.setSyncPending(!next);
+    if (!next) {
+      this.stopWaiting();
+    } else if (!this.terminal && this.steps.waitingStep()) {
+      this.startWaiting();
+    }
+  }
+
   startWaiting() {
     if (
       this.waitTimer !== null ||
       this.terminal ||
+      !this.connLive ||
       !this.steps.waitingStep() ||
       this.doc.visibilityState === 'hidden'
     ) {
@@ -1069,7 +1085,7 @@ export class TurnView {
     }
     const tick = () => {
       const sn = this.steps.waitingStep();
-      if (!sn || this.terminal) {
+      if (!sn || this.terminal || !this.connLive) {
         this.stopWaiting();
         return;
       }
