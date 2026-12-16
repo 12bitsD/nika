@@ -9,11 +9,18 @@ import json
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from nextloop import Event, EventType, LoopConfig, ModelProvider, SurfaceOp
+from nextloop import (
+    Event,
+    EventType,
+    LoopConfig,
+    ModelProvider,
+    ProviderError,
+    SurfaceOp,
+)
 from nextloop.events.project import (
     compaction_events,
     make_compaction_request,
@@ -27,10 +34,10 @@ from nika.core.compaction_v2 import (
     COMPACTION_V2_PROFILE,
     COMPACTION_V2_SYSTEM_PROMPT,
     compaction_v2_parameters,
-    request_token_estimate,
     resolve_compaction_profile,
     run_compaction_v2,
     surface_token_estimate,
+    unfolded_surface_token_estimate,
     usage_dict,
 )
 from nika.eval.compaction.cases import (
@@ -83,36 +90,44 @@ def _post_tokens_for_summary(
     retained_from_seq: int | None = None,
 ) -> int:
     try:
-        epoch = compaction_events(
+        epoch_events = compaction_events(
             summary,
             surface,
             turn=turn,
             step=1,
             retained_from_seq=retained_from_seq,
             ledger=ledger,
-        )[0]
+        )
     except Exception:  # noqa: BLE001 - unresolved historical tool intents
         return max(1, (len(summary) + len(ledger)) // 3)
-    retained_from = epoch.payload.get("retained_from_seq")
-    post_surface = (
+    retained_from = epoch_events[0].payload.get("retained_from_seq")
+    retained_seq = (
+        retained_from
+        if isinstance(retained_from, int) and not isinstance(retained_from, bool)
+        else None
+    )
+    base_seq = surface[-1].seq + 1 if surface else 1
+    post_surface = tuple(
         Event(
             session_id=session_id,
-            seq=surface[-1].seq + 1 if surface else 1,
-            turn=turn,
-            step=1,
-            attempt=0,
+            seq=base_seq + idx,
+            turn=ev.turn,
+            step=ev.step,
+            attempt=ev.attempt,
             writer_epoch=0,
-            event_id=epoch.event_id,
-            event_type=EventType.COMPACTION,
-            surface_op=SurfaceOp.EPOCH,
-            payload=dict(epoch.payload),
+            event_id=ev.event_id,
+            event_type=ev.event_type,
+            surface_op=ev.surface_op,
+            payload=dict(ev.payload),
             occurred_at="",
-        ),
-        *(
-            e
-            for e in surface
-            if not isinstance(retained_from, int) or e.seq >= retained_from
-        ),
+        )
+        for idx, ev in enumerate(epoch_events)
+    ) + tuple(
+        e
+        for e in surface
+        if retained_seq is not None
+        and e.seq >= retained_seq
+        and e.surface_op != SurfaceOp.EPOCH
     )
     return surface_token_estimate(
         post_surface, loop_cfg, session_id=session_id, turn=turn, step=1
@@ -125,6 +140,7 @@ async def _run_profile_on_case(
     profile: str,
     *,
     context_window: int,
+    temperature: float = 0.6,
 ) -> ProfileRunResult:
     surface = events_from_export(case)
     prior_ledger = str(case.get("prior_ledger") or "") or None
@@ -157,6 +173,7 @@ async def _run_profile_on_case(
         compaction_prompt=prompt,
         context_window=context_window,
         output_reserve=8_192,
+        parameters={"temperature": temperature},
         compaction_parameters=(
             compaction_v2_parameters()
             if resolved == COMPACTION_V2_PROFILE
@@ -166,6 +183,9 @@ async def _run_profile_on_case(
     )
     caller = ModelCaller(
         provider, loop_cfg, has_steer=_never_steer, preview=None
+    )
+    pre_tokens = unfolded_surface_token_estimate(
+        surface, loop_cfg, session_id=session_id, turn=turn
     )
 
     if resolved == COMPACTION_V2_PROFILE:
@@ -183,7 +203,6 @@ async def _run_profile_on_case(
         finish_reason = outcome.finish_reason
         usage = outcome.usage
         duration_ms = outcome.duration_ms
-        pre_tokens = outcome.pre_tokens
         retry_count = outcome.retry_count
         gate_ok = outcome.ok
         gate_issues = outcome.gate.issues
@@ -217,7 +236,6 @@ async def _run_profile_on_case(
             if ev.event_type == EventType.ASSISTANT_ATTEMPT:
                 duration_ms = float(ev.payload.get("duration_ms") or 0.0)
                 break
-        pre_tokens = request_token_estimate(request)
         retry_count = 0
         gate_ok = True
         gate_issues = ()
@@ -277,8 +295,19 @@ def _run_offline_baseline(case: Mapping[str, Any]) -> ProfileRunResult:
     raw_usage = base.get("usage")
     usage = usage_dict(raw_usage if isinstance(raw_usage, Mapping) else None)
     pre_bytes = int(case.get("pre_surface_payload_bytes") or 0)
-    pre_tokens = int(usage.get("input_tokens") or 0) or max(1, pre_bytes // 3)
     surface = events_from_export(case)
+    if surface:
+        pre_tokens = unfolded_surface_token_estimate(
+            surface,
+            LoopConfig(
+                system_prompt="You are Nika, a minimalist personal superagent.",
+                compaction_prompt="x",
+            ),
+            session_id=str(case.get("session_id") or "eval"),
+            turn=int(case.get("turn") or 1),
+        )
+    else:
+        pre_tokens = int(usage.get("input_tokens") or 0) or max(1, pre_bytes // 3)
     raw_retained = case.get("retained_from_seq")
     retained_seq = (
         raw_retained
@@ -433,13 +462,32 @@ def _report_paths(out: Path) -> tuple[Path, Path]:
     return out / "eval_report.json", out / "eval_report.md"
 
 
+async def _retry_transient(
+    fn: Any, *, attempts: int = 4, base_delay: float = 2.0
+) -> Any:
+    """Retry transient gateway errors (429/5xx/timeouts) with bounded backoff."""
+    for idx in range(attempts):
+        try:
+            return await fn()
+        except (ProviderError, TimeoutError):
+            if idx + 1 >= attempts:
+                raise
+            await asyncio.sleep(base_delay * (2**idx))
+
+
 async def _run_eval(args: argparse.Namespace, repo_root: Path) -> int:
+    del repo_root
     cases = load_exported_cases(args.cases)
     if not cases:
         print(f"No cases found at {args.cases}", file=sys.stderr)
         return 1
     profiles = [p.strip() for p in str(args.profiles).split(",") if p.strip()]
-    rows: list[tuple[str, ProfileRunResult]] = []
+    concurrency = max(1, int(args.concurrency))
+    sem = asyncio.Semaphore(concurrency)
+    try:
+        temperature = float(os.environ.get("NIKA_EVAL_TEMPERATURE", "0.6"))
+    except ValueError:
+        temperature = 0.6
     judge_note = ""
 
     if args.offline_baseline:
@@ -454,18 +502,22 @@ async def _run_eval(args: argparse.Namespace, repo_root: Path) -> int:
                 judge_provider = build_openai_provider(settings, client_ctx)
             except (RuntimeError, ValueError, OSError) as exc:
                 judge_note = str(exc)
+
+        async def _baseline_one(case: Mapping[str, Any]) -> tuple[str, ProfileRunResult]:
+            cid = str(case.get("case_id") or "case")
+            row = _run_offline_baseline(case)
+            if judge_provider is not None:
+                async with sem:
+                    judged = await _retry_transient(
+                        lambda: judge_compaction_output(
+                            judge_provider, case, row.output_text
+                        )
+                    )
+                row = replace(row, judge=judged)
+            return cid, row
+
         try:
-            for case in cases:
-                cid = str(case.get("case_id") or "case")
-                row = _run_offline_baseline(case)
-                if judge_provider is not None:
-                    judged = await judge_compaction_output(
-                        judge_provider, case, row.output_text
-                    )
-                    row = ProfileRunResult(
-                        **{**asdict(row), "judge": judged}
-                    )
-                rows.append((cid, row))
+            rows = list(await asyncio.gather(*(_baseline_one(c) for c in cases)))
         finally:
             if client_ctx is not None:
                 await client_ctx.aclose()
@@ -475,24 +527,40 @@ async def _run_eval(args: argparse.Namespace, repo_root: Path) -> int:
         )
         async with build_http_client(settings) as client:
             router = _build_router(settings, client, args.context_window)
-            try:
-                for case in cases:
-                    cid = str(case.get("case_id") or "case")
-                    for profile in profiles:
-                        row = await _run_profile_on_case(
+
+            async def _live_one(
+                case: Mapping[str, Any], profile: str
+            ) -> tuple[str, ProfileRunResult]:
+                cid = str(case.get("case_id") or "case")
+                async with sem:
+                    row = await _retry_transient(
+                        lambda: _run_profile_on_case(
                             router,
                             case,
                             profile,
                             context_window=args.context_window,
+                            temperature=temperature,
                         )
-                        if not args.skip_judge:
-                            judged = await judge_compaction_output(
+                    )
+                    if not args.skip_judge:
+                        judged = await _retry_transient(
+                            lambda: judge_compaction_output(
                                 router, case, row.output_text
                             )
-                            row = ProfileRunResult(
-                                **{**asdict(row), "judge": judged}
-                            )
-                        rows.append((cid, row))
+                        )
+                        row = replace(row, judge=judged)
+                return cid, row
+
+            try:
+                rows = list(
+                    await asyncio.gather(
+                        *(
+                            _live_one(case, profile)
+                            for case in cases
+                            for profile in profiles
+                        )
+                    )
+                )
             finally:
                 await router.close()
         if args.skip_judge:
@@ -540,7 +608,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--profiles", default="improved,v2")
     run.add_argument("--offline-baseline", action="store_true")
     run.add_argument("--skip-judge", action="store_true")
-    run.add_argument("--context-window", type=int, default=460_000)
+    run.add_argument("--context-window", type=int, default=1_048_576)
+    run.add_argument("--concurrency", type=int, default=4)
     run.add_argument(
         "--provider-config",
         default=str(repo_root / ".local" / "eval_provider.json"),

@@ -320,6 +320,11 @@ tools = ["read", "grep", "bash", "report_task"]
 - **免重启即时生效**：`~/.nika/memory/`（`MEMORY.md`、`topics/` 对下一个新会话生效，当前会话冻结前缀保 KV Cache；分身角色设定统一由仓库 `specialists/<name>/AGENTS.md` 维护）、`~/.nika/extensions/`（文件系统扩展的 `hooks/` 与 `tools/` 通过 `chmod ±x` 开关）。
 - **重载生效**：`~/.nika/config.toml` 支持 `nika reload`（发 `SIGHUP` 重新加载模型路由、Wiki Registry、Workspace、`[device_link]`、分身工具/MCP 配置与 `[runtime] tool_disclosure`）或 `launchd` 快速重启。替换前的 Provider/HTTP client 等待在途任务结束后关闭，重载候选校验失败则完整保留旧配置。`tool_disclosure` 与 `tool_manage` 写入的 `~/.nika/tool_grants.toml` 授权/常驻变更均只对新建会话生效，已存活会话的顶层工具清单保持逐字节冻结。未配置 `[feishu]` 且无飞书环境变量时默认纯 Web fail-closed；`recorded` 必须显式声明。
 
+**知识检索（`wiki(action="search")`）**：
+- 字面层实时调用 `rg --json`（缺 `rg` 自动退回 Python 逐行扫描），默认不截断字面命中；超过 40KB 工具安全输出时按 `offset` 显式分页，绝不静默丢弃命中。
+- `mode="hybrid"`（默认）额外按 H2/H3 小节做中文分词/bigram 与可选向量混合排序；本地索引仅存 `~/.nika/cache/kb_search/<roots+role hash>/index.json`，按文件 `mtime_ns + size + sha256` 自动失效。
+- 可选向量增强：`pip install 'nika[semantic]'`（`fastembed` + 多语言 MiniLM ONNX CPU，可用 `NIKA_KB_HF_CACHE` 指向本地模型缓存）；未安装、模型缺失或设 `NIKA_KB_DISABLE_SEMANTIC=1` 时自动降级为「字面 + 分词」并在输出标注 `semantic_available=false`，`mode="literal"` 绝不加载向量模型。
+
 ---
 
 ## 契约 5：工具权限、安全边界与 9 类故障兜底矩阵

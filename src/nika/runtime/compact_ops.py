@@ -53,6 +53,7 @@ from nika.core.compaction_v2 import (
     request_token_estimate,
     resolve_compaction_profile,
     run_compaction_v2,
+    storage_ledger,
     surface_token_estimate,
     usage_dict,
 )
@@ -500,7 +501,7 @@ async def _execute_compact(
                 **_v2_failure_telemetry(v2_outcome, profile),
             )
         summary = v2_outcome.summary
-        ledger: str | None = v2_outcome.ledger
+        ledger: str | None = storage_ledger(v2_outcome.ledger)
         attempt_events = v2_outcome.attempt_events
     else:
         if result is None or result.cancelled or cancel_ev.is_set():
@@ -541,28 +542,34 @@ async def _execute_compact(
         if v2_outcome is not None
         else request_token_estimate(projection.request)
     )
-    retained_from = raw_epoch_events[0].payload.get("retained_from_seq")
-    epoch_seq = preflight_seq + len(attempt_events) + 3
+    raw_retained = raw_epoch_events[0].payload.get("retained_from_seq")
+    retained_from = (
+        raw_retained
+        if isinstance(raw_retained, int) and not isinstance(raw_retained, bool)
+        else None
+    )
     base_payload = dict(raw_epoch_events[0].payload)
-    post_surface = (
+    post_surface = tuple(
         Event(
             session_id=sid,
-            seq=epoch_seq,
-            turn=turn,
-            step=1,
-            attempt=0,
+            seq=preflight_seq + len(attempt_events) + 2 + idx,
+            turn=ev.turn,
+            step=ev.step,
+            attempt=ev.attempt,
             writer_epoch=0,
-            event_id=raw_epoch_events[0].event_id,
-            event_type=raw_epoch_events[0].event_type,
-            surface_op=raw_epoch_events[0].surface_op,
-            payload=base_payload,
+            event_id=ev.event_id,
+            event_type=ev.event_type,
+            surface_op=ev.surface_op,
+            payload=(base_payload if idx == 0 else dict(ev.payload)),
             occurred_at="",
-        ),
-        *(
-            e
-            for e in surface
-            if not isinstance(retained_from, int) or e.seq >= retained_from
-        ),
+        )
+        for idx, ev in enumerate(raw_epoch_events)
+    ) + tuple(
+        e
+        for e in surface
+        if retained_from is not None
+        and e.seq >= retained_from
+        and e.surface_op != SurfaceOp.EPOCH
     )
     post_tokens = surface_token_estimate(
         post_surface, loop_cfg, session_id=sid, turn=turn, step=1

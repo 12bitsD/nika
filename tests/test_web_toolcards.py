@@ -521,12 +521,17 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
         "  preview: c.previewEl.textContent,\n"
         "};\n"
         "c.headToggle.onclick();\n"
-        "const expanded = c.open && !c.foot.classList.contains('hidden');\n"
+        "const collapsedOnce = !c.open && c.foot.classList.contains('hidden');\n"
         "c.update({ summary: '更新后的回执' });\n"
-        "const keptOpenAfterUpdate = c.open;\n"
-        "c.headToggle.onclick();\n"
-        "c.update({ summary: '再次更新' });\n"
         "const keptClosedAfterUpdate = !c.open;\n"
+        "c.headToggle.onclick();\n"
+        "const expandedAgain = c.open && !c.foot.classList.contains('hidden');\n"
+        "c.update({ summary: '再次更新' });\n"
+        "const keptOpenAfterUpdate = c.open;\n"
+        "const noSummary = new DispatchCard(fakeDoc, {});\n"
+        "noSummary.update({ status: 'running', goal: '无摘要目标' });\n"
+        "noSummary.update({ status: 'done', reportStatus: 'done', summary: '' });\n"
+        "const noSummaryOneLine = !noSummary.open && !noSummary.previewEl.classList.contains('hidden');\n"
         "const manual = new DispatchCard(fakeDoc, {});\n"
         "manual.update({ status: 'running', goal: 'g' });\n"
         "manual.headToggle.onclick();\n"
@@ -562,8 +567,9 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
         ");\n"
         "const histCard = feed.turns.get('h1').dispatchCard;\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  runningOpen, doneCollapsed, expanded, keptOpenAfterUpdate,\n"
-        "  keptClosedAfterUpdate, userCollapsedRunning,\n"
+        "  runningOpen, doneCollapsed, collapsedOnce, expandedAgain,\n"
+        "  keptOpenAfterUpdate, keptClosedAfterUpdate, noSummaryOneLine,\n"
+        "  userCollapsedRunning,\n"
         "  stayedCollapsedOnDone, decisionOpen, blockedOpen, blkAria,\n"
         "  blockedKeptCollapsed, blockedStillCollapsed,\n"
         "  histOpen: histCard.open, histPreview: histCard.previewEl.textContent,\n"
@@ -571,18 +577,20 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
     )
     assert out["runningOpen"] is True
     assert out["doneCollapsed"] == {
-        "open": False,
-        "cls": True,
-        "aria": "false",
-        "chev": "▸",
+        "open": True,
+        "cls": False,
+        "aria": "true",
+        "chev": "▾",
         "bodyHidden": True,
-        "footHidden": True,
-        "previewHidden": False,
+        "footHidden": False,
+        "previewHidden": True,
         "preview": "结果 已支持 Markdown 与 resolve_alias。 见文档 第二点",
     }
-    assert out["expanded"] is True
+    assert out["collapsedOnce"] is True
+    assert out["expandedAgain"] is True
     assert out["keptOpenAfterUpdate"] is True
     assert out["keptClosedAfterUpdate"] is True
+    assert out["noSummaryOneLine"] is True
     assert out["userCollapsedRunning"] is True
     assert out["stayedCollapsedOnDone"] is True
     assert out["decisionOpen"] is True
@@ -590,7 +598,7 @@ def test_dispatch_card_collapses_terminal_to_one_line() -> None:
     assert out["blkAria"] == "true"
     assert out["blockedKeptCollapsed"] is True
     assert out["blockedStillCollapsed"] is True
-    assert out["histOpen"] is False
+    assert out["histOpen"] is True
     assert out["histPreview"] == "历史回执"
 
 

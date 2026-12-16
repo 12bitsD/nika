@@ -1,6 +1,8 @@
 import { copyText } from './controls.js';
+import { planDispatchCardLayout } from './feed_provenance.js';
 import { smoothStreamingText } from './fence_tracker.js';
 import { MarkdownStreamView } from './stream_markdown.js';
+import { canStopTask } from './task_stop_state.js';
 import { TERMINAL_TASK_STATUS_SET } from './task_status.js';
 
 const GOAL_COLLAPSE_CHARS = 360;
@@ -116,18 +118,6 @@ function goalPreview(goal) {
   return text.slice(0, GOAL_COLLAPSE_CHARS).trimEnd() + '…';
 }
 
-const AUTO_COLLAPSE_STATUSES = new Set([
-  'done',
-  'failed',
-  'interrupted',
-  'stopped',
-  'handoff',
-]);
-
-function defaultOpenForStatus(key) {
-  return !AUTO_COLLAPSE_STATUSES.has(key);
-}
-
 const FENCE_DELIMITER_RE = /^\s{0,3}(?:`{3,}|~{3,})[^\n]*$/gm;
 const TABLE_DELIMITER_RE =
   /^\s*\|?\s*:?-{3,}:?\s*\|(?:\s*:?-{3,}:?\s*\|?)*\s*$/gm;
@@ -226,6 +216,7 @@ export class DispatchCard {
     this.detailRequested = false;
     this.disposed = false;
     this.open = true;
+    this.goalBodyOpen = true;
     this.userToggled = false;
     this.goalExpanded = false;
     this.extraExpanded = false;
@@ -309,7 +300,23 @@ export class DispatchCard {
     this.switchBtn.onclick = () => {
       this.hooks.onSwitch?.(this.state.specialist);
     };
-    this.head.append(this.headToggle, this.switchBtn);
+    this.stopBtn = makeEl(
+      doc,
+      'button',
+      'btn danger sm dispatch-stop-btn hidden',
+      '⏹ 停止',
+    );
+    this.stopBtn.type = 'button';
+    this.stopBtn.title = '只停止该分身任务（不影响同卡其他任务，文件改动不丢失）';
+    this.stopBtn.setAttribute('aria-label', '停止该分身任务');
+    this.stopBtn.onclick = (e) => {
+      e?.stopPropagation?.();
+      const key = normalizeDispatchStatus(this.state.status, this.state.reportStatus);
+      if (this.state.taskId && canStopTask(key)) {
+        this.hooks.onStopTask?.(this.state.taskId);
+      }
+    };
+    this.head.append(this.headToggle, this.stopBtn, this.switchBtn);
 
     this.subEl = makeEl(doc, 'div', 'dispatch-sub hidden');
     this.subDot = makeEl(doc, 'span', 'dispatch-sub-dot');
@@ -378,9 +385,22 @@ export class DispatchCard {
       'aria-controls',
       `dispatch-body-${cardId} dispatch-foot-${cardId}`,
     );
-    this.footLabel = makeEl(doc, 'span', 'dispatch-foot-label', '回执');
+    this.footTools = makeEl(doc, 'div', 'dispatch-foot-tools');
+    this.goalBodyBtn = makeEl(
+      doc,
+      'button',
+      'btn ghost sm dispatch-goal-body-btn hidden',
+      '查看目标与约束',
+    );
+    this.goalBodyBtn.type = 'button';
+    this.goalBodyBtn.onclick = () => {
+      this.goalBodyOpen = !this.goalBodyOpen;
+      this.renderBody();
+      this.renderFoot();
+    };
+    this.footTools.append(this.goalBodyBtn);
     this.summaryEl = makeEl(doc, 'div', 'dispatch-summary dispatch-md');
-    this.foot.append(this.footLabel, this.summaryEl);
+    this.foot.append(this.footTools, this.summaryEl);
 
     this.root.append(this.head, this.subEl, this.body, this.foot);
     this.render();
@@ -464,8 +484,20 @@ export class DispatchCard {
       next.queuePosition = 0;
       next.aheadCount = 0;
     }
-    if (nextStatus !== prevStatus && !this.userToggled) {
-      this.open = defaultOpenForStatus(nextStatus);
+    if (!this.userToggled) {
+      const hadSummary = Boolean(String(this.state.summary || '').trim());
+      const hasSummary = Boolean(String(next.summary || '').trim());
+      if (
+        nextStatus !== prevStatus ||
+        (TERMINAL.has(nextStatus) && hasSummary && !hadSummary)
+      ) {
+        const layout = planDispatchCardLayout({
+          status: nextStatus,
+          hasSummary,
+        });
+        this.open = layout.cardOpen;
+        this.goalBodyOpen = layout.goalOpen;
+      }
     }
     next.status = nextStatus;
     this.state = next;
@@ -695,6 +727,8 @@ export class DispatchCard {
       }
     } else if (key === 'running') {
       text = activity || '正在执行…';
+    } else if (key === 'stopped') {
+      text = `已停止 ${specialist || '分身'} · 文件改动保留在分身工作树`;
     }
     this.subEl.classList.toggle('hidden', !this.open || !text);
     this.subText.textContent = text;
@@ -767,11 +801,22 @@ export class DispatchCard {
     this.syncMarkdown('constraints', this.consEl, constraints);
     this.syncMarkdown('acceptance', this.accEl, acceptance);
     this.renderExtra();
+    const hasBody = Boolean(hasGoal || fileList.length || hasCons || hasAcc);
     this.body.classList.toggle(
       'hidden',
-      !this.open ||
-        (!hasGoal && fileList.length === 0 && !hasCons && !hasAcc),
+      !this.open || !this.goalBodyOpen || !hasBody,
     );
+    const key = normalizeDispatchStatus(
+      this.state.status,
+      this.state.reportStatus,
+    );
+    const showGoalBodyToggle =
+      this.open && TERMINAL.has(key) && hasBody;
+    this.goalBodyBtn.classList.toggle('hidden', !showGoalBodyToggle);
+    this.goalBodyBtn.textContent = this.goalBodyOpen
+      ? '收起目标与约束'
+      : '查看目标与约束';
+    this.goalBodyBtn.setAttribute('aria-expanded', String(this.goalBodyOpen));
   }
 
   renderFoot() {
@@ -806,6 +851,18 @@ export class DispatchCard {
     this.statusEl.classList.add(`status-${key}`);
     this.statusEl.textContent = statusText(status, reportStatus);
     this.switchBtn.classList.toggle('hidden', !specialist);
+    const stoppable = Boolean(this.state.taskId) && canStopTask(key);
+    this.stopBtn.classList.toggle('hidden', !stoppable);
+    if (stoppable) {
+      this.stopBtn.dataset.stopTask = this.state.taskId;
+      this.stopBtn.setAttribute('data-stop-task', this.state.taskId);
+    } else {
+      delete this.stopBtn.dataset.stopTask;
+      this.stopBtn.removeAttribute?.('data-stop-task');
+      if (this.stopBtn.attrs) {
+        delete this.stopBtn.attrs['data-stop-task'];
+      }
+    }
     const snippet = plainSnippet(
       String(summary || '').trim() ? summary : goal,
     );
