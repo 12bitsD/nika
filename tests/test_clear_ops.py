@@ -6,7 +6,7 @@ import asyncio
 import json
 import subprocess
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -904,7 +904,8 @@ async def test_clear_rejects_plan_need_decision_and_concurrent_locks(
         release.set()
         first_res = await first
         assert first_res["ok"] is True
-        assert clear_ops_mod.clear_lock_for(sid) is None
+        lock_after = clear_ops_mod.clear_lock_for(sid)
+        assert lock_after is None or not lock_after.locked()
     finally:
         await sched.close()
         await storage.close()
@@ -1669,7 +1670,8 @@ async def test_message_peer_clear_holds_maintenance_lock_until_enqueue(
 
         allow_enqueue.set()
         await asyncio.wait_for(review_call, timeout=5)
-        assert clear_lock_for(coder_sid) is None
+        lock_after = clear_lock_for(coder_sid)
+        assert lock_after is None or not lock_after.locked()
         tasks = [
             t
             for t in await sched._deps.ledger.list_tasks_for_thread(tk)
@@ -1726,6 +1728,322 @@ async def test_clear_epoch_marks_trigger_and_does_not_increment_hud_compactions(
             output_reserve=4096,
         )
         assert snap["totals"]["compactions"] == 0
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_purges_in_memory_actor_inbox_steer(
+    tmp_path: Path,
+) -> None:
+    """R2-P1-1: SessionActor.inbox steer from a cancelled turn must not leak post-clear."""
+    from nextloop import CandidateRequest, FinishReason, ModelResponse
+
+    started = asyncio.Event()
+    seen_prompts: list[str] = []
+    calls = 0
+
+    class _Provider:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            nonlocal calls
+            calls += 1
+            seen_prompts.append("\n".join(m.content for m in request.messages))
+            if calls == 1:
+                started.set()
+                await asyncio.Event().wait()
+            return ModelResponse(content="fresh", finish_reason=FinishReason.STOP)
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, _Provider(), NikaToolRuntime(), packs=_packs())
+    )
+    tk = "web:clear_inbox_leak"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_inbox",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="first turn",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        sid = task.session_id
+        sched._runs.ensure_task(task)
+        await asyncio.wait_for(started.wait(), timeout=5)
+        accepted = await sched._loop.steer(sid, "OLD_STEER_SECRET", input_id="st_secret")
+        assert accepted is True
+        await sched.stop(tk)
+        await sched._runs.wait_exit(task.task_id, timeout_s=5.0)
+        actor = sched._loop._actors.get(sid)
+        assert actor is not None and actor.inbox, "steer should still sit in actor.inbox"
+
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is True, res
+        assert actor.inbox == [], "in-memory actor inbox steer survived /clear"
+
+        t2 = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_inbox2",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.DISPATCH,
+                specialist="coder",
+                depth=0,
+                prompt="second turn after clear",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._run_turn(t2, "ev_inbox2")
+        assert len(seen_prompts) >= 2
+        assert "OLD_STEER_SECRET" not in seen_prompts[-1]
+        assert "second turn after clear" in seen_prompts[-1]
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_lock_is_resident_never_popped_while_waiters_queued(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """R2-P1-2: release-then-pop lets a queued turn waiter race the next /clear."""
+    import nika.runtime.clear_ops as clear_ops_mod
+
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_lock_pop_race"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        sid = await _seed_done_specialist(sched, tk, "coder")
+
+        from nika.runtime.clear_ops import clear_resident_session
+
+        # Clear A holds the real session maintenance lock.
+        cm = clear_resident_session(sched, thread_key=tk, specialist="coder")
+        await cm.__aenter__()
+
+        # Clear B has resolved thread metadata and is about to look up the lock.
+        b_ready = asyncio.Event()
+        release_b_lookup = asyncio.Event()
+        real_agent = sched._deps.ledger.get_latest_card_agent
+
+        async def _paused_agent(t: str, role: str) -> Any:
+            res = await real_agent(t, role)
+            if not b_ready.is_set():
+                b_ready.set()
+                await release_b_lookup.wait()
+            return res
+
+        monkeypatch.setattr(
+            sched._deps.ledger, "get_latest_card_agent", _paused_agent
+        )
+        b_entered = asyncio.Event()
+        allow_b = asyncio.Event()
+        overlap = False
+        b_active = False
+        real_execute = clear_ops_mod._execute_clear
+
+        async def _slow_b(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            nonlocal overlap, b_active
+            b_active = True
+            b_entered.set()
+            await allow_b.wait()
+            b_active = False
+            return await real_execute(*args, **kwargs)
+
+        monkeypatch.setattr(clear_ops_mod, "_execute_clear", _slow_b)
+        b_task = asyncio.create_task(
+            clear_for_session(sched, thread_key=tk, specialist="coder")
+        )
+        await asyncio.wait_for(b_ready.wait(), timeout=5)
+
+        # Turn waiter W queues on A's lock (critical section inside the lock).
+        async def _waiter() -> None:
+            nonlocal overlap
+            lock = clear_lock_for(sid)
+            assert lock is not None
+            async with lock:
+                await asyncio.sleep(0.02)
+                if b_active:
+                    overlap = True
+
+        w_task = asyncio.create_task(_waiter())
+        await asyncio.sleep(0.02)
+
+        # Wake B first, then release A (which schedules W after B).
+        release_b_lookup.set()
+        await cm.__aexit__(None, None, None)
+        await asyncio.wait_for(b_entered.wait(), timeout=5)
+        await asyncio.sleep(0.03)
+        allow_b.set()
+        await b_task
+        await asyncio.wait_for(w_task, timeout=5)
+        assert not overlap, (
+            "turn waiter W woke from popped lock1 and ran concurrently with clear B on lock2"
+        )
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_precreated_child_not_orphaned_on_cancel_and_replay_is_idempotent(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """R2-P1-3: cancel before ensure_task must not strand a QUEUED child; replay must not re-clear."""
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    runtime = NikaToolRuntime()
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), runtime, packs=_packs())
+    )
+    tk = "web:clear_precreated_orphan"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        await _seed_done_specialist(sched, tk, "coder")
+        main_task = await sched._deps.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="ev_m_orph",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="main",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        await sched._deps.ledger.set_task_status(main_task.task_id, TaskStatus.DONE)
+        ident = SessionIdentity(
+            session_id=main_task.session_id,
+            task_id=main_task.task_id,
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+            depth=0,
+        )
+        scoped = runtime.scope(ident, frozenset({"message_peer"}))
+        coder_sid = (
+            await sched._deps.ledger.get_latest_card_agent(tk, "coder")
+        ).session_id  # type: ignore[union-attr]
+
+        # 1) Crash/cancel right after clear+enqueue, before RunQueue.ensure_task.
+        orig_emit_task_started = sched._emit_task_started
+
+        async def _boom(*args: Any, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(sched, "_emit_task_started", _boom)
+        with suppress(asyncio.CancelledError):
+            await scoped.execute(
+                ToolCall(
+                    "tc_orph",
+                    "message_peer",
+                    '{"specialist":"coder","message":"review 1","clear_context":true}',
+                ),
+                {"specialist": "coder", "message": "review 1", "clear_context": True},
+                session_id=main_task.session_id,
+                turn=1,
+                step=1,
+                cancel=asyncio.Event(),
+            )
+        stranded = await sched._deps.ledger.get_active_session_task(coder_sid)
+        assert stranded is None, f"precreated child left stranded open: {stranded}"
+
+        # 2) Successful dispatch, then replay same (parent_task_id, origin_call_id):
+        # must NOT clear the child's newly produced context.
+        monkeypatch.setattr(
+            sched, "_emit_task_started", orig_emit_task_started
+        )
+        runtime.bind_session(ident)
+        out1 = await scoped.execute(
+            ToolCall(
+                "tc_idem",
+                "message_peer",
+                '{"specialist":"coder","message":"review 2","clear_context":true}',
+                operation_id="op_idem",
+            ),
+            {"specialist": "coder", "message": "review 2", "clear_context": True},
+            session_id=main_task.session_id,
+            turn=1,
+            step=2,
+            cancel=asyncio.Event(),
+        )
+        await sched.drain()
+        runtime.bind_session(ident)
+        seq_after_child = (await storage.store.load_recovery(coder_sid))[-1].seq
+        out2 = await scoped.execute(
+            ToolCall(
+                "tc_idem",
+                "message_peer",
+                '{"specialist":"coder","message":"review 2","clear_context":true}',
+                operation_id="op_idem",
+            ),
+            {"specialist": "coder", "message": "review 2", "clear_context": True},
+            session_id=main_task.session_id,
+            turn=1,
+            step=2,
+            cancel=asyncio.Event(),
+        )
+        assert getattr(out1, "is_error", False) is False
+        assert getattr(out2, "is_error", False) is False
+        assert (await storage.store.load_recovery(coder_sid))[-1].seq == seq_after_child, (
+            "idempotent replay of message_peer(clear_context=True) wiped new context"
+        )
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_clear_normal_path_single_recovery_read_and_single_write_txn(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """R2-P1/P2-4: normal clear must read recovery once and write in one transaction."""
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(
+            storage, StaticModelProvider(), NikaToolRuntime(), packs=_packs()
+        )
+    )
+    tk = "web:clear_io_count"
+    try:
+        await sched._deps.ledger.ensure_thread(tk, "web")
+        await _seed_done_specialist(sched, tk, "coder")
+        reads = 0
+        writes = 0
+        real_load = storage.store.load_recovery
+        real_attach = storage.store.attach_writer_checked
+
+        async def _count_load(session_id: str) -> Any:
+            nonlocal reads
+            reads += 1
+            return await real_load(session_id)
+
+        async def _count_attach(*args: Any, **kwargs: Any) -> Any:
+            nonlocal writes
+            writes += 1
+            return await real_attach(*args, **kwargs)
+
+        monkeypatch.setattr(storage.store, "load_recovery", _count_load)
+        monkeypatch.setattr(storage.store, "attach_writer_checked", _count_attach)
+        res = await clear_for_session(sched, thread_key=tk, specialist="coder")
+        assert res["ok"] is True, res
+        assert reads == 1, f"expected 1 load_recovery on write path, got {reads}"
+        assert writes == 1, f"expected 1 write transaction, got {writes}"
     finally:
         await sched.close()
         await storage.close()

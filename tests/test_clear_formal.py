@@ -11,7 +11,8 @@ Verification scopes:
 - [本次轨迹已核验] Production co-simulation against real `NikaScheduler`,
   `NikaLedger`, `RunQueue`, and `SQLiteEventStore`, calling the shipped
   `clear_for_session`, `scheduler._await_compact_idle`, and runner cancel/wait
-  paths, with `monkeypatch`-injected production mutants that must fail.
+  paths, with 7 `monkeypatch`-injected production mutants (including lock-pop
+  on release and retained `SessionActor.inbox`) that must all fail.
 """
 
 from __future__ import annotations
@@ -90,6 +91,8 @@ class _Design:
     precas_recheck: bool = True
     recover_orphans: bool = True
     empty_surface_for_epoch: bool = True
+    pop_lock_on_release: bool = False
+    purge_actor_inbox: bool = True
 
 
 FIXED_DESIGN = _Design()
@@ -120,6 +123,7 @@ class _ClearState:
     clear_seq_snapshot: int = 0
     clear_requested: bool = False
     cleared_once: bool = False
+    clears: int = 0
     # Mechanically observed runtime outcomes (checked by check_invariants)
     turn_write_failed: bool = False
     review_saw_old_ctx: bool = False
@@ -127,6 +131,12 @@ class _ClearState:
     orphan_clear_rejected: bool = False
     working_ctx_leaked: bool = False
     duplicate_turn_end: bool = False
+    lock_gen: int = 0
+    waiter_lock_gen: int = -1
+    turn_in_maint_cs: bool = False
+    turn_held_lock_gen: int = -1
+    actor_inbox_stale: bool = False
+    inbox_leaked_post_clear: bool = False
 
 
 def check_invariants(st: _ClearState) -> list[str]:
@@ -146,6 +156,10 @@ def check_invariants(st: _ClearState) -> list[str]:
         bad.append("I_liveness:idle_peer_clear_blocked_by_main_active_task")
     if st.orphan_clear_rejected:
         bad.append("I_liveness:orphan_pending_state_permanently_blocks_clear")
+    if st.inbox_leaked_post_clear:
+        bad.append("I_inbox:resident_actor_steer_leaked_after_clear")
+    if st.turn_in_maint_cs and st.clear_stage != "none":
+        bad.append("I_lock:maintenance_lock_double_held")
     return bad
 
 
@@ -180,12 +194,63 @@ def transitions(st: _ClearState, d: _Design) -> list[tuple[_ClearState, str]]:
             (replace(st, db_open="running", turn_task=st.db_task), "claim_queued_task")
         )
 
+    # --- Steer arrives while turn is running (lands in SQLite + SessionActor.inbox) ---
+    if st.runner == "running" and not st.actor_inbox_stale and bounded:
+        out.append(
+            (
+                replace(st, actor_inbox_stale=True, pending_inputs=True, seq=st.seq + 1),
+                "steer_running_turn",
+            )
+        )
+
+    # --- Turn/recovery prepares to attach and queues on clear A's lock ---
+    if (
+        st.clear_stage == "preflight"
+        and st.runner == "idle"
+        and not st.turn_in_maint_cs
+        and st.waiter_lock_gen == -1
+    ):
+        out.append(
+            (replace(st, waiter_lock_gen=st.lock_gen), "turn_waiter_queues_on_lock")
+        )
+    if (
+        st.waiter_lock_gen != -1
+        and st.clear_stage == "none"
+        and st.runner == "idle"
+    ):
+        out.append(
+            (
+                replace(
+                    st,
+                    turn_in_maint_cs=True,
+                    turn_held_lock_gen=st.waiter_lock_gen,
+                    waiter_lock_gen=-1,
+                ),
+                "turn_enters_maintenance_cs",
+            )
+        )
+    if st.turn_in_maint_cs:
+        out.append(
+            (
+                replace(st, turn_in_maint_cs=False, turn_held_lock_gen=-1),
+                "turn_exits_maintenance_cs",
+            )
+        )
+
+    # A waiter on a popped (stale-generation) lock is not serialized with the
+    # next clear that created a new lock object.
+    waiter_on_live_lock = st.waiter_lock_gen in (-1, st.lock_gen)
+
     # --- Turn attaches writer lease (before appending INPUT_ACCEPTED/TURN_START) ---
     if (
         st.db_open == "running"
         and st.runner == "idle"
         and bounded
-        and (not d.lock_wait_before_attach or st.clear_stage == "none")
+        and (
+            not d.lock_wait_before_attach
+            or st.clear_stage == "none"
+            or not waiter_on_live_lock
+        )
     ):
         saw_old = st.old_ctx if st.turn_task == "T_review" else False
         out.append(
@@ -196,6 +261,7 @@ def transitions(st: _ClearState, d: _Design) -> list[tuple[_ClearState, str]]:
                     turn_epoch=st.store_epoch + 1,
                     store_epoch=st.store_epoch + 1,
                     review_saw_old_ctx=st.review_saw_old_ctx or saw_old,
+                    waiter_lock_gen=-1,
                 ),
                 "turn_attach_writer",
             )
@@ -301,7 +367,16 @@ def transitions(st: _ClearState, d: _Design) -> list[tuple[_ClearState, str]]:
         )
 
     # --- /clear entry: acquire maintenance lock & check target idleness ---
-    if st.clear_stage == "none" and not st.cleared_once:
+    clear_blocked_by_live_turn_lock = (
+        d.lock_wait_before_attach
+        and st.turn_in_maint_cs
+        and st.turn_held_lock_gen == st.lock_gen
+    )
+    if (
+        st.clear_stage == "none"
+        and st.clears < 2
+        and not clear_blocked_by_live_turn_lock
+    ):
         busy, false_pos = _busy_for_target(st, d) if d.idle_guard else (False, False)
         if busy:
             out.append(
@@ -313,7 +388,12 @@ def transitions(st: _ClearState, d: _Design) -> list[tuple[_ClearState, str]]:
         else:
             out.append(
                 (
-                    replace(st, clear_stage="preflight", clear_seq_snapshot=st.seq),
+                    replace(
+                        st,
+                        clear_stage="preflight",
+                        clear_seq_snapshot=st.seq,
+                        lock_gen=max(1, st.lock_gen),
+                    ),
                     "clear_preflight",
                 )
             )
@@ -375,7 +455,18 @@ def transitions(st: _ClearState, d: _Design) -> list[tuple[_ClearState, str]]:
         if can_attempt_cas:
             if st.seq != st.clear_seq_snapshot:
                 out.append(
-                    (replace(st, clear_stage="none"), "clear_cas_conflict_abort")
+                    (
+                        replace(
+                            st,
+                            clear_stage="none",
+                            lock_gen=(
+                                st.lock_gen + 1
+                                if d.pop_lock_on_release and st.lock_gen < 3
+                                else st.lock_gen
+                            ),
+                        ),
+                        "clear_cas_conflict_abort",
+                    )
                 )
             elif d.delete_rows:
                 out.append(
@@ -399,14 +490,25 @@ def transitions(st: _ClearState, d: _Design) -> list[tuple[_ClearState, str]]:
                 committed = replace(
                     st,
                     clear_stage="none",
+                    lock_gen=(
+                        st.lock_gen + 1
+                        if d.pop_lock_on_release and st.lock_gen < 3
+                        else st.lock_gen
+                    ),
                     store_epoch=st.store_epoch + 1,
                     seq=st.seq + 1,
                     old_ctx=False,
                     working_ctx=False,
                     working_ctx_leaked=st.working_ctx_leaked or leaked,
                     cleared_once=True,
+                    clears=st.clears + 1,
                     clear_requested=True,
                     turn_end_committed=False,
+                    actor_inbox_stale=(
+                        st.actor_inbox_stale if not d.purge_actor_inbox else False
+                    ),
+                    inbox_leaked_post_clear=st.inbox_leaked_post_clear
+                    or (st.actor_inbox_stale and not d.purge_actor_inbox),
                 )
                 if d.rotate_sid:
                     out.append(
@@ -496,6 +598,14 @@ MUTANT_DESIGNS: dict[str, tuple[_Design, str]] = {
     "D7_leak_working_context": (
         replace(FIXED_DESIGN, empty_surface_for_epoch=False),
         "I_surface:working_context_resurrected_after_epoch",
+    ),
+    "D8_pop_lock_on_release": (
+        replace(FIXED_DESIGN, pop_lock_on_release=True),
+        "I_lock:maintenance_lock_double_held",
+    ),
+    "D9_keep_actor_inbox": (
+        replace(FIXED_DESIGN, purge_actor_inbox=False),
+        "I_inbox:resident_actor_steer_leaked_after_clear",
     ),
 }
 
@@ -855,6 +965,8 @@ async def _cosim_clear_while_cancelled_runner_unwinds(
         "pass_surface_to_compaction_events",
         "no_clear_lock_wait_for_turn",
         "no_runner_exit_guard",
+        "pop_lock_on_release",
+        "keep_actor_inbox",
     ],
 )
 async def test_production_mutant_injection_breaks_invariants(
@@ -871,11 +983,16 @@ async def test_production_mutant_injection_breaks_invariants(
     elif mutant == "thread_active_task_busy_guard":
         real_guard = clear_ops_mod._target_session_state_code
 
-        async def _thread_busy(scheduler: Any, thread_key: str, sid: str) -> str | None:
-            thread = await scheduler._deps.ledger.get_thread(thread_key)
+        async def _thread_busy(scheduler: Any, sid: str) -> str | None:
+            task = await scheduler._deps.ledger.get_task_by_session(sid)
+            thread = (
+                await scheduler._deps.ledger.get_thread(task.thread_key)
+                if task is not None
+                else None
+            )
             if thread is not None and thread.active_task_id:
                 return "session_busy"
-            return await real_guard(scheduler, thread_key, sid)
+            return await real_guard(scheduler, sid)
 
         monkeypatch.setattr(clear_ops_mod, "_target_session_state_code", _thread_busy)
         with pytest.raises(AssertionError):
@@ -942,3 +1059,47 @@ async def test_production_mutant_injection_breaks_invariants(
             await _cosim_clear_while_cancelled_runner_unwinds(
                 tmp_path / "m5", monkeypatch
             )
+
+    elif mutant == "pop_lock_on_release":
+        from contextlib import asynccontextmanager
+
+        real_cm = clear_ops_mod.clear_resident_session
+
+        @asynccontextmanager
+        async def _popping_cm(*args: Any, **kwargs: Any) -> Any:
+            async with real_cm(*args, **kwargs) as res:
+                yield res
+            # Defect: release-then-pop while waiters may still be queued.
+            for sid in list(clear_ops_mod._CLEAR_LOCKS):
+                lock = clear_ops_mod._CLEAR_LOCKS[sid]
+                if not lock.locked():
+                    clear_ops_mod._CLEAR_LOCKS.pop(sid, None)
+
+        monkeypatch.setattr(clear_ops_mod, "clear_resident_session", _popping_cm)
+        from tests.test_clear_ops import (
+            test_clear_lock_is_resident_never_popped_while_waiters_queued as race_test,
+        )
+
+        with pytest.raises(AssertionError):
+            await race_test(tmp_path / "m6", monkeypatch)
+
+    elif mutant == "keep_actor_inbox":
+        from nextloop.driver import SessionActor
+
+        class _UnClearableList(list[tuple[str, str]]):
+            def clear(self) -> None:
+                return None
+
+        real_actor_init = SessionActor.__init__
+
+        def _leaky_actor_init(self: Any, *a: Any, **kw: Any) -> None:
+            real_actor_init(self, *a, **kw)
+            self.inbox = _UnClearableList()
+
+        monkeypatch.setattr(SessionActor, "__init__", _leaky_actor_init)
+        from tests.test_clear_ops import (
+            test_clear_purges_in_memory_actor_inbox_steer as inbox_test,
+        )
+
+        with pytest.raises(AssertionError):
+            await inbox_test(tmp_path / "m7")
