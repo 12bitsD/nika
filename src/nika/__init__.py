@@ -1,4 +1,4 @@
-from .contracts import (
+from nika.contracts import (
     EXPECTED_EVENT_SCHEMA,
     EXPECTED_NEXTLOOP_API,
     IngressEnvelope,

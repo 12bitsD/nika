@@ -83,10 +83,13 @@ def _run_verify(
     )
 
 
-def test_tests_do_not_import_via_tests_package_prefix() -> None:
-    """verify.sh runs $VENV_BIN/pytest (repo root not on sys.path), so tests
-    must import helpers via `support` like the rest of the suite."""
-    needle = "from " + "tests."
+def test_tests_import_shared_helpers_via_tests_support_package() -> None:
+    """After the package layout move, tests/ is a package (tests/__init__.py)
+    and shared helpers live in tests/support/, so test modules import them as
+    `from tests.support import ...` rather than bare `support`."""
+    assert (REPO_ROOT / "tests" / "__init__.py").is_file()
+    assert (REPO_ROOT / "tests" / "support" / "__init__.py").is_file()
+    needle = "from " + "support import"
     offenders = [
         str(p.relative_to(REPO_ROOT))
         for p in sorted((REPO_ROOT / "tests").glob("test_*.py"))

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def _groups_prelude() -> str:
@@ -422,8 +422,8 @@ process.stdout.write(JSON.stringify({
 
 
 def test_mobile_sheet_menu_and_always_visible_action_css() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
-    html = (REPO_ROOT / "src/nika/static/index.html").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
+    html = (REPO_ROOT / "src/nika/web/static/index.html").read_text(encoding="utf-8")
     mobile_block = css.split("@media (max-width: 760px)", 1)[1]
     assert 'id="newGroupBtn"' in html and 'title="新建分组"' in html
     assert 'id="mNewGroupBtn"' in html
@@ -606,7 +606,7 @@ process.stdout.write(JSON.stringify({
 
 
 def test_menu_svg_click_aria_scroll_dismiss_and_superseded_rollback() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     assert "max-height: min(70vh, 420px)" in css
     out = _run_node(
         _groups_prelude()

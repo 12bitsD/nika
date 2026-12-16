@@ -16,17 +16,19 @@ import urllib.parse
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import websockets
 
-CHROMIUM = "/usr/bin/chromium"
+from tests.support.browser import chromium_bin, spawn_chromium
+
+CHROMIUM = chromium_bin()
 REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
 PASSWORD = "cdp-pass-31"
 
 pytestmark = pytest.mark.skipif(
-    not Path(CHROMIUM).exists(), reason="headless chromium unavailable"
+    CHROMIUM is None, reason="headless chromium unavailable"
 )
 
 _SERVER_SCRIPT = r"""
@@ -46,14 +48,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from nika.auth import SingleUserAuth
+from nika.web.auth import SingleUserAuth
 from nika.contracts import (
     IngressEnvelope, IngressSource, ReplyKind, ReplyTarget,
 )
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.storage.db import NikaLedger
+from nika.runtime.events import OutputEventBus
+from nika.im.feishu import FeishuAdapter
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 async def main() -> None:
@@ -75,7 +77,9 @@ async def main() -> None:
     drop_now = asyncio.Event()
 
     async def app(scope, receive, send):
-        if scope["type"] == "http" and scope["path"] == "/api/events":
+        if scope["type"] == "http" and (
+            scope["path"] == "/api/events" or scope["path"].endswith("/events")
+        ):
             async def guarded_send(message):
                 if drop_now.is_set() and message["type"] == "http.response.body":
                     raise OSError("simulated network drop")
@@ -185,7 +189,7 @@ async def main() -> None:
         if op == "drop_sse":
             drop_now.set()
             await bus.emit(
-                thread_key="web:netprobe",
+                thread_key="web:default",
                 task_id="",
                 session_id="",
                 specialist="main",
@@ -210,10 +214,9 @@ async def main() -> None:
             return JSONResponse({"trace": traceback.format_exc()}, status_code=500)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    sock.close()
-    Path(port_file).write_text(str(port))
     cfg = uvicorn.Config(
         app,
         host="127.0.0.1",
@@ -224,8 +227,9 @@ async def main() -> None:
     )
     inner.router.routes.insert(0, Route("/__test_ctl", ctl, methods=["POST"]))
     server = uvicorn.Server(cfg)
+    Path(port_file).write_text(str(port))
     try:
-        await server.serve()
+        await server.serve(sockets=[sock])
     finally:
         await ledger.close()
 
@@ -289,26 +293,6 @@ def _start_server(db_path: Path, port_file: Path, env: dict[str, str]) -> Any:
     )
 
 
-def _start_chromium(profile: Path) -> subprocess.Popen[str]:
-    return subprocess.Popen(
-        [
-            CHROMIUM,
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--remote-debugging-port=0",
-            f"--user-data-dir={profile}",
-            "--window-size=1280,900",
-            "about:blank",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-
-
 def _login_cookie(base: str) -> str:
     login_req = urllib.request.Request(
         f"{base}auth/login",
@@ -317,7 +301,7 @@ def _login_cookie(base: str) -> str:
         method="POST",
     )
     with urllib.request.urlopen(login_req, timeout=10) as resp:
-        return resp.headers["Set-Cookie"].split(";", 1)[0]
+        return str(resp.headers["Set-Cookie"]).split(";", 1)[0]
 
 
 async def _ctl(port: int, payload: dict[str, Any]) -> dict[str, Any]:
@@ -339,7 +323,7 @@ def _http_ctl(port: int, payload: dict[str, Any]) -> dict[str, Any]:
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode())
+            return cast(dict[str, Any], json.loads(resp.read().decode()))
     except urllib.error.HTTPError as exc:
         raise RuntimeError(exc.read().decode()) from exc
 
@@ -387,7 +371,7 @@ class CDPClient:
         msg = await asyncio.wait_for(fut, timeout=20)
         if "error" in msg:
             raise RuntimeError(f"{method}: {msg['error']}")
-        return msg.get("result", {})
+        return cast(dict[str, Any], msg.get("result", {}))
 
     async def close(self) -> None:
         self._reader.cancel()
@@ -506,6 +490,21 @@ async def _run_cdp_suite() -> None:
                 raise TimeoutError("server port file timeout")
             await asyncio.sleep(0.05)
         port = int(port_file.read_text().strip())
+        # Wait until uvicorn actually accepts connections on the published port.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                _r, _w = await asyncio.open_connection("127.0.0.1", port)
+            except OSError as exc:
+                if server_proc.poll() is not None:
+                    raise RuntimeError("server exited before listening") from exc
+                if time.monotonic() > deadline:
+                    raise TimeoutError("server listen timeout") from exc
+                await asyncio.sleep(0.05)
+            else:
+                _w.close()
+                await _w.wait_closed()
+                break
         base = f"http://127.0.0.1:{port}/"
 
         # Authenticate via real login endpoint before opening browser tabs.
@@ -513,16 +512,9 @@ async def _run_cdp_suite() -> None:
         cookie_name, cookie_val = cookie.split("=", 1)
 
         prof = tmp / "chrome-profile"
-        chrome_proc = await asyncio.to_thread(_start_chromium, prof)
-        ws_url = ""
-        deadline = time.monotonic() + 15
-        assert chrome_proc.stderr is not None
-        while time.monotonic() < deadline:
-            line = chrome_proc.stderr.readline()
-            if "DevTools listening on " in line:
-                ws_url = line.split("DevTools listening on ", 1)[1].strip()
-                break
-        assert ws_url, "Chromium DevTools ws URL missing"
+        chrome_proc, ws_url = await asyncio.to_thread(
+            spawn_chromium, prof, window_size="1280,900"
+        )
 
         async with websockets.connect(ws_url, max_size=64 * 1024 * 1024) as ws:
             cdp = CDPClient(ws)
@@ -540,6 +532,7 @@ async def _run_cdp_suite() -> None:
                             "name": cookie_name,
                             "value": cookie_val,
                             "url": base,
+                            "expires": int(time.time()) + 3600,
                         }
                     ]
                 },
@@ -631,6 +624,7 @@ async def _run_cdp_suite() -> None:
                     "uploadThroughput": 0,
                 },
             )
+            es_before = await tab2.eval("window.__sseUrls.length")
             await _ctl(port, {"op": "drop_sse"})
             missed = []
             for idx, tk in enumerate(("web:off1", "web:off2", "web:off3")):
@@ -647,7 +641,11 @@ async def _run_cdp_suite() -> None:
                         },
                     ))["seq"]
                 )
-            await asyncio.sleep(5.0)
+            await tab2.wait_for(
+                f"window.__sseUrls.length > {es_before}",
+                timeout_sec=6.0,
+                desc="offline SSE reconnect attempt",
+            )
             assert await tab2.eval("window.__notifyLog.length") == baseline
             await tab2.call(
                 "Network.emulateNetworkConditions",
@@ -891,6 +889,7 @@ async def _run_cdp_suite() -> None:
             ) is False
 
             # ---------------- P22: 600 text_delta zero divider DOM / extra layout
+
             perf_turns = (await _ctl(
                 port, {"op": "seed_turns", "tk": "web:perf31", "count": 6}
             ))["turns"]
@@ -905,20 +904,161 @@ async def _run_cdp_suite() -> None:
                     "seq": perf_turns[2]["last_seq"],
                 },
             )
+            await _ctl(
+                port,
+                {
+                    "op": "seed_turns",
+                    "tk": "web:perfcontrol",
+                    "count": 6,
+                },
+            )
+            await _ctl(
+                port,
+                {
+                    "op": "mark_read",
+                    "tk": "web:perfcontrol",
+                    "seq": 10**9,
+                },
+            )
 
-            async def run_burst(tk_hash: str, eid: str) -> tuple[float, int]:
-                tk = urllib.parse.unquote(tk_hash)
-                tab = await _open_tab(cdp, base + "#" + tk_hash)
-                if tk == "web%3Aperf31":
-                    await tab.wait_for(
+            # Open the measurement tab BEFORE closing earlier leader/probe tabs:
+            # closing the last open tab lets Chromium tear down the in-memory
+            # session storage partition on Linux.
+            perf_tab = await _open_tab(cdp, base + "#web%3Aperfbase")
+            for aux in (tab2, tab3):
+                await cdp.call(
+                    "Target.closeTarget", {"targetId": aux.target_id}
+                )
+            await perf_tab.call("Page.bringToFront")
+            await perf_tab.call("Performance.enable")
+            await perf_tab.eval(
+                """(async () => {
+                  const { UnreadController } = await import('/static/unread.js');
+                  if (!UnreadController.prototype.__cdpWrapped) {
+                    UnreadController.prototype.__cdpWrapped = true;
+                    const origSync = UnreadController.prototype.syncDivider;
+                    const origLive = UnreadController.prototype.onLiveEvent;
+                    window.__syncDuringDelta = 0;
+                    UnreadController.prototype.syncDivider = function(...a) {
+                      if (window.__inDelta) window.__syncDuringDelta++;
+                      return origSync.apply(this, a);
+                    };
+                    UnreadController.prototype.onLiveEvent = function(tk, ev, feed) {
+                      if (ev && ev.kind === 'text_delta') {
+                        window.__inDelta = true;
+                        try { return origLive.call(this, tk, ev, feed); }
+                        finally { window.__inDelta = false; }
+                      }
+                      return origLive.call(this, tk, ev, feed);
+                    };
+                  }
+                  window.__forceLayoutProbe = false;
+                  return true;
+                })()"""
+            )
+
+            def _metric(metrics: list[dict[str, Any]], name: str) -> float:
+                return next(
+                    (m["value"] for m in metrics if m["name"] == name),
+                    0.0,
+                )
+
+            async def _settle_frames(ms: int = 50) -> None:
+                await perf_tab.eval(
+                    "new Promise(r => requestAnimationFrame("
+                    f"() => requestAnimationFrame(() => setTimeout(r, {ms}))))"
+                )
+
+            async def _wait_render_quiet() -> None:
+                """Wait until DOM mutations and Blink layouts stop for ~360ms."""
+                await perf_tab.eval(
+                    """(() => {
+                      window.__quietMutCount = 0;
+                      window.__quietObs?.disconnect();
+                      window.__quietObs = new MutationObserver((l) => {
+                        window.__quietMutCount += l.length;
+                      });
+                      window.__quietObs.observe(document.body, {
+                        childList: true, subtree: true, attributes: true, characterData: true,
+                      });
+                    })()"""
+                )
+                prev: tuple[float, int] | None = None
+                stable = 0
+                for _ in range(40):
+                    await asyncio.sleep(0.12)
+                    lc = _metric(
+                        (await perf_tab.call("Performance.getMetrics"))["metrics"],
+                        "LayoutCount",
+                    )
+                    mc = int(await perf_tab.eval("window.__quietMutCount"))
+                    cur = (lc, mc)
+                    stable = stable + 1 if cur == prev else 0
+                    prev = cur
+                    if stable >= 3:
+                        break
+                await perf_tab.eval("window.__quietObs?.disconnect()")
+
+            async def run_burst(
+                tk: str, eid: str, *, force_layout: bool = False
+            ) -> tuple[float, int]:
+                await perf_tab.eval(
+                    f"location.hash = {('#' + urllib.parse.quote(tk, safe=''))!r}"
+                )
+                await perf_tab.wait_for(
+                    "document.querySelectorAll('#feed .turn').length >= 6",
+                    desc=f"{tk} seeded turns rendered",
+                )
+                if tk == "web:perf31":
+                    await perf_tab.wait_for(
                         "Boolean(document.querySelector('.unread-divider'))",
                         desc="perf31 divider shown",
                     )
-                await tab.eval(
+                # Warm up streaming markdown pipeline and font caches so both
+                # paired runs start from the same steady rendering state.
+                warm = await _ctl(
+                    port,
+                    {"op": "new_task", "tk": tk, "event_id": eid + "_warm"},
+                )
+                await perf_tab.wait_for(
+                    f"Boolean(document.querySelector('.turn[data-task-id="
+                    f"\"{warm['task_id']}\"]'))",
+                    desc="warmup turn created",
+                )
+                await _ctl(
+                    port,
+                    {
+                        "op": "emit_burst",
+                        "tk": tk,
+                        "task_id": warm["task_id"],
+                        "session_id": warm["session_id"],
+                        "count": 50,
+                    },
+                )
+                await perf_tab.wait_for(
+                    f"document.querySelector('.turn[data-task-id="
+                    f"\"{warm['task_id']}\"]').textContent.length >= 300",
+                    desc="warmup burst rendered",
+                )
+                await perf_tab.eval(
+                    "document.fonts && document.fonts.ready ? document.fonts.ready : null"
+                )
+                await _settle_frames(80)
+
+                task_info = await _ctl(
+                    port, {"op": "new_task", "tk": tk, "event_id": eid}
+                )
+                await perf_tab.wait_for(
+                    f"Boolean(document.querySelector('.turn[data-task-id="
+                    f"\"{task_info['task_id']}\"]'))",
+                    desc="streaming turn created",
+                )
+                await perf_tab.eval(
                     """(() => {
                       const feed = document.getElementById('feed');
                       feed.dispatchEvent(new WheelEvent('wheel', { deltaY: -200 }));
-                      feed.scrollTop = Math.max(0, feed.scrollTop - 120);
+                      feed.scrollTop = 0;
+                      window.__dividerObserver?.disconnect();
                       window.__dividerMutations = 0;
                       const mo = new MutationObserver((list) => {
                         for (const m of list) {
@@ -930,106 +1070,111 @@ async def _run_cdp_suite() -> None:
                         }
                       });
                       mo.observe(feed, { childList: true, subtree: true, attributes: true });
-                      return true;
-                    })()"""
-                )
-                await tab.eval(
-                    """(async () => {
-                      const { UnreadController } = await import('/static/unread.js');
-                      if (!UnreadController.prototype.__cdpWrapped) {
-                        UnreadController.prototype.__cdpWrapped = true;
-                        const origSync = UnreadController.prototype.syncDivider;
-                        const origLive = UnreadController.prototype.onLiveEvent;
-                        window.__syncDuringDelta = 0;
-                        UnreadController.prototype.syncDivider = function(...a) {
-                          if (window.__inDelta) window.__syncDuringDelta++;
-                          return origSync.apply(this, a);
-                        };
-                        UnreadController.prototype.onLiveEvent = function(tk, ev, feed) {
-                          if (ev && ev.kind === 'text_delta') {
-                            window.__inDelta = true;
-                            try { return origLive.call(this, tk, ev, feed); }
-                            finally { window.__inDelta = false; }
-                          }
-                          return origLive.call(this, tk, ev, feed);
-                        };
-                      }
+                      window.__dividerObserver = mo;
                       window.__syncDuringDelta = 0;
                       return true;
                     })()"""
                 )
-                await tab.call("Performance.enable")
-
-                def _metric(metrics: list[dict[str, Any]], name: str) -> float:
-                    return next(
-                        (m["value"] for m in metrics if m["name"] == name),
-                        0.0,
-                    )
-
-                task_info = await _ctl(
-                    port, {"op": "new_task", "tk": tk, "event_id": eid}
-                )
-                await tab.wait_for(
-                    f"Boolean(document.querySelector('.turn[data-task-id="
-                    f"\"{task_info['task_id']}\"]'))",
-                    desc="streaming turn created",
-                )
-                await tab.eval(
-                    "new Promise(r => requestAnimationFrame("
-                    "() => requestAnimationFrame(() => setTimeout(r, 50))))"
-                )
-                await tab.eval("window.__dividerMutations = 0")
-                m1 = (await tab.call("Performance.getMetrics"))["metrics"]
-                layout1 = _metric(m1, "LayoutCount")
+                # Emit one pre-measurement delta while scrolled up so the
+                # floating scroll-pill reaches its steady visible state before
+                # the measurement window starts (identical across all runs).
                 await _ctl(
                     port,
                     {
-                        "op": "emit_burst",
+                        "op": "emit",
                         "tk": tk,
                         "task_id": task_info["task_id"],
                         "session_id": task_info["session_id"],
-                        "count": 600,
+                        "kind": "text_delta",
+                        "payload": {"delta": "token ", "step": 1},
                     },
                 )
-                await tab.wait_for(
-                    f"(() => {{"
-                    f"  const el = document.querySelector('.turn[data-task-id="
-                    f"\"{task_info['task_id']}\"]');"
-                    f"  return el && el.textContent.length >= 600 * 6;"
-                    f"}})()",
-                    timeout_sec=15,
-                    desc="600 text_delta rendered",
+                await perf_tab.wait_for(
+                    f"document.querySelector('.turn[data-task-id="
+                    f"\"{task_info['task_id']}\"]').textContent.length >= 6",
+                    desc="pre-measurement delta rendered",
                 )
-                await tab.eval(
-                    "new Promise(r => requestAnimationFrame("
-                    "() => requestAnimationFrame(() => setTimeout(r, 50))))"
+                await _settle_frames(80)
+                await _wait_render_quiet()
+                reads_before = await perf_tab.eval("window.__readPosts.length")
+                await perf_tab.eval(
+                    f"window.__forceLayoutProbe = {'true' if force_layout else 'false'}"
                 )
-                m2 = (await tab.call("Performance.getMetrics"))["metrics"]
+                m1 = (await perf_tab.call("Performance.getMetrics"))["metrics"]
+                layout1 = _metric(m1, "LayoutCount")
+                # Real SSE bursts (600 text_delta events total) paced in 12
+                # frame-aligned chunks of 50 so TCP segmentation cannot skew
+                # the two runs' frame counts; identical input for every run.
+                for batch in range(1, 13):
+                    await _ctl(
+                        port,
+                        {
+                            "op": "emit_burst",
+                            "tk": tk,
+                            "task_id": task_info["task_id"],
+                            "session_id": task_info["session_id"],
+                            "count": 50,
+                        },
+                    )
+                    await perf_tab.wait_for(
+                        f"(() => {{"
+                        f"  const el = document.querySelector('.turn[data-task-id="
+                        f"\"{task_info['task_id']}\"]');"
+                        f"  return el && el.textContent.length >= {6 + batch * 50 * 6};"
+                        f"}})()",
+                        timeout_sec=15,
+                        desc=f"batch {batch}/12 text_delta rendered",
+                    )
+                    await perf_tab.eval(
+                        "new Promise(r => requestAnimationFrame("
+                        "() => requestAnimationFrame(() => r())))"
+                    )
+                    if force_layout:
+                        await perf_tab.eval(
+                            "(() => { const f = document.getElementById('feed');"
+                            f" f.style.paddingRight = '{batch % 2}px';"
+                            " return f.offsetHeight; })()"
+                        )
+                await _settle_frames(80)
+                await _wait_render_quiet()
+                m2 = (await perf_tab.call("Performance.getMetrics"))["metrics"]
                 layout2 = _metric(m2, "LayoutCount")
-                div_mut = await tab.eval("window.__dividerMutations")
-                sync_during = await tab.eval("window.__syncDuringDelta")
+                await perf_tab.eval("window.__forceLayoutProbe = false")
+                div_mut = await perf_tab.eval("window.__dividerMutations")
+                sync_during = await perf_tab.eval("window.__syncDuringDelta")
                 assert sync_during == 0, (tk, sync_during)
-                read_cnt = await tab.eval(
-                    "window.__readPosts.filter("
-                    f"p => p.url.includes('{tk.split('%3A')[-1]}')).length"
+                reads_after = await perf_tab.eval("window.__readPosts.length")
+                assert reads_after == reads_before, (
+                    tk,
+                    reads_after - reads_before,
                 )
-                assert read_cnt == 0, (tk, read_cnt)
                 return layout2 - layout1, div_mut
 
-            base_layouts, base_mut = await run_burst(
-                "web%3Aperfbase", "web:perf_base_1"
-            )
+            base_layouts, _ = await run_burst("web:perfbase", "web:perf_base_1")
             unread_layouts, unread_mut = await run_burst(
-                "web%3Aperf31", "web:perf_stream_1"
+                "web:perf31", "web:perf_stream_1"
+            )
+            control_layouts, _ = await run_burst(
+                "web:perfcontrol", "web:perf_control_1", force_layout=True
+            )
+            await cdp.call(
+                "Target.closeTarget", {"targetId": perf_tab.target_id}
             )
             assert unread_mut == 0, unread_mut
+            # Sensitivity control: injected per-mutation reflows must register
+            # strictly more layouts than the identical no-divider baseline.
+            assert control_layouts > base_layouts, (
+                base_layouts,
+                control_layouts,
+            )
             # Unread hot path must add zero extra Blink layouts vs no-divider baseline.
             assert unread_layouts <= base_layouts, (
-                base_layouts, unread_layouts,
+                base_layouts,
+                unread_layouts,
             )
             print(
                 f"P22 layouts: unread={unread_layouts} base={base_layouts} "
-                f"divider_mutations={unread_mut}"
+                f"control={control_layouts} divider_mutations={unread_mut}"
             )
             # P23 R1 regressions: return-to-pinned keeps unread divider,
             # blocked final stays settled (no red approval badge).

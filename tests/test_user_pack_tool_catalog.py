@@ -12,17 +12,17 @@ from nextloop import HarnessError, SQLiteEventStore, ToolCall
 
 from nika.config import NikaConfig, _parse_runtime
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind, TaskStatus
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
     ConfiguredServeRuntime,
     build_configured_serve_runtime,
 )
-from nika.db import NikaLedger
-from nika.extensions import FilesystemExtensionEngine
-from nika.ledger_records import TaskRecord
-from nika.packs import SpecialistPack, load_specialist_packs
-from nika.scheduler import NikaScheduler, SchedulerDeps
-from nika.tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import TaskRecord
+from nika.workspace.extensions import FilesystemExtensionEngine
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -83,7 +83,7 @@ def _task(
 def _make_sched(
     ledger: NikaLedger, store: SQLiteEventStore, rt: ConfiguredServeRuntime
 ) -> NikaScheduler:
-    from nika.feishu import RecordedFeishuTransport
+    from nika.im.feishu import RecordedFeishuTransport
 
     return NikaScheduler(
         SchedulerDeps(

@@ -23,16 +23,16 @@ from nextloop import PreviewEvent, PreviewKind
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from nika.auth import SingleUserAuth  # noqa: E402
 from nika.contracts import (  # noqa: E402
     IngressEnvelope,
     ReplyKind,
     ReplyTarget,
 )
-from nika.db import NikaLedger  # noqa: E402
-from nika.events import OutputEventBus, UnifiedPreviewBridge  # noqa: E402
-from nika.feishu import FeishuAdapter  # noqa: E402
-from nika.http_app import HttpDaemonDeps, create_http_app  # noqa: E402
+from nika.im.feishu import FeishuAdapter  # noqa: E402
+from nika.runtime.events import OutputEventBus, UnifiedPreviewBridge  # noqa: E402
+from nika.storage.db import NikaLedger  # noqa: E402
+from nika.web.auth import SingleUserAuth  # noqa: E402
+from nika.web.http_app import HttpDaemonDeps, create_http_app  # noqa: E402
 
 
 def _make_app(ledger: NikaLedger, bus: OutputEventBus) -> Any:
@@ -287,7 +287,7 @@ async def bench_sse_reconnect(work: Path, backlog: int) -> dict[str, Any]:
                 specialist="main",
                 items=batch,
             )
-        from nika.http_sse import _format_sse_event, _sse_event_stream
+        from nika.web.http_sse import _format_sse_event, _sse_event_stream
 
         class _Req:
             async def is_disconnected(self) -> bool:

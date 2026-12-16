@@ -14,9 +14,9 @@ from nika.contracts import (
     MAX_ASYNC_WAKE_RETRIES,
     TaskKind,
 )
-from nika.db import NikaLedger
-from nika.ledger_records import ChildTaskSpec
 from nika.outbox_policy import MAX_OUTBOX_ATTEMPTS
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
 
 S = TypeVar("S")
 MAX_FAILURES = MAX_ASYNC_WAKE_RETRIES + 1

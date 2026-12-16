@@ -15,17 +15,9 @@ from typing import Any, cast
 import httpx
 import pytest
 from nextloop import Completed, SQLiteEventStore, ToolCall
-from support import wait_for_condition
 
 from nika import cli as nika_cli
 from nika import ops
-from nika.attachments import (
-    DEFAULT_ATTACHMENT_MIME_TYPE,
-    DEFAULT_UPLOAD_FILENAME,
-    AttachmentStore,
-    OpenAiWhisperTranscriber,
-)
-from nika.auth import write_auth_hash
 from nika.config import (
     DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS,
     DEFAULT_ASR_MODEL_ID,
@@ -52,6 +44,13 @@ from nika.contracts import (
     StateSyncState,
     TaskKind,
 )
+from nika.core.attachments import (
+    DEFAULT_ATTACHMENT_MIME_TYPE,
+    DEFAULT_UPLOAD_FILENAME,
+    AttachmentStore,
+    OpenAiWhisperTranscriber,
+)
+from nika.core.tools import WIKI_GIT_LOCK
 from nika.daemon.assembly import (
     _DECLARED_TOOL_SPECS,
     ALL_DECLARED_TOOLS,
@@ -59,33 +58,34 @@ from nika.daemon.assembly import (
     _tool_backend_hint,
     build_configured_serve_runtime,
 )
+from nika.daemon.dreaming import DreamingEngine, should_run_catchup
 from nika.daemon.lifecycle import (
     ServeSpec,
     _load_serve_assets,
     _resolve_serve_spec,
 )
-from nika.db import NikaLedger
-from nika.dreaming import DreamingEngine, should_run_catchup
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import (
+from nika.im.feishu import (
     CardState,
     LarkApiFeishuTransport,
 )
-from nika.feishu_live import (
+from nika.im.feishu_live import (
     CliEventProcessFactory,
     FeishuAppCredentials,
     FeishuCliEventBridge,
     FeishuWsBridge,
     load_feishu_credentials,
 )
-from nika.ledger_records import APPROVAL_SCOPES
-from nika.models import RoutingModelProvider
-from nika.orchestration import CONSULT_FORBIDDEN_TOOLS
-from nika.scheduler import NikaScheduler
-from nika.tools import WIKI_GIT_LOCK
-from nika.trace_tools import purge_eligible_threads
-from nika.wiki import WIKI_TOOL_SPEC
-from nika.wiki_registry import WIKI_PROPOSE_SPEC
+from nika.memory.wiki import WIKI_TOOL_SPEC
+from nika.memory.wiki_registry import WIKI_PROPOSE_SPEC
+from nika.models.models import RoutingModelProvider
+from nika.runtime.orchestration import CONSULT_FORBIDDEN_TOOLS
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import APPROVAL_SCOPES
+from nika.web.auth import write_auth_hash
+from nika.workspace.extensions import FilesystemExtensionEngine
+from tests.support import wait_for_condition
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,7 +98,7 @@ def _runtime(
 ) -> RuntimePathsConfig:
     return RuntimePathsConfig(
         home_dir=home,
-        db_path=home / "nika.db",
+        db_path=home / "nika.storage.db",
         memory_dir=home / "memory",
         extensions_dir=home / "extensions",
         attachments_dir=home / "attachments",
@@ -127,12 +127,12 @@ def test_fresh_interpreter_imports_have_no_order_dependency() -> None:
     env["PYTHONPATH"] = str(repo_root / "src")
     modules = (
         "nika.ops",
-        "nika.export",
+        "nika.daemon.export",
         "nika.daemon",
-        "nika.host_git",
-        "nika.delivery",
-        "nika.ledger_records",
-        "nika.webhook_ingress",
+        "nika.workspace.host_git",
+        "nika.runtime.delivery",
+        "nika.storage.ledger_records",
+        "nika.im.webhook_ingress",
     )
     failures: list[str] = []
     for module in modules:
