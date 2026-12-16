@@ -13,4 +13,4 @@ tools = [
   "consult_peer",
   "report_task",
 ]
-skills = []
+skills = ["formal-verify"]

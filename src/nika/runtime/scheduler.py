@@ -76,6 +76,7 @@ from nika.core.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
+from nika.core.prove_mode import expand_prove_prompt
 from nika.core.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
@@ -1212,8 +1213,10 @@ class NikaScheduler:
         self, envelope: IngressEnvelope, task: TaskRecord
     ) -> IngestOutcome:
         pack = _lookup_pack(self._deps.packs, task.specialist)
-        prompt = _expand_mention_prompt(
-            _expand_skill_slash_prompt(envelope.prompt, pack)
+        prompt = expand_prove_prompt(
+            _expand_mention_prompt(
+                _expand_skill_slash_prompt(envelope.prompt, pack)
+            )
         )
         tagged = f"{USER_STEER_PREFIX}\n{prompt}"
         steered = await self._loop.steer(
@@ -1556,8 +1559,10 @@ class NikaScheduler:
             latest = await self._deps.ledger.get_task(task.task_id)
             if latest is not None:
                 raw_prompt = latest.prompt
-        base = _expand_mention_prompt(
-            _expand_skill_slash_prompt(raw_prompt, pack)
+        base = expand_prove_prompt(
+            _expand_mention_prompt(
+                _expand_skill_slash_prompt(raw_prompt, pack)
+            )
         )
         queued = self._runs.pop_steers(task.task_id)
         body = (

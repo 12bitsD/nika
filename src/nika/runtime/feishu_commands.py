@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 from nika.contracts import (
     BTW_USAGE_TEXT,
+    PROVE_USAGE_TEXT,
     RESERVED_SLASH_NAMES,
     ControlAction,
     ControlActionKind,
@@ -445,7 +446,9 @@ async def _cmd_compact(tk: str, actor: str, target: SlashControlTarget) -> str:
 
 
 def _passthrough_slash(name: str, arg: str) -> bool:
-    return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
+    return is_path_like(name) or (
+        name.lower() in ("/wish", "/prove") and bool(arg)
+    )
 
 
 def _static_slash_reply(name: str) -> str | None:
@@ -455,6 +458,8 @@ def _static_slash_reply(name: str) -> str | None:
         return WISH_USAGE_TEXT
     if name.lower() == "/btw":
         return BTW_USAGE_TEXT
+    if name.lower() == "/prove":
+        return PROVE_USAGE_TEXT
     return None
 
 

@@ -12,4 +12,4 @@ tools = [
   "device_transfer",
   "report_task",
 ]
-skills = []
+skills = ["formal-verify", "formal-review"]

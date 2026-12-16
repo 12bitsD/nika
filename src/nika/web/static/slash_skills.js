@@ -5,6 +5,7 @@ export const RESERVED_SLASH_NAMES = new Set([
   'stop',
   'wish',
   'btw',
+  'prove',
   'agent',
   'model',
   'ws',
