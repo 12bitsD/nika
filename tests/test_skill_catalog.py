@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -394,11 +395,12 @@ def test_scheduler_magicmock_skills_config_uses_safe_defaults() -> None:
     )
     deps = MagicMock()
     deps.skills_config = MagicMock()
-    sched = SimpleNamespace(_deps=deps)
-    block = NikaScheduler._skills_prompt_block(
-        sched,
-        pack,  # type: ignore[arg-type]
-    )
+    from nika.runtime.scheduler import NikaScheduler as _Sched
+    from nika.skills.packs import SpecialistPack as _Pack
+
+    sched = cast(_Sched, SimpleNamespace(_deps=deps))
+    typed_pack = cast(_Pack, pack)
+    block = NikaScheduler._skills_prompt_block(sched, typed_pack)
     assert "detailed repository maintenance" in block
     assert len(block) > 400
     assert _advertised_skills(block) == [s.name for s in specs]
