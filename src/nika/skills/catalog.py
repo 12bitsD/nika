@@ -1,0 +1,147 @@
+"""Compact full-catalog rendering for ``Available Skills:`` system prompts.
+
+Empirical gate (16 cross-lingual/indirect-intent cases x 3 runs) showed that
+exposing every visible skill name with a clean, compact description in the
+system prompt beats both BM25 pre-routing (44.4% vs 92.6% holdout recall) and
+local multilingual vector top-k (74.1%). This module keeps every skill name
+intact, cleans YAML block-scalar / multiline descriptions, and steps down
+per-entry description length when a configurable character budget is exceeded.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from typing import Any
+
+_YAML_BLOCK_RE = re.compile(r"^[>|][+-]?(?:\s+|$)")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_BACKTICK_RE = re.compile(r"`([^`]+)`")
+_QUOTED_RUN_RE = re.compile(
+    r'((?:"[^"\n]{1,40}"\s*,\s*){3})"[^"\n]{1,40}"(?:\s*,\s*"[^"\n]*")+'
+)
+_ZH_QUOTED_RUN_RE = re.compile(
+    r"((?:“[^”\n]{1,40}”\s*[、,，]\s*){3})“[^”\n]{1,40}”(?:\s*[、,，]\s*“[^”\n]*”)+"
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；!?])\s*|(?<=\.)\s+|;\s*")
+_TRIGGER_TAIL_RE = re.compile(
+    r"(触发词[：:].*|Use when\b.*|requests?\b.*|when\b.*)$", re.IGNORECASE
+)
+_BOUNDARY_CHARS = "。；，、！？.!?;, "
+
+
+def clean_skill_description(raw: str) -> str:
+    """Collapse YAML block scalars, links, and whitespace into one clean line."""
+    lines = [_YAML_BLOCK_RE.sub("", line).strip() for line in raw.splitlines()]
+    text = " ".join(line for line in lines if line)
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _BACKTICK_RE.sub(r"\1", text)
+    text = " ".join(text.split())
+    text = _QUOTED_RUN_RE.sub(r"\1…", text)
+    return _ZH_QUOTED_RUN_RE.sub(r"\1…", text)
+
+
+def _cut_at_boundary(text: str, room: int) -> str:
+    if room <= 1:
+        return "…"[: max(0, room + 1)]
+    window = text[:room]
+    floor = int(room * 0.65)
+    cut = max(window.rfind(ch) for ch in _BOUNDARY_CHARS)
+    if cut >= floor:
+        window = window[:cut]
+    return window.rstrip(" ,，、;；:：") + "…"
+
+
+def _pack_head_and_trigger(text: str, head: str, room: int) -> str | None:
+    m = _TRIGGER_TAIL_RE.search(text)
+    if not m or head == text or len(head) >= room - 24:
+        return None
+    tail = m.group(0)
+    tail_room = room - len(head) - 1
+    if len(tail) <= tail_room:
+        suffix = "…" if len(head) + 1 + len(tail) < len(text) else ""
+        return f"{head} {tail}{suffix}"
+    packed = f"{head} {_cut_at_boundary(tail, tail_room)}"
+    return packed if len(packed) <= room + 1 else None
+
+
+def compact_skill_description(raw: str, max_chars: int = 160) -> str:
+    """Clean and soft-truncate one description at a word/punctuation boundary."""
+    text = clean_skill_description(raw)
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 4:
+        return text[: max_chars - 1].rstrip() + "…"
+    room = max_chars - 1
+    head = _SENTENCE_SPLIT_RE.split(text, maxsplit=1)[0]
+    packed = _pack_head_and_trigger(text, head, room)
+    if packed is not None:
+        return packed
+    if len(head) < len(text) and len(head) <= room:
+        return head.rstrip(" ,，、;；:：") + "…"
+    return _cut_at_boundary(text, room)
+
+
+def _render_at_cap(entries: Sequence[tuple[str, str]], cap: int) -> str:
+    body = "\n".join(
+        f"- {name}: {compact_skill_description(desc, cap)}"
+        for name, desc in entries
+    )
+    return f"Available Skills:\n{body}\n\n"
+
+
+def render_compact_skills_block(
+    skills: Sequence[Any],
+    *,
+    entry_max_chars: int = 160,
+    budget_chars: int = 16000,
+) -> str:
+    """Render every visible skill as ``- name: desc`` within ``budget_chars``.
+
+    ``budget_chars <= 0`` disables the total budget while still cleaning and
+    soft-truncating each entry to ``entry_max_chars``. Skill names are never
+    dropped, even if the budget can only fit the name-only skeleton.
+    """
+    entries = [
+        (str(s.name), clean_skill_description(str(s.description)))
+        for s in skills
+    ]
+    if not entries:
+        return ""
+    cap0 = max(8, int(entry_max_chars))
+    steps = {c for c in (140, 80, 40, 16) if c < cap0}
+    tiers = sorted({cap0, *steps, 1}, reverse=True)
+    for cap in tiers:
+        block = _render_at_cap(entries, cap)
+        if budget_chars <= 0 or len(block) <= budget_chars:
+            return block
+    skeleton = "\n".join(f"- {name}:" for name, _ in entries)
+    return f"Available Skills:\n{skeleton}\n\n"
+
+
+def compact_catalog_stats(
+    skills: Sequence[Any],
+    *,
+    entry_max_chars: int = 160,
+    budget_chars: int = 16000,
+) -> dict[str, int]:
+    """Read-only size comparison between raw and compact catalogs."""
+    raw = (
+        "Available Skills:\n"
+        + "\n".join(f"- {s.name}: {s.description}" for s in skills)
+        + "\n\n"
+        if skills
+        else ""
+    )
+    compact = render_compact_skills_block(
+        skills, entry_max_chars=entry_max_chars, budget_chars=budget_chars
+    )
+    return {
+        "skills": len(skills),
+        "raw_chars": len(raw),
+        "compact_chars": len(compact),
+        "raw_bytes": len(raw.encode("utf-8")),
+        "compact_bytes": len(compact.encode("utf-8")),
+    }

@@ -1414,14 +1414,19 @@ class NikaScheduler:
         )
         return presented, loop_cfg
 
-    @staticmethod
-    def _skills_prompt_block(pack: SpecialistPack) -> str:
+    def _skills_prompt_block(self, pack: SpecialistPack) -> str:
+        from nika.skills.catalog import render_compact_skills_block
+
         if pack.skill_registry is None:
             return ""
-        meta = "\n".join(
-            f"- {s.name}: {s.description}" for s in pack.skill_registry.list()
+        cfg = getattr(self._deps, "skills_config", None)
+        budget = int(getattr(cfg, "catalog_budget_chars", 16000))
+        entry = int(getattr(cfg, "catalog_entry_chars", 160))
+        return render_compact_skills_block(
+            pack.skill_registry.list(),
+            entry_max_chars=entry,
+            budget_chars=budget,
         )
-        return f"Available Skills:\n{meta}\n\n" if meta else ""
 
     async def _inherit_peer_scene_skills(
         self, parent: TaskRecord, req: Any
