@@ -13,6 +13,7 @@ from starlette.requests import Request
 from .contracts import OutputEvent
 from .db import NikaLedger
 from .events import _SSE_REPLAY_PAGE_SIZE, OutputEventBus
+from .events import _event_wire_dict as _event_wire_dict
 from .webhook_ingress import _parse_ascii_uint
 
 SSE_HEARTBEAT_SECONDS = 15.0
@@ -32,18 +33,6 @@ def _parse_after_seq(request: Request) -> int:
     )
     return _parse_ascii_uint(raw) or 0
 
-
-def _event_wire_dict(ev: Any) -> dict[str, Any]:
-    return {
-        "seq": ev.seq,
-        "thread_key": ev.thread_key,
-        "task_id": ev.task_id,
-        "session_id": ev.session_id,
-        "specialist": ev.specialist,
-        "kind": ev.kind,
-        "payload": dict(ev.payload),
-        "created_at": ev.created_at,
-    }
 
 
 def _same_delta_stream(prev: OutputEvent, ev: OutputEvent) -> bool:

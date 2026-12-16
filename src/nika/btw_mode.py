@@ -39,7 +39,7 @@ from nextloop import (
 from nextloop import ToolCall as NextToolCall
 from nextloop.execute.result_read import with_result_reads
 
-from .contracts import SessionIdentity, TaskKind
+from .contracts import _BTW_SESSIONS, SessionIdentity, TaskKind, is_btw_session
 from .error_view import redact_display_text
 from .models import USAGE_LINEAGE
 from .plan_mode import check_readonly_bash, classify_plan_bash
@@ -117,9 +117,6 @@ _ATTACHMENT_PATH_RE = re.compile(
 )
 _BTW_DENY_MSG = "/btw 为只读旁路模式，禁止编排、调度或写操作"
 
-_BTW_SESSIONS: set[str] = set()
-
-
 def is_btw_prompt(raw: str) -> bool:
     return bool(_BTW_RE.match(raw))
 
@@ -127,10 +124,6 @@ def is_btw_prompt(raw: str) -> bool:
 def extract_btw_body(raw: str) -> str:
     match = _BTW_RE.match(raw)
     return (match.group(1) or "").strip() if match else raw.strip()
-
-
-def is_btw_session(session_id: str) -> bool:
-    return session_id in _BTW_SESSIONS or session_id.startswith("btw_")
 
 
 def make_btw_guard(runtime: NikaToolRuntime) -> PreToolHook:
