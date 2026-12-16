@@ -62,7 +62,7 @@ function findScopedAnchor(turn, ids) {
   return null;
 }
 
-export function bindInternalAnchors(root, doc) {
+export function bindInternalAnchors(root, doc, onBeforeScroll = null) {
   root.addEventListener('click', (ev) => {
     const link = ev.target?.closest?.('a');
     const href = link?.getAttribute?.('href') || '';
@@ -78,7 +78,11 @@ export function bindInternalAnchors(root, doc) {
     const scoped = findScopedAnchor(link.closest?.('.turn'), ids);
     const target =
       scoped || ids.map((key) => doc.getElementById(key)).find(Boolean);
-    target?.scrollIntoView?.({ behavior: 'smooth' });
+    if (!target) {
+      return;
+    }
+    onBeforeScroll?.();
+    target.scrollIntoView?.({ behavior: 'smooth' });
   });
 }
 
