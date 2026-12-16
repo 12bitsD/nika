@@ -26,7 +26,7 @@ from .context_meter import CONTEXT_METERS
 from .contracts import OutputEvent, OutputEventKind
 from .db import NikaLedger
 from .error_view import redact_display_text
-from .feishu import PreviewProgressBridge
+from .progress import PreviewProgressBridge
 from .workspace_browser import (
     WorkspaceActivityTracker,
     extract_tool_ws_hint,
@@ -959,3 +959,16 @@ class UnifiedPreviewBridge:
                 await self._surface_task
             if self._trace_task is not None:
                 await self._trace_task
+
+
+def _event_wire_dict(ev: Any) -> dict[str, Any]:
+    return {
+        "seq": ev.seq,
+        "thread_key": ev.thread_key,
+        "task_id": ev.task_id,
+        "session_id": ev.session_id,
+        "specialist": ev.specialist,
+        "kind": ev.kind,
+        "payload": dict(ev.payload),
+        "created_at": ev.created_at,
+    }

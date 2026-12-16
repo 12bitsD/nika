@@ -33,6 +33,7 @@ from nika.btw_mode import (
     render_btw_snapshot,
 )
 from nika.contracts import (
+    RESERVED_SLASH_NAMES,
     ApprovalScope,
     IngressEnvelope,
     ReplyKind,
@@ -48,7 +49,7 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.lark_tools import register_lark_cli_tools
 from nika.plan_mode import classify_plan_bash, register_plan_tools
 from nika.pocket import PocketRpcClient, register_pocket_tools
-from nika.scheduler import _RESERVED_SLASH_NAMES, NikaScheduler
+from nika.scheduler import NikaScheduler
 from nika.schedules import register_schedule_tools
 from nika.sessions import register_session_tools
 from nika.skill_admin import SkillAdmin, register_skill_admin
@@ -858,7 +859,7 @@ async def test_btw_feishu_slash_command_async_side_channel(
 ) -> None:
     """Feishu parity: HELP_TEXT, usage, non-blocking ack + separate card."""
     assert "/btw" in HELP_TEXT
-    assert "btw" in _RESERVED_SLASH_NAMES
+    assert "btw" in RESERVED_SLASH_NAMES
     assert is_btw_prompt("/btw 你好")
     assert not is_btw_prompt("/btww")
     assert extract_btw_body("/btw  你好\n世界 ") == "你好\n世界"

@@ -36,7 +36,7 @@ from nextloop import (
     ToolSpec,
 )
 
-from .contracts import SpecialistId
+from .contracts import SpecialistId, is_btw_session
 
 if TYPE_CHECKING:
     from .local_jobs import LocalJobManager
@@ -1337,7 +1337,6 @@ class _WorkspaceToolSet:
     async def bash(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
-        from .btw_mode import is_btw_session
         from .plan_mode import is_session_in_plan
         from .watch_guard import resolve_session_watch
 

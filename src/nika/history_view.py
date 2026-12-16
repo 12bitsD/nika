@@ -24,7 +24,7 @@ from .contracts import (
     OutputEvent,
     TaskKind,
 )
-from .http_sse import _event_wire_dict
+from .events import _event_wire_dict
 
 HISTORY_TURN_WINDOW = 40
 _VISIBLE_KINDS = frozenset(

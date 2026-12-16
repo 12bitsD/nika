@@ -482,3 +482,47 @@ class SessionIdentity:
         )
         if self.depth not in (0, 1):
             raise ValueError(f"depth must be 0 or 1, got {self.depth}")
+
+
+RESERVED_SLASH_NAMES = frozenset({
+    "new",
+    "stop",
+    "wish",
+    "btw",
+    "agent",
+    "model",
+    "ws",
+    "rename",
+    "set-home",
+    "plan",
+    "rewind",
+    "files",
+    "search",
+    "archive",
+    "help",
+    "theme",
+    "sessions",
+    "dashboard",
+})
+
+_BTW_SESSIONS: set[str] = set()
+
+
+def is_btw_session(session_id: str) -> bool:
+    return session_id in _BTW_SESSIONS or session_id.startswith("btw_")
+
+
+@dataclass(frozen=True)
+class UsageEvent:
+    """Recorded token usage and estimated USD cost for one model completion."""
+
+    specialist: str
+    provider_name: str
+    model_id: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    est_cost_usd: float
+    thread_key: str = ""
+    task_id: str = ""
+    watch_id: str = ""
