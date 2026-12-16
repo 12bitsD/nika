@@ -88,10 +88,8 @@ from nika.storage.ledger_records import (
     task_prompt_preview,
 )
 from nika.storage.search_index import (
-    MAX_QUERY_CHARS,
     SEARCH_KINDS,
     _escape_like,
-    clean_query,
 )
 from nika.timing import observe
 
@@ -107,7 +105,6 @@ from .http_sse import (
     _parse_after_seq,
     _sse_event_stream,
 )
-
 
 _MAX_CLIENT_JSON_BYTES = 1_048_576
 _SPECIALIST_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -588,7 +585,7 @@ class ClientThreadApi:
     async def _search_structured(
         self, kind: str, qp: Any, backlog: int
     ) -> JSONResponse:
-        from .redaction import redact_secrets as _redact
+        from nika.redaction import redact_secrets as _redact
 
         deps = self._deps
         assert deps.ledger is not None

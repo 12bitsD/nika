@@ -796,8 +796,6 @@ class WatchRunner:
             )
             await self._sched.stop(watch_thread_key(watch))
             return await self._ledger.get_watch(watch_id)
-        if action == "pause":
-            await self._sched.stop(watch_thread_key(watch))
         tr = step_watch(snap, event)
         nxt = (
             next_watch_check(watch.wake_spec, datetime.now(UTC))
@@ -1095,7 +1093,7 @@ def watch_wire_dict(watch: WatchRecord) -> dict[str, Any]:
         (watch.max_wakes > 0 and watch.wake_count >= watch.max_wakes)
         or (watch.token_budget > 0 and watch.tokens_used >= watch.token_budget)
     )
-    raw = _redact_wire_value(asdict(watch))
+    raw: dict[str, Any] = _redact_wire_value(asdict(watch))
     raw.update(
         {
             "budget_exhausted": budget_exhausted,

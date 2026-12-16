@@ -16,13 +16,14 @@ from typing import Any
 import pytest
 import uvicorn
 import websockets
-from support import STATIC_URI as _STATIC
-from support import run_web_module
 
-from nika.auth import SingleUserAuth
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module
+from tests.support.browser import chromium_bin
 
 
 def test_overview_summary_action_queue_budget_and_etag_304_poll() -> None:
@@ -504,7 +505,7 @@ def _spawn_chromium(profile: Path) -> tuple[subprocess.Popen[bytes], int]:
 
     proc = subprocess.Popen(
         [
-            "/usr/bin/chromium",
+            chromium_bin() or "chromium",
             "--headless=new",
             "--no-sandbox",
             "--disable-gpu",
@@ -563,13 +564,13 @@ def _seed_memory_git(mem: Path) -> None:
 
 
 @pytest.mark.skipif(
-    not Path("/usr/bin/chromium").exists(), reason="chromium missing"
+    chromium_bin() is None, reason="chromium missing"
 )
 @pytest.mark.asyncio
 async def test_command_center_real_chromium_desktop_and_mobile(
     tmp_path: Path,
 ) -> None:
-    from test_dashboard import _CdpClient
+    from tests.test_dashboard import _CdpClient
 
     mem = tmp_path / "memory"
     await asyncio.to_thread(_seed_memory_git, mem)
