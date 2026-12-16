@@ -85,6 +85,7 @@ CANONICAL_DOMAINS: dict[str, str] = {
 }
 
 VALID_KINDS = frozenset({"preference", "fact", "lesson"})
+VALID_OPS = frozenset({"NOOP", "ADD", "UPDATE", "SUPERSEDE", "ARCHIVE"})
 VALID_STATUSES = frozenset({"active", "archived"})
 DOMAIN_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -665,13 +666,17 @@ def _execute_ops(
         result.added.append(aid)
 
     for op in ops:
-        op_kind = str(op.get("op", "NOOP")).upper().strip()
+        raw_op = str(op.get("op") or "").strip()
+        op_kind = raw_op.upper()
         target_id = str(op.get("target_id") or op.get("id") or "").strip()
         reason = str(op.get("reason") or "")
         dropped_claims = op.get("dropped_claims") or []
         if isinstance(dropped_claims, str):
             dropped_claims = [dropped_claims]
         if op_kind == "NOOP":
+            continue
+        if op_kind not in VALID_OPS:
+            result.rejected.append(f"unknown_op:{raw_op or 'MISSING'}")
             continue
         if target_id in skip_ids:
             result.conflicts.append(

@@ -365,12 +365,13 @@ a:hover { border-bottom-color: var(--accent); }
   gap: 6px;
   align-items: center;
   margin-top: 6px;
-  opacity: .55;
+  opacity: 1;
   transition: opacity .12s ease;
 }
 .turn:hover .turn-actions, .turn-actions:focus-within { opacity: 1; }
 .turn-actions button {
-  padding: 1px 7px;
+  min-height: 26px;
+  padding: 2px 8px;
   border: 1px solid var(--line);
   border-radius: 5px;
   background: transparent;
@@ -4193,4 +4194,193 @@ mark.find-hit.active,
 .ap-missing-res {
   display: inline-block; padding: 4px 8px; margin: 4px 0; font-size: 12px;
   border: 1px dashed var(--line); border-radius: 4px; color: var(--fg-muted, var(--fg));
+}
+
+/* Wave 1 HCI: persistent decision queue, scoped stop, provenance receipt cards */
+.decision-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.decision-pos {
+  padding: 1px 6px; border-radius: 999px; font-size: 11px;
+  background: var(--warn-soft); color: var(--warn); font-variant-numeric: tabular-nums;
+}
+.decision-agent { font-family: var(--font-mono); color: var(--fg); }
+.decision-cycle { margin-left: auto; display: inline-flex; gap: 2px; }
+.decision-cycle .btn { padding: 0 6px; min-height: 22px; line-height: 1; }
+.decision-card.is-high-risk { border-color: color-mix(in srgb, var(--danger) 55%, var(--line)); }
+.decision-card.is-high-risk .decision-icon { background: var(--danger-soft, var(--warn-soft)); color: var(--danger); }
+
+.stop-confirm-bar {
+  max-width: var(--measure); margin: 0 auto 8px; padding: 8px 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, var(--line));
+  border-radius: var(--radius-md); background: var(--surface);
+}
+.stop-confirm-text { font-size: 12.5px; color: var(--fg); line-height: 1.45; }
+.stop-confirm-actions { display: flex; gap: 6px; flex-shrink: 0; }
+.stop-btn { width: auto; padding: 0 8px; gap: 4px; }
+.stop-btn-label { font-size: 12px; white-space: nowrap; font-weight: 500; }
+
+.peer-receipt-card {
+  margin: 8px 0 10px; padding: 8px 12px; max-width: 92%;
+  border: 1px solid var(--line); border-left: 3px solid var(--dispatch-fg, var(--accent));
+  border-radius: var(--radius-md); background: color-mix(in srgb, var(--surface-2) 45%, var(--surface));
+  font-size: 12.5px; color: var(--fg);
+}
+.peer-receipt-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.peer-receipt-agent { font: 600 11.5px/1.3 var(--font-mono); color: var(--fg); }
+.peer-receipt-status {
+  padding: 1px 6px; border-radius: 4px; font-size: 11px;
+  background: var(--dispatch-soft, var(--surface-2)); color: var(--dispatch-fg, var(--accent));
+}
+.peer-receipt-card[data-status="blocked"] .peer-receipt-status,
+.peer-receipt-card[data-status="failed"] .peer-receipt-status { color: var(--danger); }
+.peer-receipt-card[data-status="need_decision"] .peer-receipt-status { color: var(--warn); }
+.peer-receipt-meta { margin-left: auto; font: 11px/1.3 var(--font-mono); color: var(--muted); }
+.peer-receipt-intervention { font-size: 11px; color: var(--warn); }
+.peer-receipt-summary { line-height: 1.55; color: var(--fg-dim, var(--fg)); white-space: pre-wrap; overflow-wrap: anywhere; }
+.peer-receipt-summary.is-collapsed {
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.peer-receipt-toggle {
+  margin-top: 4px; padding: 0; border: 0; background: none; color: var(--accent);
+  font-size: 11.5px; cursor: pointer;
+}
+
+.dispatch-stop-btn, .dispatch-board-stop {
+  flex-shrink: 0; font-size: 11px; line-height: 1.3; cursor: pointer;
+}
+.dispatch-stop-btn { padding: 2px 7px; }
+.dispatch-board-stop {
+  padding: 2px 6px; border-radius: 4px; border: 1px solid var(--line);
+  background: var(--surface); color: var(--danger);
+}
+.dispatch-board-stop:hover { border-color: var(--danger); }
+.dispatch-foot-tools { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.dispatch-goal-body-btn { padding: 1px 0; font-size: 11px; }
+
+/* Wave 1.1: target-specialist status hint + peer/dispatch input lane (distinct from human .user-line) */
+.send-status-hint {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--warn, var(--fg-dim));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+.peer-input-line {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin: 0 0 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--dispatch-fg, var(--accent));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--surface-2) 45%, var(--surface));
+  color: var(--fg-dim, var(--fg));
+  font-size: 13px;
+  line-height: 1.65;
+  letter-spacing: var(--tracking-cjk);
+}
+.peer-input-line .prompt-sign-origin {
+  flex-shrink: 0;
+  font: 600 11.5px/1.6 var(--font-mono);
+  color: var(--dispatch-fg, var(--accent));
+}
+.peer-input-line-text { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+/* Wave 2 HCI: overview strip, connection banner, touch affordances & hit targets */
+.conn-banner, .route-notice {
+  max-width: var(--measure); margin: 0 auto 6px; padding: 6px 12px;
+  border-radius: var(--radius-sm); font-size: 12.5px; line-height: 1.4;
+}
+.conn-banner {
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  color: var(--fg);
+}
+.route-notice {
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--fg);
+}
+
+.agent-bar-more {
+  flex-shrink: 0; align-self: center; width: 32px; height: 32px; padding: 0;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
+  color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer;
+}
+.agent-bar-more:hover { color: var(--fg); border-color: var(--accent); }
+.agent-tab[data-status="waiting"] { color: var(--warn); }
+.agent-tab[data-status="blocked"], .agent-tab[data-status="failed"] { color: var(--danger); }
+
+.agent-picker-sheet {
+  position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%);
+  z-index: 75; width: min(360px, calc(100vw - 24px)); padding: 8px;
+  border: 1px solid var(--line); border-radius: var(--radius-md);
+  background: var(--surface); box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.agent-picker-item, .agent-picker-close {
+  min-height: 44px; padding: 8px 12px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg); font-size: 13.5px; text-align: left; cursor: pointer;
+}
+.agent-picker-item:hover, .agent-picker-item.is-bound { background: var(--surface-2); }
+.agent-picker-close { text-align: center; color: var(--muted); border-top: 1px solid var(--line); margin-top: 4px; }
+
+.queue-item-status { padding: 0 10px 6px; font-size: 11px; line-height: 1.35; }
+.dispatch-board-row.status-done .dispatch-board-badge { color: var(--muted); }
+
+/* Never leave invisible hover-only buttons clickable over thread rows */
+.th-rename-btn:not(:focus-visible), .th-fork-btn:not(:focus-visible) { pointer-events: none; }
+.thread-item:hover .th-rename-btn, .thread-item:hover .th-fork-btn,
+.th-rename-btn:focus-visible, .th-fork-btn:focus-visible { pointer-events: auto; }
+
+@media (hover: none), (pointer: coarse), (max-width: 760px) {
+  .th-rename-btn, .th-fork-btn { display: none !important; pointer-events: none !important; }
+}
+
+@media (max-width: 768px) {
+  .studio-topbar { min-height: 52px; gap: 4px; padding: 4px 8px; }
+  .studio-topbar .icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; margin: 0; }
+  .studio-topbar .btn { min-height: 44px; padding: 0 10px; }
+  .studio-topbar .thread-crumb { min-width: 64px; max-width: 140px; }
+  kbd { display: none !important; }
+  .agent-bar-more { width: 44px; height: 44px; }
+  #mCtxHudBtn {
+    min-width: 44px; min-height: 44px; height: 44px; padding: 0 8px;
+    display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+  }
+  #mCtxHudBtn #mCtxHudLabel { font-size: 11px; line-height: 1; }
+  .composer-box { flex-wrap: wrap; gap: 12px; padding: 6px 8px; }
+  .composer-input-wrap { flex: 1 1 200px; min-width: 200px; }
+  .composer-box #pickFileBtn { width: 44px; height: 44px; min-height: 44px; margin: 0; }
+  .composer-box .send-mode-toggle {
+    min-height: 44px; margin: 0; padding: 0 12px; align-self: center; flex-shrink: 0;
+  }
+  .composer-box .stop-btn {
+    min-width: 44px; min-height: 44px; height: 44px; margin: 0; align-self: center;
+  }
+  .composer-box .send-btn { width: 44px; height: 44px; min-height: 44px; margin: 0; }
+}
+
+/* Wave 2.1: keep '+' picker reachable without horizontal scrolling; card-wide board empty state */
+.agent-bar-more {
+  position: sticky;
+  right: 0;
+  margin-left: auto;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: -8px 0 10px -4px var(--surface);
+}
+.dispatch-board-empty {
+  padding: 8px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.dispatch-board-row.status-failed .dispatch-board-badge { color: var(--danger); }
+
+/* Round 2.2: touch target floor for turn action buttons on coarse/mobile pointers */
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .turn-actions button { min-height: 32px; min-width: 32px; padding: 3px 8px; }
 }
