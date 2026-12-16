@@ -463,7 +463,7 @@ process.stdout.write(JSON.stringify({ handledRight, afterRight, afterHome, after
         "selected": "true",
         "focused": "settingsTabModel",
     }, out
-    assert out["afterEnd"] == "settingsTabSkills", out
+    assert out["afterEnd"] == "settingsTabPlugins", out
     assert out["afterLeft"] == "settingsTabModel", out
 
 
