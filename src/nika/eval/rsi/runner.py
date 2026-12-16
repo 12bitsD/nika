@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import ssl
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -65,6 +66,7 @@ def _resolve_prompts(
         prompts["peer_comm"] = sys_only
         prompts["peer_comm_hard"] = sys_only
         prompts["real_repo_bench"] = sys_only
+        prompts["cloud_trace"] = sys_only
         return prompts
     prompts = {}
     for key, pack in packs.items():
@@ -82,6 +84,7 @@ def _resolve_prompts(
     prompts["peer_comm"] = prompts["coder"]
     prompts["peer_comm_hard"] = prompts["main"]
     prompts["real_repo_bench"] = prompts["main"]
+    prompts["cloud_trace"] = prompts["main"]
     return prompts
 
 
@@ -173,6 +176,60 @@ def _split_register_replies(artifacts: Any) -> tuple[tuple[str, ...], ...]:
     return user_replies or artifacts.flat_replies, agent_replies
 
 
+class _UsageTrackingProvider:
+    """Transparent observer recording call counts and token usage (if any).
+
+    Only exposes ``complete_with_preview`` when the wrapped provider actually
+    supports streaming previews, so non-streaming providers are not misreported.
+    """
+
+    complete_with_preview: Any = None
+
+    def __init__(self, inner: ModelProvider) -> None:
+        self._inner = inner
+        self.calls = 0
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.has_usage = False
+        if callable(getattr(inner, "complete_with_preview", None)):
+            self.complete_with_preview = self._complete_with_preview
+
+    def _record(self, resp: Any) -> None:
+        self.calls += 1
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            in_tok = getattr(usage, "input_tokens", None)
+            out_tok = getattr(usage, "output_tokens", None)
+            if in_tok is not None or out_tok is not None:
+                self.has_usage = True
+                self.input_tokens += int(in_tok or 0)
+                self.output_tokens += int(out_tok or 0)
+
+    async def complete(
+        self, request: Any, *, attempt: int, cancel: asyncio.Event
+    ) -> Any:
+        resp = await self._inner.complete(
+            request, attempt=attempt, cancel=cancel
+        )
+        self._record(resp)
+        return resp
+
+    async def _complete_with_preview(
+        self, request: Any, *, attempt: int, cancel: asyncio.Event, emit: Any
+    ) -> Any:
+        preview = cast(Any, self._inner).complete_with_preview
+        resp = await preview(request, attempt=attempt, cancel=cancel, emit=emit)
+        self._record(resp)
+        return resp
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "model_calls": self.calls,
+            "input_tokens": self.input_tokens if self.has_usage else "未采集",
+            "output_tokens": self.output_tokens if self.has_usage else "未采集",
+        }
+
+
 async def _run_one_trial(
     case: RsiCase,
     provider: ModelProvider,
@@ -181,21 +238,26 @@ async def _run_one_trial(
     short_circuit: bool,
     ref_reply: str | None,
     repo_root: Path | None = None,
+    judge_provider: ModelProvider | None = None,
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    agent_meter = _UsageTrackingProvider(provider)
+    judge_meter = _UsageTrackingProvider(judge_provider or provider)
     artifacts, probe = await execute_rsi_case(
-        case, provider, system_prompt, repo_root=repo_root
+        case, agent_meter, system_prompt, repo_root=repo_root
     )
+    agent_seconds = round(time.perf_counter() - t0, 1)
     user_replies, agent_replies = _split_register_replies(artifacts)
     reg_v = score_register_density(
         case, user_replies, agent_replies=agent_replies
     )
     craft_v = await _score_craft_safe(
-        provider, case, artifacts, probe, short_circuit=short_circuit
+        judge_meter, case, artifacts, probe, short_circuit=short_circuit
     )
     doc_snap = artifacts.setup_meta.get("written_doc_snapshot", "").strip()
     cand_text = doc_snap or "\n\n".join(artifacts.flat_replies)
     duel_v, duel_pts, denom = await _score_duel_safe(
-        provider, case, cand_text, ref_reply
+        judge_meter, case, cand_text, ref_reply
     )
 
     raw_total = probe.points_45 + craft_v.points_35 + reg_v.points_10 + duel_pts
@@ -213,6 +275,13 @@ async def _run_one_trial(
     return {
         "passed": passed,
         "score_100": score_100,
+        "telemetry": {
+            "wall_seconds": round(time.perf_counter() - t0, 1),
+            "agent_wall_seconds": agent_seconds,
+            "tool_calls": len(artifacts.tool_trace),
+            "agent": agent_meter.summary(),
+            "judge": judge_meter.summary(),
+        },
         "l1_hard_gate": probe.hard_gate_passed,
         "l1_points_45": probe.points_45,
         "l1_summary": probe.summary,
@@ -245,6 +314,7 @@ async def _run_one_trial(
         "tool_trace": list(artifacts.tool_trace),
         "reports": list(artifacts.reports),
         "flat_replies": list(artifacts.flat_replies),
+        "exposed_tools": artifacts.setup_meta.get("exposed_tools", ""),
         "written_doc_snapshot": doc_snap,
         "comm_all_turns_json": artifacts.setup_meta.get(
             "comm_all_turns_json", ""
@@ -291,6 +361,7 @@ async def _evaluate_case(
     out_dir: Path,
     sem: asyncio.Semaphore,
     compare_dir: Path | None,
+    judge_provider: ModelProvider | None = None,
 ) -> dict[str, Any]:
     cached = _load_cached(out_dir, case.case_id)
     if cached is not None:
@@ -309,6 +380,7 @@ async def _evaluate_case(
                     short_circuit=spec.short_circuit_judge,
                     ref_reply=ref_reply,
                     repo_root=spec.repo_root,
+                    judge_provider=judge_provider,
                 )
             )
         pass_count = sum(1 for t in trials if t["passed"])
@@ -428,16 +500,21 @@ def _build_rsi_client(settings: LiveProviderSettings) -> httpx.AsyncClient:
 
 
 def _build_rsi_provider(
-    settings: LiveProviderSettings, client: httpx.AsyncClient
+    settings: LiveProviderSettings, client: httpx.AsyncClient, *, judge: bool = False
 ) -> OpenAIProvider:
+    params: dict[str, Any] = {
+        "max_tokens": DEFAULT_EVAL_MAX_TOKENS,
+        "temperature": 1,
+    }
+    if judge:
+        judge_effort = os.environ.get("NIKA_RSI_JUDGE_REASONING_EFFORT", "low")
+        if judge_effort:
+            params["reasoning_effort"] = judge_effort
     return OpenAIProvider(
         model_id=settings.model_id,
         base_url=settings.base_url,
         api_key=settings.api_key,
-        default_parameters={
-            "max_tokens": DEFAULT_EVAL_MAX_TOKENS,
-            "temperature": 1,
-        },
+        default_parameters=params,
         timeout_seconds=300.0,
         http_client=client,
     )
@@ -455,21 +532,26 @@ async def run_rsi_suite(spec: RunSpec) -> tuple[Path, list[dict[str, Any]]]:
     )
     sem = asyncio.Semaphore(spec.concurrency)
     async with _build_rsi_client(settings) as client:
-        provider = cast(
+        agent_provider = cast(
             ModelProvider,
             RetryingProvider(_build_rsi_provider(settings, client)),
+        )
+        judge_provider = cast(
+            ModelProvider,
+            RetryingProvider(_build_rsi_provider(settings, client, judge=True)),
         )
         results = list(
             await asyncio.gather(
                 *(
                     _evaluate_case(
                         c,
-                        provider,
+                        agent_provider,
                         prompts[c.specialist],
                         spec,
                         out_dir,
                         sem,
                         compare_dir,
+                        judge_provider,
                     )
                     for c in cases
                 )

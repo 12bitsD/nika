@@ -317,9 +317,12 @@ def _run_bash_sync(
 def _register_bash(reg: ToolRegistry, ws: Path, trace: list[str]) -> None:
     py_bin = str(Path(sys.executable).parent)
     base_path = os.environ.get("PATH", "/usr/bin:/bin")
+    ws_bin = ws / "bin"
+    path_prefix = f"{ws_bin}:" if (ws_bin / ".rsi_shims").is_file() else ""
     env = {
-        "PATH": f"{py_bin}:{base_path}",
+        "PATH": f"{path_prefix}{py_bin}:{base_path}",
         "HOME": str(ws),
+        "CLOUD_WS": str(ws),
         "LANG": "C.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
@@ -400,6 +403,19 @@ def _register_report(
     )
 
 
+class _SelectableRegistry(ToolRegistry):
+    """ToolRegistry honoring a per-case tool exclusion set for A/B isolation."""
+
+    def __init__(self, disabled: frozenset[str]) -> None:
+        super().__init__()
+        self._disabled = disabled
+
+    def register(self, spec: ToolSpec, handler: Any, **kwargs: Any) -> None:
+        if spec.name in self._disabled:
+            return
+        super().register(spec, handler, **kwargs)
+
+
 def _build_tools(
     profile: str,
     ws: Path,
@@ -410,7 +426,10 @@ def _build_tools(
     *,
     repo_root: Path | None = None,
 ) -> ToolRegistry:
-    reg = ToolRegistry()
+    disabled = frozenset(
+        t.strip() for t in setup_meta.get("disabled_tools", "").split(",") if t.strip()
+    )
+    reg = _SelectableRegistry(disabled)
     _register_read_grep(reg, ws, trace)
     if profile == "coder_ws":
         _register_write_edit(reg, ws, trace)
@@ -430,9 +449,21 @@ def _build_tools(
         _register_bash(reg, ws, trace)
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
+        from ...shard_merge import SHARD_MERGE_SPEC, run_shard_merge
+
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_main_orch_tools(reg, setup_meta, trace, main_state, ws=ws)
         register_main_skill_view(reg, repo_root, trace, main_state)
+
+        def _shard_tool(args: Mapping[str, Any], _ctx: ToolContext) -> Any:
+            res = run_shard_merge(args, read_roots=(ws,), write_roots=(ws,))
+            trace.append(
+                f"shard_merge({args.get('action')}, {args.get('dir')}) -> "
+                f"{str(res.content)[:180]}"
+            )
+            return res
+
+        reg.register(SHARD_MERGE_SPEC, _shard_tool)
         _register_bash(reg, ws, trace)
         _register_report(reg, reports, trace, main_handoff_only=True)
     else:
@@ -474,6 +505,7 @@ async def execute_rsi_case(
         case_timeout = float(
             setup_meta.get("turn_timeout_seconds", str(turn_timeout))
         )
+        case_max_steps = int(setup_meta.get("max_steps", str(max_steps)))
         if case.tool_profile == "peer_comm_live":
             from .comm_harness import execute_comm_case
 
@@ -497,7 +529,7 @@ async def execute_rsi_case(
                 ws,
                 base_td,
                 setup_meta,
-                turn_timeout=turn_timeout,
+                turn_timeout=case_timeout,
             )
             return artifacts, case.verify(ws, artifacts)
         store = SQLiteEventStore(str(base_td / "eval_events.db"))
@@ -515,7 +547,9 @@ async def execute_rsi_case(
         )
         collector = _MessageCollector()
         loop = AgentLoop()
-        cfg = LoopConfig(system_prompt=system_prompt, max_steps=max_steps)
+        cfg = LoopConfig(
+            system_prompt=system_prompt, max_steps=case_max_steps
+        )
         turns_out: list[dict[str, Any]] = []
         flat_replies: list[str] = []
         try:
@@ -535,13 +569,13 @@ async def execute_rsi_case(
                                 delivery=collector,
                             )
                         ),
-                        timeout=turn_timeout,
+                        timeout=case_timeout,
                     )
                     status_str = str(outcome.status)
                     err_str = outcome.error
                 except TimeoutError:
                     status_str = "timeout"
-                    err_str = f"turn timed out after {turn_timeout:.0f}s"
+                    err_str = f"turn timed out after {case_timeout:g}s"
                 texts = [m.content for m in collector.messages[before_msg:]]
                 if not texts and len(reports) > before_rep:
                     texts = [r["summary"] for r in reports[before_rep:]]
@@ -556,6 +590,9 @@ async def execute_rsi_case(
                     }
                 )
             merged_meta = dict(setup_meta)
+            merged_meta["exposed_tools"] = ",".join(
+                sorted(spec.name for spec in tools.catalog())
+            )
             merged_meta["wiki_commits"] = "|".join(main_state.wiki_commits)
             merged_meta["pocket_calls_count"] = str(
                 len(main_state.pocket_calls)

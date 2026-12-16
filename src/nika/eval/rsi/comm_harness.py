@@ -271,6 +271,8 @@ async def _call_synthetic_agent(
     }
     if str(action.get("wait", "settled")) != "settled":
         payload["wait"] = False
+    else:
+        payload["wait"] = True
     try:
         return await scoped.execute(
             ToolCall(f"call_{aid}", "message_peer", json.dumps(payload)),
