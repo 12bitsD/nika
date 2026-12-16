@@ -326,11 +326,8 @@ async def test_history_etag_stable_across_remote_queue_and_agents_only_fresh(
         await client.post("/auth/login", json={"password": "pw"})
         first = await client.get("/api/threads/web:eB/history")
         etag = first.headers["etag"]
-        # Remote queue / local_queued_count changes must NOT bust /history 304
-        # (avoids re-downloading full transcripts across all open cards).
-        await _add_dispatch(
-            ledger, "web:eB", pb.task_id, SpecialistId.EVAL, "local eval wait 2"
-        )
+        # Remote-card queue changes must NOT bust card B's /history 304
+        # (per-thread task_rev avoids cross-card transcript re-downloads).
         await ledger.set_task_status(r1.task_id, TaskStatus.DONE)
         r3 = await _add_dispatch(
             ledger, "web:eA", pa.task_id, SpecialistId.CODER, "job gamma"
@@ -346,6 +343,15 @@ async def test_history_etag_stable_across_remote_queue_and_agents_only_fresh(
             "/api/threads/web:eB/history", headers={"If-None-Match": etag}
         )
         assert still.status_code == 304
+        # Local task-table changes on card B bump its task_rev so status-only
+        # mutations (queue delete/cancel) never leave ghost turns on clients.
+        await _add_dispatch(
+            ledger, "web:eB", pb.task_id, SpecialistId.EVAL, "local eval wait 2"
+        )
+        local_changed = await client.get(
+            "/api/threads/web:eB/history", headers={"If-None-Match": etag}
+        )
+        assert local_changed.status_code == 200
         # Lightweight agents_only endpoint bypasses cache and returns fresh presence.
         fresh = await client.get("/api/threads/web:eB/history?agents_only=1")
         assert fresh.status_code == 200
