@@ -315,13 +315,10 @@ def test_non_utf8_and_symlink_memory_md_never_overwritten(
     assert target.read_text(encoding="utf-8") == "# external manual\n"
 
 
-def test_legacy_memory_md_migrates_with_backup_and_keeps_updating(
+def test_first_upgrade_hand_maintained_l0_backed_up_and_never_overwritten(
     tmp_path: Path,
 ) -> None:
     mem = tmp_path / "memory"
-    mem.mkdir()
-    legacy = "# 旧手工索引（改过 H1）\n- 用户旧手写条目：保留原始习惯\n"
-    (mem / "MEMORY.md").write_text(legacy, encoding="utf-8")
     ms.apply_ops(
         mem,
         "user_profile",
@@ -330,19 +327,13 @@ def test_legacy_memory_md_migrates_with_backup_and_keeps_updating(
                 "op": "ADD",
                 "kind": "preference",
                 "scope": "global",
-                "text": "第一条自动偏好",
+                "text": "自动偏好一",
             }
         ],
     )
-    ms.render_l0(mem, write=True)
-
-    bak = mem / "MEMORY.md.pre-l0.bak"
-    assert bak.read_text(encoding="utf-8") == legacy
-    migrated = (mem / "MEMORY.md").read_text(encoding="utf-8")
-    assert "用户旧手写条目：保留原始习惯" in migrated
-    assert "<!-- auto:start (machine-managed;" in migrated
-    assert "<!-- auto:end -->" in migrated
-    assert "第一条自动偏好" in migrated
+    canonical = ms.render_l0(mem, specialist="main", write=False)
+    manual = canonical + "\n## 手写补充\n- 首次升级前的人工维护笔记\n"
+    (mem / "MEMORY.md").write_text(manual, encoding="utf-8")
 
     ms.apply_ops(
         mem,
@@ -352,15 +343,24 @@ def test_legacy_memory_md_migrates_with_backup_and_keeps_updating(
                 "op": "ADD",
                 "kind": "preference",
                 "scope": "global",
-                "text": "第二条增量自动偏好",
+                "text": "自动偏好二",
             }
         ],
     )
     ms.render_l0(mem, write=True)
-    updated = (mem / "MEMORY.md").read_text(encoding="utf-8")
-    assert "用户旧手写条目：保留原始习惯" in updated
-    assert "第二条增量自动偏好" in updated
-    assert bak.read_text(encoding="utf-8") == legacy
+    assert (mem / "MEMORY.md.pre-l0.bak").read_text(encoding="utf-8") == manual
+    assert (mem / "MEMORY.md").read_text(encoding="utf-8") == manual
+    assert (
+        (mem / ".l0_render.sha256")
+        .read_text(encoding="utf-8")
+        .startswith("manual ")
+    )
+    assert "auto:start" not in manual
+
+    sp = FrozenPrefixAssembler(mem).assemble(
+        session_id="s_upg", base_system_prompt="BASE", specialist="main"
+    )
+    assert "首次升级前的人工维护笔记" in sp
 
 
 def test_redlines_packed_as_whole_lines_before_long_preferences(
@@ -422,19 +422,10 @@ def test_redlines_packed_as_whole_lines_before_long_preferences(
     assert security_hits > style_hits
 
 
-def test_migrated_manual_memory_composes_with_per_role_l0(
+def test_hand_edited_memory_md_served_per_role_scope_and_never_overwritten(
     tmp_path: Path,
 ) -> None:
     mem = tmp_path / "memory"
-    mem.mkdir()
-    manual_lines = [
-        f"- 手写笔记第 {i:02d} 行：" + "项目背景与手工约定说明文字" * 4
-        for i in range(30)
-    ]
-    (mem / "MEMORY.md").write_text(
-        "# 旧手工索引\n\n" + "\n".join(manual_lines) + "\n", encoding="utf-8"
-    )
-    assert (mem / "MEMORY.md").stat().st_size > 2500
     for role in ("main", "coder", "eval"):
         ms.apply_ops(
             mem,
@@ -444,76 +435,32 @@ def test_migrated_manual_memory_composes_with_per_role_l0(
                     "op": "ADD",
                     "kind": "lesson",
                     "scope": role,
-                    "text": f"lesson_for_{role}：该角色专属工具链注意事项与排障步骤",
+                    "text": f"domain_lesson_{role}",
                 }
             ],
         )
     ms.render_l0(mem, write=True)
+    manual = (
+        "# Nika Memory Index\n\n"
+        "- shared_manual_note 全局手写笔记\n"
+        "- manual_for_main 主线手写 <!-- scope:main -->\n"
+        "- manual_for_coder 研发手写 <!-- scope:coder -->\n"
+        "- manual_for_eval 评测手写 <!-- scope:eval -->\n"
+    )
+    (mem / "MEMORY.md").write_text(manual, encoding="utf-8")
+    ms.render_l0(mem, specialist="coder", write=True)
+    assert (mem / "MEMORY.md").read_text(encoding="utf-8") == manual
 
     assembler = FrozenPrefixAssembler(mem)
     for role in ("main", "coder", "eval"):
         sp = assembler.assemble(
-            session_id=f"s_comp_{role}",
+            session_id=f"s_scope_{role}",
             base_system_prompt="BASE",
             specialist=role,
         )
-        assert "<!-- auto:" not in sp
-        assert "手写笔记第 00 行" in sp
-        assert "## 领域记忆索引（按需 read）" in sp
-        assert f"lesson_for_{role}" in sp
+        assert "shared_manual_note" in sp
+        assert f"manual_for_{role}" in sp
         for other in ("main", "coder", "eval"):
             if other != role:
-                assert f"lesson_for_{other}" not in sp
-        memory_part = sp.split("BASE\n\n", 1)[1]
-        assert len(memory_part.encode("utf-8")) <= 6000
-
-
-def test_auto_block_is_machine_managed_and_outer_notes_persist(
-    tmp_path: Path,
-) -> None:
-    mem = tmp_path / "memory"
-    ms.apply_ops(
-        mem,
-        "user_profile",
-        [
-            {
-                "op": "ADD",
-                "kind": "preference",
-                "scope": "global",
-                "text": "机器托管偏好甲",
-            }
-        ],
-    )
-    ms.render_l0(mem, write=True)
-    mem_md = mem / "MEMORY.md"
-    content = mem_md.read_text(encoding="utf-8")
-    edited = (
-        content.replace("机器托管偏好甲", "写在 auto 块内的临时文字")
-        + "\n## 块外人工笔记\n- 永久保留的人工备注\n"
-    )
-    mem_md.write_text(edited, encoding="utf-8")
-
-    ms.apply_ops(
-        mem,
-        "user_profile",
-        [
-            {
-                "op": "ADD",
-                "kind": "preference",
-                "scope": "global",
-                "text": "机器托管偏好乙",
-            }
-        ],
-    )
-    ms.render_l0(mem, write=True)
-    after = mem_md.read_text(encoding="utf-8")
-    assert "机器托管偏好乙" in after
-    assert "写在 auto 块内的临时文字" not in after
-    assert "永久保留的人工备注" in after
-
-    sp = FrozenPrefixAssembler(mem).assemble(
-        session_id="s_contract", base_system_prompt="B", specialist="coder"
-    )
-    assert "永久保留的人工备注" in sp
-    assert "机器托管偏好乙" in sp
-    assert "auto:start" not in sp and "auto:end" not in sp
+                assert f"manual_for_{other}" not in sp
+        assert "auto:start" not in sp and "auto:end" not in sp
