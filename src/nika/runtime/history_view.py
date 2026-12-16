@@ -204,15 +204,17 @@ class _EventCompactor:
             # and attempt so the client records an exact per-step prefix for
             # trimming straddling merged SSE replay frames.
             attempt = int(ev.payload.get("attempt") or 0)
-            key = (ev.task_id, snum, attempt)
-            first, _last, chunks = self.live_deltas.get(key, (ev, ev, []))
+            live_key = (ev.task_id, snum, attempt)
+            first, _last, chunks = self.live_deltas.get(
+                live_key, (ev, ev, [])
+            )
             chunks.append(chunk)
-            self.live_deltas[key] = (first, ev, chunks)
+            self.live_deltas[live_key] = (first, ev, chunks)
             return
-        key = (ev.task_id, snum)
-        _prev, chunks = self.deltas.get(key, (ev, []))
+        step_key = (ev.task_id, snum)
+        _prev, chunks = self.deltas.get(step_key, (ev, []))
         chunks.append(chunk)
-        self.deltas[key] = (ev, chunks)
+        self.deltas[step_key] = (ev, chunks)
 
     def add(self, ev: OutputEvent) -> None:
         if ev.kind == "step":
