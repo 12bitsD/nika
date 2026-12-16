@@ -12,5 +12,6 @@ tools = [
   "device_transfer",
   "consult_peer",
   "report_task",
+  "state_check",
 ]
 skills = []
