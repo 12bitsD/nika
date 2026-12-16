@@ -15,6 +15,7 @@ import {
   stackedBreakdown,
 } from './dashboard_charts.js';
 import { ImSettingsController } from './im_settings.js';
+import { hydrateMathElements } from './math_render.js';
 import { createDomPurifySanitizer } from './sanitize.js';
 import { createMarkdownRenderer } from './markdown.js';
 
@@ -3160,6 +3161,7 @@ export class DashboardController {
         const article = this.el('article', 'dash-mem-markdown md-body');
         const text = cur.content || '_（暂无内容）_';
         article.innerHTML = this.mdRenderer(text);
+        hydrateMathElements(article, { doc: this.doc });
         article.querySelectorAll('a').forEach((a) => {
           const href = String(a.getAttribute('href') || '');
           if (href.startsWith('#')) {
