@@ -10,7 +10,6 @@ import shutil
 import signal
 import socket
 import subprocess
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -28,6 +27,7 @@ from nika.http_app import HttpDaemonDeps, create_http_app
 from nika.packs import load_specialist_packs
 from nika.skill_admin import SkillAdmin
 from nika.tools import NikaToolRuntime
+from tests.support.wait import wait_until
 from tests.test_skill_proposals_rsi import _RealRsiScriptedProvider
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,12 +90,46 @@ class _BoardCdp:
         return res.get("result", {}).get("value")
 
     async def wait_for(self, expr: str, max_wait: float = 15.0) -> None:
-        deadline = time.monotonic() + max_wait
-        while time.monotonic() < deadline:
-            if await self.eval(expr):
-                return
-            await asyncio.sleep(0.1)
-        raise AssertionError(f"timeout waiting for: {expr}")
+        await wait_until(
+            lambda: self.eval(expr),
+            timeout_sec=max_wait,
+            interval=0.05,
+            desc=expr,
+        )
+
+
+async def _open_skill_proposals_nav(cdp: _BoardCdp) -> None:
+    """Open the dashboard's Memory tab and click the Skill Proposals nav item."""
+    mem_tab = (
+        "[...document.querySelectorAll('.dash-tab')]"
+        ".find((x) => x.textContent.trim() === '记忆')"
+    )
+    await wait_until(
+        lambda: cdp.eval(f"!!{mem_tab}"),
+        timeout_sec=15.0,
+        desc="dashboard memory tab rendered",
+    )
+    await cdp.eval(f"{mem_tab}.click()")
+    nav_btn = (
+        "[...document.querySelectorAll('.dash-mem-item')]"
+        ".find((x) => x.textContent.includes('技能提案'))"
+    )
+
+    async def _nav_ready() -> bool:
+        if await cdp.eval(f"!!{nav_btn}"):
+            return True
+        loading = await cdp.eval(
+            "document.body.textContent.includes('正在汇总盯盘、用量与记忆')"
+        )
+        if not loading:
+            await cdp.eval(f"{mem_tab}?.click()")
+        return False
+
+    nav_ready: bool = await wait_until(
+        _nav_ready, timeout_sec=20.0, desc="skill proposals nav item rendered"
+    )
+    assert nav_ready
+    await cdp.eval(f"{nav_btn}.click()")
 
 
 def _spawn_chrome(profile: Path, port: int) -> subprocess.Popen[bytes]:
@@ -290,22 +324,7 @@ async def test_skill_proposals_real_chrome_click_loop(tmp_path: Path) -> None:
             await cdp.cmd("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
             await cdp.wait_for("!!document.getElementById('dashboardBtn')")
             await cdp.eval("document.getElementById('dashboardBtn').click()")
-            await cdp.wait_for(
-                "!!document.querySelector('#dashTabs, #mdashTabs')"
-            )
-            await cdp.eval(
-                "(() => { const b = [...document.querySelectorAll('.dash-tab')]"
-                ".find((x) => x.textContent.trim() === '记忆'); b?.click(); return !!b; })()"
-            )
-            nav_has_skills = (
-                "[...document.querySelectorAll('.dash-mem-item')]"
-                ".some((x) => x.textContent.includes('技能提案'))"
-            )
-            await cdp.wait_for(nav_has_skills)
-            await cdp.eval(
-                "(() => { const b = [...document.querySelectorAll('.dash-mem-item')]"
-                ".find((x) => x.textContent.includes('技能提案')); b?.click(); return !!b; })()"
-            )
+            await _open_skill_proposals_nav(cdp)
             card_sel = ".dash-skill-card[data-proposal-id]"
             await cdp.wait_for(
                 f"!!document.querySelector('{card_sel} .sp-draft-editor')"
@@ -337,18 +356,10 @@ async def test_skill_proposals_real_chrome_click_loop(tmp_path: Path) -> None:
                     await asyncio.sleep(0.1)
                 assert p["can_enable"] is True
             await cdp.cmd("Page.reload")
+            await cdp.wait_for("document.readyState === 'complete'")
             await cdp.wait_for("!!document.getElementById('dashboardBtn')")
             await cdp.eval("document.getElementById('dashboardBtn').click()")
-            await cdp.wait_for(
-                "!!document.querySelector('#dashTabs, #mdashTabs')"
-            )
-            await cdp.eval(
-                "(() => { [...document.querySelectorAll('.dash-tab')].find((x) => x.textContent.trim() === '记忆')?.click(); return true; })()"
-            )
-            await cdp.wait_for(nav_has_skills)
-            await cdp.eval(
-                "(() => { [...document.querySelectorAll('.dash-mem-item')].find((x) => x.textContent.includes('技能提案'))?.click(); return true; })()"
-            )
+            await _open_skill_proposals_nav(cdp)
             await cdp.wait_for(
                 f"document.querySelector('{card_sel} .sp-enable')?.disabled === false"
             )

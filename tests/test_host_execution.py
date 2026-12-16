@@ -82,7 +82,7 @@ from nika.mcp_bridge import build_nextloop_mcp_configs
 from nika.memory_prefix import FrozenPrefixAssembler
 from nika.packs import SpecialistPack, load_specialist_packs
 from nika.proc import BoundedProcessResult, run_bounded_process
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from nika.scheduler import NikaScheduler
 from nika.sessions import register_session_tools
 from nika.tools import NikaToolRuntime, OutermostToolRuntime
 from nika.workspace import WorkspaceMount, register_workspace_tools
@@ -446,22 +446,7 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
     register_lark_cli_tools(runtime)
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            "wiki",
-            "read",
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "feishu_doc",
-            "pocket",
-            "session_ctl",
-            "lark_read",
-            "lark_full",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     eval_tools = packs[SpecialistId.EVAL].tools
     assert not eval_tools & {"write", "edit", "lark_full"}

@@ -53,6 +53,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.daemon.assembly import (
+    ALL_DECLARED_TOOLS,
     _assemble_serve_tool_runtime,
     _load_serve_packs,
     _register_configured_pocket_tools,
@@ -267,19 +268,7 @@ async def test_dual_wiki_search_guard_and_pack_load(tmp_path: Path) -> None:
     )
     packs = load_specialist_packs(
         REPO_ROOT / "specialists",
-        available_tools=[
-            *(s.name for s in runtime.catalog()),
-            "write",
-            "edit",
-            "grep",
-            "bash",
-            "device_link",
-            "device_transfer",
-            "pocket",
-            "feishu_doc",
-            "session_ctl",
-            *ORCHESTRATION_TOOLS,
-        ],
+        available_tools=ALL_DECLARED_TOOLS,
     )
     assert SpecialistId.MAIN in packs
     search_out = await runtime.invoke_direct(
@@ -606,6 +595,11 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
         "requires_tools: [wiki]\n"
         "---\nbody\n"
     )
+    (extra_skills / "shard_merge").mkdir(parents=True)
+    (extra_skills / "shard_merge" / "SKILL.md").write_text(
+        "---\nname: shard_merge\ndescription: sm\n"
+        "requires_tools: [shard_merge]\n---\nbody\n"
+    )
     (extra_skills / "secret_other").mkdir(parents=True)
     (extra_skills / "secret_other" / "SKILL.md").write_text(
         "---\nname: secret_other\ndescription: s\n---\nbody\n"
@@ -624,13 +618,19 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
             "pocket",
             "feishu_doc",
             "session_ctl",
+            "shard_merge",
             *ORCHESTRATION_TOOLS,
         ),
         shared_skills_dir=extra_skills,
     )
     reg = packs[SpecialistId.MAIN].skill_registry
     assert reg is not None
-    assert [s.name for s in reg.list()] == ["feishu_doc", "team_ops", "wiki"]
+    assert [s.name for s in reg.list()] == [
+        "feishu_doc",
+        "shard_merge",
+        "team_ops",
+        "wiki",
+    ]
 
 
 async def test_resume_decision_runs_fresh_turn_not_replay(
