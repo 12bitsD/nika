@@ -540,7 +540,7 @@ class ChatGPTAuthStore:
             return False
 
     def status(self) -> dict[str, Any]:
-        creds = self.load() if self.has_credentials() else None
+        creds = self.load()
         if creds is None:
             return {
                 "connected": False,
@@ -606,6 +606,14 @@ class ChatGPTAuthStore:
 
     async def get_valid_access_token(self) -> str:
         """Return a fresh access token, refreshing under a file lock if due."""
+        cached = self._cached()
+        if (
+            cached is not None
+            and self._is_fresh(cached)
+            and not self.path.is_symlink()
+            and self.path.is_file()
+        ):
+            return cached.access_token
         creds = self._require_disk_credentials()
         if self._is_fresh(creds):
             return creds.access_token
@@ -866,8 +874,15 @@ _CALLBACK_HTML = (
 class ChatGPTLoginManager:
     """Single-flight OAuth login state machine with loopback + pasted URL."""
 
-    def __init__(self, store: ChatGPTAuthStore) -> None:
+    def __init__(
+        self,
+        store: ChatGPTAuthStore,
+        *,
+        on_authenticated: Callable[[], Any] | None = None,
+    ) -> None:
         self._store = store
+        self._on_authenticated = on_authenticated
+        self._op_lock = asyncio.Lock()
         self._status = "idle"
         self._error = ""
         self._state = ""
@@ -888,7 +903,7 @@ class ChatGPTLoginManager:
         payload: dict[str, Any] = {"status": self._status}
         if self._error:
             payload["error"] = self._error
-        creds = self._store.load() if self._store.has_credentials() else None
+        creds = self._store.load()
         if creds is not None:
             payload["email"] = creds.email
             payload["plan_usage_enabled"] = creds.plan_usage_enabled
@@ -903,7 +918,7 @@ class ChatGPTLoginManager:
         code_challenge: str,
         force_consent: bool = False,
     ) -> str:
-        saved = self._store.load() if self._store.has_credentials() else None
+        saved = self._store.load()
         params: dict[str, str] = {
             "response_type": "code",
             "redirect_uri": redirect_uri,
@@ -934,41 +949,51 @@ class ChatGPTLoginManager:
         force_consent: bool = False,
         preferred_port: int = DEFAULT_CALLBACK_PORT,
     ) -> dict[str, str]:
-        await self.cancel()
-        sock = _bind_loopback_socket(preferred_port)
-        port = int(sock.getsockname()[1])
-        self._redirect_uri = f"http://127.0.0.1:{port}/auth/callback"
-        self._state = secrets.token_urlsafe(32)
-        self._nonce = secrets.token_urlsafe(32)
-        self._verifier, challenge = generate_pkce_pair()
-        self._authorize_url = self.build_authorize_url(
-            redirect_uri=self._redirect_uri,
-            state=self._state,
-            nonce=self._nonce,
-            code_challenge=challenge,
-            force_consent=force_consent,
-        )
-        loop = asyncio.get_running_loop()
-        self._callback_future = loop.create_future()
-        self._done_future = loop.create_future()
-        self._status = "waiting"
-        self._error = ""
-        try:
-            self._server = await asyncio.start_server(
-                self._handle_connection, sock=sock
+        async with self._op_lock:
+            if self._status == "waiting" and self._authorize_url:
+                return {
+                    "authorize_url": self._authorize_url,
+                    "redirect_uri": self._redirect_uri,
+                }
+            await self._cancel_locked()
+            sock = _bind_loopback_socket(preferred_port)
+            port = int(sock.getsockname()[1])
+            self._redirect_uri = f"http://127.0.0.1:{port}/auth/callback"
+            self._state = secrets.token_urlsafe(32)
+            self._nonce = secrets.token_urlsafe(32)
+            self._verifier, challenge = generate_pkce_pair()
+            self._authorize_url = self.build_authorize_url(
+                redirect_uri=self._redirect_uri,
+                state=self._state,
+                nonce=self._nonce,
+                code_challenge=challenge,
+                force_consent=force_consent,
             )
-        except BaseException:
-            sock.close()
-            self._status = "error"
-            self._error = "无法启动本地登录回调监听。"
-            raise
-        self._waiter = asyncio.create_task(self._wait_for_callback())
-        return {
-            "authorize_url": self._authorize_url,
-            "redirect_uri": self._redirect_uri,
-        }
+            loop = asyncio.get_running_loop()
+            self._callback_future = loop.create_future()
+            self._done_future = loop.create_future()
+            self._status = "waiting"
+            self._error = ""
+            try:
+                self._server = await asyncio.start_server(
+                    self._handle_connection, sock=sock
+                )
+            except BaseException:
+                sock.close()
+                self._status = "error"
+                self._error = "无法启动本地登录回调监听。"
+                raise
+            self._waiter = asyncio.create_task(self._wait_for_callback())
+            return {
+                "authorize_url": self._authorize_url,
+                "redirect_uri": self._redirect_uri,
+            }
 
-    async def cancel(self) -> None:
+    async def cancel(self, *, reset_status: bool = False) -> None:
+        async with self._op_lock:
+            await self._cancel_locked(reset_status=reset_status)
+
+    async def _cancel_locked(self, *, reset_status: bool = False) -> None:
         waiter = self._waiter
         self._waiter = None
         if waiter is not None and not waiter.done():
@@ -976,40 +1001,45 @@ class ChatGPTLoginManager:
             with suppress(asyncio.CancelledError):
                 await waiter
         await self._close_server()
-        if self._status == "waiting":
+        if reset_status or self._status == "waiting":
             self._status = "idle"
             self._error = ""
+            self._authorize_url = ""
 
     async def complete_callback_url(self, callback_url: str) -> dict[str, Any]:
         """Finish a pending login from a pasted redirect URL (headless mode)."""
-        if self._status != "waiting" or self._done_future is None:
-            raise ChatGPTAuthError(
-                "当前没有等待中的 ChatGPT 登录，请先点击登录。",
-                code="no_pending_login",
-            )
-        raw = callback_url.strip()
-        if not raw:
-            raise ChatGPTAuthError("请粘贴完整的回调 URL。", code="empty_url")
-        if "?" not in raw and "code=" in raw:
-            raw = f"{self._redirect_uri}?{raw.lstrip('?')}"
-        parsed = urlsplit(raw)
-        if parsed.scheme not in ("http", "https"):
-            raise ChatGPTAuthError(
-                "回调 URL 格式无效，请粘贴浏览器地址栏中的完整链接。",
-                code="invalid_callback_url",
-            )
-        params = {k: v for k, v in parse_qsl(parsed.query)}
-        if not params:
-            raise ChatGPTAuthError(
-                "回调 URL 中缺少授权参数。", code="invalid_callback_url"
-            )
-        if not _safe_compare(params.get("state", ""), self._state):
-            raise ChatGPTAuthError(
-                "OAuth state 校验失败，请重新发起登录。",
-                code="state_mismatch",
-            )
-        self._deliver_params(params)
-        return await asyncio.shield(self._done_future)
+        async with self._op_lock:
+            if self._status != "waiting" or self._done_future is None:
+                raise ChatGPTAuthError(
+                    "当前没有等待中的 ChatGPT 登录，请先点击登录。",
+                    code="no_pending_login",
+                )
+            done_future = self._done_future
+            raw = callback_url.strip()
+            if not raw:
+                raise ChatGPTAuthError(
+                    "请粘贴完整的回调 URL。", code="empty_url"
+                )
+            if "?" not in raw and "code=" in raw:
+                raw = f"{self._redirect_uri}?{raw.lstrip('?')}"
+            parsed = urlsplit(raw)
+            if parsed.scheme not in ("http", "https"):
+                raise ChatGPTAuthError(
+                    "回调 URL 格式无效，请粘贴浏览器地址栏中的完整链接。",
+                    code="invalid_callback_url",
+                )
+            params = {k: v for k, v in parse_qsl(parsed.query)}
+            if not params:
+                raise ChatGPTAuthError(
+                    "回调 URL 中缺少授权参数。", code="invalid_callback_url"
+                )
+            if not _safe_compare(params.get("state", ""), self._state):
+                raise ChatGPTAuthError(
+                    "OAuth state 校验失败，请重新发起登录。",
+                    code="state_mismatch",
+                )
+            self._deliver_params(params)
+        return await asyncio.shield(done_future)
 
     def _deliver_params(self, params: dict[str, str]) -> None:
         fut = self._callback_future
@@ -1081,9 +1111,7 @@ class ChatGPTLoginManager:
             raise ChatGPTAuthError(
                 "授权回调中缺少 code 参数。", code="missing_code"
             )
-        saved = (
-            self._store.load() if self._store.has_credentials() else None
-        )
+        saved = self._store.load()
         callback_client_id = params.get("client_id", "").strip()
         saved_client_id = saved.client_id.strip() if saved is not None else ""
         if saved_client_id:
@@ -1148,6 +1176,8 @@ class ChatGPTLoginManager:
             saved_at=now,
         )
         self._store.save(creds)
+        if self._on_authenticated is not None:
+            await self._on_authenticated()
         self._status = "connected"
         self._error = ""
         return {
@@ -1409,7 +1439,7 @@ async def stream_responses_body(
     *,
     cancel: asyncio.Event,
     emit: Callable[[Mapping[str, Any]], None] | None = None,
-    allow_json_fallback: bool = False,
+    json_fallback: Callable[[Any], ModelResponse] | None = None,
 ) -> ModelResponse:
     """Stream an OpenAI Responses request body, reconciling deltas + final."""
     content_parts: list[str] = []
@@ -1447,14 +1477,9 @@ async def stream_responses_body(
                     ),
                 )
             ctype = response.headers.get("content-type", "").lower()
-            if allow_json_fallback and "text/event-stream" not in ctype:
-                from nika.models.models import _parse_responses_vision
-
+            if json_fallback is not None and "text/event-stream" not in ctype:
                 raw_json = json.loads((await response.aread()).decode("utf-8"))
-                parsed = _parse_responses_vision(raw_json)
-                if emit is not None and parsed.content:
-                    emit({"channel": "content", "delta": parsed.content})
-                return parsed
+                return json_fallback(raw_json)
             async for event, data in data_events(response):
                 if cancel.is_set():
                     return ModelResponse(

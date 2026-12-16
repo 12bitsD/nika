@@ -162,7 +162,7 @@ def test_add_api_provider_quick_add_chatgpt_model_test_and_routes() -> None:
         "  if (url.startsWith('/api/models/') && method === 'PUT') {\n"
         "    const alias = decodeURIComponent(url.split('/api/models/')[1]);\n"
         "    added.push({ alias, model_id: 'gpt-5.2-codex', provider: 'chatgpt', vision: true, fallback: '', context_window: 272000, usable: true });\n"
-        "    return { ok: true, status: 200, json: async () => ({ ok: true }) };\n"
+        "    return { ok: true, status: 200, json: async () => ({ ok: true, default: 'fast', models: [{ alias: 'fast', model_id: 'm', provider: 'gw', context_window: 128000, usable: true }, ...added], providers: [{ name: 'gw' }, { name: 'chatgpt', auth: 'chatgpt' }] }) };\n"
         "  }\n"
         "  if (url === '/api/models/test') {\n"
         "    return testOk\n"

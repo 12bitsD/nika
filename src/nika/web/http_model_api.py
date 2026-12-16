@@ -286,15 +286,15 @@ class ModelCatalogApi:
         if bad is not None:
             return bad
         name = str(request.path_params["name"])
-        raw_timeout = payload.get("timeout_seconds", 90.0)
+        raw_timeout = payload.get("timeout_seconds")
         try:
             timeout = (
-                90.0 if raw_timeout in (None, "") else float(raw_timeout)
+                None if raw_timeout in (None, "") else float(raw_timeout)
             )
             params = payload.get("parameters")
             saved = await router.upsert_provider(
                 name,
-                protocol=_str_field(payload, "protocol") or "openai",
+                protocol=_str_field(payload, "protocol"),
                 base_url=_str_field(payload, "base_url"),
                 api_key=(
                     str(payload["api_key"])

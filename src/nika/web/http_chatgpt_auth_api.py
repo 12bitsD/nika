@@ -38,7 +38,6 @@ class ChatGPTAuthApi:
 
     def __init__(self, deps: HttpDaemonDeps) -> None:
         self._deps = deps
-        self._provider_synced = False
 
     def _router_guard(
         self, request: Request
@@ -54,12 +53,11 @@ class ChatGPTAuthApi:
             )
         return router, None
 
-    async def _ensure_provider_synced(self, router: Any) -> None:
-        if self._provider_synced or not router.auth_store.has_credentials():
+    async def _sync_provider(self, router: Any) -> None:
+        if not router.auth_store.has_credentials():
             return
         try:
             await router.ensure_chatgpt_provider()
-            self._provider_synced = True
         except Exception:
             logger.exception("Failed to register chatgpt provider overlay")
 
@@ -68,14 +66,14 @@ class ChatGPTAuthApi:
         if err is not None or router is None:
             return err or JSONResponse({"ok": False}, status_code=503)
         manager = router.chatgpt_login_manager()
-        snap = manager.snapshot()
-        if snap["status"] == "connected":
-            await self._ensure_provider_synced(router)
+        status = router.auth_store.status()
+        if status["connected"]:
+            await self._sync_provider(router)
         return JSONResponse(
             {
                 "ok": True,
-                **router.auth_store.status(),
-                "login_status": snap["status"],
+                **status,
+                "login_status": manager.snapshot()["status"],
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -100,7 +98,6 @@ class ChatGPTAuthApi:
                 )
             payload = dict(parsed)
         force_consent = bool(payload.get("force_consent", False))
-        self._provider_synced = False
         try:
             result = await router.chatgpt_login_manager().start(
                 force_consent=force_consent
@@ -118,7 +115,7 @@ class ChatGPTAuthApi:
             return err or JSONResponse({"ok": False}, status_code=503)
         snap = router.chatgpt_login_manager().snapshot()
         if snap["status"] == "connected":
-            await self._ensure_provider_synced(router)
+            await self._sync_provider(router)
         return JSONResponse(
             {"ok": True, **snap}, headers={"Cache-Control": "no-store"}
         )
@@ -141,7 +138,7 @@ class ChatGPTAuthApi:
                 status_code=_error_status(exc),
             )
         if result.get("ok"):
-            await self._ensure_provider_synced(router)
+            await self._sync_provider(router)
             return JSONResponse(result)
         return JSONResponse(result, status_code=400)
 
@@ -156,10 +153,11 @@ class ChatGPTAuthApi:
         router, err = self._router_guard(request)
         if err is not None or router is None:
             return err or JSONResponse({"ok": False}, status_code=503)
-        await router.chatgpt_login_manager().cancel()
+        await router.chatgpt_login_manager().cancel(reset_status=True)
         revocation = await router.auth_store.revoke_and_clear()
-        self._provider_synced = False
-        await router._rebuild_provider_backends("chatgpt")
+        for name, p_entry in list(router._graph.providers.items()):
+            if getattr(p_entry, "auth", "") == "chatgpt":
+                await router._rebuild_provider_backends(name)
         return JSONResponse(
             {
                 "ok": True,

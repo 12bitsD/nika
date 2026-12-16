@@ -114,6 +114,7 @@ class _OAuthState:
     dialog_open: bool
     polling: bool
     stored_plan_scope: bool
+    provider_registered: bool
 
     @property
     def plan_usage_enabled(self) -> bool:
@@ -122,8 +123,12 @@ class _OAuthState:
 
 def _oauth_step(st: _OAuthState) -> list[tuple[str, _OAuthState]]:
     out: list[tuple[str, _OAuthState]] = []
-    # Start / re-consent cancels any prior waiter; polling tracks dialog visibility.
-    waiting = replace(st, phase="waiting", polling=st.dialog_open)
+    # Concurrent start while waiting is single-flight (idempotent self-loop).
+    waiting = (
+        st
+        if st.phase == "waiting"
+        else replace(st, phase="waiting", polling=st.dialog_open)
+    )
     out.append(("start_login", waiting))
     out.append(("force_consent", waiting))
     # Invalid / non-ASCII / missing state MUST be pure self-loops (no side effects).
@@ -137,6 +142,7 @@ def _oauth_step(st: _OAuthState) -> list[tuple[str, _OAuthState]]:
                 dialog_open=st.dialog_open,
                 polling=False,
                 stored_plan_scope=plan,
+                provider_registered=True,
             )
             out.append((f"loopback_valid[plan={plan}]", connected))
             if st.dialog_open:
@@ -169,7 +175,12 @@ def _oauth_step(st: _OAuthState) -> list[tuple[str, _OAuthState]]:
     out.append(
         (
             "reopen_dialog",
-            replace(st, dialog_open=True, polling=st.phase == "waiting"),
+            replace(
+                st,
+                dialog_open=True,
+                polling=st.phase == "waiting",
+                provider_registered=st.provider_registered or st.has_creds,
+            ),
         )
     )
     out.append(
@@ -181,6 +192,7 @@ def _oauth_step(st: _OAuthState) -> list[tuple[str, _OAuthState]]:
                 dialog_open=st.dialog_open,
                 polling=False,
                 stored_plan_scope=False,
+                provider_registered=st.provider_registered,
             ),
         )
     )
@@ -192,7 +204,7 @@ def _build_oauth_model() -> tuple[
     dict[_OAuthState, tuple[str, ...]],
 ]:
     return _bfs(
-        _OAuthState("idle", False, True, False, False), _oauth_step
+        _OAuthState("idle", False, True, False, False, False), _oauth_step
     )
 
 
@@ -208,7 +220,7 @@ def test_formal_oauth_fsm_safety_liveness_and_minimality() -> None:
             assert st.dialog_open and st.phase == "waiting"
         # S2: Connected phases require stored credentials.
         if st.phase.startswith("connected"):
-            assert st.has_creds
+            assert st.has_creds and st.provider_registered
         if not st.has_creds:
             assert not st.phase.startswith("connected")
             assert not st.plan_usage_enabled
@@ -238,7 +250,7 @@ def test_formal_oauth_fsm_safety_liveness_and_minimality() -> None:
     assert n_states == len(adj)
 
     # Liveness: every required user journey is an explicit path in the BFS graph.
-    init = _OAuthState("idle", False, True, False, False)
+    init = _OAuthState("idle", False, True, False, False, False)
 
     def _walk(events: list[str]) -> _OAuthState:
         cur = init
@@ -267,13 +279,22 @@ def test_formal_oauth_fsm_safety_liveness_and_minimality() -> None:
     logged_out = _walk(["start_login", "loopback_valid[plan=True]", "logout"])
     assert logged_out.phase == "idle" and not logged_out.has_creds
 
-    # Minimality: no two reachable states are observationally equivalent.
+    # Minimality: 28 concrete states collapse to 22 observable UI modes
+    # (provider_registered is an internal invariant bit, always true when connected).
     classes = _moore_classes(
         adj, lambda s: (s.phase, s.has_creds, s.dialog_open, s.plan_usage_enabled)
     )
-    assert len(classes) == len(adj)
+    assert len(classes) == 22 and len(adj) == 28
+    full_classes = _moore_classes(
+        adj,
+        lambda s: (
+            s.phase, s.has_creds, s.dialog_open,
+            s.plan_usage_enabled, s.provider_registered,
+        ),
+    )
+    assert len(full_classes) == len(adj)
     # Dead product states (polling without open dialog, connected without creds).
-    raw_product = 5 * 2 * 2 * 2 * 2
+    raw_product = 5 * 2 * 2 * 2 * 2 * 2
     assert len(adj) < raw_product
     print(
         f"[formal:oauth] states={len(adj)} transitions={n_edges} "
@@ -687,14 +708,11 @@ def _id_token(nonce: str) -> str:
     )
 
 
-def test_conformance_oauth_traces_match_fsm_and_record_logout_residue() -> None:
+def test_conformance_oauth_traces_match_fsm_and_logout_idle() -> None:
     """Drive real ChatGPTLoginManager through FSM witness traces.
 
-    Recorded counterexample CE-1 (production code unchanged per instructions):
-    After logout, `ChatGPTLoginManager.cancel()` only resets `waiting -> idle`,
-    so `login_status` stays `"connected"` even though credentials are deleted
-    (`GET /api/auth/chatgpt` reports `connected=false, login_status="connected"`).
-    Credential isolation and timer cleanup hold; only the status label is stale.
+    CE-1 from the previous formal pass (stale `login_status="connected"` after
+    logout) is now fixed via `cancel(reset_status=True)` in the logout handler.
     """
     scope_holder = {"plan": True}
 
@@ -762,8 +780,15 @@ def test_conformance_oauth_traces_match_fsm_and_record_logout_residue() -> None:
             assert r2["ok"] and r2["plan_usage_enabled"] is True
             assert mgr._server is None and mgr._waiter.done()  # type: ignore[union-attr]
 
-            # Logout clears credentials + stops timers (CE-1: status label stays).
+            # Single-flight start: concurrent start returns the same session.
+            s1, s2 = await asyncio.gather(
+                mgr.start(preferred_port=0), mgr.start(preferred_port=0)
+            )
+            assert s1["authorize_url"] == s2["authorize_url"]
             await mgr.cancel()
+
+            # Logout clears credentials, resets login_status, and stops timers.
+            await mgr.cancel(reset_status=True)
             await store.revoke_and_clear()
             snap = mgr.snapshot()
             return {
@@ -776,7 +801,7 @@ def test_conformance_oauth_traces_match_fsm_and_record_logout_residue() -> None:
         observed = asyncio.run(_run())
     assert observed == {
         "has_creds": False,
-        "login_status": "connected",  # CE-1: expected ideal is "idle".
+        "login_status": "idle",
         "waiter_done": True,
         "server_closed": True,
     }
@@ -798,9 +823,9 @@ def test_formal_minimality_and_efficiency_summary() -> None:
             s.has_default, s.route_override, s.tested,
         ),
     )
-    # OAuth states are all distinguishable; dialog states differing only in
-    # invisible counters collapse into fewer observable UI modes (no dead state).
-    assert len(oauth_classes) == len(oauth_adj) == 22
+    # Observable UI modes are minimal (22); concrete states add the internal
+    # provider_registered bit (28), which carries no extra UI modes.
+    assert len(oauth_classes) == 22 and len(oauth_adj) == 28
     assert 1 < len(dialog_classes) <= len(dialog_adj)
     # Efficiency: fresh-hit requires zero refresh edges; polling only in waiting.
     assert any(st.at_fresh and st.lock_holder == "none" for st in refresh_adj)
@@ -886,7 +911,7 @@ def test_conformance_dialog_trace_real_es_module() -> None:
         "  if (url === '/api/auth/chatgpt') return { ok: true, status: 200, json: async () => ({ ok: true, connected: loggedIn, email: 'u@e.com', plan_usage_enabled: true, login_status: loggedIn ? 'connected' : 'idle' }) };\n"
         "  if (url === '/api/providers' && method === 'GET') return { ok: true, status: 200, json: async () => ([{ name: 'gw', protocol: 'openai', base_url: 'https://gw.example.com/v1', auth_mode: 'api_key', has_api_key: true, connected: true, source: 'overlay', editable: true }]) };\n"
         "  if (url.startsWith('/api/models/remote')) return { ok: true, status: 200, json: async () => ({ ok: true, models: ['gpt-5.2-codex'], details: [{ id: 'gpt-5.2-codex', display_name: 'GPT-5.2 Codex', context_window: 272000, vision: true }] }) };\n"
-        "  if (url.startsWith('/api/models/') && method === 'PUT') { added.push('gpt-5.2-codex'); return { ok: true, status: 200, json: async () => ({ ok: true }) }; }\n"
+        "  if (url.startsWith('/api/models/') && method === 'PUT') { added.push('gpt-5.2-codex'); return { ok: true, status: 200, json: async () => ({ ok: true, default: 'gpt-5.2-codex', models: added.map(a => ({ alias: a, model_id: a, provider: 'chatgpt', context_window: 272000, usable: true })), providers: [{ name: 'chatgpt', auth: 'chatgpt' }] }) }; }\n"
         "  if (url === '/api/models/test') return { ok: true, status: 200, json: async () => ({ ok: true, latency_ms: 420 }) };\n"
         "  if (url === '/api/models/routes' && method === 'POST') { routeSet = true; return { ok: true, status: 200, json: async () => ({ ok: true, routes: [] }) }; }\n"
         "  return { ok: true, status: 200, json: async () => ({ ok: true, default: 'gpt-5.2-codex', models: added.map(a => ({ alias: a, model_id: a, provider: 'chatgpt', context_window: 272000, usable: true })), providers: [{ name: 'chatgpt' }], routes: [] }) };\n"
