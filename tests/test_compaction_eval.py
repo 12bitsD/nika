@@ -747,3 +747,16 @@ async def test_eval_retry_transient_does_not_retry_deterministic_400() -> None:
 
     assert await _retry_transient(_flaky, attempts=4, base_delay=0.0) == "ok"
     assert calls["flaky"] == 3
+
+
+def test_is_transient_error_ignores_digits_inside_400_message() -> None:
+    from nextloop import ProviderError
+
+    from scripts.eval_compaction import _is_transient_error
+
+    assert not _is_transient_error(
+        ProviderError("HTTP 400: max_tokens=500 is below minimum")
+    )
+    assert _is_transient_error(ProviderError("HTTP 429: rate limit exceeded"))
+    assert _is_transient_error(ProviderError("HTTP/1.1 503 Service Unavailable"))
+    assert not _is_transient_error(ProviderError("invalid_request_error"))

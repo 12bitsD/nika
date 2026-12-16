@@ -472,7 +472,9 @@ def _is_transient_error(exc: BaseException) -> bool:
         return True
     code = str(exc.code or "").strip()
     if not code:
-        match = re.search(r"\b(408|409|429|5\d{2})\b", str(exc))
+        match = re.search(
+            r"\bHTTP(?:/\d(?:\.\d)?)?[:\s]+(\d{3})\b", str(exc), re.IGNORECASE
+        )
         code = match.group(1) if match else ""
     return code in ("408", "409", "429") or (
         len(code) == 3 and code.startswith("5") and code.isdigit()
