@@ -119,6 +119,7 @@ export class PromptNavigator {
     this.activePeerIdx = -1;
     this.peerExpanded = false;
     this.sig = '';
+    this._jumpAnchor = null;
     this.flashTimer = null;
     this.flashedEl = null;
     this.spyQueued = false;
@@ -415,6 +416,9 @@ export class PromptNavigator {
           Boolean(e.input.isSteer) === Boolean(prev.input.isSteer),
       );
     };
+    if (inner !== prevInner) {
+      this._jumpAnchor = null;
+    }
     this._syncedInner = inner;
     this.sig = sig;
     this.items = user;
@@ -470,7 +474,29 @@ export class PromptNavigator {
     this.flashTimer?.unref?.();
   }
 
-  scrollToEntry(entry, onPlaced = null) {
+  anchorUserForPeer(entry) {
+    if (!this.items.length) {
+      return;
+    }
+    const peerTop = entryRectTop(entry);
+    let anchor = -1;
+    for (let i = 0; i < this.items.length; i++) {
+      const item = this.items[i];
+      const itemTop = peerTop !== null ? entryRectTop(item) : null;
+      const atOrAbove =
+        peerTop !== null && itemTop !== null
+          ? itemTop <= peerTop
+          : item.view.firstSeq <= entry.view.firstSeq;
+      if (atOrAbove) {
+        anchor = i;
+      } else {
+        break;
+      }
+    }
+    this.setActive(anchor);
+  }
+
+  scrollToEntry(entry, kind, index, onPlaced = null) {
     const el = entry.flashEl;
     const scroller = this.feed?.scroller;
     const block = entry.input.isDispatch ? 'center' : 'start';
@@ -493,6 +519,15 @@ export class PromptNavigator {
         place();
       }
       onPlaced?.();
+      // Remember the explicit jump target so a short tail (already at max
+      // scrollTop, target still below the 96px spy line) keeps its anchor
+      // across sync/new callbacks until the user actually scrolls.
+      this._jumpAnchor = {
+        kind,
+        index,
+        el,
+        scrollTop: this.feedEl?.scrollTop ?? 0,
+      };
     };
     runPlace();
     this.flash(el);
@@ -513,7 +548,9 @@ export class PromptNavigator {
       return;
     }
     const clamped = Math.max(0, Math.min(this.items.length - 1, idx));
-    this.scrollToEntry(this.items[clamped], () => this.setActive(clamped));
+    this.scrollToEntry(this.items[clamped], 'user', clamped, () =>
+      this.setActive(clamped),
+    );
   }
 
   jumpToPeer(idx) {
@@ -522,28 +559,11 @@ export class PromptNavigator {
     }
     const clamped = Math.max(0, Math.min(this.peerItems.length - 1, idx));
     const entry = this.peerItems[clamped];
-    this.scrollToEntry(entry, () => {
+    this.scrollToEntry(entry, 'peer', clamped, () => {
       this.setActivePeer(clamped);
       // Keep the user-input anchor aligned with the located callback so a
       // follow-up Alt+↑/↓ steps relative to this spot (-1 = before #1).
-      if (this.items.length) {
-        const peerTop = entryRectTop(entry);
-        let anchor = -1;
-        for (let i = 0; i < this.items.length; i++) {
-          const item = this.items[i];
-          const itemTop = peerTop !== null ? entryRectTop(item) : null;
-          const atOrAbove =
-            peerTop !== null && itemTop !== null
-              ? itemTop <= peerTop
-              : item.view.firstSeq <= entry.view.firstSeq;
-          if (atOrAbove) {
-            anchor = i;
-          } else {
-            break;
-          }
-        }
-        this.setActive(anchor);
-      }
+      this.anchorUserForPeer(entry);
     });
   }
 
@@ -584,6 +604,36 @@ export class PromptNavigator {
     if (!this.items.length && !this.peerItems.length) {
       return;
     }
+    const jump = this._jumpAnchor;
+    if (jump) {
+      const moved = Math.abs(
+        (this.feedEl?.scrollTop ?? 0) - jump.scrollTop,
+      );
+      if (jump.el?.isConnected === false || moved > 2) {
+        this._jumpAnchor = null;
+      } else {
+        const list = jump.kind === 'peer' ? this.peerItems : this.items;
+        const idx = list.findIndex((e) => e.flashEl === jump.el);
+        if (idx >= 0) {
+          jump.index = idx;
+          if (jump.kind === 'peer') {
+            if (idx !== this.activePeerIdx) {
+              this.setActivePeer(idx, { scrollList: this.peerExpanded });
+            }
+            this.anchorUserForPeer(list[idx]);
+          } else {
+            if (idx !== this.activeIdx) {
+              this.setActive(idx);
+            }
+            if (this.activePeerIdx !== -1) {
+              this.setActivePeer(-1);
+            }
+          }
+          return;
+        }
+        this._jumpAnchor = null;
+      }
+    }
     if (this.feed?.scroller?.pinned) {
       if (this.items.length && this.activeIdx !== this.items.length - 1) {
         this.setActive(this.items.length - 1);
@@ -617,6 +667,33 @@ export class PromptNavigator {
     };
     const userHit = scan(this.items);
     const peerHit = scan(this.peerItems);
+    // Short tail already at max scroll with every input below the spy line:
+    // fall back to the last visible entry rather than leaving no anchor.
+    const el = this.feedEl;
+    const atBottom =
+      el.scrollHeight - el.scrollTop - el.clientHeight <= 2;
+    if (atBottom && userHit.idx < 0 && peerHit.idx < 0) {
+      const lastUser = this.items[this.items.length - 1];
+      const lastPeer = this.peerItems[this.peerItems.length - 1];
+      const usePeer =
+        lastPeer &&
+        (!lastUser ||
+          (entryRectTop(lastPeer) ?? 0) >= (entryRectTop(lastUser) ?? 0));
+      if (usePeer) {
+        this.setActivePeer(this.peerItems.length - 1, {
+          scrollList: this.peerExpanded,
+        });
+        this.anchorUserForPeer(lastPeer);
+      } else if (lastUser) {
+        if (this.activeIdx !== this.items.length - 1) {
+          this.setActive(this.items.length - 1);
+        }
+        if (this.activePeerIdx !== -1) {
+          this.setActivePeer(-1);
+        }
+      }
+      return;
+    }
     // Always retain the nearest user input above the viewport line as the
     // step() anchor and rail highlight (-1 when above #1).
     const nextUser = userHit.idx;
