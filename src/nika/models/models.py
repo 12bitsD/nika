@@ -16,7 +16,7 @@ import logging
 import re
 import ssl
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -155,27 +155,107 @@ _INTERRUPTED_TOOL_RESULT = (
 )
 
 
-def _index_tool_positions(
+def _index_assistant_calls(
     messages: tuple[Message, ...],
-) -> dict[str, deque[int]]:
-    positions: dict[str, deque[int]] = {}
+) -> tuple[dict[str, list[int]], dict[int, dict[str, int]]]:
+    """Map non-empty call_id -> assistant indices, plus per-assistant quotas."""
+    by_cid: dict[str, list[int]] = {}
+    quotas: dict[int, dict[str, int]] = {}
     for idx, msg in enumerate(messages):
-        if msg.role == "tool" and msg.tool_call_id:
-            positions.setdefault(msg.tool_call_id, deque()).append(idx)
-    return positions
+        if msg.role != "assistant" or not msg.tool_calls:
+            continue
+        counts = Counter(
+            c.call_id for c in msg.tool_calls if c.call_id.strip()
+        )
+        quotas[idx] = dict(counts)
+        for cid in counts:
+            by_cid.setdefault(cid, []).append(idx)
+    return by_cid, quotas
 
 
-def _paired_tool_block(
+def _claim_tool_owner(
+    tool_idx: int,
+    cid: str,
+    by_cid: dict[str, list[int]],
+    quotas: dict[int, dict[str, int]],
+) -> int | None:
+    """Prefer the nearest preceding unfilled assistant; else earliest prior.
+
+    Keeping the nearest assistant's adjacent result local prevents a later
+    turn reusing call_0 from feeding an earlier turn's dangling call, while
+    still letting a trailing Loop.recover() result fill that earlier turn.
+    """
+    prior = [a for a in by_cid.get(cid, ()) if a < tool_idx]
+    if not prior:
+        return None
+    nearest = prior[-1]
+    if quotas[nearest].get(cid, 0) > 0:
+        quotas[nearest][cid] -= 1
+        return nearest
+    for a_idx in prior:
+        if quotas[a_idx].get(cid, 0) > 0:
+            quotas[a_idx][cid] -= 1
+            return a_idx
+    return None
+
+
+def _assign_tool_results(
+    messages: tuple[Message, ...],
+) -> dict[int, list[int]]:
+    """Map assistant message index -> claimed tool indices (chronological)."""
+    by_cid, quotas = _index_assistant_calls(messages)
+    claimed: dict[int, list[int]] = {}
+    for t_idx, msg in enumerate(messages):
+        if msg.role != "tool" or not msg.tool_call_id:
+            continue
+        owner = _claim_tool_owner(t_idx, msg.tool_call_id, by_cid, quotas)
+        if owner is not None:
+            claimed.setdefault(owner, []).append(t_idx)
+    return claimed
+
+
+def _normalize_assistant_calls(msg_idx: int, msg: Message) -> Message:
+    """Replace empty tool_call ids with deterministic valid placeholders."""
+    if all(c.call_id.strip() for c in msg.tool_calls):
+        return msg
+    calls = tuple(
+        call
+        if call.call_id.strip()
+        else replace(call, call_id=f"interrupted_call_{msg_idx}_{c_idx}")
+        for c_idx, call in enumerate(msg.tool_calls)
+    )
+    return replace(msg, tool_calls=calls)
+
+
+def _is_intact_adjacent_block(
+    a_idx: int, calls: Sequence[ToolCall], claimed: Sequence[int]
+) -> bool:
+    """True when the contiguous tool block after a_idx already pairs fully."""
+    n = len(calls)
+    return (
+        n > 0
+        and all(c.call_id.strip() for c in calls)
+        and len(claimed) == n
+        and set(claimed) == set(range(a_idx + 1, a_idx + 1 + n))
+    )
+
+
+def _emit_paired_tools(
     calls: Sequence[ToolCall],
-    positions: dict[str, deque[int]],
+    claimed: Sequence[int],
     messages: tuple[Message, ...],
 ) -> list[Message]:
+    pool = list(claimed)
     block: list[Message] = []
     for call in calls:
-        queue = positions.get(call.call_id)
-        if call.call_id and queue:
-            block.append(messages[queue.popleft()])
-        elif call.call_id:
+        match = next(
+            (t for t in pool if messages[t].tool_call_id == call.call_id),
+            None,
+        )
+        if match is not None:
+            pool.remove(match)
+            block.append(messages[match])
+        else:
             block.append(
                 Message(
                     role="tool",
@@ -190,24 +270,34 @@ def _paired_tool_block(
 def _ensure_tool_response_pairing(
     messages: tuple[Message, ...],
 ) -> tuple[Message, ...]:
-    """Place every tool result immediately after its assistant tool_calls.
+    """Guarantee protocol-valid tool_call/tool pairing in both directions.
 
-    Loop.recover() can append late tool/result events after later user turns,
-    and compaction can leave dangling or orphan tool messages; OpenAI Chat,
-    Responses, and Anthropic all HTTP 400 on either direction. Real tool
-    results are relocated next to their originating assistant message in
-    tool_calls order (FIFO per call_id), missing results get an explicit
-    [interrupted] placeholder, and orphan tool messages are skipped. Healthy
-    transcripts are returned as the exact same tuple (KV cache untouched).
+    Loop.recover() appends late tool/result events after later user turns,
+    which OpenAI Chat, Responses, and Anthropic reject with HTTP 400. Each
+    tool result is claimed by its nearest preceding unfilled assistant (or the
+    earliest unfilled one for trailing recovered results) and relocated next
+    to that assistant when needed; missing results get an [interrupted]
+    placeholder and orphan tool messages are skipped. Already-valid blocks
+    (including out-of-order parallel results) stay byte-identical so healthy
+    transcripts return the exact same tuple with KV-cache prefixes intact.
     """
-    positions = _index_tool_positions(messages)
+    claimed = _assign_tool_results(messages)
     out: list[Message] = []
-    for msg in messages:
+    for idx, msg in enumerate(messages):
         if msg.role == "tool":
             continue
-        out.append(msg)
-        if msg.role == "assistant" and msg.tool_calls:
-            out.extend(_paired_tool_block(msg.tool_calls, positions, messages))
+        if msg.role != "assistant" or not msg.tool_calls:
+            out.append(msg)
+            continue
+        normalized = _normalize_assistant_calls(idx, msg)
+        out.append(normalized)
+        slots = claimed.get(idx, [])
+        if _is_intact_adjacent_block(idx, msg.tool_calls, slots):
+            out.extend(messages[idx + 1 : idx + 1 + len(slots)])
+        else:
+            out.extend(
+                _emit_paired_tools(normalized.tool_calls, slots, messages)
+            )
     if len(out) == len(messages) and all(
         a is b for a, b in zip(out, messages, strict=True)
     ):

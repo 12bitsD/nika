@@ -306,6 +306,7 @@ async def test_recovered_tools_after_later_user_turns_are_relocated(
             "please continue",
         ]
         assert len([m for m in wire if m["role"] == "tool"]) == 3
+        _validate_all_protocols(_ensure_tool_response_pairing(raw_msgs))
     finally:
         store.close()
 
@@ -349,6 +350,7 @@ def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
     out_orphan = _ensure_tool_response_pairing(orphan)
     assert [m.role for m in out_orphan] == ["system", "user", "user"]
     assert all(m.tool_call_id != "GONE" for m in out_orphan)
+    _validate_all_protocols(out_orphan)
 
     # 3) Same call_id reused across two turns (FIFO per call_id).
     dup = (
@@ -375,6 +377,7 @@ def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
         "tool",
         "user",
     ]
+    _validate_all_protocols(out_dup)
 
     # 4) Interleaved parallel tool_calls across two assistant steps.
     interleaved = (
@@ -399,6 +402,7 @@ def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
         "b1",
         "b2",
     ]
+    _validate_all_protocols(out_int)
 
     # 5) Healthy parallel transcript is returned untouched (same tuple).
     healthy = (
@@ -512,4 +516,240 @@ async def test_responses_api_relocates_late_function_call_outputs() -> None:
         "function_call_output",
         "user",
         "user",
+    ]
+
+
+def _validate_anthropic_strict(items: list[dict[str, Any]]) -> None:
+    """Every tool_use assistant must be immediately followed by all results."""
+    i = 0
+    while i < len(items):
+        item = items[i]
+        if item["role"] != "assistant":
+            i += 1
+            continue
+        uses = [
+            str(b["id"])
+            for b in item["content"]
+            if b.get("type") == "tool_use"
+        ]
+        if any(not u for u in uses):
+            raise ValueError("empty tool_use id")
+        if not uses:
+            i += 1
+            continue
+        if i + 1 >= len(items) or items[i + 1]["role"] != "user":
+            raise ValueError("tool_use not followed by user tool_result")
+        j = i + 1
+        collected: list[str] = []
+        while j < len(items) and items[j]["role"] == "user":
+            content = items[j]["content"]
+            if not isinstance(content, list) or not all(
+                b.get("type") == "tool_result" for b in content
+            ):
+                break
+            collected.extend(str(b["tool_use_id"]) for b in content)
+            j += 1
+        if sorted(collected) != sorted(uses):
+            raise ValueError(
+                f"tool_use ids {uses} not matched by adjacent "
+                f"results {collected}"
+            )
+        i = j
+
+
+def _validate_all_protocols(messages: tuple[Message, ...]) -> None:
+    from nextloop.adapters.anthropic import AnthropicProvider
+
+    _validate_chat_strict([OpenAIProvider._message(m) for m in messages])
+    _validate_responses_strict(OpenAIResponsesProvider._input_items(messages))
+    _validate_anthropic_strict(AnthropicProvider._messages(messages))
+
+
+def test_duplicate_call_id_across_turns_prefers_local_then_recovered() -> None:
+    # Without late recovery: Turn 2's adjacent result belongs to Turn 2;
+    # Turn 1's missing call gets [interrupted], never steals Turn 2's output.
+    no_recover = (
+        Message(role="user", content="turn 1"),
+        Message(
+            role="assistant", tool_calls=(ToolCall("call_0", "bash", "{}"),)
+        ),
+        Message(role="user", content="turn 2"),
+        Message(
+            role="assistant", tool_calls=(ToolCall("call_0", "bash", "{}"),)
+        ),
+        Message(
+            role="tool", tool_call_id="call_0", name="bash", content="t2 real"
+        ),
+        Message(role="assistant", content="done"),
+    )
+    out = _ensure_tool_response_pairing(no_recover)
+    _validate_all_protocols(out)
+    tools = [m for m in out if m.role == "tool"]
+    assert [t.content for t in tools] == [_INTERRUPTED, "t2 real"]
+    a_idx = [
+        i
+        for i, m in enumerate(out)
+        if m.role == "assistant" and m.tool_calls
+    ]
+    assert out[a_idx[0] + 1].content == _INTERRUPTED
+    assert out[a_idx[1] + 1].content == "t2 real"
+
+    # With late Loop.recover() appending Turn 1's result at the end:
+    # Turn 2 keeps its adjacent result; trailing result goes to Turn 1.
+    with_recover = (
+        *no_recover,
+        Message(
+            role="tool",
+            tool_call_id="call_0",
+            name="bash",
+            content="t1 recovered",
+        ),
+    )
+    out2 = _ensure_tool_response_pairing(with_recover)
+    _validate_all_protocols(out2)
+    a_idx2 = [
+        i
+        for i, m in enumerate(out2)
+        if m.role == "assistant" and m.tool_calls
+    ]
+    assert out2[a_idx2[0] + 1].content == "t1 recovered"
+    assert out2[a_idx2[1] + 1].content == "t2 real"
+    assert out2[a_idx2[1] + 2].content == "done"
+    assert len([m for m in out2 if m.role == "tool"]) == 2
+
+
+def test_healthy_out_of_order_parallel_block_is_untouched_and_silent(
+    caplog: Any,
+) -> None:
+    import logging
+
+    msgs = (
+        Message(role="system", content="sys"),
+        Message(role="user", content="q"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("A", "t", "{}"), ToolCall("B", "t", "{}")),
+        ),
+        Message(role="tool", tool_call_id="B", name="t", content="rb"),
+        Message(role="tool", tool_call_id="A", name="t", content="ra"),
+        Message(role="assistant", content="done"),
+    )
+    _validate_all_protocols(msgs)
+    with caplog.at_level(logging.WARNING):
+        assert _ensure_tool_response_pairing(msgs) is msgs
+        req = CandidateRequest(
+            session_id="s", turn=1, step=1, messages=msgs, tools=()
+        )
+        assert _with_paired_tool_responses(req) is req
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_empty_call_id_gets_deterministic_placeholder_across_protocols(
+) -> None:
+    msgs = (
+        Message(role="user", content="q"),
+        Message(
+            role="assistant",
+            tool_calls=(
+                ToolCall("", "bash", "{}"),
+                ToolCall("ok_id", "bash", "{}"),
+            ),
+        ),
+        Message(role="tool", tool_call_id="", name="bash", content="stray"),
+        Message(
+            role="tool", tool_call_id="ok_id", name="bash", content="real ok"
+        ),
+        Message(role="user", content="next"),
+    )
+    out1 = _ensure_tool_response_pairing(msgs)
+    out2 = _ensure_tool_response_pairing(msgs)
+    assert out1 == out2
+    _validate_all_protocols(out1)
+    assistant = next(m for m in out1 if m.tool_calls)
+    synthetic = assistant.tool_calls[0].call_id
+    assert synthetic
+    assert synthetic.startswith("interrupted_call_")
+    tool_msgs = [m for m in out1 if m.role == "tool"]
+    assert [t.tool_call_id for t in tool_msgs] == [synthetic, "ok_id"]
+    assert tool_msgs[0].content == _INTERRUPTED
+    assert tool_msgs[1].content == "real ok"
+
+
+async def test_vision_run_relocates_late_tools_and_keeps_image_on_user(
+    tmp_path: Path,
+) -> None:
+    from nika.models.models import VisionModelProvider
+
+    img = tmp_path / "pic.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    prompt = (
+        "What is in this image?\n\n[Attachments]\n"
+        f"- image:att_9 (pic.png, image/png, path={img})"
+    )
+    captured: list[list[dict[str, Any]]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        _validate_chat_strict(body["messages"])
+        captured.append(body["messages"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "a chart"}, "finish_reason": "stop"}
+                ]
+            },
+        )
+
+    inner = OpenAIProvider(
+        model_id="gpt-vis", base_url="https://api.test/v1", api_key="k"
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler)
+    ) as client:
+        vis = VisionModelProvider(
+            inner,
+            vision=True,
+            protocol="openai",
+            base_url="https://api.test/v1",
+            api_key="k",
+            model_id="gpt-vis",
+            http=client,
+        )
+        resp = await vis.complete(
+            CandidateRequest(
+                session_id="s_vis_order",
+                turn=4,
+                step=1,
+                messages=(
+                    Message(role="system", content="sys"),
+                    Message(role="user", content="first"),
+                    Message(
+                        role="assistant",
+                        tool_calls=(
+                            ToolCall("c1", "t", "{}"),
+                            ToolCall("c2", "t", "{}"),
+                        ),
+                    ),
+                    Message(role="user", content="queued steer"),
+                    Message(role="tool", tool_call_id="c1", content="r1"),
+                    Message(role="tool", tool_call_id="c2", content="r2"),
+                    Message(role="user", content=prompt),
+                ),
+                tools=(),
+            ),
+            attempt=1,
+            cancel=asyncio.Event(),
+        )
+        assert resp.content == "a chart"
+        await asyncio.sleep(0)
+
+    wire = captured[0]
+    image_msgs = [m for m in wire if isinstance(m["content"], list)]
+    assert len(image_msgs) == 1
+    assert image_msgs[0] is wire[-1]
+    assert image_msgs[0]["role"] == "user"
+    assert [m["tool_call_id"] for m in wire if m["role"] == "tool"] == [
+        "c1",
+        "c2",
     ]
