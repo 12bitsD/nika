@@ -1451,3 +1451,19 @@ async def test_non_compaction_chat_with_thinking_and_effort_peels_in_one_retry()
     assert len(bodies) == 2
     assert "thinking" in bodies[0]
     assert all(k not in bodies[1] for k in ("thinking", "reasoning_effort", "reasoning"))
+
+
+
+def test_gate_accepts_revoked_marker_with_or_without_brackets() -> None:
+    from nika.core.compaction_v2 import (
+        build_compaction_index,
+        validate_compaction_output,
+    )
+
+    idx = build_compaction_index((), "- [C001] 只在工作树 A 操作")
+    out = (
+        "[Constraint ledger]\n- [C001] REVOKED (已完成该任务)\n\n"
+        "[Task summary]\n切换到新任务 B。"
+    )
+    report = validate_compaction_output(out, finish_reason="stop", index=idx)
+    assert report.ok, report.issues

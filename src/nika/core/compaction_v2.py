@@ -91,7 +91,7 @@ COMPACTION_V2_SYSTEM_PROMPT = """你负责将当前会话压缩为供后续轮�
 _LEDGER_HEADING_RE = re.compile(r"^[ \t]*\[Constraint ledger\][ \t]*$", re.I | re.M)
 _SUMMARY_HEADING_RE = re.compile(r"^[ \t]*\[Task summary\][ \t]*$", re.I | re.M)
 _CID_RE = re.compile(r"\[C(\d{1,5})\]")
-_REVOKED_RE = re.compile(r"\[REVOKED\]", re.I)
+_REVOKED_RE = re.compile(r"\[?REVOKED\]?", re.I)
 _NONE_LEDGER_RE = re.compile(r"^(?:[-*•]\s*)?(?:\((?:none|empty)\)|none|无|暂无|N/?A)[.。]?\s*$", re.I)
 
 _ASYNC_TASK_OPEN_RES = (
