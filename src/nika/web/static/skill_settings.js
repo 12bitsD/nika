@@ -41,6 +41,7 @@ export class SkillSettingsController {
     this._appliedToggleEpoch = 0;
     this._locked = false;
     this._focusCell = null;
+    this._skillsByName = new Map();
     this.roles = [];
     Object.entries(SKILL_IDS).forEach(([key, id]) => {
       this.els[key] = els[key] || doc.getElementById(id);
@@ -50,6 +51,13 @@ export class SkillSettingsController {
         void this.load();
       };
     }
+    const clearNonCheckboxFocus = (e) => {
+      if (e.target?.tagName !== 'INPUT') {
+        this._focusCell = null;
+      }
+    };
+    this.els.panel?.addEventListener?.('mousedown', clearNonCheckboxFocus);
+    this.els.panel?.addEventListener?.('focusin', clearNonCheckboxFocus);
   }
 
   setStatus(msg, isError = false) {
@@ -86,18 +94,62 @@ export class SkillSettingsController {
     return found;
   }
 
+  _isConnected(el) {
+    if (!el) {
+      return false;
+    }
+    if (typeof el.isConnected === 'boolean') {
+      return el.isConnected;
+    }
+    let cur = el;
+    while (cur) {
+      if (cur === this.doc.body || cur === this.doc.documentElement) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  _modalOpen() {
+    const overlay = this.doc.getElementById?.('modelCfgOverlay');
+    return !overlay || !overlay.classList.contains('hidden');
+  }
+
+  _isCellBlocked(skillName, role, checked) {
+    const skill = this._skillsByName.get(skillName);
+    const missing = (skill?.missing_tools_by_role || {})[role] || [];
+    const invalid = skill ? skill.status !== 'ok' : false;
+    return Boolean(this._locked) || (!checked && (invalid || missing.length > 0));
+  }
+
+  _restoreCellFocus(skillName, role) {
+    const active = this.doc.activeElement;
+    if (
+      !this._modalOpen() ||
+      !this._focusCell ||
+      this._focusCell.skill !== skillName ||
+      this._focusCell.role !== role ||
+      (active && active !== this.doc.body)
+    ) {
+      return;
+    }
+    const input = this._findInput(skillName, role);
+    if (input && !input.disabled && this._isConnected(input)) {
+      input.focus?.();
+    }
+  }
+
   async toggle(name, role, enabled, input) {
     if (this._locked) {
       return;
     }
-    const startLoadSeq = this._loadSeq;
     const key = this._cellKey(name, role);
     const seq = (this._cellSeq.get(key) || 0) + 1;
     this._cellSeq.set(key, seq);
     this._busySeq.set(key, seq);
     const target = input || this._findInput(name, role);
-    const hadFocus = Boolean(target && this.doc.activeElement === target);
-    if (hadFocus) {
+    if (target && this.doc.activeElement === target) {
       this._focusCell = { skill: name, role };
     }
     if (target) {
@@ -122,32 +174,28 @@ export class SkillSettingsController {
       return;
     }
     const data = r ? await r.json().catch(() => ({})) : {};
+    const liveInput =
+      target && this._isConnected(target) ? target : this._findInput(name, role);
     if (!r || !r.ok || !data.ok) {
       const reason = data.error || String(r?.status || '网络错误');
-      const loadSeq = await this.load({ keepStatus: true });
-      if (loadSeq === this._loadSeq) {
-        this.setStatus('切换失败: ' + reason, true);
+      const rollback = !enabled;
+      if (liveInput && this._isConnected(liveInput)) {
+        liveInput.checked = rollback;
+        liveInput.disabled =
+          this._busySeq.has(key) || this._isCellBlocked(name, role, rollback);
       }
+      this._restoreCellFocus(name, role);
+      this.setStatus('切换失败: ' + reason, true);
+      void this.load({ keepStatus: true });
       return;
     }
     this._appliedToggleEpoch = Math.max(this._appliedToggleEpoch, epoch);
-    const liveInput =
-      target && target.parentNode ? target : this._findInput(name, role);
-    if (this._loadSeq > startLoadSeq) {
-      await this.load({ keepStatus: true });
-    } else if (liveInput && !data.registry_error) {
-      this._applySnapshotInPlace(data);
-      const active = this.doc.activeElement;
-      if (
-        hadFocus &&
-        !liveInput.disabled &&
-        (!active || active === this.doc.body)
-      ) {
-        liveInput.focus?.();
-      }
-    } else {
+    if (data.registry_error || !liveInput) {
       this.render(data);
+    } else {
+      this._applySnapshotInPlace(data);
     }
+    this._restoreCellFocus(name, role);
     if (seq === this._cellSeq.get(key)) {
       this.setStatus('已更新，下一轮对话生效。');
     }
@@ -158,21 +206,20 @@ export class SkillSettingsController {
     this._locked = Boolean(data.registry_error);
     const byName = new Map((data.skills || []).map((s) => [s.name, s]));
     walkInputs(this.els.list, (input) => {
+      const skillName = input.dataset.skill;
       const role = input.dataset.role || '';
-      const key = this._cellKey(input.dataset.skill, role);
+      const key = this._cellKey(skillName, role);
       if (this._busySeq.has(key)) {
+        input.disabled = true;
         return;
       }
-      const skill = byName.get(input.dataset.skill);
+      const skill = byName.get(skillName);
       if (!skill) {
         return;
       }
-      const checked = (skill.enabled_roles || []).includes(role);
-      const missing = (skill.missing_tools_by_role || {})[role] || [];
-      const invalid = skill.status !== 'ok';
-      input.checked = checked;
-      input.disabled =
-        Boolean(this._locked) || (!checked && (invalid || missing.length > 0));
+      this._skillsByName.set(skillName, skill);
+      input.checked = (skill.enabled_roles || []).includes(role);
+      input.disabled = this._isCellBlocked(skillName, role, input.checked);
     });
   }
 
@@ -184,10 +231,11 @@ export class SkillSettingsController {
     const input = this.doc.createElement('input');
     input.type = 'checkbox';
     input.checked = checked;
-    input.disabled =
-      Boolean(this._locked) || (!checked && (invalid || missing.length > 0));
     input.dataset.skill = skill.name;
     input.dataset.role = role;
+    input.disabled =
+      this._busySeq.has(this._cellKey(skill.name, role)) ||
+      this._isCellBlocked(skill.name, role, checked);
     let tip = invalid
       ? '技能无效: ' + (skill.error || 'SKILL.md 解析失败')
       : '';
@@ -253,16 +301,20 @@ export class SkillSettingsController {
   render(data) {
     const box = this.els.list;
     const active = this.doc.activeElement;
-    const focusCell =
-      active && active.tagName === 'INPUT' && active.dataset?.skill
-        ? { skill: active.dataset.skill, role: active.dataset.role || '' }
-        : !active || active === this.doc.body
-          ? this._focusCell
-          : null;
+    if (active && active.tagName === 'INPUT' && active.dataset?.skill) {
+      this._focusCell = {
+        skill: active.dataset.skill,
+        role: active.dataset.role || '',
+      };
+    } else if (active && active !== this.doc.body) {
+      this._focusCell = null;
+    }
+    const focusCell = this._focusCell;
     box.textContent = '';
     this._locked = Boolean(data.registry_error);
     this.roles = data.roles || [];
     const skills = data.skills || [];
+    this._skillsByName = new Map(skills.map((s) => [s.name, s]));
     if (data.registry_error) {
       box.appendChild(
         makeEl(
@@ -293,15 +345,7 @@ export class SkillSettingsController {
       box.appendChild(this.renderSkill(skill));
     });
     if (focusCell) {
-      walkInputs(box, (input) => {
-        if (
-          input.dataset.skill === focusCell.skill &&
-          input.dataset.role === focusCell.role &&
-          !input.disabled
-        ) {
-          input.focus?.();
-        }
-      });
+      this._restoreCellFocus(focusCell.skill, focusCell.role);
     }
   }
 
@@ -310,12 +354,12 @@ export class SkillSettingsController {
     if (!keepStatus) {
       this.setStatus('正在加载技能目录…');
     }
-    const epochAtStart = this._toggleEpoch;
+    const appliedAtStart = this._appliedToggleEpoch;
     const r = await this.hooks.api('/api/skills').catch(() => null);
     if (seq !== this._loadSeq) {
       return seq;
     }
-    if (this._appliedToggleEpoch > epochAtStart) {
+    if (this._appliedToggleEpoch > appliedAtStart) {
       return this.load({ keepStatus: true });
     }
     const data = r ? await r.json().catch(() => ({})) : {};
