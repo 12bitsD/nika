@@ -6,6 +6,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
+
 from nika.config import SkillsConfig, load_nika_config
 from nika.eval.rsi.harness import _advertised_skills
 from nika.skills.catalog import (
@@ -322,3 +324,99 @@ def test_tiny_budget_below_skeleton_still_keeps_every_skill_name() -> None:
     assert _advertised_skills(block) == names
     for name in names:
         assert f"- {name}:" in block
+
+
+def test_first_sentence_with_when_or_trigger_word_is_not_duplicated() -> None:
+    raw_en = (
+        "Use when designing frontend interfaces, dashboards, and visual layouts "
+        "with clear hierarchy and typography. Also supports accessibility checks "
+        "and responsive breakpoints across mobile and desktop viewports."
+    )
+    out_en = compact_skill_description(raw_en, 120)
+    assert len(out_en) <= 120
+    assert out_en.count("Use when designing") == 1
+
+    raw_zh = (
+        "触发词包含讲义整理与公式拆解的核心流程说明，适用于期末复习与考点归纳，"
+        "并输出结构化 HTML 文档供打印与分享，支持黑白极简样式与矢量示意图。"
+    )
+    out_zh = compact_skill_description(raw_zh, 70)
+    assert len(out_zh) <= 70
+    assert out_zh.count("触发词包含") == 1
+
+
+def test_leading_semicolon_and_abbreviation_heads_use_boundary_cut() -> None:
+    semi = (
+        "; foo bar baz with plenty of descriptive text after a leading "
+        "semicolon delimiter that should never collapse into a lone ellipsis"
+    )
+    out_semi = compact_skill_description(semi, 80)
+    assert out_semi != "…"
+    assert out_semi.startswith("foo bar baz")
+    assert len(out_semi) > 30
+
+    abbr = (
+        "e.g. fetch and analyze production deployment logs across multiple "
+        "services when investigating elevated error rates and slow rollouts"
+    )
+    out_abbr = compact_skill_description(abbr, 70)
+    assert not out_abbr.startswith("e.g.…")
+    assert out_abbr.startswith("e.g. fetch and analyze")
+    assert len(out_abbr) > 30
+
+    ie = (
+        "i.e. compact the conversation history into structured handoff notes "
+        "preserving exact decisions and unresolved blockers for the next agent"
+    )
+    out_ie = compact_skill_description(ie, 70)
+    assert not out_ie.startswith("i.e.…")
+    assert len(out_ie) > 30
+
+
+def test_scheduler_magicmock_skills_config_uses_safe_defaults() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from nika.runtime.scheduler import NikaScheduler
+
+    specs = [
+        _Spec(
+            name=f"skill-{i}",
+            description=(
+                f"Workflow {i} performs detailed repository maintenance and "
+                "release verification with rich multi-clause descriptions."
+            ),
+        )
+        for i in range(5)
+    ]
+    pack = SimpleNamespace(
+        skill_registry=SimpleNamespace(list=lambda: tuple(specs))
+    )
+    deps = MagicMock()
+    deps.skills_config = MagicMock()
+    sched = SimpleNamespace(_deps=deps)
+    block = NikaScheduler._skills_prompt_block(
+        sched,
+        pack,  # type: ignore[arg-type]
+    )
+    assert "detailed repository maintenance" in block
+    assert len(block) > 400
+    assert _advertised_skills(block) == [s.name for s in specs]
+
+
+def test_render_cleans_each_description_once_across_budget_tiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import patch
+
+    from nika.skills import catalog as catalog_mod
+
+    specs = _synthetic_specs(94)
+    with patch.object(
+        catalog_mod,
+        "clean_skill_description",
+        wraps=catalog_mod.clean_skill_description,
+    ) as spy:
+        block = render_compact_skills_block(specs, budget_chars=2000)
+    assert len(_advertised_skills(block)) == 94
+    assert spy.call_count == len(specs)

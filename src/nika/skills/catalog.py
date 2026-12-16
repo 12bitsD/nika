@@ -29,6 +29,12 @@ _TRIGGER_TAIL_RE = re.compile(
     r"(触发词[：:].*|Use when\b.*|requests?\b.*|when\b.*)$", re.IGNORECASE
 )
 _BOUNDARY_CHARS = "。；，、！？.!?;, "
+_LEADING_DELIMS = " ;；,，、:："
+_ABBREV_END_RE = re.compile(
+    r"\b(?:e\.g|i\.e|etc|vs|cf|fig|approx)\.$", re.IGNORECASE
+)
+_WORD_CHAR_RE = re.compile(r"[a-zA-Z0-9一-鿿]")
+_MIN_HEAD_CHARS = 12
 
 
 def _strip_yaml_block_marker(line: str) -> str:
@@ -67,12 +73,22 @@ def _cut_at_boundary(text: str, room: int) -> str:
     return window.rstrip(" ,，、;；:：") + "…"
 
 
-def _pack_head_and_trigger(text: str, head: str, room: int) -> str | None:
-    m = _TRIGGER_TAIL_RE.search(text)
-    if not m or head == text or len(head) >= room - 24:
+def _usable_head(head: str, text: str) -> bool:
+    h = head.strip()
+    if len(h) < _MIN_HEAD_CHARS or len(h) >= len(text):
+        return False
+    return bool(_WORD_CHAR_RE.search(h)) and _ABBREV_END_RE.search(h) is None
+
+
+def _pack_head_and_trigger(text: str, *, head: str, room: int) -> str | None:
+    if len(head) >= room - 24:
+        return None
+    rest = text[len(head) :]
+    m = _TRIGGER_TAIL_RE.search(rest)
+    if not m:
         return None
     tail = m.group(0)
-    skipped_middle = bool(text[len(head) : m.start()].strip(" 。；;"))
+    skipped_middle = bool(rest[: m.start()].strip(" 。；;"))
     sep = " … " if skipped_middle else " "
     tail_room = room - len(head) - len(sep)
     if tail_room < 8:
@@ -82,9 +98,7 @@ def _pack_head_and_trigger(text: str, head: str, room: int) -> str | None:
     return f"{head}{sep}{_cut_at_boundary(tail, tail_room)}"
 
 
-def compact_skill_description(raw: str, max_chars: int = 160) -> str:
-    """Clean and soft-truncate one description at a word/punctuation boundary."""
-    text = clean_skill_description(raw)
+def _truncate_cleaned(text: str, max_chars: int) -> str:
     if max_chars <= 0:
         return ""
     if len(text) <= max_chars:
@@ -93,17 +107,24 @@ def compact_skill_description(raw: str, max_chars: int = 160) -> str:
         return text[: max_chars - 1].rstrip() + "…"
     room = max_chars - 1
     head = _SENTENCE_SPLIT_RE.split(text, maxsplit=1)[0]
-    packed = _pack_head_and_trigger(text, head, room)
-    if packed is not None:
-        return packed
-    if len(head) < len(text) and len(head) <= room:
-        return head.rstrip(" ,，、;；:：") + "…"
+    if _usable_head(head, text):
+        packed = _pack_head_and_trigger(text, head=head, room=room)
+        if packed is not None:
+            return packed
+        if len(head) <= room:
+            return head.rstrip(" ,，、;；:：") + "…"
     return _cut_at_boundary(text, room)
+
+
+def compact_skill_description(raw: str, max_chars: int = 160) -> str:
+    """Clean and soft-truncate one description at a word/punctuation boundary."""
+    text = clean_skill_description(raw).lstrip(_LEADING_DELIMS)
+    return _truncate_cleaned(text, max_chars)
 
 
 def _render_at_cap(entries: Sequence[tuple[str, str]], cap: int) -> str:
     body = "\n".join(
-        f"- {name}: {compact_skill_description(desc, cap)}"
+        f"- {name}: {_truncate_cleaned(desc.lstrip(_LEADING_DELIMS), cap)}"
         for name, desc in entries
     )
     return f"Available Skills:\n{body}\n\n"
