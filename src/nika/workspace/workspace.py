@@ -44,7 +44,11 @@ if TYPE_CHECKING:
     from .local_jobs import LocalJobManager
 
 from nika.core.tools import NikaToolRuntime
-from nika.proc import BoundedProcessResult, run_bounded_process
+from nika.proc import (
+    BoundedProcessResult,
+    bash_spill_dir_path,
+    run_bounded_process,
+)
 
 from .device_link import (
     DEFAULT_REMOTE_DETACH_TIMEOUT,
@@ -237,6 +241,15 @@ HAS_NOFOLLOW_DIR_FD = (
 )
 
 
+def _is_bash_spill_file(resolved: Path) -> bool:
+    spill_root = bash_spill_dir_path()
+    return (
+        spill_root.is_dir()
+        and resolved.parent == spill_root
+        and resolved.is_file()
+    )
+
+
 def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
     """Resolve a read target and enforce containment within allowed_roots."""
     roots = [r.expanduser().resolve() for r in allowed_roots]
@@ -248,6 +261,8 @@ def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
         return existing
     resolved = (raw if raw.is_absolute() else (roots[0] / raw)).resolve()
     if any(resolved == root or root in resolved.parents for root in roots):
+        return resolved
+    if raw.is_absolute() and _is_bash_spill_file(resolved):
         return resolved
     raise PermissionError(f"Path outside allowed roots: {raw_path}")
 
@@ -651,6 +666,15 @@ class _GrepScanResult:
     stopped_early: bool = False
 
 
+def _matches_glob(file_path: Path, base: Path, pattern: str) -> bool:
+    if not pattern:
+        return True
+    if fnmatch.fnmatch(file_path.name, pattern):
+        return True
+    rel = file_path.relative_to(base).as_posix()
+    return fnmatch.fnmatch(rel, pattern)
+
+
 def _scan_grep(
     target: Path,
     rx: re.Pattern[str],
@@ -660,8 +684,9 @@ def _scan_grep(
     glob: str,
 ) -> _GrepScanResult:
     scan = _GrepScanResult([], 0, [])
+    base = target.resolve() if target.is_dir() else target.parent.resolve()
     for f in _collect_grep_files(target):
-        if glob and not fnmatch.fnmatch(f.name, glob):
+        if not _matches_glob(f.resolve(), base, glob):
             continue
         try:
             if f.stat().st_size > _MAX_GREP_FILE_BYTES:
@@ -1269,6 +1294,7 @@ async def run_plan_readonly_command(
                 max_seconds=min(limit.timeout, 30.0),
                 cancel=limit.cancel,
                 max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
+                spill_output=True,
             )
     except PermissionError as exc:
         return Completed(str(exc), is_error=True)
@@ -1298,6 +1324,7 @@ async def _run_bash_command(
         max_seconds=limit.timeout,
         cancel=limit.cancel,
         max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
+        spill_output=True,
     )
     if result.cancelled:
         return Cancelled(

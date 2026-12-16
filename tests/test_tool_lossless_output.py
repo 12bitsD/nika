@@ -102,8 +102,13 @@ async def test_bash_pipe_cap_spills_full_output_and_marks_truncation(
     marker = "SPILL_TAIL_MARKER_UNIQUE"
     cmd = f"python3 -c \"print('y'*20000); print('{marker}')\""
     res = await run_bounded_process(
+        ["/bin/bash", "-c", cmd], max_output_bytes=4096, spill_output=True
+    )
+    capped_only = await run_bounded_process(
         ["/bin/bash", "-c", cmd], max_output_bytes=4096
     )
+    assert capped_only.stdout_truncated_bytes > 0
+    assert capped_only.stdout_spill_path is None
     completed = _decode_bash_result(res)
     assert "[stdout truncated at" in completed.content
     assert res.stdout_spill_path is not None
@@ -217,3 +222,36 @@ async def test_bash_separates_stdout_and_stderr(tmp_path: Path) -> None:
     assert "out_text" in out.content
     assert "--- stderr ---" in out.content
     assert "err_text" in out.content
+
+
+async def test_bash_spill_log_is_readable_via_grep_tool(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    runtime = NikaToolRuntime()
+    register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
+    marker = "OVER_1MIB_SPILL_TAIL_MARKER"
+    cmd = (
+        "python3 -c \"import sys; "
+        "[sys.stdout.write('q'*100 + '\\n') for _ in range(12000)]; "
+        f"sys.stdout.write('{marker}\\n')\""
+    )
+    out = await runtime.invoke_direct(
+        "bash", {"command": cmd, "cwd": str(ws)}
+    )
+    assert out.is_error is False, out.content[:300]
+    assert "[stdout truncated at" in out.content
+    m = re.search(r"full log \(\d+ bytes\): (\S+)\]", out.content)
+    assert m is not None, out.content[:400]
+    spill_path = m.group(1)
+    try:
+        found = await runtime.invoke_direct(
+            "grep", {"pattern": marker, "path": spill_path}
+        )
+        assert found.is_error is False, found.content
+        assert marker in found.content
+    finally:
+        sp = Path(spill_path)
+        if await asyncio.to_thread(sp.exists):
+            await asyncio.to_thread(sp.unlink)

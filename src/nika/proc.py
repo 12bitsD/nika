@@ -36,6 +36,11 @@ class BoundedProcessResult:
     stderr_spill_path: str | None = None
 
 
+def _unlink_quiet(path_str: str) -> None:
+    with suppress(OSError):
+        os.unlink(path_str)
+
+
 @dataclass(frozen=True)
 class _CapturedPipe:
     data: bytes
@@ -44,8 +49,23 @@ class _CapturedPipe:
 
     def cleanup_spill(self) -> None:
         if self.spill_path:
-            with suppress(OSError):
-                Path(self.spill_path).unlink(missing_ok=True)
+            _unlink_quiet(self.spill_path)
+
+
+def bash_spill_dir_path() -> Path:
+    return (
+        Path(tempfile.gettempdir()).resolve()
+        / f"nika-bash-spill-{os.getuid()}"
+    )
+
+
+def bash_spill_dir() -> Path:
+    """User-private directory holding overflow logs from the bash tool."""
+    path = bash_spill_dir_path()
+    path.mkdir(mode=0o700, exist_ok=True)
+    with suppress(OSError):
+        path.chmod(0o700)
+    return path
 
 
 async def _read_capped(
@@ -53,8 +73,9 @@ async def _read_capped(
     max_output_bytes: int,
     *,
     label: str = "stdout",
+    spill_output: bool = False,
 ) -> _CapturedPipe:
-    """Drain the pipe fully; spill to a temp log once ``max_output_bytes`` passes."""
+    """Drain the pipe fully; optionally spill overflow to ``bash_spill_dir``."""
     data = bytearray()
     total = 0
     spill_path: str | None = None
@@ -74,12 +95,20 @@ async def _read_capped(
                 continue
             if remaining > 0:
                 data.extend(chunk[:remaining])
+            if not spill_output:
+                continue
             fd, spill_path = tempfile.mkstemp(
-                prefix=f"nika-bash-{label}-", suffix=".log"
+                prefix=f"nika-bash-{label}-",
+                suffix=".log",
+                dir=bash_spill_dir(),
             )
             spill_fh = os.fdopen(fd, "wb")
             spill_fh.write(data)
             spill_fh.write(chunk[remaining:])
+    except BaseException:
+        if spill_path:
+            _unlink_quiet(spill_path)
+        raise
     finally:
         if spill_fh is not None:
             with suppress(OSError):
@@ -104,15 +133,27 @@ async def _collect_process_output(
     proc: asyncio.subprocess.Process,
     stdin_bytes: bytes | None,
     max_output_bytes: int,
+    *,
+    spill_output: bool = False,
 ) -> tuple[_CapturedPipe, _CapturedPipe, int]:
     if proc.stdout is None or proc.stderr is None:
         raise RuntimeError("Subprocess output pipes were not created")
     async with asyncio.TaskGroup() as tasks:
         stdout_task = tasks.create_task(
-            _read_capped(proc.stdout, max_output_bytes, label="stdout")
+            _read_capped(
+                proc.stdout,
+                max_output_bytes,
+                label="stdout",
+                spill_output=spill_output,
+            )
         )
         stderr_task = tasks.create_task(
-            _read_capped(proc.stderr, max_output_bytes, label="stderr")
+            _read_capped(
+                proc.stderr,
+                max_output_bytes,
+                label="stderr",
+                spill_output=spill_output,
+            )
         )
         if stdin_bytes is not None:
             tasks.create_task(_feed_stdin(proc, stdin_bytes))
@@ -204,6 +245,7 @@ async def run_bounded_process(
     max_seconds: float = 30.0,
     cancel: asyncio.Event | None = None,
     max_output_bytes: int = 65_536,
+    spill_output: bool = False,
 ) -> BoundedProcessResult:
     """Run a process with capped pipes and kill its process tree on early exit."""
     proc = await asyncio.create_subprocess_exec(
@@ -216,7 +258,9 @@ async def run_bounded_process(
         start_new_session=True,
     )
     comm = asyncio.create_task(
-        _collect_process_output(proc, stdin_bytes, max_output_bytes)
+        _collect_process_output(
+            proc, stdin_bytes, max_output_bytes, spill_output=spill_output
+        )
     )
     cancel_task = (
         asyncio.create_task(cancel.wait()) if cancel is not None else None
