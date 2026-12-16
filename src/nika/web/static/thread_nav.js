@@ -2,6 +2,7 @@ import { byId, setRunningUi } from './controls.js';
 import { setIconText } from './icons.js';
 import { syncSourceTabs } from './sidebar.js';
 import { viewScrollKey } from './scroll_state.js';
+import { DEFAULT_FOCUS, isSameOpenSession } from './session_state.js';
 import {
   IDS,
   STORAGE_KEYS,
@@ -242,8 +243,7 @@ export class ThreadNavigator {
         (agentBar.lifecycleSeq || 0) === stamp &&
         Array.isArray(d?.agents)
       ) {
-        const focus = agentBar.focus;
-        agentBar.load({ ...d, focus_specialist: d.focus_specialist || focus });
+        agentBar.refreshAgents(d.agents, Number(d?.activity_seq) || 0);
       }
     } catch {
       // Keep last known agent presence on transient errors.
@@ -1109,9 +1109,12 @@ export class ThreadNavigator {
           // backfill older turns without wiping optimistic/live state.
           if (agentBar) {
             if (agentBar.threadKey !== tk) {
-              agentBar.load(data);
+              if (agentBar.threadKey) {
+                agentBar.reset(tk);
+              }
+              agentBar.load(data, tk);
             } else if (Array.isArray(data.agents)) {
-              agentBar.applyAgentsSnapshot(data.agents, histSeq);
+              agentBar.refreshAgents(data.agents, histSeq);
             }
             void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
           }
@@ -1131,7 +1134,10 @@ export class ThreadNavigator {
         }
         feed.reset();
         if (agentBar) {
-          agentBar.load(data);
+          if (agentBar.threadKey && agentBar.threadKey !== tk) {
+            agentBar.reset(tk);
+          }
+          agentBar.load(data, tk);
           void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
         }
         feed.applyHistory(data.turns, data.events, {
@@ -1239,13 +1245,17 @@ export class ThreadNavigator {
     const { feed, session, composer, model, agentBar } = this.deps;
     const prevTk = this.curThread;
     if (
-      tk === prevTk &&
-      this._openedTk === tk &&
-      session?.threadKey === tk
+      isSameOpenSession({
+        targetKey: tk,
+        currentKey: prevTk,
+        openedKey: this._openedTk || '',
+        sessionKey: session?.threadKey || '',
+        agentBarKey: agentBar ? agentBar.threadKey : tk,
+      })
     ) {
       return Promise.resolve();
     }
-    feed.setViewKey?.(viewScrollKey(tk, agentBar?.focus || 'main'));
+    feed.setViewKey?.(viewScrollKey(tk, DEFAULT_FOCUS));
     this._openedTk = tk;
     this.curThread = tk;
     this.deps.onThreadChanged?.(tk);

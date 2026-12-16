@@ -1019,12 +1019,19 @@ class NikaApp {
   async openGlobalSearchHit(hit, query) {
     this.palette.close();
     this.syncInert();
-    if (hit.thread_key && hit.thread_key !== this.nav.curThread) {
-      await this.nav.open(hit.thread_key);
+    const targetTk = hit.thread_key || this.nav.curThread;
+    if (targetTk && targetTk !== this.nav.curThread) {
+      await this.nav.open(targetTk);
+      if (this.nav.curThread !== targetTk) {
+        return;
+      }
     }
     const spec = hit.specialist || 'main';
     if (this.agentBar.focus && this.agentBar.focus !== spec) {
       await this.agentBar.switchTo(spec);
+    }
+    if (targetTk && this.nav.curThread !== targetTk) {
+      return;
     }
     await this.findBar.reveal(hit, query);
   }
