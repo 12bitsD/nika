@@ -22,11 +22,7 @@ from nextloop import (
     ToolExecutionMode,
     ToolSpec,
 )
-from support import REPO_ROOT, ScriptedModelProvider
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
-from nika.auth import SingleUserAuth
 from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
 from nika.contracts import (
     ControlAction,
@@ -37,18 +33,22 @@ from nika.contracts import (
     ReplyTarget,
     TaskStatus,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import _load_serve_packs
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.feishu_commands import HELP_TEXT, handle_feishu_slash_command
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import display_thread_title
-from nika.plan_mode import register_plan_tools
-from nika.scheduler import NikaScheduler, _expand_skill_slash_prompt
-from nika.skill_admin import SkillAdmin
-from nika.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.feishu_commands import HELP_TEXT, handle_feishu_slash_command
+from nika.runtime.scheduler import NikaScheduler, _expand_skill_slash_prompt
+from nika.skills.skill_admin import SkillAdmin
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import display_thread_title
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.plan_mode import register_plan_tools
+from tests.support import REPO_ROOT, ScriptedModelProvider
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 _STUB_TOOLS = (
     "wiki",
@@ -103,7 +103,7 @@ def _build_env(
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=home,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -422,7 +422,7 @@ async def test_steer_expands_model_input_but_echoes_raw_prompt(
                 return ModelResponse(
                     content="working",
                     finish_reason=FinishReason.TOOL_CALLS,
-                    tool_calls=[
+                    tool_calls=[  # type: ignore[arg-type]
                         ToolCall(
                             call_id="c1",
                             name="read",
@@ -505,7 +505,7 @@ async def test_plan_mode_blocks_mutations_after_slash_skill(
             ModelResponse(
                 content="",
                 finish_reason=FinishReason.TOOL_CALLS,
-                tool_calls=[
+                tool_calls=[  # type: ignore[arg-type]
                     ToolCall(
                         call_id="w1",
                         name="wiki",

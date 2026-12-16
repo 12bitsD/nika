@@ -43,7 +43,7 @@ from nika.config import (
 from nika.contracts import EXPECTED_NEXTLOOP_API
 from nika.eval.runner import LiveProviderSettings, build_openai_provider
 from nika.model_catalog import CatalogEntry, ModelCatalogStore
-from nika.models import (
+from nika.models.models import (
     RoutingModelProvider,
     VisionModelProvider,
     _build_backend,
@@ -1098,7 +1098,7 @@ async def test_prompt_too_long_400_is_not_cached_as_output_limit() -> None:
 def test_small_window_pack_defaults_output_reserve_safely(
     tmp_path: Path,
 ) -> None:
-    from nika.packs import load_specialist_packs
+    from nika.skills.packs import load_specialist_packs
 
     root = tmp_path / "specialists"
     (root / "_shared").mkdir(parents=True)
@@ -1122,7 +1122,7 @@ def test_small_window_pack_defaults_output_reserve_safely(
 
 
 async def test_growing_context_bounds_overlays_and_shares_client_pool() -> None:
-    from nika.models import _OVERLAY_CACHE_MAX
+    from nika.models.models import _OVERLAY_CACHE_MAX
 
     entry = ProviderEntry(
         name="oai",
@@ -1307,7 +1307,7 @@ async def test_real_world_400_formats_clamp_once_and_cache(
             context_window=200_000 if protocol == "anthropic" else 970_000,
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1362,7 +1362,7 @@ async def test_double_guessed_400_records_tighter_cap_without_loop() -> None:
             alias="m", provider="oai", model_id="m", context_window=200_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1453,7 +1453,7 @@ async def test_context_prompt_and_temporary_400s_never_poison_cache() -> None:
             alias="m", provider="oai", model_id="m", context_window=128_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1521,7 +1521,7 @@ async def test_double_context_400_retry_never_poisons_output_limit_cache() -> No
             alias="m", provider="oai", model_id="m", context_window=128_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1580,7 +1580,7 @@ async def test_sse_error_frame_without_400_status_triggers_clamp() -> None:
             alias="m", provider="oai", model_id="m", context_window=200_000
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"m": model},
             backends={"m": backend},
@@ -1640,7 +1640,7 @@ async def test_anthropic_never_drops_or_renames_max_tokens() -> None:
             context_window=200_000,
         )
         backend = _default_provider_factory(entry, model, "k")
-        backend._clients._external = client
+        backend._clients._external = client  # type: ignore[attr-defined]
         router = RoutingModelProvider(
             models={"c": model},
             backends={"c": backend},
@@ -1663,7 +1663,7 @@ async def test_anthropic_never_drops_or_renames_max_tokens() -> None:
 
 
 def test_input_estimate_counts_tools_tool_calls_and_cjk() -> None:
-    from nika.models import _estimate_input_tokens
+    from nika.models.models import _estimate_input_tokens
 
     spec = ToolSpec(
         "big_tool",
@@ -1696,7 +1696,7 @@ def test_input_estimate_counts_tools_tool_calls_and_cjk() -> None:
 def test_loop_output_reserve_scales_modestly_and_shared_validator() -> None:
     from nika.config import default_loop_output_reserve
     from nika.model_catalog import normalize_max_output_tokens
-    from nika.packs import _build_loop_config
+    from nika.skills.packs import _build_loop_config
 
     assert default_loop_output_reserve(32_768) == 4_096
     assert default_loop_output_reserve(128_000) == 8_192
@@ -1772,7 +1772,7 @@ async def test_guessed_learned_limit_expires_but_explicit_persists(
 ) -> None:
     now = [1_000.0]
     monkeypatch.setattr(
-        "nika.models.time", SimpleNamespace(monotonic=lambda: now[0])
+        "nika.models.models.time", SimpleNamespace(monotonic=lambda: now[0])
     )
     sent: list[int] = []
     mode = "guessed"

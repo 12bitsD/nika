@@ -5,16 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import httpx
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 class _NoopScheduler:
@@ -82,7 +82,7 @@ async def test_static_assets_use_gzip_and_vendor_long_cache(
             cc = purify.headers.get("cache-control", "")
             assert "max-age=" in cc and "immutable" in cc
             raw_len = len(
-                (REPO_ROOT / "src/nika/static/vendor/purify.es.js").read_bytes()
+                (REPO_ROOT / "src/nika/web/static/vendor/purify.es.js").read_bytes()
             )
             assert len(purify.content) == raw_len
 
@@ -100,7 +100,7 @@ async def test_static_assets_use_gzip_and_vendor_long_cache(
 
 
 def test_highlight_lazy_loads_grammars_without_eager_static_imports() -> None:
-    hl_path = REPO_ROOT / "src/nika/static/highlight.js"
+    hl_path = REPO_ROOT / "src/nika/web/static/highlight.js"
     src = hl_path.read_text(encoding="utf-8")
     allowed = ("hljs-core.js", "hljs-plaintext.js")
     for line in src.splitlines():
@@ -287,7 +287,7 @@ def test_turn_steps_live_record_updates_only_touched_rows() -> None:
 
 
 def test_index_preloads_critical_modules() -> None:
-    html = (REPO_ROOT / "src/nika/static/index.html").read_text(
+    html = (REPO_ROOT / "src/nika/web/static/index.html").read_text(
         encoding="utf-8"
     )
     for mod in ("app.js", "store.js", "turns.js", "sidebar.js", "composer.js"):

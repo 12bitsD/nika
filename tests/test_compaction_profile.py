@@ -10,7 +10,7 @@ from nextloop import HarnessError
 
 from nika.contracts import ORCHESTRATION_TOOLS
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.packs import _build_loop_config, load_specialist_packs
+from nika.skills.packs import _build_loop_config, load_specialist_packs
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -432,7 +432,10 @@ async def test_compaction_parameters_adapt_to_each_protocol_wire(
     import httpx
 
     from nika.config import ModelEntry, ProviderEntry
-    from nika.models import RoutingModelProvider, _default_provider_factory
+    from nika.models.models import (
+        RoutingModelProvider,
+        _default_provider_factory,
+    )
 
     bodies: list[dict[str, Any]] = []
 
@@ -496,7 +499,10 @@ async def test_openai_400_on_thinking_param_retries_without_reasoning_params() -
     import httpx
 
     from nika.config import ModelEntry, ProviderEntry
-    from nika.models import RoutingModelProvider, _default_provider_factory
+    from nika.models.models import (
+        RoutingModelProvider,
+        _default_provider_factory,
+    )
 
     bodies: list[dict[str, Any]] = []
 

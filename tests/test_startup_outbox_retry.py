@@ -16,13 +16,13 @@ from nextloop import (
 )
 
 from nika.contracts import ReplyKind, ReplyTarget, TaskKind
-from nika.db import NikaLedger, OutboxRecord
-from nika.events import OutputEventBus
-from nika.feishu import FeishuTransport
-from nika.ledger_records import ChildTaskSpec
-from nika.packs import SpecialistPack
-from nika.scheduler import NikaScheduler, SchedulerDeps
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuTransport
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.skills.packs import SpecialistPack
+from nika.storage.db import NikaLedger, OutboxRecord
+from nika.storage.ledger_records import ChildTaskSpec
 
 
 class _RateLimitedTransport(FeishuTransport):
@@ -383,7 +383,7 @@ async def test_v20_migration_recovers_orphan_outbox_v19_after_crash(
     pending rows in delivery_outbox_v19 on reopen."""
     import sqlite3
 
-    from nika.db import _OUTBOX_TABLE_SQL
+    from nika.storage.db_migrations import _OUTBOX_TABLE_SQL
 
     db = tmp_path / "v20_orphan.db"
     conn = sqlite3.connect(db)

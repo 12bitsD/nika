@@ -11,6 +11,7 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -170,6 +171,7 @@ class PeerMessageRequest:
     acceptance: str = ""
     wait: bool = False
     cancel_task_id: str = ""
+    scene_skills: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         message = self.message.strip()
@@ -483,3 +485,100 @@ class SessionIdentity:
         )
         if self.depth not in (0, 1):
             raise ValueError(f"depth must be 0 or 1, got {self.depth}")
+
+
+RESERVED_SLASH_NAMES = frozenset({
+    "new",
+    "stop",
+    "wish",
+    "btw",
+    "agent",
+    "model",
+    "ws",
+    "rename",
+    "set-home",
+    "plan",
+    "rewind",
+    "files",
+    "search",
+    "archive",
+    "help",
+    "theme",
+    "sessions",
+    "dashboard",
+})
+
+_BTW_SESSIONS: set[str] = set()
+
+
+def is_btw_session(session_id: str) -> bool:
+    return session_id in _BTW_SESSIONS or session_id.startswith("btw_")
+
+
+@dataclass(frozen=True)
+class UsageEvent:
+    """Recorded token usage and estimated USD cost for one model completion."""
+
+    specialist: str
+    provider_name: str
+    model_id: str
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    est_cost_usd: float
+    thread_key: str = ""
+    task_id: str = ""
+    watch_id: str = ""
+
+
+BTW_USAGE_TEXT = "用法: /btw <问题>（只读旁路快问，不打断当前主任务）"
+
+_BTW_RE = re.compile(r"^\s*/btw(?:\s+([\s\S]*))?$", re.IGNORECASE)
+
+
+def is_btw_prompt(raw: str) -> bool:
+    return bool(_BTW_RE.match(raw))
+
+
+def extract_btw_body(raw: str) -> str:
+    match = _BTW_RE.match(raw)
+    return (match.group(1) or "").strip() if match else raw.strip()
+
+
+class BtwBusyError(RuntimeError):
+    """Per-thread or global `/btw` concurrency limit reached (HTTP 429)."""
+
+
+class BtwClosedError(RuntimeError):
+    """Scheduler is shutting down."""
+
+
+ALL_DECLARED_TOOLS: tuple[str, ...] = (
+    "wiki",
+    "wiki_locate",
+    "wiki_read",
+    "wiki_propose_or_write",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "bash",
+    "git_host_push",
+    "feishu_doc",
+    "lark_read",
+    "lark_full",
+    "pocket",
+    "session_ctl",
+    "shard_merge",
+    "search_trace",
+    "schedule_ctl",
+    "watch_ctl",
+    *ORCHESTRATION_TOOLS,
+    "tool_manage",
+    "skill_manage",
+    "device_link",
+    "device_transfer",
+    "worktree_ctl",
+    "job_ctl",
+    "memory_ctl",
+)

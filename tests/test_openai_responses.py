@@ -30,7 +30,7 @@ from nika.config import (
     canonical_protocol,
     load_nika_config,
 )
-from nika.models import (
+from nika.models.models import (
     RoutingModelProvider,
     VisionModelProvider,
     _build_backend,
@@ -1215,7 +1215,7 @@ async def test_vision_responses_explicit_cap_overrides_learned_and_retries_400(
 
 
 def test_400_explicit_limit_with_capacity_word_is_cached() -> None:
-    import nika.models as models_module
+    import nika.models.models as models_module
 
     adj = models_module._parse_400_output_adjustment(
         "HTTP 400: max_tokens exceeds model capacity of 8192",
@@ -1229,7 +1229,7 @@ def test_400_explicit_limit_with_capacity_word_is_cached() -> None:
 
 
 def test_400_oom_substring_in_normal_word_is_not_temporary() -> None:
-    import nika.models as models_module
+    import nika.models.models as models_module
 
     adj = models_module._parse_400_output_adjustment(
         "HTTP 400: unsupported parameter zoom_level for model",
@@ -1240,7 +1240,7 @@ def test_400_oom_substring_in_normal_word_is_not_temporary() -> None:
 
 
 def test_responses_vision_failed_server_error_is_retryable() -> None:
-    import nika.models as models_module
+    import nika.models.models as models_module
 
     with pytest.raises(ProviderError) as exc:
         models_module._parse_responses_vision(
