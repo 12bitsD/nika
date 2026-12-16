@@ -166,14 +166,16 @@ def test_hidden_session_approval_survives_other_session_events() -> None:
         "  kind: 'final', task_id: 'tm2', session_id: 's_main', specialist: 'main',\n"
         "  seq: 4, payload: { text: 'main done' },\n"
         "});\n"
+        "const pendingWhileMain = feed.pendingApprovalIds();\n"
         "activeSession = 's_coder';\n"
         "feed.applyFilter();\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  mainKeptAfterHiddenSteer, coderApproval: feed.approvalId,\n"
+        "  mainKeptAfterHiddenSteer, coderApproval: feed.approvalId, pendingWhileMain,\n"
         "}));"
     )
-    assert out["mainKeptAfterHiddenSteer"] == "ap_m"
+    assert out["mainKeptAfterHiddenSteer"] == "ap_c"
     assert out["coderApproval"] == "ap_c"
+    assert out["pendingWhileMain"] == ["tc", "tm"]
 
 
 def test_reload_waiting_approval_shows_stop_from_initial_hidden_dom() -> None:

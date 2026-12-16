@@ -104,7 +104,10 @@ async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
                 proc.kill()
     else:
         with suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
+            killpg = getattr(os, "killpg", None)
+            sigkill = getattr(signal, "SIGKILL", None)
+            if killpg is not None and sigkill is not None:
+                killpg(proc.pid, sigkill)
     with suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=_POST_KILL_WAIT_SECONDS)
 

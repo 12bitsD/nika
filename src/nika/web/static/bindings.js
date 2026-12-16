@@ -1,4 +1,5 @@
 import { isImeComposing } from './controls.js';
+import { bindSettingsTabs } from './model_settings.js';
 import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
 const SEARCH_DEBOUNCE_MS = 150;
@@ -57,10 +58,6 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
       return;
     }
     if (e.metaKey || e.ctrlKey) {
-      const bar = doc.getElementById(IDS.decisionBar);
-      if (bar && !bar.classList.contains('hidden')) {
-        return;
-      }
       e.preventDefault();
       submitComposer(composer, handlers, composer.oppositeSendMode());
       return;
@@ -100,6 +97,22 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
   doc.getElementById(IDS.stopBtn).onclick = handlers.stopCurrent;
   doc.getElementById('approveBtn').onclick = () => handlers.decide('approve');
   doc.getElementById('rejectBtn').onclick = () => handlers.decide('reject');
+  const prevDecision = doc.getElementById('decisionPrevBtn');
+  if (prevDecision) {
+    prevDecision.onclick = () => handlers.cycleDecision?.(-1);
+  }
+  const nextDecision = doc.getElementById('decisionNextBtn');
+  if (nextDecision) {
+    nextDecision.onclick = () => handlers.cycleDecision?.(1);
+  }
+  const stopOk = doc.getElementById('stopConfirmOk');
+  if (stopOk) {
+    stopOk.onclick = () => handlers.confirmStopAll?.();
+  }
+  const stopCancel = doc.getElementById('stopConfirmCancel');
+  if (stopCancel) {
+    stopCancel.onclick = () => handlers.cancelStopAll?.();
+  }
 }
 
 export function bindNavEvents(doc, actions) {
@@ -251,12 +264,7 @@ export function bindConfigEvents(composer, palette, actions) {
     };
   }
   if (actions.openSettingsTab) {
-    doc.getElementById('settingsTabModel').onclick = () => {
-      actions.openSettingsTab('model');
-    };
-    doc.getElementById('settingsTabSkills').onclick = () => {
-      actions.openSettingsTab('skills');
-    };
+    bindSettingsTabs(doc, actions.openSettingsTab);
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');

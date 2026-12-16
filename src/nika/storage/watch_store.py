@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
+from uuid import uuid4
 
 from nextloop import new_id, utc_now
 
@@ -146,7 +147,11 @@ def list_schedules(
     """List schedule-backed watches projected as ScheduleRecords."""
     sql = "SELECT * FROM watches WHERE schedule_id IS NOT NULL "
     if not include_disabled:
-        sql += "AND state NOT IN ('paused', 'done', 'failed') "
+        sql += (
+            "AND state NOT IN ('paused', 'done', 'failed') "
+            "AND NOT (wake_count > 0 AND next_check_at IS NULL "
+            "AND json_extract(wake_spec_json, '$.kind') = 'once') "
+        )
     rows = conn.execute(
         sql + "ORDER BY next_check_at ASC, rowid ASC"
     ).fetchall()
@@ -351,7 +356,8 @@ def list_watches_enriched(
             leases[str(t["task_id"])] = str(t["status"])
     recent: dict[str, list[dict[str, Any]]] = {}
     recent_sql = (
-        "SELECT task_id, thread_key, status, created_at, prompt "
+        "SELECT task_id, thread_key, status, created_at, updated_at, "
+        "prompt, summary, stop_reason "
         "FROM tasks WHERE watch_id = ? AND kind = 'ingress' "
         "ORDER BY created_at DESC, task_id DESC LIMIT 3"
     )
@@ -362,13 +368,28 @@ def list_watches_enriched(
             title = auto_title_from_prompt(
                 redact_display_text(str(r["prompt"] or ""))
             )
+            err = ""
+            if str(r["status"]) in (
+                "failed",
+                "blocked",
+                "interrupted",
+                "need_decision",
+            ):
+                err = truncate_thread_title(
+                    redact_display_text(
+                        str(r["summary"] or r["stop_reason"] or "")
+                    ),
+                    limit=120,
+                )
             runs.append(
                 {
                     "task_id": str(r["task_id"]),
                     "thread_key": str(r["thread_key"]),
                     "status": str(r["status"]),
                     "created_at": str(r["created_at"]),
+                    "updated_at": str(r["updated_at"] or r["created_at"]),
                     "title": truncate_thread_title(title, limit=60),
+                    "error_summary": err,
                 }
             )
         if runs:
@@ -379,6 +400,15 @@ def list_watches_enriched(
         w = _row_to_watch(r)
         lease_status = leases.get(w.lease_task_id) if w.lease_task_id else None
         is_open = lease_status in open_values
+        budget_exhausted = bool(
+            (w.max_wakes > 0 and w.wake_count >= w.max_wakes)
+            or (w.token_budget > 0 and w.tokens_used >= w.token_budget)
+        )
+        runs = recent.get(w.watch_id, [])
+        failure_summary = next(
+            (x["error_summary"] for x in runs if x["error_summary"]),
+            "",
+        )
         out.append(
             {
                 "watch": w,
@@ -389,7 +419,9 @@ def list_watches_enriched(
                 "group_name": (
                     str(r["group_name"]) if r["group_name"] else None
                 ),
-                "recent_runs": recent.get(w.watch_id, []),
+                "recent_runs": runs,
+                "budget_exhausted": budget_exhausted,
+                "failure_summary": failure_summary,
             }
         )
     return out
@@ -417,13 +449,19 @@ def delete_watch_safe(conn: sqlite3.Connection, key: str) -> str:
             s.value for s in TASK_OPEN_STATUSES
         }:
             return "lease_active"
+    keys = {w.owner_thread_key, f"watch:{w.watch_id}"}
+    if w.schedule_id:
+        keys.add(f"cron:{w.schedule_id}")
+    marks = ", ".join("?" for _ in keys)
+    params: list[Any] = sorted(keys)
     busy = conn.execute(
-        f"SELECT 1 FROM tasks WHERE thread_key = ? "
+        f"SELECT 1 FROM tasks WHERE (thread_key IN ({marks}) "
+        "OR watch_id = ?) "
         f"AND status IN ({open_in}) LIMIT 1",
-        (w.owner_thread_key,),
+        (*params, w.watch_id),
     ).fetchone()
     if busy is not None:
-        return "lease_active"
+        return "busy"
     conn.execute("DELETE FROM watches WHERE watch_id = ?", (w.watch_id,))
     if w.schedule_id:
         has_sched = conn.execute(
@@ -436,6 +474,37 @@ def delete_watch_safe(conn: sqlite3.Connection, key: str) -> str:
                 (w.schedule_id,),
             )
     return "deleted"
+
+
+def _advance_manual_lease_marker(
+    conn: sqlite3.Connection, watch_id: str, new_lease_task_id: str
+) -> str | None:
+    """Carry a manual run_now episode marker across a same-episode lease handoff.
+
+    Returns serialized last_receipt_json when the current lease holds a manual
+    marker, otherwise None (leave last_receipt_json untouched).
+    """
+    row = conn.execute(
+        "SELECT lease_task_id, last_receipt_json FROM watches WHERE watch_id = ?",
+        (watch_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    cur_lease = str(row["lease_task_id"] or "")
+    if not cur_lease or cur_lease == new_lease_task_id:
+        return None
+    try:
+        receipt = json.loads(str(row["last_receipt_json"] or "{}"))
+    except ValueError:
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    if not receipt.get("_manual_prev_state") or (
+        receipt.get("_manual_lease_task_id") != cur_lease
+    ):
+        return None
+    receipt["_manual_lease_task_id"] = new_lease_task_id
+    return json.dumps(receipt, ensure_ascii=False)
 
 
 def update_watch_state(
@@ -451,6 +520,7 @@ def update_watch_state(
     last_receipt: Mapping[str, Any] | None = None,
     consecutive_failures: int | None = None,
     tokens_used: int | None = None,
+    expected_lease_task_id: str | None = None,
 ) -> WatchRecord | None:
     """Transition watch state and update scheduling/receipt metadata."""
     if state not in WATCH_STATES:
@@ -477,6 +547,11 @@ def update_watch_state(
     if last_receipt is not None:
         sets.append("last_receipt_json = ?")
         params.append(json.dumps(dict(last_receipt), ensure_ascii=False))
+    elif not release_lease and lease_task_id is not None:
+        carried = _advance_manual_lease_marker(conn, watch_id, lease_task_id)
+        if carried is not None:
+            sets.append("last_receipt_json = ?")
+            params.append(carried)
     if consecutive_failures is not None:
         sets.append("consecutive_failures = ?")
         params.append(consecutive_failures)
@@ -484,8 +559,12 @@ def update_watch_state(
         sets.append("tokens_used = ?")
         params.append(tokens_used)
     params.append(watch_id)
+    where = "watch_id = ?"
+    if expected_lease_task_id is not None:
+        where += " AND lease_task_id = ?"
+        params.append(expected_lease_task_id)
     cur = conn.execute(
-        f"UPDATE watches SET {', '.join(sets)} WHERE watch_id = ?",
+        f"UPDATE watches SET {', '.join(sets)} WHERE {where}",
         tuple(params),
     )
     if cur.rowcount == 0:
@@ -876,6 +955,7 @@ def try_wake_watch(
     lease_seconds: int = _WATCH_LEASE_SECONDS,
     reply_target: ReplyTarget | None = None,
     task_writer: _WakeTaskWriter,
+    manual: bool = False,
 ) -> TaskRecord | None:
     """Atomically claim single-flight lease and enqueue a watch turn."""
     row = conn.execute(
@@ -884,7 +964,10 @@ def try_wake_watch(
     if row is None:
         return None
     state = str(row["state"])
-    if state in _WATCH_TERMINAL_STATES:
+    manual_terminal = (
+        reason.startswith("manual:") and state in _WATCH_TERMINAL_STATES
+    )
+    if state in _WATCH_TERMINAL_STATES and not manual_terminal:
         return None
     now = utc_now()
     spec = json.loads(str(row["wake_spec_json"] or "{}"))
@@ -961,6 +1044,14 @@ def try_wake_watch(
                 f"next_check_at = {keep_check} WHERE watch_id = ?",
                 (str(open_row["task_id"]), lease_exp, watch_id),
             )
+        carried = _advance_manual_lease_marker(
+            conn, watch_id, str(open_row["task_id"])
+        )
+        if carried is not None:
+            conn.execute(
+                "UPDATE watches SET last_receipt_json = ? WHERE watch_id = ?",
+                (carried, watch_id),
+            )
         _coalesce_watch_wake(conn, row, reason, now)
         return None
     planning = state == "planning"
@@ -981,13 +1072,24 @@ def try_wake_watch(
     )
     next_wake = wake_count + 1
     if schedule_id:
-        event_id = f"cron:{schedule_id}:{row['next_check_at']}"
+        if manual:
+            event_id = f"cron:{schedule_id}:manual:{uuid4().hex[:12]}"
+        elif row["next_check_at"]:
+            event_id = f"cron:{schedule_id}:{row['next_check_at']}"
+        else:
+            event_id = f"cron:{schedule_id}:wake:{next_wake}"
         prompt = str(row["step_prompt"])
         target = reply_target or ReplyTarget(kind=ReplyKind.CRON_NOTIFY)
     else:
         event_id = f"watch:{watch_id}:wake:{next_wake}"
         prompt = ingest_prompt
         target = reply_target or ReplyTarget(kind=ReplyKind.WEB_ONLY)
+    existing = conn.execute(
+        "SELECT 1 FROM ingress_events WHERE event_id = ?",
+        (event_id,),
+    ).fetchone()
+    if existing is not None:
+        return None
     task = task_writer._insert_task_locked(
         ChildTaskSpec(
             parent_task_id=None,
@@ -1022,15 +1124,41 @@ def try_wake_watch(
         focus_specialist="main",
     )
     lease_exp = (now_dt + timedelta(seconds=lease_seconds)).isoformat()
-    claimed_state = gate.snap.state
+    claimed_state = "active" if manual_terminal else gate.snap.state
     next_check: str | None = None
-    if schedule_id and spec.get("kind") != "once":
+    if schedule_id and spec.get("kind") != "once" and not manual_terminal:
         next_check = row["next_check_at"]
+    receipt_sql = ""
+    receipt_params: list[Any] = []
+    try:
+        prev_receipt = json.loads(str(row["last_receipt_json"] or "{}"))
+    except ValueError:
+        prev_receipt = {}
+    if not isinstance(prev_receipt, dict):
+        prev_receipt = {}
+    if manual_terminal:
+        prev_receipt["_manual_prev_state"] = state
+        prev_receipt["_manual_prev_fails"] = int(
+            row["consecutive_failures"] or 0
+        )
+        prev_receipt["_manual_lease_task_id"] = task.task_id
+        receipt_sql = ", last_receipt_json = ?"
+        receipt_params.append(json.dumps(prev_receipt, ensure_ascii=False))
+    elif "_manual_prev_state" in prev_receipt:
+        # A fresh scheduled wake starts a new episode: drop any stale marker.
+        for key in (
+            "_manual_prev_state",
+            "_manual_prev_fails",
+            "_manual_lease_task_id",
+        ):
+            prev_receipt.pop(key, None)
+        receipt_sql = ", last_receipt_json = ?"
+        receipt_params.append(json.dumps(prev_receipt, ensure_ascii=False))
     conn.execute(
         "UPDATE watches SET state = ?, next_check_at = ?, "
         "lease_task_id = ?, lease_until = ?, dirty = 0, "
         "wake_reason_json = '[]', wake_count = ?, last_run_at = ?, "
-        "updated_at = ? WHERE watch_id = ?",
+        f"updated_at = ?{receipt_sql} WHERE watch_id = ?",
         (
             claimed_state,
             next_check,
@@ -1039,6 +1167,7 @@ def try_wake_watch(
             next_wake,
             now if schedule_id else row["last_run_at"],
             now,
+            *receipt_params,
             watch_id,
         ),
     )
@@ -1065,7 +1194,7 @@ def rollback_watch_wake(
         (task_id,),
     )
     row = conn.execute(
-        "SELECT lease_task_id FROM watches WHERE watch_id = ?",
+        "SELECT lease_task_id, last_receipt_json FROM watches WHERE watch_id = ?",
         (watch_id,),
     ).fetchone()
     lease = (
@@ -1073,17 +1202,48 @@ def rollback_watch_wake(
         if row is not None and row["lease_task_id"] == task_id
         else "none"
     )
-    tr = step_watch(WatchSnapshot(state=state, lease=lease), "rollback_wake")
+    restore_state: str | None = None
+    restore_fails: int | None = None
+    cleaned_receipt: str | None = None
+    if lease == "running" and row is not None:
+        try:
+            rec = json.loads(str(row["last_receipt_json"] or "{}"))
+        except ValueError:
+            rec = {}
+        if (
+            isinstance(rec, dict)
+            and rec.get("_manual_lease_task_id") == task_id
+        ):
+            prev_state = str(rec.get("_manual_prev_state") or "")
+            if prev_state in ("paused", "done", "failed"):
+                restore_state = prev_state
+                next_check_at = None
+                restore_fails = int(rec.get("_manual_prev_fails") or 0)
+            for k in (
+                "_manual_prev_state",
+                "_manual_prev_fails",
+                "_manual_lease_task_id",
+            ):
+                rec.pop(k, None)
+            cleaned_receipt = json.dumps(rec, ensure_ascii=False)
+    if restore_state is None:
+        tr = step_watch(
+            WatchSnapshot(state=state, lease=lease), "rollback_wake"
+        )
+        restore_state = tr.snap.state
+    extra = ""
+    params: list[Any] = [restore_state, next_check_at, utc_now()]
+    if restore_fails is not None:
+        extra += ", consecutive_failures = ?"
+        params.append(restore_fails)
+    if cleaned_receipt is not None:
+        extra += ", last_receipt_json = ?"
+        params.append(cleaned_receipt)
+    params.extend([watch_id, task_id])
     conn.execute(
         "UPDATE watches SET state = ?, next_check_at = ?, "
         "lease_task_id = NULL, lease_until = NULL, "
-        "wake_count = MAX(0, wake_count - 1), updated_at = ? "
+        f"wake_count = MAX(0, wake_count - 1), updated_at = ?{extra} "
         "WHERE watch_id = ? AND lease_task_id = ?",
-        (
-            tr.snap.state,
-            next_check_at,
-            utc_now(),
-            watch_id,
-            task_id,
-        ),
+        tuple(params),
     )

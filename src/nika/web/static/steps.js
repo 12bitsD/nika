@@ -46,6 +46,7 @@ export class TurnSteps {
     this.attemptByStep = new Map();
     this.phase = 'idle';
     this.phaseSince = 0;
+    this.syncPending = false;
     this.activeTool = '';
     this.activeAttempts = 0;
     this.box = doc.createElement('div');
@@ -367,16 +368,41 @@ export class TurnSteps {
     if (this.settled || this.awaitingResume) {
       return;
     }
+    const changed = this.phase !== phase;
     this.phase = phase;
-    if (since && (!this.phaseSince || since < this.phaseSince)) {
+    if (changed || !this.phaseSince) {
+      this.phaseSince = since || nowMs();
+    } else if (since && since > this.phaseSince) {
       this.phaseSince = since;
     }
+  }
+
+  setSyncPending(flag) {
+    const next = Boolean(flag);
+    if (this.syncPending === next) {
+      return;
+    }
+    this.syncPending = next;
+    if (this.settled || !this.byNum.size) {
+      return;
+    }
+    if (next) {
+      this.toggle.textContent = stepSummary(
+        this.byNum.size,
+        '连接中断，待重连同步…',
+      );
+      return;
+    }
+    const info = this.byNum.get(this.lastNum);
+    this.lastLabel = info?.label || this.lastLabel;
+    this.toggle.textContent = stepSummary(this.byNum.size, this.lastLabel);
   }
 
   tickStopwatch(now) {
     if (
       this.settled
       || this.awaitingResume
+      || this.syncPending
       || !this.byNum.size
       || this.phase !== 'tool'
     ) {
@@ -397,6 +423,7 @@ export class TurnSteps {
     this.settledToolsByStep.clear();
     this.attemptByStep.clear();
     this.phase = 'idle';
+    this.phaseSince = 0;
     this.activeTool = '';
     this.activeAttempts = 0;
     this.rowsRendered = false;
@@ -418,7 +445,10 @@ export class TurnSteps {
       return true;
     }
     const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
-    const toolsSettled = hasTools && payload.tools.every((t) => t.done !== false);
+    // Tool-start snapshot frames omit `done`; only result frames confirm completion.
+    const toolsSettled =
+      hasTools
+      && payload.tools.every((t) => t && (t.done === true || t.is_error !== undefined));
     if (toolsSettled) {
       this.settledToolsByStep.set(stepNum, payload.tools);
     }
@@ -455,7 +485,10 @@ export class TurnSteps {
       info.label = this.withTtft(info.baseLabel, info.ttftMs);
       if (isNewest) {
         this.lastLabel = info.label;
-        this.toggle.textContent = stepSummary(this.byNum.size, info.label);
+        this.toggle.textContent = stepSummary(
+          this.byNum.size,
+          this.syncPending ? '连接中断，待重连同步…' : info.label,
+        );
         this.syncPhaseFromPayload(stepNum, payload, info);
       }
       if (hasError && this.isCollapsed() && !this.deferDom) {
@@ -500,7 +533,7 @@ export class TurnSteps {
     }
     info.waitingSince = 0;
     info.label = this.withTtft(info.baseLabel || info.label, info.ttftMs);
-    if (stepNum === this.lastNum || !this.waitingStep()) {
+    if (!this.syncPending && (stepNum === this.lastNum || !this.waitingStep())) {
       this.toggle.textContent = stepSummary(this.byNum.size, info.label);
     }
     this.renderIncremental(stepNum);
@@ -516,6 +549,9 @@ export class TurnSteps {
   }
 
   renderWaiting(elapsedSec) {
+    if (this.syncPending) {
+      return;
+    }
     const retry = this.activeAttempts > 1
       ? `（第 ${this.activeAttempts} 次重试）`
       : '';
@@ -534,30 +570,33 @@ export class TurnSteps {
   }
 
   syncPhaseFromPayload(stepNum, payload, info) {
-    if (payload.status === 'retry' || payload.status === 'running') {
-      this.phase = 'ttft';
+    const prevPhase = this.phase;
+    let nextPhase = this.phase;
+    let nextTool = this.activeTool;
+    const hasTools = Array.isArray(payload.tools) && payload.tools.length > 0;
+    if (hasTools && !info.settled) {
+      nextPhase = 'tool';
+      nextTool = payload.tools[payload.tools.length - 1].name || 'tool';
+    } else if (payload.status === 'retry' || payload.status === 'running') {
+      nextPhase = 'ttft';
+      nextTool = '';
       this.activeAttempts = this.attemptByStep.get(stepNum) || 0;
-      this.activeTool = '';
-      return;
-    }
-    if (Array.isArray(payload.tools) && payload.tools.length) {
-      if (info.settled) {
-        if (this.phase === 'tool') {
-          this.phase = 'running';
-          this.activeTool = '';
-        }
-      } else {
-        this.phase = 'tool';
-        this.activeTool = payload.tools[payload.tools.length - 1].name || 'tool';
+    } else if (hasTools) {
+      if (this.phase === 'tool') {
+        nextPhase = 'running';
+        nextTool = '';
       }
-      return;
-    }
-    if (payload.channel === 'tool_call' && !info.settled) {
-      this.phase = 'tool';
+    } else if (payload.channel === 'tool_call' && !info.settled) {
+      nextPhase = 'tool';
       const calls = this.toolByStep.get(stepNum);
       const cur = calls?.get(Number(payload.index) || 0)?.name || payload.name || '';
-      this.activeTool = cur.split(' ')[0] || 'tool';
+      nextTool = cur.split(' ')[0] || 'tool';
     }
+    if (nextPhase !== prevPhase) {
+      this.phaseSince = nowMs();
+    }
+    this.phase = nextPhase;
+    this.activeTool = nextTool;
   }
 
   flush() {
