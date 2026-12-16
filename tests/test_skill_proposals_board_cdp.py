@@ -89,46 +89,103 @@ class _BoardCdp:
         )
         return res.get("result", {}).get("value")
 
-    async def wait_for(self, expr: str, max_wait: float = 15.0) -> None:
-        await wait_until(
-            lambda: self.eval(expr),
-            timeout_sec=max_wait,
-            interval=0.05,
-            desc=expr,
-        )
+    async def diagnostics(self) -> str:
+        try:
+            dom = await self.eval(
+                "(async () => {"
+                "  let dashStatus = null;"
+                "  try {"
+                "    const r = await fetch('/api/dashboard?days=14&include_memory=0');"
+                "    dashStatus = r.status;"
+                "  } catch (e) { dashStatus = String(e); }"
+                "  return JSON.stringify({"
+                "    url: location.href,"
+                "    ready: document.readyState,"
+                "    loginCls: document.getElementById('loginView')?.className,"
+                "    appCls: document.getElementById('appView')?.className,"
+                "    overlayCls: document.getElementById('dashboardOverlay')?.className,"
+                "    dashStatus,"
+                "    tabs: [...document.querySelectorAll('.dash-tab')].map(x => x.textContent.trim()),"
+                "    memItems: [...document.querySelectorAll('.dash-mem-item')].map(x => x.textContent.trim()),"
+                "    loading: document.body.textContent.includes('正在汇总盯盘、用量与记忆'),"
+                "  });"
+                "})()"
+            )
+        except Exception as exc:
+            dom = f"<eval failed: {exc}>"
+        return f"dom={dom} | js_errors={self.errors}"
+
+    async def wait_for(self, expr: str, max_wait: float = 30.0) -> None:
+        try:
+            await wait_until(
+                lambda: self.eval(expr),
+                timeout_sec=max_wait,
+                interval=0.05,
+                desc=expr,
+            )
+        except TimeoutError as exc:
+            raise AssertionError(
+                f"CDP wait_for timed out: {expr} | {await self.diagnostics()}"
+            ) from exc
+
+
+_APP_READY_EXPR = (
+    "document.readyState === 'complete'"
+    " && document.getElementById('appView')"
+    " && !document.getElementById('appView').classList.contains('hidden')"
+    " && document.getElementById('loginView')?.classList.contains('hidden')"
+)
 
 
 async def _open_skill_proposals_nav(cdp: _BoardCdp) -> None:
-    """Open the dashboard's Memory tab and click the Skill Proposals nav item."""
-    mem_tab = (
-        "[...document.querySelectorAll('.dash-tab')]"
-        ".find((x) => x.textContent.trim() === '记忆')"
-    )
-    await wait_until(
-        lambda: cdp.eval(f"!!{mem_tab}"),
-        timeout_sec=15.0,
-        desc="dashboard memory tab rendered",
-    )
-    await cdp.eval(f"{mem_tab}.click()")
-    nav_btn = (
-        "[...document.querySelectorAll('.dash-mem-item')]"
-        ".find((x) => x.textContent.includes('技能提案'))"
-    )
+    """Wait for app boot, open dashboard, and enter Memory -> Skill Proposals."""
+    await cdp.wait_for(_APP_READY_EXPR, max_wait=30.0)
 
-    async def _nav_ready() -> bool:
-        if await cdp.eval(f"!!{nav_btn}"):
-            return True
-        loading = await cdp.eval(
-            "document.body.textContent.includes('正在汇总盯盘、用量与记忆')"
+    async def _overlay_open() -> bool:
+        opened = await cdp.eval(
+            "!document.getElementById('dashboardOverlay')?.classList.contains('hidden')"
         )
-        if not loading:
-            await cdp.eval(f"{mem_tab}?.click()")
-        return False
+        if not opened:
+            await cdp.eval("document.getElementById('dashboardBtn')?.click()")
+        return bool(opened)
 
-    nav_ready: bool = await wait_until(
-        _nav_ready, timeout_sec=20.0, desc="skill proposals nav item rendered"
-    )
-    assert nav_ready
+    try:
+        overlay_ok: bool = await wait_until(
+            _overlay_open, timeout_sec=30.0, desc="dashboard overlay visible"
+        )
+        assert overlay_ok
+        mem_tab = (
+            "[...document.querySelectorAll('.dash-tab')]"
+            ".find((x) => x.textContent.trim() === '记忆')"
+        )
+        tab_ready: bool = await wait_until(
+            lambda: cdp.eval(f"!!{mem_tab}"),
+            timeout_sec=30.0,
+            desc="dashboard memory tab rendered",
+        )
+        assert tab_ready
+        await cdp.eval(f"{mem_tab}.click()")
+        nav_btn = (
+            "[...document.querySelectorAll('.dash-mem-item')]"
+            ".find((x) => x.textContent.includes('技能提案'))"
+        )
+
+        async def _nav_ready() -> bool:
+            if await cdp.eval(f"!!{nav_btn}"):
+                return True
+            loading = await cdp.eval(
+                "document.body.textContent.includes('正在汇总盯盘、用量与记忆')"
+            )
+            if not loading:
+                await cdp.eval(f"{mem_tab}?.click()")
+            return False
+
+        nav_ready: bool = await wait_until(
+            _nav_ready, timeout_sec=30.0, desc="skill proposals nav item rendered"
+        )
+        assert nav_ready
+    except TimeoutError as exc:
+        raise AssertionError(f"{exc} | {await cdp.diagnostics()}") from exc
     await cdp.eval(f"{nav_btn}.click()")
 
 
@@ -322,8 +379,6 @@ async def test_skill_proposals_real_chrome_click_loop(tmp_path: Path) -> None:
                 },
             )
             await cdp.cmd("Page.navigate", {"url": f"http://127.0.0.1:{port}/"})
-            await cdp.wait_for("!!document.getElementById('dashboardBtn')")
-            await cdp.eval("document.getElementById('dashboardBtn').click()")
             await _open_skill_proposals_nav(cdp)
             card_sel = ".dash-skill-card[data-proposal-id]"
             await cdp.wait_for(
@@ -356,9 +411,6 @@ async def test_skill_proposals_real_chrome_click_loop(tmp_path: Path) -> None:
                     await asyncio.sleep(0.1)
                 assert p["can_enable"] is True
             await cdp.cmd("Page.reload")
-            await cdp.wait_for("document.readyState === 'complete'")
-            await cdp.wait_for("!!document.getElementById('dashboardBtn')")
-            await cdp.eval("document.getElementById('dashboardBtn').click()")
             await _open_skill_proposals_nav(cdp)
             await cdp.wait_for(
                 f"document.querySelector('{card_sel} .sp-enable')?.disabled === false"

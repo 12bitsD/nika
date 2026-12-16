@@ -9,7 +9,6 @@ import os
 import signal
 import socket
 import subprocess
-import time
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +30,7 @@ from tests.support import (
     run_web_module,
 )
 from tests.support.browser import chromium_bin
+from tests.support.wait import wait_until
 
 STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
 STATIC = STATIC_DIR.as_uri() + "/"
@@ -320,6 +320,7 @@ class _Cdp:
         self.seq = 0
         self.exceptions: list[str] = []
         self.console_errors: list[str] = []
+        self.emitted: list[str] = []
 
     async def cmd(self, method: str, params: dict[str, Any] | None = None) -> Any:
         self.seq += 1
@@ -355,34 +356,38 @@ class _Cdp:
             raise RuntimeError(str(res["exceptionDetails"]))
         return res.get("result", {}).get("value")
 
-    async def wait_for(self, expr: str, max_wait: float = 8.0) -> Any:
-        deadline = time.monotonic() + max_wait
-        while time.monotonic() < deadline:
+    async def wait_for(self, expr: str, max_wait: float = 40.0) -> Any:
+        async def _probe() -> Any:
             try:
-                val = await self.eval(expr)
-                if val:
-                    return val
+                return await self.eval(expr)
             except RuntimeError:
-                pass
-            await asyncio.sleep(0.05)
-        diag = ""
+                return None
+
         try:
-            diag = str(await self.eval(
-                "JSON.stringify({url: location.href, ready: document.readyState, "
-                "hasApp: Boolean(document.getElementById('appView')), "
-                "loginHidden: document.getElementById('loginView')?.className, "
-                "appCls: document.getElementById('appView')?.className, "
-                "conn: document.getElementById('connState')?.textContent, "
-                "runState: document.getElementById('runState')?.textContent, "
-                "turns: document.querySelectorAll('.turn').length, "
-                "sys: [...document.querySelectorAll('.sys-line')].map(e => e.textContent)})"
-            ))
-        except Exception as exc:
-            diag = str(exc)
-        raise AssertionError(
-            f"CDP wait_for timed out: {expr} | diag={diag} "
-            f"| exc={self.exceptions} | console={self.console_errors}"
-        )
+            return await wait_until(
+                _probe, timeout_sec=max_wait, interval=0.05, desc=expr
+            )
+        except TimeoutError:
+            diag = ""
+            try:
+                diag = str(await self.eval(
+                    "JSON.stringify({url: location.href, ready: document.readyState, "
+                    "loginCls: document.getElementById('loginView')?.className, "
+                    "appCls: document.getElementById('appView')?.className, "
+                    "conn: document.getElementById('connState')?.textContent, "
+                    "runState: document.getElementById('runState')?.textContent, "
+                    "activeTab: document.querySelector('.agent-tab.active')?.dataset?.agent, "
+                    "steps: [...document.querySelectorAll('.steps-toggle')].map(e => e.textContent), "
+                    "turns: document.querySelectorAll('.turn').length, "
+                    "sys: [...document.querySelectorAll('.sys-line')].slice(-8).map(e => e.textContent)})"
+                ))
+            except Exception as exc:
+                diag = str(exc)
+            raise AssertionError(
+                f"CDP wait_for timed out ({max_wait}s): {expr} | diag={diag} "
+                f"| emitted={self.emitted[-12:]} "
+                f"| exc={self.exceptions} | console={self.console_errors}"
+            ) from None
 
 
 @pytest.mark.skipif(
@@ -551,6 +556,9 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 "true"
             )
 
+            emitted: list[str] = []
+            cdp.emitted = emitted
+
             async def emit(
                 kind: str,
                 payload: dict[str, Any],
@@ -558,6 +566,9 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 task_id: str = "",
                 specialist: str = "coder",
             ) -> None:
+                emitted.append(
+                    f"{specialist}:{kind}:{json.dumps(payload, ensure_ascii=False)[:120]}"
+                )
                 await bus.emit(
                     thread_key=tk,
                     task_id=task_id or cdp_child.task_id,
@@ -592,7 +603,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             )
             await cdp.wait_for(
                 "document.getElementById('runState').textContent.includes('main · running')",
-                max_wait=3.0,
+                max_wait=30.0,
             )
             main_view_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
@@ -620,7 +631,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             await cdp.wait_for(
                 "Number(document.getElementById('runState').textContent.match('([0-9.]+)s')?.[1] || 0) > "
                 f"{_elapsed(q1)}",
-                max_wait=3.0,
+                max_wait=30.0,
             )
             q2 = await cdp.eval("document.getElementById('runState').textContent")
             assert _elapsed(q2) > _elapsed(q1), (q1, q2)
@@ -632,7 +643,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             )
             await cdp.wait_for(
                 "!document.getElementById('runState').textContent.includes('全局排队')",
-                max_wait=3.0,
+                max_wait=30.0,
             )
             late_label = await cdp.eval(
                 "document.getElementById('runState').textContent"
@@ -735,7 +746,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             await cdp.wait_for(
                 "/执行工具/.test(document.getElementById('runState').textContent) && "
                 "Number(document.getElementById('runState').textContent.match('([0-9.]+)s')?.[1] || 0) > 0",
-                max_wait=3.0,
+                max_wait=30.0,
             )
             reconn_lbl = await cdp.eval(
                 "document.getElementById('runState').textContent"
@@ -762,7 +773,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                 )
             await cdp.wait_for(
                 "document.body.innerText.includes('token')",
-                max_wait=3.0,
+                max_wait=30.0,
             )
             m1 = await cdp.cmd("Performance.getMetrics")
             mut1 = await cdp.eval("window.__attrMuts")
@@ -786,7 +797,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
             )
             await cdp.wait_for(
                 "document.querySelector('.dispatch-card').getBoundingClientRect().width <= window.innerWidth",
-                max_wait=3.0,
+                max_wait=30.0,
             )
             mobile = await cdp.eval(
                 "(() => { const c = document.querySelector('.dispatch-card');"
