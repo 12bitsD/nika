@@ -248,11 +248,11 @@ async def test_readonly_bash_routes_to_worktree_and_explicit_ws(
     from nextloop import Completed, ToolContext
 
     from nika.contracts import SessionIdentity, TaskKind
-    from nika.db import NikaLedger
-    from nika.ledger_records import ChildTaskSpec
-    from nika.plan_mode import check_readonly_bash
-    from nika.tools import NikaToolRuntime
-    from nika.workspace import WorkspaceMount, _WorkspaceToolSet
+    from nika.core.tools import NikaToolRuntime
+    from nika.storage.db import NikaLedger
+    from nika.storage.ledger_records import ChildTaskSpec
+    from nika.workspace.plan_mode import check_readonly_bash
+    from nika.workspace.workspace import WorkspaceMount, _WorkspaceToolSet
 
     main_repo = tmp_path / "main_repo"
     sub_ws = main_repo / "sub_ws"
@@ -380,9 +380,9 @@ async def test_markdown_popout_renders_offline_katex_mermaid_and_local_svg(
     import uvicorn
     import websockets
 
-    from nika.auth import SingleUserAuth
-    from nika.db import NikaLedger
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.storage.db import NikaLedger
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
     from tests.test_dashboard import _CdpClient
 
     docs = tmp_path / "site" / "docs"

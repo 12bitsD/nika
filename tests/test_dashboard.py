@@ -19,12 +19,15 @@ from typing import Any
 import httpx
 import pytest
 
-from nika.auth import SingleUserAuth
 from nika.contracts import TaskStatus
-from nika.db import NikaLedger
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_dashboard import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.models.models import USAGE_LINEAGE, RoutingModelProvider, UsageEvent
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_dashboard import (
     SQL_RECENT_TASKS,
     SQL_TASK_COUNTS_BY_SPECIALIST,
     SQL_TASK_STATUS_OVERVIEW,
@@ -33,9 +36,6 @@ from nika.http_dashboard import (
     SQL_WATCH_COUNTS,
     redact_secrets,
 )
-from nika.models import USAGE_LINEAGE, RoutingModelProvider, UsageEvent
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
 from tests.support import STATIC_URI as _STATIC
 from tests.support import build_ledger_store, init_git_repo, make_scheduler_deps
 from tests.support import run_web_module as _run_node
@@ -697,7 +697,7 @@ async def _seed_visual_stack(
             "vis_css",
             "coder",
             "done",
-            "修复 `/workspace/project/src/nika/static/styles.css` 中 "
+            "修复 `/workspace/project/src/nika/web/static/styles.css` 中 "
             f"`{long_hash}` 长串把 `.dash-task-row` "
             "撑破到 39881px 的问题",
         ),
@@ -1131,7 +1131,7 @@ async def test_dashboard_real_chromium_visual_and_layout_pass(
 async def test_watch_settle_preserves_main_plus_child_lineage_tokens(
     tmp_path: Path,
 ) -> None:
-    from nika.watches import WatchRunner
+    from nika.watch.watches import WatchRunner
     from tests.support import AckModelProvider, make_scheduler_deps
 
     storage = build_ledger_store(tmp_path / "settle_tokens.db")

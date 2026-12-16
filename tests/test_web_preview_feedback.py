@@ -514,9 +514,9 @@ async def _run_real_chrome_picker_flow(tmp_path: Path) -> None:
     import uvicorn
     import websockets
 
-    from nika.auth import SingleUserAuth
-    from nika.db import NikaLedger
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.storage.db import NikaLedger
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
     from tests.test_dashboard import _CdpClient
 
     _write_fixture_site(tmp_path / "site")

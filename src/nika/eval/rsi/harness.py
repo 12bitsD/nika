@@ -31,7 +31,8 @@ from nextloop import (
     TurnContext,
 )
 
-from ...rsi_sandbox import SandboxProfile, bash_wrapper_for
+from nika.workspace.rsi_sandbox import SandboxProfile, bash_wrapper_for
+
 from .harness_tools import (
     MainSandboxState,
     register_feishu_doc_sandbox_tool,
@@ -458,8 +459,8 @@ def _resolve_allowed_skills(
     root = (repo_root or _DEFAULT_REPO_ROOT) / "specialists"
     if not root.is_dir():
         return ()
-    from ...daemon.assembly import ALL_DECLARED_TOOLS
-    from ...packs import load_specialist_packs
+    from nika.daemon.assembly import ALL_DECLARED_TOOLS
+    from nika.skills.packs import load_specialist_packs
 
     packs = load_specialist_packs(root, available_tools=ALL_DECLARED_TOOLS)
     role = pack_role_for_specialist(specialist)
@@ -524,7 +525,7 @@ def _build_tools(
             _register_bash(reg, ws, trace, wrap_argv=bash_wrap)
         _register_report(reg, reports, trace)
     elif profile == "main_ws":
-        from ...shard_merge import SHARD_MERGE_SPEC, run_shard_merge
+        from nika.skills.shard_merge import SHARD_MERGE_SPEC, run_shard_merge
 
         register_wiki_sandbox_tool(reg, ws, trace, main_state.wiki_commits)
         register_main_orch_tools(reg, setup_meta, trace, main_state, ws=ws)

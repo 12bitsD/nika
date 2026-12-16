@@ -13,7 +13,6 @@ import httpx
 import pytest
 from nextloop import FinishReason, ModelResponse
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -25,20 +24,21 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.feishu import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     RecordedFeishuTransport,
 )
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import (
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import (
     SCHEMA_VERSION,
     ChildTaskSpec,
     TaskRecord,
 )
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import (
     StaticModelProvider,
     build_ledger_store,
@@ -250,7 +250,7 @@ async def test_concurrent_approval_latch_and_reject_does_not_kill_sibling(
                 },
                 "header": {"event_id": "evt_card_approve_1"},
             }
-            from nika.feishu_live import parse_lark_card_action
+            from nika.im.feishu_live import parse_lark_card_action
 
             web_req = client.post(
                 f"/api/threads/{tk}/control",
@@ -665,7 +665,7 @@ async def test_late_writes_and_async_wake_suppressed_done_detached_survives(
             dec.task.task_id, ReportStatus.NEED_DECISION, "late"
         )
         assert rep_ok is False
-        from nika.delivery import TaskDeliveryOwner
+        from nika.runtime.delivery import TaskDeliveryOwner
 
         latest = await st.ledger.get_task(dec.task.task_id)
         assert latest is not None
@@ -940,9 +940,9 @@ async def test_detached_done_parent_wakes_and_client_request_id_validated(
 async def test_concurrent_image_webhook_and_ws_hydrate_once(
     tmp_path: Path,
 ) -> None:
-    from nika.attachments import AttachmentStore
+    from nika.core.attachments import AttachmentStore
     from nika.daemon.assembly import _build_feishu_ws_bridge
-    from nika.feishu_live import FeishuAppCredentials
+    from nika.im.feishu_live import FeishuAppCredentials
 
     fetch_calls = 0
 
@@ -1041,7 +1041,7 @@ async def test_concurrent_image_webhook_and_ws_hydrate_once(
 async def test_burst_merge_preserves_all_mids_against_replay(
     tmp_path: Path,
 ) -> None:
-    from nika.feishu_burst import FeishuBurstBatcher
+    from nika.im.feishu_burst import FeishuBurstBatcher
 
     async with scheduler_stack(tmp_path) as st:
         feishu = FeishuAdapter(
@@ -1394,8 +1394,8 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     tmp_path: Path,
 ) -> None:
     """PR #94 R1 P1: card message_id must never alias distinct actions."""
-    from nika.feishu import build_cardkit2_payload
-    from nika.feishu_live import (
+    from nika.im.feishu import build_cardkit2_payload
+    from nika.im.feishu_live import (
         _normalize_lark_cli_card_action,
         parse_lark_card_action,
     )

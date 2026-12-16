@@ -14,14 +14,14 @@ from nextloop import (
     ToolCall,
 )
 
-from nika.dreaming import (
+from nika.daemon.dreaming import (
     DreamingProposal,
     SkillProposal,
     filter_extracted_proposal,
     write_skill_proposals,
 )
-from nika.skill_admin import SkillAdmin
-from nika.skill_proposals import (
+from nika.skills.skill_admin import SkillAdmin
+from nika.skills.skill_proposals import (
     enable_proposal,
     get_proposal,
     list_proposals,
@@ -30,7 +30,7 @@ from nika.skill_proposals import (
     revoke_proposal,
     update_proposal_draft,
 )
-from nika.skill_rsi import run_proposal_rsi_ab
+from nika.skills.skill_rsi import run_proposal_rsi_ab
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -38,9 +38,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def _make_admin(tmp_path: Path) -> SkillAdmin:
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
+    from nika.core.tools import NikaToolRuntime
     from nika.daemon.assembly import ALL_DECLARED_TOOLS
-    from nika.packs import load_specialist_packs
-    from nika.tools import NikaToolRuntime
+    from nika.skills.packs import load_specialist_packs
 
     packs = load_specialist_packs(
         REPO_ROOT / "specialists", available_tools=ALL_DECLARED_TOOLS

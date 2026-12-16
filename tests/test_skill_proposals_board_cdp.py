@@ -18,15 +18,15 @@ import httpx
 import pytest
 import uvicorn
 
-from nika.auth import SingleUserAuth
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.db import NikaLedger
-from nika.dreaming import SkillProposal, write_skill_proposals
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.packs import load_specialist_packs
-from nika.skill_admin import SkillAdmin
-from nika.tools import NikaToolRuntime
+from nika.daemon.dreaming import SkillProposal, write_skill_proposals
+from nika.im.feishu import FeishuAdapter
+from nika.skills.packs import load_specialist_packs
+from nika.skills.skill_admin import SkillAdmin
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support.wait import wait_until
 from tests.test_skill_proposals_rsi import _RealRsiScriptedProvider
 

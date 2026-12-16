@@ -13,19 +13,19 @@ import httpx
 import pytest
 
 from nika.contracts import SessionIdentity, TaskKind, TaskStatus
-from nika.db import NikaLedger
-from nika.ledger_records import ChildTaskSpec
-from nika.plan_mode import register_plan_tools
-from nika.scheduler import NikaScheduler
-from nika.schedules import register_schedule_tools
-from nika.tools import NikaToolRuntime
-from nika.watches import (
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.watch.schedules import register_schedule_tools
+from nika.watch.watches import (
     WatchRunner,
     build_wake_prompt,
     collect_watch_facts,
     register_watch_tools,
 )
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.workspace.plan_mode import register_plan_tools
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
 from tests.support import (
     AckModelProvider,
     build_ledger_store,
@@ -188,7 +188,7 @@ async def test_check_argv_nul_and_empty_argv_exit_codes(tmp_path: Path) -> None:
     ],
 )
 def test_pr_only_bash_global_flag_bypasses_denied(cmd: str) -> None:
-    from nika.watch_guard import classify_pr_only_bash
+    from nika.workspace.watch_guard import classify_pr_only_bash
 
     ok, _ = classify_pr_only_bash(cmd)
     assert not ok, cmd
@@ -332,7 +332,7 @@ async def test_once_schedule_deferred_by_busy_thread_runs_before_done(
 
 
 def test_untrusted_event_fence_breakout_escaped() -> None:
-    from nika.db import WatchEventRecord, WatchRecord
+    from nika.storage.db import WatchEventRecord, WatchRecord
 
     watch = WatchRecord(
         watch_id="w1",
@@ -573,7 +573,7 @@ async def test_pause_clears_stale_schedule_lease(tmp_path: Path) -> None:
 
 
 def test_fsm_budget_gate_and_rollback_transitions() -> None:
-    from nika.watch_fsm import WatchSnapshot, step_watch
+    from nika.storage.watch_fsm import WatchSnapshot, step_watch
 
     broke = WatchSnapshot(state="sleeping", budget_exhausted=True)
     for ev in ("timer_tick", "event_new", "claim_wake"):
@@ -592,9 +592,9 @@ def test_fsm_budget_gate_and_rollback_transitions() -> None:
 async def test_owner_http_create_gates_privileged_autonomy_on_plan(
     tmp_path: Path,
 ) -> None:
-    from nika.auth import SingleUserAuth
-    from nika.feishu import FeishuAdapter
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.im.feishu import FeishuAdapter
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
 
     storage = build_ledger_store(tmp_path / "owner_http.db")
     sched = NikaScheduler(

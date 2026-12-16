@@ -26,7 +26,7 @@ def _contrast(a: str, b: str) -> float:
 
 
 def test_dual_themes_meet_wcag_aa_text_contrast() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(encoding="utf-8")
     blocks = re.findall(
         r'\[data-theme="([a-z]+)"\]\s*\{(.*?)\}', css, re.S
     )
@@ -49,7 +49,7 @@ def test_dual_themes_meet_wcag_aa_text_contrast() -> None:
 
 
 def test_shell_accessible_labels_mobile_logout_and_quiet_feed() -> None:
-    html_path = REPO_ROOT / "src/nika/static/index.html"
+    html_path = REPO_ROOT / "src/nika/web/static/index.html"
     html = html_path.read_text(encoding="utf-8")
     assert 'id="pwd"' in html and 'aria-label=' in html
     assert 'id="mLogoutBtn"' in html

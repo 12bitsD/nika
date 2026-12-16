@@ -24,7 +24,6 @@ from nextloop import (
 from nextloop.contracts import ApprovalItem, ApprovalRequest
 from nextloop.events.approval import approval_requested_event
 
-from nika.compact_ops import _busy_code, _session_has_open_task
 from nika.contracts import (
     TASK_EXECUTABLE_STATUSES,
     TASK_OPEN_STATUSES,
@@ -39,17 +38,7 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import SCHEMA_VERSION, ChildTaskSpec, NikaLedger, _task_status_in
-from nika.delivery import TaskDeliveryOwner
-from nika.fork_ops import commit_fork, prepare_fork
-from nika.history_view import (
-    HISTORY_CACHE,
-    load_windowed_events,
-    select_turn_window,
-)
-from nika.ledger_records import TaskRecord
-from nika.plan_mode import _submit_plan_impl
-from nika.progress import (
+from nika.core.progress import (
     WAITING_APPROVAL_MAX_BYTES,
     ApprovalBrief,
     approval_brief_from_snapshot,
@@ -57,8 +46,24 @@ from nika.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.compact_ops import _busy_code, _session_has_open_task
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.fork_ops import commit_fork, prepare_fork
+from nika.runtime.history_view import (
+    HISTORY_CACHE,
+    load_windowed_events,
+    select_turn_window,
+)
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.db import (
+    SCHEMA_VERSION,
+    ChildTaskSpec,
+    NikaLedger,
+    _task_status_in,
+)
+from nika.storage.ledger_records import TaskRecord
+from nika.workspace.plan_mode import _submit_plan_impl
 from tests.support import (
     STATIC_URI,
     StaticModelProvider,
@@ -1096,10 +1101,10 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
 ) -> None:
     import httpx
 
-    from nika.auth import SingleUserAuth
-    from nika.events import OutputEventBus
-    from nika.feishu import FeishuAdapter
-    from nika.http_app import HttpDaemonDeps, create_http_app
+    from nika.im.feishu import FeishuAdapter
+    from nika.runtime.events import OutputEventBus
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
 
     storage = build_ledger_store(tmp_path / "hist_board.db")
     ledger = storage.ledger
@@ -1337,7 +1342,7 @@ async def test_purge_thread_also_deletes_delivery_outbox_rows(
     """PR #99 R1 P2: physical thread purge removes delivery_outbox rows."""
     from datetime import UTC, datetime, timedelta
 
-    from nika.trace_tools import purge_eligible_threads
+    from nika.skills.trace_tools import purge_eligible_threads
 
     storage = build_ledger_store(tmp_path / "purge_outbox.db")
     ledger, store = storage.ledger, storage.store

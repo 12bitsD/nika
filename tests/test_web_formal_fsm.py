@@ -1,6 +1,6 @@
 """Exhaustive BFS proofs + unit contracts for the production UI FSM modules.
 
-Drives the exact zero-dependency ES modules shipped in src/nika/static/:
+Drives the exact zero-dependency ES modules shipped in src/nika/web/static/:
 - scroll_state.js   (SmartScrollController, TurnView, FeedView)
 - stream_state.js   (MarkdownStreamView, smoothStreamingText)
 - sidebar_state.js  (ThreadListModel, SidebarView)
@@ -14,9 +14,9 @@ import zlib
 
 import pytest
 
-from nika.attachments import probe_image_dimensions
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
+from nika.core.attachments import probe_image_dimensions
+from nika.storage.db import NikaLedger
 from tests.support import STATIC_URI as _STATIC
 from tests.support import run_web_module as _run_node
 
@@ -801,7 +801,7 @@ async def test_ledger_ungrouped_cursor_identical_timestamps(tmp_path) -> None:
 
     db_file = tmp_path / "dup_cursor.db"
     conn = sqlite3.connect(str(db_file))
-    from nika.db import SCHEMA_SQL, SCHEMA_VERSION
+    from nika.storage.db import SCHEMA_SQL, SCHEMA_VERSION
 
     conn.executescript(SCHEMA_SQL)
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")

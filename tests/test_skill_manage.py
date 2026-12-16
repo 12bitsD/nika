@@ -37,7 +37,6 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.auth import SingleUserAuth
 from nika.config import NikaConfig, RuntimePathsConfig, WorkspaceConfig
 from nika.contracts import (
     IngressEnvelope,
@@ -49,14 +48,13 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import _load_serve_packs
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.scheduler import NikaScheduler
-from nika.skill_admin import (
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.skill_admin import (
     SKILL_MANAGE_SPEC,
     SkillAdmin,
     SkillConfigStore,
@@ -64,8 +62,10 @@ from nika.skill_admin import (
     _validate_git_url,
     register_skill_admin,
 )
-from nika.tool_admin import ToolGrantStore, register_tool_admin
-from nika.tools import NikaToolRuntime
+from nika.skills.tool_admin import ToolGrantStore, register_tool_admin
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import REPO_ROOT, STATIC_URI, run_web_module
 
 _ALL_TEST_TOOLS = (
@@ -121,7 +121,7 @@ def _make_cfg(tmp_path: Path) -> NikaConfig:
     return NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=home,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -843,7 +843,7 @@ async def test_real_git_clone_via_pinned_connect_proxy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real git process clones Smart HTTP over TLS via pinned CONNECT proxy."""
-    import nika.skill_install as si
+    import nika.skills.skill_install as si
 
     cfg, _, runtime, admin = _make_stack(tmp_path)
     _bind(runtime, "s_main")
@@ -958,7 +958,7 @@ async def test_git_dns_rebinding_never_dials_second_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Connector dials only the validated destination, never a later DNS answer."""
-    import nika.skill_install as si
+    import nika.skills.skill_install as si
 
     cfg, _, runtime, _ = _make_stack(tmp_path)
     _bind(runtime, "s_main")
@@ -1030,7 +1030,7 @@ async def test_pinned_connect_proxy_rejects_unapproved_connect_target(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CONNECT requests for a non-target host are refused without dialing out."""
-    import nika.skill_install as si
+    import nika.skills.skill_install as si
 
     dialed: list[tuple[str, int]] = []
 
@@ -1597,12 +1597,12 @@ async def test_live_resident_session_hot_reload_keeps_frozen_system_prompt(
 
 
 def test_web_settings_skills_tab_switches_panels() -> None:
-    from nika.web_ui import load_web_asset
+    from nika.web.web_ui import load_web_asset
 
     html = load_web_asset("index.html")
     assert 'id="settingsTabSkills"' in html
     assert 'id="skillsCfgPanel"' in html and 'id="skillsCfgList"' in html
-    js = (REPO_ROOT / "src/nika/static/skill_settings.js").read_text(
+    js = (REPO_ROOT / "src/nika/web/static/skill_settings.js").read_text(
         encoding="utf-8"
     )
     assert "innerHTML" not in js
@@ -2025,7 +2025,7 @@ async def test_p2_stray_regular_file_target_refused_atomically(
 
     import unittest.mock as mock
 
-    with mock.patch("nika.skill_admin._rmtree_no_follow", _fail_backup_rm):
+    with mock.patch("nika.skills.skill_admin._rmtree_no_follow", _fail_backup_rm):
         ok2 = await runtime.invoke_direct(
             "skill_manage",
             {
@@ -2064,7 +2064,7 @@ def test_git_url_dns_resolved_private_ips_rejected(
         rows.append((family, 1, 6, "", (addr, 443)))
         return rows
 
-    monkeypatch.setattr("nika.skill_admin.socket.getaddrinfo", _fake_dns)
+    monkeypatch.setattr("nika.skills.skill_admin.socket.getaddrinfo", _fake_dns)
     with pytest.raises(ValueError, match="non-public"):
         _validate_git_url(f"https://{host}/x.git")
 
@@ -2077,12 +2077,12 @@ def test_git_url_dns_timeout_and_public_host(
     def _no_dns(*_a: object, **_k: object) -> list[object]:
         raise sock.gaierror("NXDOMAIN")
 
-    monkeypatch.setattr("nika.skill_admin.socket.getaddrinfo", _no_dns)
+    monkeypatch.setattr("nika.skills.skill_admin.socket.getaddrinfo", _no_dns)
     with pytest.raises(ValueError, match="Cannot resolve"):
         _validate_git_url("https://nonexistent.example.com/x.git")
 
     monkeypatch.setattr(
-        "nika.skill_admin.socket.getaddrinfo",
+        "nika.skills.skill_admin.socket.getaddrinfo",
         lambda *_a, **_k: [(2, 1, 6, "", ("93.184.216.34", 443))],
     )
     assert (
@@ -2241,7 +2241,7 @@ async def test_symlinked_home_dir_and_attachments_zip_install(
         p for p in packs.values() if str(p.specialist) == "coder"
     )
     assert coder_pack.skill_registry is not None
-    from nika.skill_admin import safe_skill_view
+    from nika.skills.skill_admin import safe_skill_view
 
     view = safe_skill_view(
         coder_pack.skill_registry,
@@ -2307,7 +2307,7 @@ async def test_errors_redact_paths_and_stale_staging_cleaned(
 async def test_skill_view_rejects_oversized_and_invalid_utf8(
     tmp_path: Path,
 ) -> None:
-    from nika.skill_admin import safe_skill_view
+    from nika.skills.skill_admin import safe_skill_view
 
     cfg, repo, runtime, admin = _make_stack(tmp_path)
     _bind(runtime, "s_main")
@@ -2440,7 +2440,7 @@ async def test_git_clone_cancel_with_silent_upstream_no_hang_or_leak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Cancelling clone against a keep-alive peer unwinds with no leaks."""
-    import nika.skill_install as si
+    import nika.skills.skill_install as si
 
     cfg = _make_cfg(tmp_path)
     repo = _copy_repo(tmp_path / "repo")
@@ -2519,7 +2519,7 @@ async def test_refresh_race_degrades_per_item_and_install_checks_disk(
 ) -> None:
     from nextloop import SkillError
 
-    import nika.skill_admin as sa
+    import nika.skills.skill_admin as sa
 
     cfg, _, runtime, admin = _make_stack(tmp_path)
     _bind(runtime, "s_main")
@@ -2568,7 +2568,7 @@ async def test_check_config_pack_load_keeps_team_ops_without_false_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     from nika.daemon.assembly import build_configured_serve_runtime
-    from nika.extensions import FilesystemExtensionEngine
+    from nika.workspace.extensions import FilesystemExtensionEngine
 
     cfg = _make_cfg(tmp_path)
     repo = _copy_repo(tmp_path / "repo")
@@ -2577,7 +2577,7 @@ async def test_check_config_pack_load_keeps_team_ops_without_false_warning(
     store = SQLiteEventStore(str(db))
     try:
         async with httpx.AsyncClient() as client:
-            with caplog.at_level("WARNING", logger="nika.skill_admin"):
+            with caplog.at_level("WARNING", logger="nika.skills.skill_admin"):
                 configured = build_configured_serve_runtime(
                     repo_root=repo,
                     cfg=cfg,
@@ -2606,7 +2606,7 @@ async def test_session_ctl_recent_and_inspect_strip_skills_block(
     tmp_path: Path,
 ) -> None:
     """session_ctl previews show user text, not the Available Skills block."""
-    from nika.sessions import register_session_tools
+    from nika.runtime.sessions import register_session_tools
 
     cfg = _make_cfg(tmp_path)
     repo = _copy_repo(tmp_path / "repo")
@@ -2823,7 +2823,7 @@ async def test_stage_payload_directory_count_and_depth_caps(
 async def test_pinned_proxy_enforces_total_transfer_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import nika.skill_install as si
+    import nika.skills.skill_install as si
 
     async def _flood_upstream(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -2961,7 +2961,7 @@ async def test_zip_prefix_conflict_and_encrypted_or_unsupported_normalized(
 def test_validate_git_url_sync_dns_is_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import nika.skill_install as si
+    import nika.skills.skill_install as si
 
     def _slow_dns(*_a: object, **_k: object) -> list[object]:
         time.sleep(5.0)

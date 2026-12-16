@@ -9,23 +9,28 @@ from pathlib import Path
 import httpx
 from nextloop import ModelProvider, SQLiteEventStore
 
-from ..cli import run_cli
-from ..db import NikaLedger
-from ..feishu import FeishuAdapter, RecordedFeishuTransport
-from ..feishu_doc import register_feishu_doc_tools
-from ..http_app import HttpDaemonDeps, NikaHttpServer
-from ..packs import load_specialist_packs
-from ..pocket import (
+from nika.cli import run_cli
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.im.feishu_doc import register_feishu_doc_tools
+from nika.im.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
     PocketRpcClient,
     register_pocket_tools,
 )
-from ..scheduler import ORCHESTRATION_TOOLS, NikaScheduler, SchedulerDeps
-from ..sessions import register_session_tools
-from ..tools import NikaToolRuntime
-from ..wiki import WikiMount, register_wiki_tools
-from ..workspace import WorkspaceMount, register_workspace_tools
+from nika.memory.wiki import WikiMount, register_wiki_tools
+from nika.runtime.scheduler import (
+    ORCHESTRATION_TOOLS,
+    NikaScheduler,
+    SchedulerDeps,
+)
+from nika.runtime.sessions import register_session_tools
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
+
 from .fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
@@ -110,8 +115,8 @@ def _make_canary_pocket(
 def _setup_daemon_canary(
     tmp: Path, provider: ModelProvider, repo_root: Path
 ) -> _DaemonCanaryEnv:
-    ledger = NikaLedger(tmp / "nika.db")
-    store = SQLiteEventStore(str(tmp / "nika.db"))
+    ledger = NikaLedger(tmp / "nika.storage.db")
+    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
     srv = LocalPocketContractServer(agent_token="pkt_tok")
     srv.seed_delivery("del_s4_canary", "cb_s4_tok")
     client = httpx.AsyncClient(
@@ -150,7 +155,7 @@ def _setup_daemon_canary(
         )
     )
     return _DaemonCanaryEnv(
-        tmp / "nika.db", ledger, store, client, srv, tx, sched, daemon
+        tmp / "nika.storage.db", ledger, store, client, srv, tx, sched, daemon
     )
 
 

@@ -7,8 +7,8 @@ import json
 import sqlite3
 from pathlib import Path
 
-from nika.db import NikaLedger
-from nika.ledger_records import SCHEMA_VERSION
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION
 
 # Originally captured on origin/main (5e5ff05) before splitting db_migrations.py
 # / watch_store.py out of db.py; refreshed on 186895c3 (#127 added

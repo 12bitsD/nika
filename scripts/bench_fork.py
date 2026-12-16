@@ -26,8 +26,8 @@ from nextloop import (
 )
 from nextloop.events.codec import message_to_data
 
-from nika.db import NikaLedger
-from nika.fork_ops import commit_fork, prepare_fork
+from nika.runtime.fork_ops import commit_fork, prepare_fork
+from nika.storage.db import NikaLedger
 
 
 def _pct(values: list[float], q: float) -> float:
