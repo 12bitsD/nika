@@ -92,6 +92,7 @@ from nika.storage.turn_projection_store import (
     read_incremental_sync,
     read_older_open_tasks_sync,
     read_projected_window_sync,
+    read_task_rev_sync,
 )
 from nika.timing import observe
 
@@ -996,14 +997,15 @@ class ClientThreadApi:
         thread: Any,
         tk: str,
         params: tuple[int, int | None, str, bool, int, bool],
+        task_rev: int = 0,
     ) -> dict[str, str]:
         turn_limit, before_ordinal, before_turn, compact, after, panels = params
         latest_seq = thread.last_output_seq if thread is not None else 0
-        stamp = thread.updated_at if thread is not None else ""
+        stamp = f"{thread.updated_at if thread is not None else ''}|rev:{task_rev}"
         read_seq = thread.last_read_seq if thread is not None else 0
         thread_epoch = (thread.epoch if thread is not None else "") or ""
         etag_src = (
-            f"v4|{tk}|{thread_epoch}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"v5|{tk}|{thread_epoch}|{latest_seq}|{stamp}|{after}|{int(compact)}"
             f"|{turn_limit}|{before_ordinal}|{before_turn}|{int(panels)}"
             f"|lr:{read_seq}"
         )
@@ -1309,6 +1311,7 @@ class ClientThreadApi:
                 )
         return {
             "thread": thread,
+            "task_rev": read_task_rev_sync(conn, tk),
             "thread_wire": (
                 _thread_wire_dict(thread, auto_title)
                 if thread is not None
@@ -1353,8 +1356,10 @@ class ClientThreadApi:
             prefetched_open_tasks=snap["open_tasks"],
         )
         return {
-            "epoch": (thread.epoch if thread is not None else "") or "",
+            "epoch": self._deps.ledger.get_db_epoch(),
             "db_epoch": self._deps.ledger.get_db_epoch(),
+            "thread_epoch": (thread.epoch if thread is not None else "") or "",
+            "task_rev": snap["task_rev"],
             "activity_seq": activity_seq,
             "latest_seq": thread.last_output_seq if thread is not None else 0,
             "thread_exists": thread is not None or bool(snap["card_agents"]),
@@ -1394,7 +1399,7 @@ class ClientThreadApi:
         return JSONResponse(payload, headers={"Cache-Control": CACHE_NO_CACHE})
 
     async def get_history_sync(self, request: Request) -> Response:
-        """Incremental sync against persistent thread epoch + seq watermark."""
+        """Incremental sync against persistent thread_epoch + seq + task_rev."""
         deps = self._deps
         deny = _require_web_auth(deps, request)
         if deny is not None:
@@ -1404,10 +1409,12 @@ class ClientThreadApi:
         ledger = deps.ledger
         tk = str(request.path_params["thread_key"])
         qp = request.query_params
-        client_epoch = qp.get("epoch", "").strip()
+        client_epoch = (qp.get("thread_epoch") or qp.get("epoch") or "").strip()
         raw_since = qp.get("since_seq", qp.get("after_seq", "0")).strip()
+        raw_rev = qp.get("since_task_rev", "0").strip()
         try:
             since_seq = int(raw_since) if raw_since else 0
+            since_task_rev = int(raw_rev) if raw_rev else 0
         except ValueError:
             return JSONResponse({"error": "invalid_since_seq"}, status_code=400)
         raw_limit = _parse_ascii_uint(qp.get("limit", qp.get("turn_limit", "")))
@@ -1419,44 +1426,56 @@ class ClientThreadApi:
             ).fetchone()
             thread = _row_to_thread(row) if row is not None else None
             latest_seq = self._thread_watermark_sync(conn, tk)
+            task_rev = read_task_rev_sync(conn, tk)
             server_epoch = (thread.epoch if thread is not None else "") or ""
             mismatch = (
                 thread is None
                 or not client_epoch
                 or client_epoch != server_epoch
-                or since_seq < 0
+                or since_seq <= 0
                 or since_seq > latest_seq
             )
             if mismatch:
                 win = read_projected_window_sync(conn, tk, turn_limit=turn_limit)
                 return {
-                    "mismatch": True,
+                    "reset": True,
                     "thread": thread,
-                    "epoch": server_epoch,
+                    "thread_epoch": server_epoch,
                     "latest_seq": latest_seq,
+                    "task_rev": task_rev,
                     "win": win,
                     "inc": None,
                 }
-            open_row = conn.execute(
-                "SELECT 1 FROM tasks WHERE thread_key = ? AND status NOT IN "
-                "('done', 'failed', 'interrupted', 'blocked') LIMIT 1",
-                (tk,),
-            ).fetchone()
-            if since_seq == latest_seq and open_row is None:
+            if since_seq == latest_seq and since_task_rev == task_rev:
                 return {
-                    "mismatch": False,
+                    "reset": False,
                     "thread": thread,
-                    "epoch": server_epoch,
+                    "thread_epoch": server_epoch,
                     "latest_seq": latest_seq,
+                    "task_rev": task_rev,
                     "win": None,
                     "inc": None,
                 }
-            inc = read_incremental_sync(conn, tk, since_seq=since_seq)
+            inc = read_incremental_sync(
+                conn, tk, since_seq=since_seq, since_task_rev=since_task_rev
+            )
+            if inc.over_budget:
+                win = read_projected_window_sync(conn, tk, turn_limit=turn_limit)
+                return {
+                    "reset": True,
+                    "thread": thread,
+                    "thread_epoch": server_epoch,
+                    "latest_seq": latest_seq,
+                    "task_rev": task_rev,
+                    "win": win,
+                    "inc": None,
+                }
             return {
-                "mismatch": False,
+                "reset": False,
                 "thread": thread,
-                "epoch": server_epoch,
+                "thread_epoch": server_epoch,
                 "latest_seq": latest_seq,
+                "task_rev": task_rev,
                 "win": None,
                 "inc": inc,
             }
@@ -1464,13 +1483,15 @@ class ClientThreadApi:
         activity_seq, snap = await ledger.read_snapshot_locked(_read)
         thread = snap["thread"]
         common: dict[str, Any] = {
-            "epoch": snap["epoch"],
+            "epoch": ledger.get_db_epoch(),
             "db_epoch": ledger.get_db_epoch(),
+            "thread_epoch": snap["thread_epoch"],
+            "task_rev": snap["task_rev"],
             "activity_seq": activity_seq,
             "latest_seq": snap["latest_seq"],
             "last_read_seq": thread.last_read_seq if thread is not None else 0,
         }
-        if snap["mismatch"]:
+        if snap["reset"]:
             win = snap["win"]
             ledger.schedule_projection_persistence(win.pending)
             return JSONResponse(
@@ -1489,7 +1510,9 @@ class ClientThreadApi:
                 headers={"Cache-Control": CACHE_NO_CACHE},
             )
         inc = snap["inc"]
-        if inc is None or (not inc.events and not inc.turns):
+        if inc is None or (
+            not inc.events and not inc.turns and not inc.deleted_task_ids
+        ):
             return JSONResponse(
                 {
                     **common,
@@ -1509,6 +1532,7 @@ class ClientThreadApi:
                 "events": inc.events,
                 "turns": inc.turns,
                 "replace_events": inc.replace_events,
+                "deleted_task_ids": inc.deleted_task_ids,
             },
             headers={"Cache-Control": CACHE_NO_CACHE},
         )
@@ -1567,8 +1591,9 @@ class ClientThreadApi:
             )
             return JSONResponse(
                 {
-                    "epoch": (thread.epoch if thread is not None else "") or "",
+                    "epoch": ledger.get_db_epoch(),
                     "db_epoch": ledger.get_db_epoch(),
+                    "thread_epoch": (thread.epoch if thread is not None else "") or "",
                     "activity_seq": activity_seq,
                     "thread_exists": thread is not None or bool(snap["card_agents"]),
                     "agents": agents,
@@ -1576,8 +1601,13 @@ class ClientThreadApi:
                 },
                 headers={"Cache-Control": CACHE_NO_CACHE},
             )
-        thread = await ledger.get_thread(tk)
-        headers = self._history_cache_headers(request, thread, tk, params)
+        thread, task_rev = await asyncio.gather(
+            ledger.get_thread(tk),
+            ledger._read_fast(lambda conn: read_task_rev_sync(conn, tk)),
+        )
+        headers = self._history_cache_headers(
+            request, thread, tk, params, task_rev=task_rev
+        )
         inm = request.headers.get("if-none-match", "")
         etag = headers["ETag"]
         if inm and (inm == "*" or etag in inm):
@@ -1616,6 +1646,7 @@ class ClientThreadApi:
                 return {
                     "activity_seq": activity_seq,
                     "latest_seq": latest_seq,
+                    "task_rev": read_task_rev_sync(conn, tk),
                     "thread": snap_thread,
                     "win": win,
                     "older_turns": older_turns,
@@ -1636,11 +1667,13 @@ class ClientThreadApi:
             )
             payload: dict[str, Any] = {
                 "contract_version": 1,
-                "epoch": (
+                "epoch": ledger.get_db_epoch(),
+                "db_epoch": ledger.get_db_epoch(),
+                "thread_epoch": (
                     snap_thread.epoch if snap_thread is not None else ""
                 )
                 or "",
-                "db_epoch": ledger.get_db_epoch(),
+                "task_rev": bundle["task_rev"],
                 "activity_seq": bundle["activity_seq"],
                 "thread_exists": snap_thread is not None or bool(turns),
                 "thread": (
@@ -1703,6 +1736,7 @@ class ClientThreadApi:
             )
             return {
                 "activity_seq": activity_seq,
+                "task_rev": read_task_rev_sync(conn, tk),
                 "tasks": tasks,
                 "panels": panels_snap,
                 "win": self._read_turn_window_sync(
@@ -1725,8 +1759,13 @@ class ClientThreadApi:
         )
         focus = snap_thread.focus_specialist if snap_thread is not None else "main"
         raw_payload: dict[str, Any] = {
-            "epoch": (snap_thread.epoch if snap_thread is not None else "") or "",
+            "epoch": ledger.get_db_epoch(),
             "db_epoch": ledger.get_db_epoch(),
+            "thread_epoch": (
+                snap_thread.epoch if snap_thread is not None else ""
+            )
+            or "",
+            "task_rev": raw_snap["task_rev"],
             "activity_seq": raw_snap["activity_seq"],
             "thread_exists": snap_thread is not None,
             "events": evs,

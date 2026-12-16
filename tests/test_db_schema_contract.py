@@ -18,7 +18,7 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # Refreshed for v20 (turn_projections, threads.epoch, partial indexes).
 # Intentional schema changes must regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "84ae1ea77a27f8f76733c2eff4918d6e065ad2121f116f8e9826b78dab0eedf5"
+    "173ef5a952a1bd5a47bfcd0c92963f0d42631734a85f57869f33bd3488265c29"
 )
 
 
@@ -124,6 +124,13 @@ async def test_v19_to_v20_migration_backfills_epoch_and_projects_table(
     raw = sqlite3.connect(db_file)
     raw.row_factory = sqlite3.Row
     raw.execute("DROP TRIGGER threads_epoch_init")
+    raw.execute("DROP TRIGGER tasks_rev_ai")
+    raw.execute("DROP TRIGGER tasks_rev_au")
+    raw.execute("DROP TRIGGER tasks_rev_ad")
+    raw.execute("DROP TABLE thread_task_watermarks")
+    raw.execute("DROP TABLE task_delete_log")
+    raw.execute("DROP INDEX IF EXISTS tasks_thread_rev_idx")
+    raw.execute("ALTER TABLE tasks DROP COLUMN rev")
     raw.execute("ALTER TABLE threads DROP COLUMN epoch")
     raw.execute("DROP TABLE turn_projections")
     raw.execute("DROP INDEX IF EXISTS turn_projections_tail_idx")
@@ -156,10 +163,10 @@ async def test_v19_to_v20_migration_backfills_epoch_and_projects_table(
         await fresh.close()
         await fresh.close()
         th = await migrated.get_thread("web:v19")
-        assert th is not None and len(th.epoch) == 32
+        assert th is not None and th.epoch.startswith("1:") and len(th.epoch) == 34
         await migrated.ensure_thread("web:new20", "web")
         th_new = await migrated.get_thread("web:new20")
-        assert th_new is not None and len(th_new.epoch) == 32
+        assert th_new is not None and th_new.epoch.startswith("1:") and len(th_new.epoch) == 34
         assert th_new.epoch != th.epoch
     finally:
         await migrated.close()

@@ -20,6 +20,7 @@ import os
 import random
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -288,6 +289,49 @@ def _rebuild_empty(db_path: Path, *, thread_key: str | None) -> dict[str, Any]:
     return {"ok": True, "thread_key": thread_key or "*"}
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _assert_db_not_in_use(db_path: Path) -> None:
+    """Refuse online restore while a daemon or another process holds the DB."""
+    pid_file = db_path.parent / "nika.pid"
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except ValueError:
+            pid = 0
+        if pid != os.getpid() and _pid_alive(pid):
+            raise PermissionError(
+                f"Nika daemon is running (pid {pid}, from {pid_file}); "
+                "stop `nika serve` before restoring the database"
+            )
+    lsof = shutil.which("lsof")
+    if lsof and db_path.exists():
+        proc = subprocess.run(
+            [lsof, "-F", "p", "--", str(db_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        for line in proc.stdout.splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                pid = int(line[1:])
+                if pid != os.getpid() and _pid_alive(pid):
+                    raise PermissionError(
+                        f"database {db_path} is open by running pid {pid}; "
+                        "stop the process before restoring"
+                    )
+
+
 def _restore(db_path: Path, backup: Path, *, assume_yes: bool) -> dict[str, Any]:
     if not backup.is_file():
         raise FileNotFoundError(f"backup not found: {backup}")
@@ -313,7 +357,13 @@ def _restore(db_path: Path, backup: Path, *, assume_yes: bool) -> dict[str, Any]
         check.close()
     if integrity != "ok":
         raise ValueError(f"backup failed integrity_check: {integrity}")
+    if db_path.exists() and db_path.stat().st_size > 0:
+        _assert_db_not_in_use(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("-wal", "-shm"):
+        stale = Path(f"{db_path}{suffix}")
+        if stale.exists():
+            stale.unlink()
     fd, tmp_name = tempfile.mkstemp(
         prefix=".restore-turn-proj-", suffix=".db", dir=db_path.parent
     )

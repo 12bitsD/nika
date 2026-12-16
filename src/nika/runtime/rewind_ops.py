@@ -30,6 +30,7 @@ from nika.core.history_boundary import (
     select_session_prefix,
 )
 from nika.storage.db import NikaLedger
+from nika.storage.db_migrations import THREAD_EPOCH_ROTATE_EXPR
 from nika.workspace.plan_mode import invalidate_plan_cache
 from nika.workspace.watch_guard import invalidate_watch_cache
 
@@ -515,7 +516,7 @@ def _commit_rewind(
                     "last_specialist = COALESCE(?, last_specialist), "
                     "last_output_seq = COALESCE((SELECT MAX(seq) "
                     "FROM output_events WHERE thread_key = ?), 0), "
-                    "epoch = lower(hex(randomblob(16))), "
+                    f"epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
                     "updated_at = ? WHERE thread_key = ?",
                     (
                         cut.last_task_id,

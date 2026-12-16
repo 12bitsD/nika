@@ -203,7 +203,8 @@ _TASKS_TABLE_BODY = """(
     plan_json       TEXT NOT NULL DEFAULT '',
     stop_reason     TEXT NOT NULL DEFAULT '',
     granted_approval_scope TEXT NOT NULL DEFAULT '',
-    waiting_approval_json TEXT NOT NULL DEFAULT ''
+    waiting_approval_json TEXT NOT NULL DEFAULT '',
+    rev INTEGER NOT NULL DEFAULT 0
 )"""
 
 
@@ -758,8 +759,15 @@ def migrate_v19(
     conn.executescript(_V19_OBSERVABILITY_TABLES_SQL)
 
 
+THREAD_EPOCH_ROTATE_EXPR = (
+    "((CASE WHEN instr(epoch, ':') > 0 "
+    "THEN CAST(substr(epoch, 1, instr(epoch, ':') - 1) AS INTEGER) "
+    "ELSE 0 END) + 1) || ':' || lower(hex(randomblob(16)))"
+)
+
+
 def migrate_v20(conn: sqlite3.Connection) -> None:
-    """Persist per-thread epochs and add materialized turn projections."""
+    """Persist versioned thread epochs, task revisions, and turn projections."""
     thread_cols = {
         str(row["name"]) for row in conn.execute("PRAGMA table_info(threads)")
     }
@@ -769,12 +777,22 @@ def migrate_v20(conn: sqlite3.Connection) -> None:
         )
     if thread_cols:
         conn.execute(
-            "UPDATE threads SET epoch = lower(hex(randomblob(16))) "
+            "UPDATE threads SET epoch = '1:' || lower(hex(randomblob(16))) "
             "WHERE epoch = ''"
         )
-    # turn_projections, partial indexes, and threads_epoch_init are created by
-    # SCHEMA_SQL right after legacy column migrations (output_events may not
-    # exist yet when upgrading minimal legacy schemas).
+        conn.execute(
+            "UPDATE threads SET epoch = '1:' || epoch "
+            "WHERE instr(epoch, ':') = 0"
+        )
+    task_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(tasks)")
+    }
+    if task_cols and "rev" not in task_cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0"
+        )
+    # turn_projections, watermarks, indexes, and triggers are created by
+    # SCHEMA_SQL right after legacy column migrations.
 
 
 

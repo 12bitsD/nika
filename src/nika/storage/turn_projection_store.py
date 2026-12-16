@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from nika.contracts import TASK_TERMINAL_STATUSES
+from nika.contracts import TASK_TERMINAL_STATUSES, OutputEvent
 from nika.runtime.events import _event_wire_dict
-from nika.runtime.history_view import compact_history_events
+from nika.runtime.history_view import (
+    compact_history_events,
+    is_transient_replay_event,
+)
 from nika.runtime.turn_projection import (
     BuiltProjection,
     build_task_projection,
     read_task_projection_sync,
     task_turn_ordinal_sync,
+    turn_wire_dict,
     upsert_turn_projection_sync,
     wire_to_output_event,
 )
@@ -58,15 +62,27 @@ class ProjectedWindow:
     pending: list[PendingProjection]
 
 
+def read_task_rev_sync(conn: sqlite3.Connection, thread_key: str) -> int:
+    """Return the persistent per-thread tasks revision watermark."""
+    row = conn.execute(
+        "SELECT rev FROM thread_task_watermarks WHERE thread_key = ?",
+        (thread_key,),
+    ).fetchone()
+    return int(row[0]) if row is not None else 0
+
+
 def _task_max_seqs(
     conn: sqlite3.Connection, thread_key: str, task_ids: Sequence[str]
 ) -> dict[str, int]:
     if not task_ids:
         return {}
     marks = ",".join("?" for _ in task_ids)
+    # Correlated scalar MAX() lets SQLite jump straight to the rightmost index
+    # leaf per task (O(log N)) instead of scanning every index entry in a JOIN.
     rows = conn.execute(
-        "SELECT task_id, MAX(seq) AS max_seq FROM output_events "
-        f"WHERE thread_key = ? AND task_id IN ({marks}) GROUP BY task_id",
+        "SELECT t.task_id, (SELECT MAX(e.seq) FROM output_events e "
+        "WHERE e.thread_key = t.thread_key AND e.task_id = t.task_id) AS max_seq "
+        f"FROM tasks t WHERE t.thread_key = ? AND t.task_id IN ({marks})",
         (thread_key, *task_ids),
     ).fetchall()
     return {str(r["task_id"]): int(r["max_seq"] or 0) for r in rows}
@@ -87,18 +103,44 @@ def _resolve_before_ordinal(
     return total_turns
 
 
+_THREAD_VISIBLE_TARGET = 64
+_THREAD_VISIBLE_BATCH = 256
+
+
 def _read_thread_visible_events(
     conn: sqlite3.Connection, thread_key: str
 ) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        "SELECT * FROM output_events "
-        f"WHERE {_VISIBLE_THREAD_EVENTS_WHERE} ORDER BY seq ASC",
-        (thread_key,),
-    ).fetchall()
-    if not rows:
+    """Scan thread-level events backwards in bounded pages until 64 visible frames."""
+    kept: list[OutputEvent] = []
+    cursor: int | None = None
+    while len(kept) < _THREAD_VISIBLE_TARGET:
+        if cursor is None:
+            rows = conn.execute(
+                "SELECT * FROM output_events "
+                "WHERE thread_key = ? AND task_id = '' "
+                "ORDER BY seq DESC LIMIT ?",
+                (thread_key, _THREAD_VISIBLE_BATCH),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM output_events "
+                "WHERE thread_key = ? AND task_id = '' AND seq < ? "
+                "ORDER BY seq DESC LIMIT ?",
+                (thread_key, cursor, _THREAD_VISIBLE_BATCH),
+            ).fetchall()
+        if not rows:
+            break
+        cursor = int(rows[-1]["seq"])
+        for r in rows:
+            ev = _row_to_output(r)
+            if not is_transient_replay_event(ev):
+                kept.append(ev)
+        if len(rows) < _THREAD_VISIBLE_BATCH:
+            break
+    if not kept:
         return []
-    evs = [_row_to_output(r) for r in rows]
-    return [_event_wire_dict(e) for e in compact_history_events(evs)]
+    kept.reverse()
+    return [_event_wire_dict(e) for e in compact_history_events(kept)]
 
 
 def _pending_for(task: TaskRecord, built: BuiltProjection) -> PendingProjection:
@@ -132,11 +174,20 @@ def _load_or_build_task(
             return turn, events
         # Active turn with an existing checkpoint: read only the suffix when
         # the backlog since the checkpoint is modest.
+        delta_count = 0
+        if not terminal and not proj_terminal and proj_last_seq > 0 and max_seq > proj_last_seq:
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) FROM output_events "
+                "WHERE thread_key = ? AND task_id = ? AND seq > ?",
+                (thread_key, task.task_id, proj_last_seq),
+            ).fetchone()
+            delta_count = int(cnt_row[0]) if cnt_row is not None else 0
         if (
             not terminal
             and not proj_terminal
             and proj_last_seq > 0
-            and max_seq - proj_last_seq <= ACTIVE_CHECKPOINT_MIN_DELTA
+            and max_seq > proj_last_seq
+            and delta_count <= ACTIVE_CHECKPOINT_MIN_DELTA
         ):
             prior_wire: list[dict[str, Any]] = json.loads(
                 str(proj_row["events_json"])
@@ -236,11 +287,10 @@ def read_projected_window_sync(
         ids = [str(r["task_id"]) for r in proj_rows]
         marks = ",".join("?" for _ in ids)
         live_rows = conn.execute(
-            "SELECT t.task_id, t.updated_at, t.status, MAX(e.seq) AS max_seq "
-            "FROM tasks t LEFT JOIN output_events e "
-            "ON e.thread_key = t.thread_key AND e.task_id = t.task_id "
-            f"WHERE t.thread_key = ? AND t.task_id IN ({marks}) "
-            "GROUP BY t.task_id",
+            "SELECT t.task_id, t.updated_at, t.status, "
+            "(SELECT MAX(e.seq) FROM output_events e "
+            "WHERE e.thread_key = t.thread_key AND e.task_id = t.task_id) AS max_seq "
+            f"FROM tasks t WHERE t.thread_key = ? AND t.task_id IN ({marks})",
             (thread_key, *ids),
         ).fetchall()
         live_by_id = {str(r["task_id"]): r for r in live_rows}
@@ -352,6 +402,8 @@ class IncrementalSync:
     turns: list[dict[str, Any]]
     replace_events: dict[str, list[dict[str, Any]]]
     pending: list[PendingProjection]
+    deleted_task_ids: list[str]
+    over_budget: bool = False
 
 
 def read_older_open_tasks_sync(
@@ -410,19 +462,76 @@ def read_older_open_tasks_sync(
     return turns, events
 
 
+SYNC_MAX_RAW_EVENTS = 2000
+SYNC_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+
+
+def _active_turn_context_sync(
+    conn: sqlite3.Connection, thread_key: str, task_id: str
+) -> tuple[int | None, int | None, str, Mapping[str, Any] | None]:
+    """Fetch true (first_seq, last_seq), started_at, and task_started payload."""
+    rng = conn.execute(
+        "SELECT MIN(seq) AS first_seq, MAX(seq) AS last_seq "
+        "FROM output_events WHERE thread_key = ? AND task_id = ?",
+        (thread_key, task_id),
+    ).fetchone()
+    first_seq = int(rng["first_seq"]) if rng and rng["first_seq"] is not None else None
+    last_seq = int(rng["last_seq"]) if rng and rng["last_seq"] is not None else None
+    started_row = conn.execute(
+        "SELECT payload_json FROM output_events "
+        "WHERE thread_key = ? AND task_id = ? AND kind = 'task_started' "
+        "ORDER BY seq ASC LIMIT 1",
+        (thread_key, task_id),
+    ).fetchone()
+    started = (
+        json.loads(str(started_row["payload_json"]))
+        if started_row is not None
+        else None
+    )
+    run_row = conn.execute(
+        "SELECT payload_json, created_at FROM output_events "
+        "WHERE thread_key = ? AND task_id = ? AND kind = 'state_sync' "
+        "AND json_extract(payload_json, '$.state') = 'running' "
+        "ORDER BY seq ASC LIMIT 1",
+        (thread_key, task_id),
+    ).fetchone()
+    started_at = ""
+    if run_row is not None:
+        rp = json.loads(str(run_row["payload_json"]))
+        started_at = str(rp.get("started_at") or run_row["created_at"] or "")
+    return first_seq, last_seq, started_at, started
+
+
 def read_incremental_sync(
     conn: sqlite3.Connection,
     thread_key: str,
     *,
     since_seq: int,
+    since_task_rev: int = 0,
 ) -> IncrementalSync:
-    """Read compacted events in (since_seq, latest] + full projections of settled turns.
-
-    Newly settled turns also ship their complete compacted event list in
-    ``replace_events`` so clients can ReplaceTurn and drop pre-cursor deltas
-    that were superseded by ``final``/``agent_report``.
-    """
+    """Read bounded compacted events in (since_seq, latest] + task_rev changes."""
+    empty = IncrementalSync(
+        events=[], turns=[], replace_events={}, pending=[], deleted_task_ids=[]
+    )
+    if since_seq <= 0:
+        return IncrementalSync(
+            events=[], turns=[], replace_events={}, pending=[],
+            deleted_task_ids=[], over_budget=True,
+        )
     rows = conn.execute(
+        "SELECT seq, LENGTH(payload_json) AS nbytes FROM output_events "
+        "WHERE thread_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        (thread_key, since_seq, SYNC_MAX_RAW_EVENTS + 1),
+    ).fetchall()
+    if (
+        len(rows) > SYNC_MAX_RAW_EVENTS
+        or sum(int(r["nbytes"] or 0) for r in rows) > SYNC_MAX_PAYLOAD_BYTES
+    ):
+        return IncrementalSync(
+            events=[], turns=[], replace_events={}, pending=[],
+            deleted_task_ids=[], over_budget=True,
+        )
+    event_rows = conn.execute(
         "SELECT * FROM output_events "
         "WHERE thread_key = ? AND seq > ? AND ("
         "kind != 'state_sync' OR COALESCE(json_extract(payload_json, '$.state'), '') "
@@ -430,14 +539,33 @@ def read_incremental_sync(
         "ORDER BY seq ASC",
         (thread_key, since_seq),
     ).fetchall()
-    raw_evs = [_row_to_output(r) for r in rows]
-    delta_tids = list(dict.fromkeys(e.task_id for e in raw_evs if e.task_id))
+    raw_evs = [_row_to_output(r) for r in event_rows]
+    rev_tids = [
+        str(r["task_id"])
+        for r in conn.execute(
+            "SELECT task_id FROM tasks WHERE thread_key = ? AND rev > ? "
+            "ORDER BY rev ASC",
+            (thread_key, since_task_rev),
+        ).fetchall()
+    ]
+    deleted_ids = [
+        str(r["task_id"])
+        for r in conn.execute(
+            "SELECT task_id FROM task_delete_log WHERE thread_key = ? AND rev > ? "
+            "ORDER BY rev ASC",
+            (thread_key, since_task_rev),
+        ).fetchall()
+    ]
+    delta_tids = list(
+        dict.fromkeys([*rev_tids, *(e.task_id for e in raw_evs if e.task_id)])
+    )
     turns_by_id: dict[str, dict[str, Any]] = {}
     replace_events: dict[str, list[dict[str, Any]]] = {}
     settled_ids: set[str] = set()
     pending: list[PendingProjection] = []
 
     if delta_tids:
+        max_seqs = _task_max_seqs(conn, thread_key, delta_tids)
         marks = ",".join("?" for _ in delta_tids)
         task_rows = conn.execute(
             "SELECT t.*, p.is_terminal AS proj_term, p.task_updated_at AS proj_stamp, "
@@ -463,15 +591,55 @@ def read_incremental_sync(
                     else None
                 )
                 turn, full_evs = _load_or_build_task(
-                    conn, thread_key, task, proj_row, 0, pending
+                    conn, thread_key, task, proj_row,
+                    max_seqs.get(task.task_id, 0), pending,
                 )
                 turns_by_id[task.task_id] = turn
                 replace_events[task.task_id] = full_evs
                 settled_ids.add(task.task_id)
             else:
-                active_raw = [e for e in raw_evs if e.task_id == task.task_id]
-                built = build_task_projection(task, active_raw)
-                turns_by_id[task.task_id] = built.turn
+                proj_row = (
+                    {
+                        "is_terminal": row["proj_term"],
+                        "task_updated_at": row["proj_stamp"],
+                        "last_seq": row["proj_seq"],
+                        "turn_json": row["proj_turn"],
+                        "events_json": row["proj_events"],
+                    }
+                    if row["proj_turn"] is not None
+                    else None
+                )
+                turn, _ = _load_or_build_task(
+                    conn, thread_key, task, proj_row,
+                    max_seqs.get(task.task_id, 0), pending,
+                )
+                f_seq, l_seq, started_at, started = _active_turn_context_sync(
+                    conn, thread_key, task.task_id
+                )
+                if f_seq is not None:
+                    turn["first_seq"] = f_seq
+                if l_seq is not None:
+                    turn["last_seq"] = l_seq
+                if started_at and not turn.get("started_at"):
+                    turn["started_at"] = started_at
+                if turn.get("first_seq") is None:
+                    parent_spec = ""
+                    if task.parent_task_id:
+                        pr = conn.execute(
+                            "SELECT specialist FROM tasks WHERE task_id = ?",
+                            (task.parent_task_id,),
+                        ).fetchone()
+                        if pr is not None:
+                            parent_spec = str(pr["specialist"] or "")
+                    turn = turn_wire_dict(
+                        task,
+                        started=started,
+                        parent_specialist=parent_spec,
+                        started_at=started_at,
+                        first_seq=f_seq,
+                        last_seq=l_seq,
+                    )
+                turns_by_id[task.task_id] = turn
 
     live_evs = [e for e in raw_evs if e.task_id not in settled_ids]
     events = [_event_wire_dict(e) for e in compact_history_events(live_evs)]
@@ -479,11 +647,14 @@ def read_incremental_sync(
         events.extend(replace_events[tid])
     events.sort(key=lambda e: int(e["seq"]))
     turns = [turns_by_id[tid] for tid in delta_tids if tid in turns_by_id]
+    if not events and not turns and not deleted_ids:
+        return empty
     return IncrementalSync(
         events=events,
         turns=turns,
         replace_events=replace_events,
         pending=pending,
+        deleted_task_ids=deleted_ids,
     )
 
 
