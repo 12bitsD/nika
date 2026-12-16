@@ -24,7 +24,12 @@ import {
   OPEN_TASK_STATUS_SET,
   TERMINAL_TASK_STATUS_SET,
 } from './task_status.js';
-import { resolveTurnSource, TurnView, USER_INPUT_SOURCE } from './turn_view.js';
+import {
+  resolveSteerSource,
+  resolveTurnSource,
+  TurnView,
+  USER_INPUT_SOURCE,
+} from './turn_view.js';
 import {
   isResumePayload,
   terminalEventStatus,
@@ -1006,19 +1011,23 @@ export class FeedView {
     return view;
   }
 
-  originForKind(kind, meta = {}) {
-    const by = meta.sender_specialist || 'main';
-    if (kind === 'consult' || meta.sender === 'consult') {
+  originForKind(_kind, meta = {}) {
+    const { kind, sender, senderSpecialist } = resolveTurnSource(meta);
+    const by = senderSpecialist || 'main';
+    if (sender === 'consult') {
       return `来自 ${by} · 盲审`;
     }
-    if (meta.sender === 'handoff') {
+    if (sender === 'handoff') {
       return `转交自 ${by}`;
     }
-    if (meta.sender === 'peer_reply') {
+    if (sender === 'peer_reply') {
       return `来自 ${by} · 异步回包`;
     }
-    if (kind === 'dispatch' || meta.sender === 'agent') {
+    if (kind === 'dispatch' || sender === 'agent') {
       return `来自 ${by}`;
+    }
+    if (sender === 'wish') {
+      return `来自 ${by} · 许愿`;
     }
     return '';
   }
@@ -1867,14 +1876,14 @@ export class FeedView {
     }
   }
 
-  onSteerEcho(id, specialist, sessionId, text) {
+  onSteerEcho(id, specialist, sessionId, text, meta = {}) {
     const view = this.ensureTurn(id, specialist, sessionId);
     this.consumeTaskResumeActivity(id);
     const added = view.addUserLine(text, {
       isSteer: true,
       isEcho: true,
       skipBalance: this.replaying,
-      source: USER_INPUT_SOURCE,
+      source: resolveSteerSource(meta),
     });
     if (added) {
       this.hooks.onUserPrompt(text);
@@ -2044,7 +2053,7 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, ev.specialist);
     }
-    this.onSteerEcho(id, ev.specialist, sessionId, p.text);
+    this.onSteerEcho(id, ev.specialist, sessionId, p.text, p);
     return true;
   }
 

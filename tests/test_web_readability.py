@@ -290,7 +290,7 @@ def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
         "const firstStep = nav.list.children[0].classList.contains('active');\n"
         "nav.step(1);\n"
         "const secondStepText = nav.items[nav.activeIdx].input.text;\n"
-        "const handoffRole = resolveTurnSource({ kind: 'dispatch', origin_call_id: 'handoff_t0', parent_task_id: 't0' }).role;\n"
+        "const handoffRole = resolveTurnSource({ kind: 'dispatch', sender: 'handoff' }).role;\n"
         "process.stdout.write(JSON.stringify({\n"
         "  userLabels, headerCount, peerHiddenByDefault, peerExpandedAttr, peerCount, peerSectionVisible,\n"
         "  peerLabels, jumps, replyFlashed, peerActive, cardFlashed, replyUnflashed,\n"
@@ -317,7 +317,74 @@ def test_prompt_nav_separates_peer_callbacks_by_source_metadata() -> None:
     assert out["replyUnflashed"] is True
     assert out["firstStep"] is True
     assert out["secondStepText"] == "顺便补一条回归"
-    assert out["handoffRole"] == "user"
+    assert out["handoffRole"] == "peer"
+
+
+def test_prompt_nav_review_fixes_anchor_sources_split_and_empty_state() -> None:
+    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(encoding="utf-8")
+    peer_rule = css.split(".prompt-nav-peer {", 1)[1].split("}", 1)[0]
+    list_rule = css.split(".prompt-nav-list {", 1)[1].split("}", 1)[0]
+    assert "max-height:" in peer_rule
+    assert "flex-shrink: 0" not in peer_rule
+    assert "min-height: 0" in list_rule
+
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ PromptNavigator }} from '{_STATIC}prompt_nav.js';\n"
+        f"import {{ resolveTurnSource }} from '{_STATIC}turn_view.js';\n"
+        "let width = 1400;\n"
+        "const win = { innerWidth: 1400, matchMedia: (q) => ({ matches: q.includes('1680') ? width >= 1680 : false }) };\n"
+        "const doc = { ...fakeDoc, defaultView: win };\n"
+        "const body = new FakeEl('div');\n"
+        "body.className = 'studio-body ws-drawer-split';\n"
+        "doc.querySelector = (sel) => sel === '.studio-body' ? body : null;\n"
+        "const root = new FakeEl('main');\n"
+        "root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });\n"
+        "const feed = makeFeedView(FeedView, { activeAgent: () => 'coder' }, root);\n"
+        "let closed = 0;\n"
+        "const nav = new PromptNavigator(doc, root, null, { onCloseOverlay: () => { closed += 1; } });\n"
+        "feed.applyHistory([\n"
+        "  { task_id: 'd1', kind: 'dispatch', sender: 'agent', sender_specialist: 'main', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '首个派单', dispatch: { goal: '首个派单目标', files: [] }, first_seq: 1, last_seq: 1 },\n"
+        "  { task_id: 'h1', kind: 'dispatch', sender: 'handoff', sender_specialist: 'main', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '转交的任务', dispatch: { goal: '转交的任务目标', files: [] }, first_seq: 2, last_seq: 2 },\n"
+        "  { task_id: 'u1', kind: 'ingress', sender: 'user', specialist: 'coder', session_id: 'sc', status: 'running', prompt: '本人第一句', first_seq: 3, last_seq: 3 },\n"
+        "  { task_id: 'u2', kind: 'ingress', sender: 'user', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '本人第二句', first_seq: 5, last_seq: 5 },\n"
+        "], []);\n"
+        "feed.handleSteerSync({ task_id: 'u1', specialist: 'coder' }, { state: 'steered', source: 'github', text: 'CI 红了请关注' }, 'u1', 'sc');\n"
+        "feed.handleSteerSync({ task_id: 'u1', specialist: 'coder' }, { state: 'steered', source: 'feishu', text: '本人飞书插话' }, 'u1', 'sc');\n"
+        "nav.sync(feed);\n"
+        "const userTexts = nav.items.map((e) => e.input.text);\n"
+        "const peerTexts = nav.peerItems.map((e) => e.input.text);\n"
+        "nav.peerToggle.onclick();\n"
+        "nav.peerList.children[0].onclick();\n"
+        "const closedInSplit = closed;\n"
+        "const anchorBeforeFirst = nav.activeIdx;\n"
+        "const stepJumps = [];\n"
+        "nav.items.forEach((e, i) => { e.flashEl.scrollIntoView = () => stepJumps.push(i); });\n"
+        "nav.step(1);\n"
+        "const stepAfterPeer = stepJumps.slice();\n"
+        "nav.jumpTo(0);\n"
+        "feed.scroller.pinned = false;\n"
+        "feed.applyHistory([{ task_id: 'p_new', kind: 'dispatch', sender: 'peer_reply', sender_specialist: 'main', specialist: 'coder', session_id: 'sc', status: 'done', prompt: '新到的回包', first_seq: 9, last_seq: 9 }], [], { historicalOnly: true });\n"
+        "const anchorAfterCallback = nav.activeIdx;\n"
+        "const wishRole = resolveTurnSource({ kind: 'dispatch', sender: 'wish' }).role;\n"
+        "const legacyConsultRole = resolveTurnSource({ kind: 'consult' }).role;\n"
+        "feed.reset();\n"
+        "nav.sync(feed);\n"
+        "const emptyExpanded = nav.peerToggle.getAttribute('aria-expanded');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  userTexts, peerTexts, closedInSplit, anchorBeforeFirst, stepAfterPeer,\n"
+        "  anchorAfterCallback, wishRole, legacyConsultRole, emptyExpanded,\n"
+        "}));"
+    )
+    assert out["userTexts"] == ["本人第一句", "本人飞书插话", "本人第二句"]
+    assert out["peerTexts"] == ["首个派单目标", "转交的任务目标", "CI 红了请关注"]
+    assert out["closedInSplit"] == 0
+    assert out["anchorBeforeFirst"] == -1
+    assert out["stepAfterPeer"] == [0]
+    assert out["anchorAfterCallback"] == 0
+    assert out["wishRole"] == "peer"
+    assert out["legacyConsultRole"] == "peer"
+    assert out["emptyExpanded"] == "false"
 
 
 def test_prompt_nav_keeps_user_anchor_at_callbacks_and_rebinds_after_reload() -> None:

@@ -222,12 +222,24 @@ export class PromptNavigator {
     return btn;
   }
 
+  isOverlayMode() {
+    if (this.isWide()) {
+      return false;
+    }
+    const body =
+      this.doc.querySelector?.('.studio-body') || this.root.parentNode;
+    return !body?.classList?.contains('ws-drawer-split');
+  }
+
   syncPeerSection() {
     const peers = this.peerItems;
     this.peerSection.classList.toggle('hidden', peers.length === 0);
     if (!peers.length) {
       this.peerExpanded = false;
       this.activePeerIdx = -1;
+      this.peerCount.textContent = '';
+      this.peerChevron.textContent = '▸';
+      this.peerToggle.setAttribute('aria-expanded', 'false');
       this.peerList.replaceChildren();
       this.peerList.classList.add('hidden');
       return;
@@ -272,12 +284,20 @@ export class PromptNavigator {
       user.map(entrySig).join('|') + '||' + peer.map(entrySig).join('|');
     this.count.textContent = user.length ? String(user.length) : '';
     const inner = feed?.inner || null;
+    const prevInner = this._syncedInner;
     const detached = this.items.some(
       (e) => e.flashEl && e.flashEl.isConnected === false,
     );
-    if (sig === this.sig && inner === this._syncedInner && !detached) {
+    if (sig === this.sig && inner === prevInner && !detached) {
       return;
     }
+    const prevUserEntry = this.items[this.activeIdx] || null;
+    const prevPeerEntry = this.peerItems[this.activePeerIdx] || null;
+    const sameEntry = (a, b) =>
+      Boolean(a && b) &&
+      a.view.key === b.view.key &&
+      a.input.text === b.input.text &&
+      Boolean(a.input.isSteer) === Boolean(b.input.isSteer);
     this._syncedInner = inner;
     this.sig = sig;
     this.items = user;
@@ -286,11 +306,19 @@ export class PromptNavigator {
     user.forEach((entry, idx) => {
       this.list.appendChild(this.buildUserItem(entry, idx));
     });
+    if (prevPeerEntry) {
+      this.activePeerIdx = peer.findIndex((e) => sameEntry(e, prevPeerEntry));
+    }
     this.syncPeerSection();
-    if (user.length) {
+    if (!user.length) {
+      this.activeIdx = -1;
+    } else if (inner !== prevInner || this.feed?.scroller?.pinned) {
       this.setActive(user.length - 1, { scrollList: false });
     } else {
-      this.activeIdx = -1;
+      const idx = prevUserEntry
+        ? user.findIndex((e) => sameEntry(e, prevUserEntry))
+        : this.activeIdx;
+      this.setActive(Math.min(idx, user.length - 1), { scrollList: false });
     }
   }
 
@@ -341,7 +369,7 @@ export class PromptNavigator {
       }
     }
     this.flash(el);
-    if (!this.isWide()) {
+    if (this.isOverlayMode()) {
       this.closeOverlay();
     }
   }
@@ -364,9 +392,9 @@ export class PromptNavigator {
     this.scrollToEntry(entry);
     this.setActivePeer(clamped);
     // Keep the user-input anchor aligned with the located callback so a
-    // follow-up Alt+↑/↓ steps relative to this spot instead of the list ends.
+    // follow-up Alt+↑/↓ steps relative to this spot (-1 = before #1).
     if (this.items.length) {
-      let anchor = 0;
+      let anchor = -1;
       for (let i = 0; i < this.items.length; i++) {
         if (this.items[i].view.firstSeq <= entry.view.firstSeq) {
           anchor = i;
@@ -464,8 +492,8 @@ export class PromptNavigator {
     const userHit = scan(this.items);
     const peerHit = scan(this.peerItems);
     // Always retain the nearest user input above the viewport line as the
-    // step() anchor and rail highlight, even while reading a peer callback.
-    const nextUser = userHit.idx >= 0 ? userHit.idx : 0;
+    // step() anchor and rail highlight (-1 when above #1).
+    const nextUser = userHit.idx;
     if (this.items.length && nextUser !== this.activeIdx) {
       this.setActive(nextUser);
     }
