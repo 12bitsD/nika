@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -115,7 +115,7 @@ def _load_or_build_task(
     conn: sqlite3.Connection,
     thread_key: str,
     task: TaskRecord,
-    proj_row: Mapping[str, Any] | None,
+    proj_row: Any,
     max_seq: int,
     pending: list[PendingProjection],
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -124,7 +124,9 @@ def _load_or_build_task(
         proj_terminal = bool(proj_row["is_terminal"])
         proj_last_seq = int(proj_row["last_seq"])
         fresh_stamp = str(proj_row["task_updated_at"]) == task.updated_at
-        if terminal and proj_terminal and fresh_stamp and proj_last_seq >= max_seq:
+        if fresh_stamp and proj_last_seq >= max_seq and (
+            (terminal and proj_terminal) or (not terminal and not proj_terminal)
+        ):
             turn = json.loads(str(proj_row["turn_json"]))
             events = json.loads(str(proj_row["events_json"]))
             return turn, events

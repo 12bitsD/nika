@@ -8,9 +8,14 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
-from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.runtime.events import OutputEventBus
+from nika.contracts import (
+    IngressEnvelope,
+    OutputEventKind,
+    ReplyKind,
+    ReplyTarget,
+)
 from nika.storage.db import NikaLedger
 
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "migrate_turn_projections.py"
@@ -27,7 +32,6 @@ def _run_cli(*args: str) -> subprocess.CompletedProcess[str]:
 
 async def _seed_v19_like_db(db_path: Path) -> list[str]:
     ledger = NikaLedger(db_path)
-    bus = OutputEventBus(ledger)
     tids: list[str] = []
     try:
         for tk in ("web:mig_a", "web:mig_b"):
@@ -45,7 +49,9 @@ async def _seed_v19_like_db(db_path: Path) -> list[str]:
                 tid = dec.task.task_id
                 tids.append(tid)
                 await ledger.mark_task_running(tid)
-                items = [("task_started", {"kind": "ingress", "prompt": "p"})]
+                items: list[tuple[OutputEventKind, dict[str, Any]]] = [
+                    ("task_started", {"kind": "ingress", "prompt": "p"})
+                ]
                 for step in range(1, 4):
                     items.append(("step", {"step": step, "status": "running"}))
                     for _ in range(15):

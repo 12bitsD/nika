@@ -1623,8 +1623,7 @@ class ClientThreadApi:
                     "panels": panels_snap,
                 }
 
-            snap = await ledger.read_snapshot_locked(_read_projected)
-            bundle = snap[1]
+            _, bundle = await ledger.read_snapshot_locked(_read_projected)
             win = bundle["win"]
             ledger.schedule_projection_persistence(win.pending)
             snap_thread = bundle["thread"] or thread

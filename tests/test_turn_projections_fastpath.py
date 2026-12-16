@@ -9,7 +9,12 @@ from typing import Any
 
 import httpx
 
-from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget, TaskStatus
+from nika.contracts import (
+    IngressEnvelope,
+    OutputEventKind,
+    ReplyKind,
+    ReplyTarget,
+)
 from nika.im.feishu import FeishuAdapter
 from nika.runtime.events import OutputEventBus
 from nika.runtime.history_view import compact_history_events
@@ -71,7 +76,7 @@ async def _seed_turn(
     task = dec.task
     if terminal:
         await ledger.mark_task_running(task.task_id)
-    items: list[tuple[str, dict[str, Any]]] = [
+    items: list[tuple[OutputEventKind, dict[str, Any]]] = [
         ("task_started", {"kind": "ingress", "prompt": f"question {idx}"}),
         ("step", {"step": 1, "status": "running"}),
     ]
@@ -256,7 +261,6 @@ async def test_terminal_materialization_and_read_through(
             raw.close()
         assert cnt == 2
 
-        orig = ledger2._read_events_for_tasks_sync
 
         def _forbid(*a: Any, **k: Any) -> Any:
             raise AssertionError("hot projected read must not scan raw output_events")
@@ -277,7 +281,7 @@ async def test_history_panels_and_sync_endpoints(tmp_path: Path) -> None:
     client = await _client(ledger, bus)
     try:
         tk = "web:sync"
-        tid0 = await _seed_turn(ledger, bus, tk, 0, terminal=True)
+        await _seed_turn(ledger, bus, tk, 0, terminal=True)
         await ledger.drain_projection_tasks()
 
         sync_calls = {"n": 0}
@@ -332,6 +336,58 @@ async def test_history_panels_and_sync_endpoints(tmp_path: Path) -> None:
             e["task_id"] == tid1 and e["kind"] == "final"
             for e in s1["events"]
         )
+    finally:
+        await client.aclose()
+        await ledger.close()
+
+
+async def test_active_turn_checkpoint_serves_unchanged_reads_incrementally(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "active_ckpt.db")
+    bus = OutputEventBus(ledger)
+    client = await _client(ledger, bus)
+    try:
+        tk = "web:active"
+        tid = await _seed_turn(ledger, bus, tk, 0, terminal=False, deltas=600)
+        r1 = (await client.get(f"/api/threads/{tk}/history")).json()
+        await ledger.drain_projection_tasks()
+
+        from nika.runtime import turn_projection as tp
+
+        orig_read = tp.read_task_projection_sync
+        calls = {"n": 0}
+
+        def _spy(conn: Any, task: Any, *, after_seq: int = 0) -> Any:
+            calls["n"] += 1
+            assert after_seq > 0, "checkpointed active turn must only read suffix"
+            return orig_read(conn, task, after_seq=after_seq)
+
+        import nika.storage.turn_projection_store as tps
+
+        spied: Any = tps
+        spied.read_task_projection_sync = _spy
+        try:
+            (await client.get(f"/api/threads/{tk}/history")).json()
+            assert calls["n"] == 0, "unchanged active checkpoint needs zero raw reads"
+            await bus.emit(
+                thread_key=tk,
+                task_id=tid,
+                session_id=r1["turns"][0]["session_id"],
+                specialist="main",
+                kind="text_delta",
+                payload={"step": 1, "delta": "tail"},
+            )
+            r3 = (await client.get(f"/api/threads/{tk}/history")).json()
+            assert calls["n"] == 1
+            merged = "".join(
+                e["payload"]["delta"]
+                for e in r3["events"]
+                if e["task_id"] == tid and e["kind"] == "text_delta"
+            )
+            assert merged.endswith("tail")
+        finally:
+            spied.read_task_projection_sync = orig_read
     finally:
         await client.aclose()
         await ledger.close()
