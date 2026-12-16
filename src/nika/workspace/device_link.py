@@ -40,10 +40,10 @@ from nika.proc import BoundedProcessResult, run_bounded_process
 _URL_USERINFO_RE = re.compile(r"://[^/\s:@]+:[^@\s/]+@")
 
 
-def _redact_dl_error(text: str) -> str:
+def _redact_dl_error(text: str, *, limit: int = 200) -> str:
     """Redact URL userinfo credentials and tokens before surfacing dl errors."""
     scrubbed = _URL_USERINFO_RE.sub("://[REDACTED]@", text)
-    return redact_display_text(scrubbed)[:200]
+    return redact_display_text(scrubbed)[:limit]
 
 
 DEVICE_CATALOG_CACHE_SECONDS = 3.0
@@ -135,7 +135,7 @@ def _decode_dl_result(
         return Completed(f"dl {action} cancelled", is_error=True)
     if res.returncode != 0:
         detail = (res.stdout + res.stderr).strip() or f"exit {res.returncode}"
-        return Completed(detail, is_error=True)
+        return Completed(_redact_dl_error(detail, limit=4000), is_error=True)
     return Completed(res.stdout if res.stdout else f"dl {action} ok")
 
 

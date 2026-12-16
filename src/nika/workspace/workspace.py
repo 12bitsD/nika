@@ -136,6 +136,32 @@ def _allowed_roots_for(
     return tuple(r.expanduser().resolve() for r in combined)
 
 
+async def _session_route(
+    runtime: NikaToolRuntime,
+    session_id: str,
+    ledger: Any | None = None,
+) -> tuple[str, str]:
+    """Return (raw_workspace, device) pinned to the running task, if any."""
+    if not session_id:
+        return "", "local"
+    ident = runtime.get_identity(session_id)
+    if ident is None or not ident.task_id:
+        return "", "local"
+    pinned = runtime.task_route(ident.task_id)
+    if pinned is not None:
+        return pinned[0] or "", pinned[1] or "local"
+    led = runtime.watch_ledger or runtime.plan_ledger or ledger
+    if led is None:
+        return "", "local"
+    task = await led.get_task(ident.task_id)
+    if task is None:
+        return "", "local"
+    thread = await led.get_thread(task.thread_key)
+    if thread is None:
+        return "", "local"
+    return (thread.workspace or ""), (thread.device or "local")
+
+
 async def _session_explicit_workspace(
     runtime: NikaToolRuntime,
     session_id: str,
@@ -154,14 +180,8 @@ async def _session_explicit_workspace(
     ident = runtime.get_identity(session_id)
     if ident is None or ident.specialist == SpecialistId.TOP_TALENT:
         return None
-    ledger = runtime.watch_ledger or runtime.plan_ledger or ledger
-    if ledger is None or not ident.task_id:
-        return None
-    task = await ledger.get_task(ident.task_id)
-    if task is None:
-        return None
-    thread = await ledger.get_thread(task.thread_key)
-    raw = (thread.workspace or "").strip() if thread is not None else ""
+    raw_ws, _ = await _session_route(runtime, session_id, ledger)
+    raw = raw_ws.strip()
     if not raw:
         return None
     from .workspace_browser import EffectiveRoot, resolve_effective_root
@@ -1186,7 +1206,7 @@ class _WorkspaceToolSet:
         if _session_worktree(self._runtime, session_id) is not None:
             return roots
         ws = await _session_explicit_workspace(
-            self._runtime, session_id, self._mount.roots
+            self._runtime, session_id, self._mount.roots, self._ledger
         )
         if ws is None or ws in roots:
             return roots
@@ -1279,44 +1299,25 @@ class _WorkspaceToolSet:
                     is_error=True,
                 )
             return device, None
-        if (
-            self._device_link is None
-            and getattr(self._runtime, "device_link", None) is None
-        ):
+        if is_top_talent or ident is None:
             return "local", None
-        ledger = (
-            self._ledger
-            or getattr(self._runtime, "watch_ledger", None)
-            or getattr(self._runtime, "plan_ledger", None)
+        _, bound_device = await _session_route(
+            self._runtime, ctx.session_id, self._ledger
         )
-        if is_top_talent or ledger is None or ident is None:
+        if bound_device == "local":
             return "local", None
-        task = await ledger.get_task(ident.task_id)
-        if task is None:
-            return "local", None
-        thread = await ledger.get_thread(task.thread_key)
-        if thread is None:
-            return "local", None
-        return thread.device or "local", None
-
-    async def _session_guard_state(self, session_id: str) -> tuple[str, bool]:
-        ledger = (
-            self._ledger
-            or getattr(self._runtime, "watch_ledger", None)
-            or getattr(self._runtime, "plan_ledger", None)
+        runner = self._device_link or getattr(
+            self._runtime, "device_link", None
         )
-        if ledger is None:
-            return "", False
-        from .plan_mode import is_session_in_plan
-        from .watch_guard import resolve_session_watch
-
-        _, watch_autonomy = await resolve_session_watch(
-            ledger, self._runtime, session_id
-        )
-        readonly = watch_autonomy == "read_only" or await is_session_in_plan(
-            ledger, self._runtime, session_id
-        )
-        return watch_autonomy, readonly
+        if runner is None:
+            return "local", Completed(
+                f"[device={bound_device} · remote shell; file tools remain local]\n"
+                f"Thread is bound to remote device '{bound_device}', but "
+                "[device_link] is not configured; refusing local fallback. "
+                "Pass device='local' explicitly to run on this machine.",
+                is_error=True,
+            )
+        return bound_device, None
 
     async def _bash_remote(
         self, device: str, args: Mapping[str, Any], ctx: ToolContext
@@ -1336,7 +1337,13 @@ class _WorkspaceToolSet:
             else DEFAULT_REMOTE_SYNC_TIMEOUT
         )
         raw_timeout = args.get("timeout_seconds")
-        timeout = fallback if raw_timeout is None else float(raw_timeout)
+        try:
+            timeout = fallback if raw_timeout is None else float(raw_timeout)
+        except (TypeError, ValueError):
+            return Completed(
+                f"{tag}\nInvalid timeout_seconds: {raw_timeout!r}",
+                is_error=True,
+            )
         req = RemoteExecRequest(
             device=device,
             command=str(args["command"]),
@@ -1344,7 +1351,10 @@ class _WorkspaceToolSet:
             timeout_seconds=timeout,
             detach=detach,
         )
-        outcome = await self._device_link.exec_remote(req, ctx.cancel)
+        try:
+            outcome = await self._device_link.exec_remote(req, ctx.cancel)
+        except ValueError as exc:
+            return Completed(f"{tag}\n{exc}", is_error=True)
         if isinstance(outcome, Completed):
             return Completed(
                 f"{tag}\n{outcome.content}",

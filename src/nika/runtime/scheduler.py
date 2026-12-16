@@ -1252,6 +1252,18 @@ class NikaScheduler:
                 f"Ledger returned {decision.action.value} without task record"
             )
         task = decision.task
+        if decision.action in (
+            IngressAction.START_NEW,
+            IngressAction.RESUME_DECISION,
+        ) and (
+            envelope.requested_workspace is not None
+            or envelope.requested_device is not None
+        ):
+            self._deps.runtime.stage_task_route(
+                task.task_id,
+                workspace=envelope.requested_workspace,
+                device=envelope.requested_device,
+            )
         if (
             envelope.requested_model
             and decision.action != IngressAction.STEER_ACTIVE
@@ -1824,9 +1836,45 @@ class NikaScheduler:
             sections.append(MEMORY_OPS_PROMPT)
         return replace(loop_cfg, system_prompt="\n\n".join(sections))
 
+    async def _bind_task_route_snapshot(self, task: TaskRecord) -> None:
+        """Pin (workspace, device) for this task run at execution start.
+
+        A queued message's requested route is applied to the thread only now,
+        so enqueuing or flipping selectors mid-turn cannot hijack the running
+        turn's relative file paths or default bash device.
+        """
+        if task.kind == TaskKind.CONSULT:
+            return
+        staged = self._deps.runtime.pop_staged_task_route(task.task_id)
+        req_ws, req_dev = staged if staged is not None else (None, None)
+        thread = await self._deps.ledger.get_thread(task.thread_key)
+        eff_ws = (
+            req_ws
+            if req_ws is not None
+            else (thread.workspace if thread is not None else None)
+        )
+        eff_dev = (
+            req_dev
+            if req_dev is not None
+            else ((thread.device or "local") if thread is not None else "local")
+        )
+        self._deps.runtime.bind_task_route(
+            task.task_id, workspace=eff_ws, device=eff_dev
+        )
+        if staged is not None:
+            if req_ws is not None:
+                await self._deps.ledger.set_thread_workspace(
+                    task.thread_key, req_ws
+                )
+            if req_dev is not None:
+                await self._deps.ledger.set_thread_device(
+                    task.thread_key, req_dev
+                )
+
     async def _runtime_for_task(
         self, task: TaskRecord, pack: SpecialistPack
     ) -> tuple[ToolRuntime, LoopConfig]:
+        await self._bind_task_route_snapshot(task)
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
         loop_cfg = await self._with_task_memory(task, loop_cfg)
         if task.kind == TaskKind.CONSULT or str(task.specialist) in (
@@ -2235,6 +2283,12 @@ class NikaScheduler:
             self._release_prefix(session_id)
         elif latest.status == TaskStatus.DONE:
             self._complete_prefix(session_id)
+        if latest is None or latest.status in (
+            TaskStatus.DONE,
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+        ):
+            self._deps.runtime.clear_task_route(task_id)
         if latest is not None and latest.status in (
             TaskStatus.DONE,
             TaskStatus.FAILED,

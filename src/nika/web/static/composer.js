@@ -225,7 +225,7 @@ export class ComposerController {
     const gen = this._selectGen;
     const path = kind === 'device' ? '/device' : '/workspace';
     const payload = kind === 'workspace'
-      ? { workspace: value || null }
+      ? { workspace: value || '' }
       : { device: value || 'local' };
     try {
       const r = await this.hooks.api(threadApiUrl(tk, path), {

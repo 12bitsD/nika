@@ -444,9 +444,20 @@ async def test_r1_7a_local_bash_skips_device_lookup_without_device_link(
             step=1,
             cancel=asyncio.Event(),
         )
+        # Scheduler-pinned local turn: device resolution hits the in-memory
+        # snapshot with zero ledger reads.
+        runtime.bind_task_route(task.task_id, workspace=None, device="local")
         device, err = await owner._resolve_bash_device({}, ctx)
         assert err is None and device == "local"
         assert reads == 0, reads
+
+        # Without a pinned snapshot, a thread bound to a remote device must
+        # fail closed even when [device_link] is unconfigured (never local).
+        runtime.clear_task_route(task.task_id)
+        await storage.ledger.set_thread_device("web:r1-fast", "node1")
+        device2, err2 = await owner._resolve_bash_device({}, ctx)
+        assert err2 is not None and err2.is_error
+        assert "node1" in err2.content
     finally:
         await storage.close()
 

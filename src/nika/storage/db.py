@@ -845,17 +845,6 @@ class NikaLedger:
             with suppress(FileNotFoundError):
                 candidate.chmod(0o600)
 
-    def _migrate_v14_locked(self) -> None:
-        columns = {
-            str(row["name"])
-            for row in self._conn.execute("PRAGMA table_info(threads)")
-        }
-        if "device" not in columns:
-            self._conn.execute(
-                "ALTER TABLE threads ADD COLUMN device "
-                "TEXT NOT NULL DEFAULT 'local'"
-            )
-
     def _secure_db_files_after_commit(self) -> None:
         try:
             self._secure_db_files()
@@ -1942,13 +1931,14 @@ class NikaLedger:
                 device=envelope.requested_device,
             )
         else:
+            # Queued task: keep the running turn's workspace/device intact.
+            # Its requested route is staged on the runtime and applied when
+            # this task actually starts executing.
             self._touch_thread_locked(
                 envelope.thread_key,
                 now,
                 source=src,
-                workspace=envelope.requested_workspace,
                 focus_specialist=focus,
-                device=envelope.requested_device,
             )
         return created
 
@@ -2036,17 +2026,8 @@ class NikaLedger:
             elif active_row is not None:
                 active = _row_to_task(active_row)
                 self._record_ingress_event_locked(envelope, active.task_id, now)
-                if (
-                    envelope.requested_workspace is not None
-                    or envelope.requested_device is not None
-                ):
-                    self._touch_thread_locked(
-                        envelope.thread_key,
-                        now,
-                        source=src,
-                        workspace=envelope.requested_workspace,
-                        device=envelope.requested_device,
-                    )
+                # Steering joins the active turn; never switch its workspace or
+                # device out from under in-flight tool calls.
                 return IngressDecision(IngressAction.STEER_ACTIVE, active)
         status = str(agent_row["status"])
         if status == "need_decision":

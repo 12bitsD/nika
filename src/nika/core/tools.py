@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import os
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
@@ -279,7 +280,47 @@ class NikaToolRuntime:
         self._btw_guard_registered: bool = False
         self._bash_guard_registered: bool = False
         self._session_successors: dict[str, NikaToolRuntime] = {}
+        self._task_routes: OrderedDict[str, tuple[str | None, str | None]] = (
+            OrderedDict()
+        )
+        self._staged_task_routes: OrderedDict[
+            str, tuple[str | None, str | None]
+        ] = OrderedDict()
         self.write_journal = FileWriteJournal()
+
+    def stage_task_route(
+        self, task_id: str, *, workspace: str | None, device: str | None
+    ) -> None:
+        """Hold a queued ingress task's requested route until it starts."""
+        if not task_id or (workspace is None and device is None):
+            return
+        self._staged_task_routes[task_id] = (workspace, device)
+        self._staged_task_routes.move_to_end(task_id)
+        while len(self._staged_task_routes) > 512:
+            self._staged_task_routes.popitem(last=False)
+
+    def bind_task_route(
+        self, task_id: str, *, workspace: str | None, device: str | None
+    ) -> None:
+        """Pin the effective (workspace, device) for one running task."""
+        if not task_id:
+            return
+        self._task_routes[task_id] = (workspace, device)
+        self._task_routes.move_to_end(task_id)
+        while len(self._task_routes) > 512:
+            self._task_routes.popitem(last=False)
+
+    def task_route(self, task_id: str) -> tuple[str | None, str | None] | None:
+        return self._task_routes.get(task_id) if task_id else None
+
+    def pop_staged_task_route(
+        self, task_id: str
+    ) -> tuple[str | None, str | None] | None:
+        return self._staged_task_routes.pop(task_id, None)
+
+    def clear_task_route(self, task_id: str) -> None:
+        self._task_routes.pop(task_id, None)
+        self._staged_task_routes.pop(task_id, None)
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
@@ -528,7 +569,11 @@ class NikaToolRuntime:
             return raw_cwd or (str(roots[0]) if roots else os.getcwd())
         target = Path(raw_path).expanduser()
         base = roots[0] if roots else Path(os.getcwd())
-        resolved = target.resolve() if target.is_absolute() else (base / target).resolve()
+        resolved = (
+            target.resolve()
+            if target.is_absolute()
+            else (base / target).resolve()
+        )
         matching = [r for r in roots if resolved == r or r in resolved.parents]
         if matching:
             return str(max(matching, key=lambda r: len(r.parts)))
@@ -658,16 +703,16 @@ class NikaToolRuntime:
                     target[scope] = target.get(scope, 0) + uses
             pending = previous._unconsumed_task_grants.pop(session_id, [])
             if pending:
-                self._unconsumed_task_grants.setdefault(
-                    session_id, []
-                ).extend(pending)
+                self._unconsumed_task_grants.setdefault(session_id, []).extend(
+                    pending
+                )
             previous._session_successors[session_id] = self
 
     def bind_session(self, identity: SessionIdentity) -> None:
         """Bind a SessionIdentity for handler role/kind/depth lookups."""
-        self._target_for(identity.session_id)._sessions[
-            identity.session_id
-        ] = identity
+        self._target_for(identity.session_id)._sessions[identity.session_id] = (
+            identity
+        )
 
     def get_identity(self, session_id: str) -> SessionIdentity | None:
         """Look up the active SessionIdentity for a running session."""
