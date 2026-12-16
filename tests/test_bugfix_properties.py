@@ -24,8 +24,6 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.attachments import AttachmentStore
-from nika.auth import SingleUserAuth, hash_password, verify_password_hash
 from nika.config import (
     AuthConfig,
     NikaConfig,
@@ -40,41 +38,47 @@ from nika.contracts import (
     ReplyKind,
     ReplyTarget,
 )
-from nika.db import IngressAction, NikaLedger
-from nika.delivery import _decision_validation_error
-from nika.dreaming import (
+from nika.core.attachments import AttachmentStore
+from nika.core.markdown_sections import extract_h2_section, find_h2_indices
+from nika.core.tool_disclosure import DisclosureToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.daemon.dreaming import (
     _extract_json_block,
     _update_memory_index,
     format_untrusted_trace_block,
 )
-from nika.export import _redact_secrets, _write_grouped_jsonl
-from nika.feishu import (
+from nika.daemon.export import _redact_secrets, _write_grouped_jsonl
+from nika.im.feishu import (
     GroupContextMessage,
     _card_action_buttons,
     _format_group_context,
 )
-from nika.host_git import _valid_git_ref, _valid_git_remote
-from nika.lark_tools import (
+from nika.im.lark_tools import (
     CliResult,
     _is_high_risk_command,
     _is_read_only_command,
     _parse_lark_response,
 )
-from nika.ledger_records import _approval_scope_from_text
-from nika.markdown_sections import extract_h2_section, find_h2_indices
-from nika.memory_prefix import MAX_MEMORY_MD_LINES, FrozenPrefixAssembler
-from nika.pocket import SILENT_409_CODES, _valid_callback_url
-from nika.schedules import _normalize_next_run, compute_next_cron_run
-from nika.tool_compact import compact_parameters, normalize_disclosure_mode
-from nika.tool_disclosure import DisclosureToolRuntime
-from nika.tools import NikaToolRuntime
-from nika.webhook_ingress import _parse_ascii_uint
-from nika.wiki_registry import (
+from nika.im.pocket import SILENT_409_CODES, _valid_callback_url
+from nika.im.webhook_ingress import _parse_ascii_uint
+from nika.memory.memory_prefix import MAX_MEMORY_MD_LINES, FrozenPrefixAssembler
+from nika.memory.wiki_registry import (
     _ensure_frontmatter_state,
     _extract_meta,
     _normalise_state,
 )
-from nika.workspace import _is_secret_env_key, _sanitize_env, resolve_write_path
+from nika.runtime.delivery import _decision_validation_error
+from nika.storage.db import IngressAction, NikaLedger
+from nika.storage.ledger_records import _approval_scope_from_text
+from nika.tool_compact import compact_parameters, normalize_disclosure_mode
+from nika.watch.schedules import _normalize_next_run, compute_next_cron_run
+from nika.web.auth import SingleUserAuth, hash_password, verify_password_hash
+from nika.workspace.host_git import _valid_git_ref, _valid_git_remote
+from nika.workspace.workspace import (
+    _is_secret_env_key,
+    _sanitize_env,
+    resolve_write_path,
+)
 from tests.support import chat_message_payload, record_session_turn
 
 _FAST_HASH = hash_password("secret")
@@ -666,7 +670,7 @@ async def test_prop_skill_random_lifecycle_matches_reference_model(
     from nika.config import RuntimePathsConfig, WorkspaceConfig
     from nika.contracts import SessionIdentity, SpecialistId, TaskKind
     from nika.daemon.assembly import _load_serve_packs
-    from nika.skill_admin import SkillAdmin, register_skill_admin
+    from nika.skills.skill_admin import SkillAdmin, register_skill_admin
 
     rng = random.Random(18)
     home = tmp_path / "home"
@@ -868,7 +872,7 @@ def test_prop_skill_malicious_archives_and_paths_never_escape(
     import io
     import zipfile
 
-    from nika.skill_admin import (
+    from nika.skills.skill_admin import (
         SKILL_NAME_RE,
         _extract_zip_safely,
         _valid_skill_name,
@@ -963,7 +967,7 @@ def test_prop_skill_malicious_archives_and_paths_never_escape(
 def test_prop_clip_utf8_bounded_and_redaction_idempotent() -> None:
     """Random Unicode/secret mixes clip in byte cap and redact idempotently."""
     from nika.error_view import redact_display_text
-    from nika.events import _clip
+    from nika.runtime.events import _clip
 
     rng = random.Random(141516)
     alphabet = string.ascii_letters + string.digits + " \n\t=:\"'&?#你好🦆"
@@ -992,7 +996,7 @@ def test_prop_edit_metadata_matches_unified_diff_exactly() -> None:
     """Random (old, new) files produce exact +/- line counts vs difflib."""
     import difflib
 
-    from nika.workspace import _edit_metadata
+    from nika.workspace.workspace import _edit_metadata
 
     rng = random.Random(1516)
     vocab = ["alpha", "beta", "你好", "", "x = 1", "  indented", "🦆"]
@@ -1037,7 +1041,10 @@ def test_prop_edit_metadata_matches_unified_diff_exactly() -> None:
 def test_prop_dispatch_tail_parse_roundtrip() -> None:
     """PeerMessageRequest.render_prompt() tail parsing roundtrips cleanly."""
     from nika.contracts import PeerMessageRequest, SpecialistId
-    from nika.dispatch_view import dispatch_preview, parse_dispatch_prompt
+    from nika.runtime.dispatch_view import (
+        dispatch_preview,
+        parse_dispatch_prompt,
+    )
 
     rng = random.Random(1414)
     safe_alpha = string.ascii_letters + string.digits + " _-./:,\n你好"

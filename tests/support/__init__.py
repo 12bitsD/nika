@@ -37,30 +37,30 @@ from nika.contracts import (
     SpecialistId,
     TaskStatus,
 )
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
 from nika.eval.fixtures import (
     InMemoryFeishuDocStore,
     LocalPocketContractServer,
     init_git_repo,
 )
-from nika.events import OutputEventBus
-from nika.feishu import RecordedFeishuTransport
-from nika.feishu_doc import register_feishu_doc_tools
-from nika.packs import SpecialistPack, load_specialist_packs
-from nika.pocket import (
+from nika.im.feishu import RecordedFeishuTransport
+from nika.im.feishu_doc import register_feishu_doc_tools
+from nika.im.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
     PocketCallbackNotice,
     PocketRpcClient,
     register_pocket_tools,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
-from nika.sessions import register_session_tools
-from nika.tools import NikaToolRuntime
-from nika.wiki import WikiMount, register_wiki_tools
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.memory.wiki import WikiMount, register_wiki_tools
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from nika.runtime.sessions import register_session_tools
+from nika.skills.packs import SpecialistPack, load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -267,7 +267,7 @@ def register_integration_tools(
         extra_read_roots=(workspace, scratch) if isolated_mounts else (),
     )
     register_session_tools(runtime, store, ledger)
-    from nika.plan_mode import register_plan_tools
+    from nika.workspace.plan_mode import register_plan_tools
 
     register_plan_tools(runtime, ledger)
     register_workspace_tools(
@@ -317,7 +317,7 @@ class IntegrationStack:
 
 @asynccontextmanager
 async def integration_stack(tmp_path: Path) -> AsyncIterator[IntegrationStack]:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     try:
         tx = RecordedFeishuTransport()
         srv = LocalPocketContractServer(agent_token="tok")
@@ -402,7 +402,7 @@ def minimal_config_toml(
     source = "recorded" if recorded else "none"
     return f"""[runtime]
 home_dir = "{home}"
-db_path = "{db_path or home / "nika.db"}"
+db_path = "{db_path or home / "nika.storage.db"}"
 memory_dir = "{home / "memory"}"
 extensions_dir = "{home / "extensions"}"
 attachments_dir = "{home / "attachments"}"
@@ -570,7 +570,7 @@ async def seed_dreamed_db(db_path: Path, event_id: str) -> str:
         await ledger.close()
 
 
-STATIC_URI = (REPO_ROOT / "src/nika/static").as_uri() + "/"
+STATIC_URI = (REPO_ROOT / "src/nika/web/static").as_uri() + "/"
 
 WEB_DOM_STUB = r"""
 class FakeClassList {

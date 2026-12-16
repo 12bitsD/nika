@@ -16,13 +16,13 @@ import httpx
 import pytest
 import uvicorn
 
-from nika.auth import SingleUserAuth
 from nika.contracts import ReplyKind, ReplyTarget, TaskKind, TaskStatus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import (
     build_ledger_store,
     make_minimal_packs,
@@ -32,7 +32,7 @@ from tests.support import (
 from tests.support.browser import chromium_bin
 from tests.support.wait import wait_until
 
-STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "static"
+STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "nika" / "web" / "static"
 STATIC = STATIC_DIR.as_uri() + "/"
 
 
@@ -615,7 +615,7 @@ async def test_chromium_cdp_dispatch_stages_stopwatch_reconnect_and_perf(
                     "queue_position": 2,
                     "dispatch": {
                         "goal": "只读审计 scheduler.py",
-                        "files": ["src/nika/scheduler.py"],
+                        "files": ["src/nika/runtime/scheduler.py"],
                         "constraints": "只读",
                         "acceptance": "",
                         "mode": "async",

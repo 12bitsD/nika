@@ -189,8 +189,8 @@ async def test_recovery_wait_is_separate_from_normal_queue_wait(
     from nextloop import CandidateRequest, FinishReason, ModelResponse
 
     from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-    from nika.scheduler import NikaScheduler
-    from nika.tools import NikaToolRuntime
+    from nika.core.tools import NikaToolRuntime
+    from nika.runtime.scheduler import NikaScheduler
     from tests.support import build_ledger_store, make_scheduler_deps
 
     class _QuickProvider:

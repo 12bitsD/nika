@@ -26,10 +26,8 @@ from nextloop import (
     SQLiteEventStore,
 )
 
-import nika.auth as auth_module
-import nika.http_app as http_module
-from nika.attachments import AttachmentStore, OpenAiWhisperTranscriber
-from nika.auth import SingleUserAuth, verify_password_hash, write_auth_hash
+import nika.web.auth as auth_module
+import nika.web.http_app as http_module
 from nika.config import (
     AuthConfig,
     FeishuConfig,
@@ -49,6 +47,8 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.attachments import AttachmentStore, OpenAiWhisperTranscriber
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
     _build_feishu_ws_bridge,
@@ -56,10 +56,7 @@ from nika.daemon.assembly import (
     _select_feishu_transport,
 )
 from nika.daemon.lifecycle import _feishu_ws_connected
-from nika.db import NikaLedger
-from nika.delivery import TaskDeliveryOwner
-from nika.events import OutputEventBus
-from nika.feishu import (
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     GroupContextMessage,
@@ -70,7 +67,7 @@ from nika.feishu import (
     derive_feishu_thread_key,
     format_feishu_prompt,
 )
-from nika.feishu_live import (
+from nika.im.feishu_live import (
     FeishuAppCredentials,
     FeishuStateSyncListener,
     FeishuWsBridge,
@@ -79,15 +76,18 @@ from nika.feishu_live import (
     parse_feishu_multimodal_message,
     parse_lark_card_action,
 )
-from nika.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
-from nika.ledger_records import ChildTaskSpec
-from nika.packs import load_specialist_packs
-from nika.pocket import (
+from nika.im.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
 )
-from nika.scheduler import NikaScheduler, SchedulerDeps
-from nika.tools import NikaToolRuntime
+from nika.runtime.delivery import TaskDeliveryOwner
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth, verify_password_hash, write_auth_hash
+from nika.web.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from tests.support import (
     REPO_ROOT,
     IntegrationStack,
@@ -723,9 +723,9 @@ async def test_auth_login_async_offloads_and_rechecks_lockout(
 async def test_http_proxy_stream_limits_safe_digits_and_uploads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr("nika.http_auth.MAX_LOGIN_BYTES", 64)
-    monkeypatch.setattr("nika.http_webhooks.MAX_WEBHOOK_BYTES", 64)
-    monkeypatch.setattr("nika.http_attachments.MAX_ATTACHMENT_BYTES", 64)
+    monkeypatch.setattr("nika.web.http_auth.MAX_LOGIN_BYTES", 64)
+    monkeypatch.setattr("nika.web.http_webhooks.MAX_WEBHOOK_BYTES", 64)
+    monkeypatch.setattr("nika.web.http_attachments.MAX_ATTACHMENT_BYTES", 64)
     untrusted_auth = SingleUserAuth(
         password_hash=_m1_fast_password_hash("pw"),
         config=AuthConfig(max_failed_attempts=1),
@@ -821,7 +821,7 @@ async def test_http_proxy_stream_limits_safe_digits_and_uploads(
                 )
                 assert oversized.status_code == 413
                 monkeypatch.setattr(
-                    "nika.http_attachments.MULTIPART_OVERHEAD_BYTES", 1
+                    "nika.web.http_attachments.MULTIPART_OVERHEAD_BYTES", 1
                 )
                 early = await client.post(
                     "/api/attachments",
@@ -1369,7 +1369,7 @@ async def test_ws_bridge_logs_callback_failure_and_stops_cleanly(
         on_message=_failing_message,
         on_card_action=_noop,
     )
-    caplog.set_level(logging.ERROR, logger="nika.feishu_live")
+    caplog.set_level(logging.ERROR, logger="nika.im.feishu_live")
     try:
         bridge.start(asyncio.get_running_loop())
         await _m1_wait_for_condition(
@@ -1712,7 +1712,7 @@ async def test_thread_list_filters_by_server_query_escaped_like(
 
 
 def test_web_ui_shell_has_module_entry_landmarks_and_themes() -> None:
-    static_dir = REPO_ROOT / "src/nika/static"
+    static_dir = REPO_ROOT / "src/nika/web/static"
     html = (static_dir / "index.html").read_text(encoding="utf-8")
     css = (static_dir / "styles.css").read_text(encoding="utf-8")
     assert '<script type="module" src="/static/app.js"></script>' in html
@@ -2074,7 +2074,7 @@ async def test_h11_http_daemon_healthz_feishu_and_pocket_webhooks(
 def _round10c_runtime_paths(home: Path) -> RuntimePathsConfig:
     return RuntimePathsConfig(
         home_dir=home,
-        db_path=home / "nika.db",
+        db_path=home / "nika.storage.db",
         memory_dir=home / "memory",
         extensions_dir=home / "extensions",
         attachments_dir=home / "attachments",

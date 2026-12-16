@@ -19,7 +19,7 @@ from nextloop import (
     ToolCall,
 )
 
-import nika.scheduler as scheduler_mod
+import nika.runtime.scheduler as scheduler_mod
 from nika.contracts import (
     IngressEnvelope,
     PeerMessageRequest,
@@ -29,14 +29,14 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.delivery import SchedulerDeps
-from nika.dispatch_view import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.dispatch_view import (
     format_cross_card_inflight,
 )
-from nika.feishu import RecordedFeishuTransport
-from nika.ledger_records import ChildTaskSpec, TaskRecord
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec, TaskRecord
 from tests.support import (
     build_ledger_store,
     load_integration_packs,
@@ -311,7 +311,7 @@ async def test_running_same_session_ahead_detaches_within_grace(
         parent = await _make_parent(ledger, "web:card_b", "ev_b")
         t0 = time.perf_counter()
         res = await sched._execute_peer_message_child(
-            parent, _req("只读审计 `src/nika/scheduler.py`"), call_key="mp_1"
+            parent, _req("只读审计 `src/nika/runtime/scheduler.py`"), call_key="mp_1"
         )
         elapsed = time.perf_counter() - t0
         assert elapsed < 0.5, f"blocked {elapsed:.3f}s"
@@ -570,7 +570,7 @@ class _EndToEndProvider:
                         json.dumps(
                             {
                                 "specialist": "coder",
-                                "message": "只读审计 `src/nika/scheduler.py`",
+                                "message": "只读审计 `src/nika/runtime/scheduler.py`",
                                 "wait": True,
                             }
                         ),
@@ -714,7 +714,7 @@ async def test_same_card_consult_excluded_from_gate_and_overlap(
                 kind=TaskKind.CONSULT,
                 specialist="coder",
                 depth=1,
-                prompt="blind review `src/nika/scheduler.py`",
+                prompt="blind review `src/nika/runtime/scheduler.py`",
                 async_wait=True,
             )
         )
@@ -1006,17 +1006,17 @@ async def test_r1_running_long_ttft_exceeds_sync_budget_detaches_once(
 def test_r2_cross_card_inflight_notice_objective_no_cancel_nudge() -> None:
     """Cross-card notice states objective in-flight counts only; no regex NLP
     intent guessing and no cancel_task_id nudge."""
-    from nika.dispatch_view import format_cross_card_inflight
+    from nika.runtime.dispatch_view import format_cross_card_inflight
 
     secret = _fake_secret()
     active = [
         _mk_task(
             "t_a1", "web:a", TaskKind.INGRESS, TaskStatus.RUNNING,
-            f"只读审计 `src/nika/scheduler.py` token={secret}",
+            f"只读审计 `src/nika/runtime/scheduler.py` token={secret}",
         ),
         _mk_task(
             "t_a2", "web:a", TaskKind.DISPATCH, TaskStatus.QUEUED,
-            "edit src/nika/db.py",
+            "edit src/nika/storage/db.py",
         ),
         _mk_task(
             "t_local", "web:b", TaskKind.DISPATCH, TaskStatus.RUNNING,

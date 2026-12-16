@@ -33,22 +33,8 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.daemon.assembly import ALL_DECLARED_TOOLS
-from nika.delivery import SchedulerDeps
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.feishu_commands import handle_feishu_slash_command
-from nika.ledger_records import SCHEMA_VERSION, TaskRecord
-from nika.packs import load_specialist_packs
-from nika.scheduler import (
-    MESSAGE_PEER_SPEC,
-    TEAM_CTL_SPEC,
-    NikaScheduler,
-    _parse_peer_message_request,
-)
-from nika.team_ops import _TEAM_SPECIALISTS
-from nika.tools import NikaToolRuntime
-from nika.wish_mode import (
+from nika.core.tools import NikaToolRuntime
+from nika.core.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
     ReadOnlyToolView,
@@ -59,6 +45,20 @@ from nika.wish_mode import (
     wish_mission_call_id,
     wish_requests_fix,
 )
+from nika.daemon.assembly import ALL_DECLARED_TOOLS
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.feishu_commands import handle_feishu_slash_command
+from nika.runtime.scheduler import (
+    MESSAGE_PEER_SPEC,
+    TEAM_CTL_SPEC,
+    NikaScheduler,
+    _parse_peer_message_request,
+)
+from nika.runtime.team_ops import _TEAM_SPECIALISTS
+from nika.skills.packs import load_specialist_packs
+from nika.storage.ledger_records import SCHEMA_VERSION, TaskRecord
 from tests.support import (
     build_ledger_store,
     load_integration_packs,
@@ -683,7 +683,7 @@ async def test_bare_wish_does_not_spawn_main_followup(
 async def test_v11_index_migrates_to_v12_allowing_concurrent_wish(
     tmp_path: Path,
 ) -> None:
-    from nika.db import SCHEMA_SQL, NikaLedger
+    from nika.storage.db import SCHEMA_SQL, NikaLedger
 
     db_path = tmp_path / "v11.db"
     v10_schema = SCHEMA_SQL + (
@@ -962,7 +962,7 @@ async def test_readonly_wish_chain_strips_write_tools_unless_fix_requested(
                 assert "wiki_propose_or_write" not in ro_tools
                 assert "read" in ro_tools and "bash" in ro_tools
                 assert target_py.read_text() == original
-                from nika.wish_mode import ReadOnlyToolView
+                from nika.core.wish_mode import ReadOnlyToolView
 
                 blocked = await ReadOnlyToolView(runtime).execute(
                     ToolCall("w_direct", "write", "{}"),
@@ -1039,7 +1039,7 @@ async def test_wish_followup_message_context_tells_main_to_deliver_to_user(
 def test_wish_playbook_routes_cross_file_to_eval_and_embeds_doc_source(
     tmp_path: Path,
 ) -> None:
-    from nika.workspace import WorkspaceMount, _allowed_roots_for
+    from nika.workspace.workspace import WorkspaceMount, _allowed_roots_for
 
     runtime = NikaToolRuntime()
     ws_root = tmp_path / "ws"
@@ -1085,7 +1085,7 @@ def test_wish_playbook_routes_cross_file_to_eval_and_embeds_doc_source(
 async def test_deep_wish_chain_mode_uses_origin_event_without_depth_cap(
     tmp_path: Path,
 ) -> None:
-    from nika.db import ChildTaskSpec, NikaLedger
+    from nika.storage.db import ChildTaskSpec, NikaLedger
 
     ledger = NikaLedger(tmp_path / "deep.db")
     try:
@@ -1156,7 +1156,7 @@ async def test_readonly_view_blocks_feishu_doc_writes_allows_read() -> None:
 async def test_snapshot_source_never_uses_dispatch_child_sessions(
     tmp_path: Path,
 ) -> None:
-    from nika.db import ChildTaskSpec, NikaLedger
+    from nika.storage.db import ChildTaskSpec, NikaLedger
 
     ledger = NikaLedger(tmp_path / "iso.db")
     try:
@@ -1277,7 +1277,7 @@ async def test_plan_mode_does_not_taint_or_strip_wish_specialist(
 async def test_recovery_sweep_skips_archived_old_and_bare_wishes(
     tmp_path: Path,
 ) -> None:
-    from nika.db import NikaLedger
+    from nika.storage.db import NikaLedger
 
     ledger = NikaLedger(tmp_path / "sweep.db")
     try:
@@ -1362,7 +1362,7 @@ def test_wish_provider_uses_low_reasoning_overlay() -> None:
 
 
 def test_clean_user_text_single_newline_skills_keeps_body() -> None:
-    from nika.wish_mode import _clean_user_text
+    from nika.core.wish_mode import _clean_user_text
 
     raw = "Available Skills:\n- wiki: Wiki tools\n用户正文第一段\n\n第二段"
     assert _clean_user_text(raw) == "用户正文第一段\n\n第二段"
@@ -1371,7 +1371,7 @@ def test_clean_user_text_single_newline_skills_keeps_body() -> None:
 async def test_readonly_catalog_narrows_feishu_doc_actions(
     tmp_path: Path,
 ) -> None:
-    from nika.wish_mode import ReadOnlyToolView
+    from nika.core.wish_mode import ReadOnlyToolView
 
     storage = build_ledger_store(tmp_path / "cat.db")
     runtime = NikaToolRuntime()
@@ -1389,7 +1389,7 @@ async def test_readonly_catalog_narrows_feishu_doc_actions(
 async def test_recovery_sweep_excludes_25h_old_wish(tmp_path: Path) -> None:
     from datetime import UTC, datetime, timedelta
 
-    from nika.db import NikaLedger
+    from nika.storage.db import NikaLedger
 
     ledger = NikaLedger(tmp_path / "old25.db")
     try:
@@ -1463,7 +1463,7 @@ async def test_wish_provider_invalidated_on_hot_swap(tmp_path: Path) -> None:
 async def test_readonly_catalog_and_execute_block_wiki_writes(
     tmp_path: Path,
 ) -> None:
-    from nika.wish_mode import ReadOnlyToolView
+    from nika.core.wish_mode import ReadOnlyToolView
 
     storage = build_ledger_store(tmp_path / "wikiro.db")
     runtime = NikaToolRuntime()
@@ -1614,9 +1614,9 @@ async def test_wish_followup_preserves_running_main_card_and_binds_thread(
 async def test_hidden_wish_excluded_from_rosters_handoff_and_plain_routing(
     tmp_path: Path,
 ) -> None:
-    from nika.feishu_live import FeishuStateSyncListener
-    from nika.http_client_api import _card_agents_payload
-    from nika.orchestration import _OrchestrationHandlers
+    from nika.im.feishu_live import FeishuStateSyncListener
+    from nika.runtime.orchestration import _OrchestrationHandlers
+    from nika.web.http_client_api import _card_agents_payload
     from tests.support import STATIC_URI as _STATIC
     from tests.support import run_web_module
 

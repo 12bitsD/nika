@@ -12,7 +12,7 @@ REMOVED_THEMES = ("phosphor", "midnight", "oxocarbon")
 
 
 def test_only_amber_and_paper_themes_remain() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     for removed in REMOVED_THEMES:
@@ -62,7 +62,7 @@ def test_theme_switch_renders_labeled_two_state_segments() -> None:
 
 
 def test_typography_and_layout_hci_tokens() -> None:
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     root = css.split("/* Buttons & controls */")[0]
@@ -79,7 +79,7 @@ def test_hci_audit_matrix_has_1000_grounded_items() -> None:
     doc = (REPO_ROOT / "docs/design/ui-hci-1000-audit.md").read_text(
         encoding="utf-8"
     )
-    css = (REPO_ROOT / "src/nika/static/styles.css").read_text(
+    css = (REPO_ROOT / "src/nika/web/static/styles.css").read_text(
         encoding="utf-8"
     )
     rows = [

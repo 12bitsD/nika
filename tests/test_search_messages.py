@@ -22,8 +22,6 @@ from nextloop import (
     SurfaceOp,
 )
 
-from nika.attachments import AttachmentStore
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -33,15 +31,17 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.fork_ops import fork_thread
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.ledger_records import SCHEMA_VERSION, ChildTaskSpec
+from nika.core.attachments import AttachmentStore
+from nika.core.tools import NikaToolRuntime
 from nika.redaction import redact_secrets
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.trace_tools import purge_eligible_threads, register_trace_tools
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.fork_ops import fork_thread
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.trace_tools import purge_eligible_threads, register_trace_tools
+from nika.storage.db import NikaLedger
+from nika.storage.ledger_records import SCHEMA_VERSION, ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import (
     STATIC_URI,
     chat_message_payload,
@@ -1150,7 +1150,7 @@ def test_redaction_truncated_pem_preserves_following_logs() -> None:
 async def test_index_tx_budget_starts_after_write_lock_acquired(
     tmp_path: Path,
 ) -> None:
-    from nika.search_index import index_search_backlog
+    from nika.storage.search_index import index_search_backlog
 
     db_path = tmp_path / "txbudget.db"
     ledger = NikaLedger(db_path)
@@ -1455,7 +1455,7 @@ async def test_index_budget_interruption_never_reports_empty_backlog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """PR #90 R1 P1: budget rollback must shrink/retry, never return 0 early."""
-    from nika.search_index import index_search_backlog
+    from nika.storage.search_index import index_search_backlog
 
     for rnd in range(10):
         db_path = tmp_path / f"budget_{rnd}.db"
@@ -1523,7 +1523,7 @@ async def test_index_budget_interruption_never_reports_empty_backlog(
                     )
                 ],
             )
-            import nika.search_index as si
+            import nika.storage.search_index as si
 
             def _always_abort(*_a: Any, **_kw: Any) -> bool:
                 raise si._SearchTxBudgetExceeded("interrupted")

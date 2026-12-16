@@ -33,7 +33,6 @@ from nextloop import (
     UncertainSettled,
 )
 
-from nika import wiki as wiki_module
 from nika.config import (
     NikaConfig,
     RuntimePathsConfig,
@@ -52,6 +51,8 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.markdown_sections import find_h2_indices, h2_outline
+from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
     _assemble_serve_tool_runtime,
@@ -61,20 +62,18 @@ from nika.daemon.assembly import (
     _serve_available_tool_names,
     _serve_specialist_tools,
 )
-from nika.db import NikaLedger
-from nika.delivery import SchedulerDeps, TaskDeliveryOwner
-from nika.extensions import FilesystemExtensionEngine
-from nika.feishu import (
+from nika.im.feishu import (
     FeishuAdapter,
     FeishuInboundEvent,
     LiveStatusCardSession,
     RecordedFeishuTransport,
 )
-from nika.feishu_doc import LarkCliFeishuDocTransport, register_feishu_doc_tools
-from nika.lark_tools import CliResult
-from nika.markdown_sections import find_h2_indices, h2_outline
-from nika.packs import load_specialist_packs
-from nika.pocket import (
+from nika.im.feishu_doc import (
+    LarkCliFeishuDocTransport,
+    register_feishu_doc_tools,
+)
+from nika.im.lark_tools import CliResult
+from nika.im.pocket import (
     PocketAdapter,
     PocketAdapterDeps,
     PocketCallbackNotice,
@@ -83,12 +82,16 @@ from nika.pocket import (
     _valid_callback_url,
     register_pocket_tools,
 )
-from nika.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
-from nika.sessions import iter_surface_messages
-from nika.tools import NikaToolRuntime
-from nika.wiki import WikiMount, format_read_slice, register_wiki_tools
-from nika.wiki_registry import WikiRegistry
-from nika.workspace import WorkspaceMount, register_workspace_tools
+from nika.memory import wiki as wiki_module
+from nika.memory.wiki import WikiMount, format_read_slice, register_wiki_tools
+from nika.memory.wiki_registry import WikiRegistry
+from nika.runtime.delivery import SchedulerDeps, TaskDeliveryOwner
+from nika.runtime.scheduler import ORCHESTRATION_TOOLS, NikaScheduler
+from nika.runtime.sessions import iter_surface_messages
+from nika.skills.packs import load_specialist_packs
+from nika.storage.db import NikaLedger
+from nika.workspace.extensions import FilesystemExtensionEngine
+from nika.workspace.workspace import WorkspaceMount, register_workspace_tools
 from tests.support import (
     REPO_ROOT,
     InMemoryFeishuDocStore,
@@ -135,7 +138,7 @@ def _make_harness(
     provider: ModelProvider,
     clock: Callable[[], float] | None = None,
 ) -> _TestHarness:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     ledger = storage.ledger
     store = storage.store
     transport = RecordedFeishuTransport()
@@ -222,7 +225,7 @@ class _RoutingTestProvider:
 async def test_ledger_dedupe_and_single_active_task_race(
     tmp_path: Path,
 ) -> None:
-    ledger = NikaLedger(tmp_path / "nika.db")
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
     try:
         target = ReplyTarget(kind=ReplyKind.FEISHU_CARD, channel_id="oc_1")
         env1 = IngressEnvelope(
@@ -468,8 +471,8 @@ async def test_dispatch_preserves_child_active_task_and_single_dm_card(
     tmp_path: Path,
 ) -> None:
     _write_dispatch_packs(tmp_path / "specialists")
-    ledger = NikaLedger(tmp_path / "nika.db")
-    store = SQLiteEventStore(str(tmp_path / "nika.db"))
+    ledger = NikaLedger(tmp_path / "nika.storage.db")
+    store = SQLiteEventStore(str(tmp_path / "nika.storage.db"))
     tx = RecordedFeishuTransport()
     packs = load_specialist_packs(
         tmp_path / "specialists", available_tools=ORCHESTRATION_TOOLS
@@ -924,7 +927,7 @@ class _PocketTestHarness:
 def _make_pocket_harness(
     tmp_path: Path, server: LocalPocketContractServer
 ) -> _PocketTestHarness:
-    storage = build_ledger_store(tmp_path / "nika.db")
+    storage = build_ledger_store(tmp_path / "nika.storage.db")
     ledger = storage.ledger
     store = storage.store
     client = httpx.AsyncClient(
@@ -1703,7 +1706,7 @@ async def test_production_runtime_exposes_host_bash_without_workspace_roots(
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -1765,7 +1768,7 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -1903,7 +1906,7 @@ def test_explicit_route_tools_report_missing_backend_configuration(
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -1981,7 +1984,7 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -2067,7 +2070,7 @@ async def test_wiki_tool_reserves_all_for_search_only(tmp_path: Path) -> None:
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",
@@ -2104,7 +2107,7 @@ def test_no_wiki_roots_keeps_wiki_unregistered(tmp_path: Path) -> None:
     cfg = NikaConfig(
         runtime=RuntimePathsConfig(
             home_dir=tmp_path,
-            db_path=tmp_path / "nika.db",
+            db_path=tmp_path / "nika.storage.db",
             memory_dir=tmp_path / "memory",
             extensions_dir=tmp_path / "extensions",
             attachments_dir=tmp_path / "attachments",

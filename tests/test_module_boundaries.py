@@ -13,6 +13,30 @@ import sys
 from pathlib import Path
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "nika"
+MODULE_PATHS: dict[str, Path] = {
+    p.relative_to(SRC_ROOT).with_suffix("").as_posix().replace("/", "."): p
+    for p in SRC_ROOT.rglob("*.py")
+}
+MODULE_ALIASES: dict[str, str] = {
+    "contracts": "contracts",
+    "progress": "core.progress",
+    "events": "runtime.events",
+    "workspace": "workspace.workspace",
+    "db": "storage.db",
+    "db_migrations": "storage.db_migrations",
+    "ledger_records": "storage.ledger_records",
+    "watch_store": "storage.watch_store",
+    "watch_guard": "workspace.watch_guard",
+    "plan_mode": "workspace.plan_mode",
+    "shell_lex": "core.shell_lex",
+    "tools": "core.tools",
+    "tool_actions": "core.tool_actions",
+    "tool_compact": "tool_compact",
+    "tool_disclosure": "core.tool_disclosure",
+    "write_journal": "core.write_journal",
+    "feishu_commands": "runtime.feishu_commands",
+    "history_view": "runtime.history_view",
+}
 
 _WEB_MODULES = frozenset(
     {
@@ -60,7 +84,7 @@ _WORKSPACE_MODULES = frozenset(
 
 def _runtime_relative_imports(module_name: str) -> set[str]:
     """Collect `from .x import ...` targets outside `if TYPE_CHECKING:` blocks."""
-    tree = ast.parse((SRC_ROOT / f"{module_name}.py").read_text(encoding="utf-8"))
+    tree = ast.parse(MODULE_PATHS[MODULE_ALIASES[module_name]].read_text(encoding="utf-8"))
     found: set[str] = set()
 
     def _visit(node: ast.AST, *, type_checking: bool = False) -> None:
@@ -76,9 +100,12 @@ def _runtime_relative_imports(module_name: str) -> set[str]:
             for stmt in node.orelse:
                 _visit(stmt, type_checking=type_checking)
             return
-        if isinstance(node, ast.ImportFrom) and node.level == 1 and not type_checking:
+        if isinstance(node, ast.ImportFrom) and node.level >= 1 and not type_checking:
             if node.module:
-                found.add(node.module.split(".")[0])
+                pkg_parts = MODULE_ALIASES[module_name].split(".")[:-1]
+                base = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                full = ".".join([*base, node.module])
+                found.add(full.split(".")[-1])
         for child in ast.iter_child_nodes(node):
             _visit(child, type_checking=type_checking)
 
@@ -87,7 +114,7 @@ def _runtime_relative_imports(module_name: str) -> set[str]:
 
 
 def _defined_names(module_name: str) -> set[str]:
-    tree = ast.parse((SRC_ROOT / f"{module_name}.py").read_text(encoding="utf-8"))
+    tree = ast.parse(MODULE_PATHS[MODULE_ALIASES[module_name]].read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -181,10 +208,10 @@ def test_consumers_reference_relocated_symbols_from_low_layers() -> None:
 def test_importing_leaf_modules_does_not_pull_high_layers() -> None:
     code = (
         "import json, sys\n"
-        "import nika.contracts, nika.progress\n"
+        "import nika.contracts, nika.core.progress\n"
         "heavy = [m for m in (\n"
-        "    'nika.feishu', 'nika.scheduler', 'nika.db', 'nika.models',\n"
-        "    'nika.events', 'nika.http_sse', 'nika.workspace', 'nika.btw_mode',\n"
+        "    'nika.im.feishu', 'nika.runtime.scheduler', 'nika.storage.db', 'nika.models.models',\n"
+        "    'nika.runtime.events', 'nika.web.http_sse', 'nika.workspace.workspace', 'nika.runtime.btw_mode',\n"
         ") if m in sys.modules]\n"
         "print(json.dumps(heavy))\n"
     )

@@ -8,12 +8,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ....doc_lint import (
+from nika.core.doc_lint import (
     MAX_DOC_DEPTH,
     MAX_DOC_SECTIONS,
     DocLintReport,
     lint_document_markdown,
 )
+
 from ...fixtures import init_git_repo
 from ..schema import (
     CaseTier,

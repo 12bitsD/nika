@@ -20,9 +20,9 @@ from nextloop import (
     NewEvent,
 )
 
-import nika.search_index as search_index
+import nika.storage.search_index as search_index
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.models import VisionModelProvider
+from nika.models.models import VisionModelProvider
 from tests.support import (
     StaticModelProvider,
     build_ledger_store,
@@ -355,7 +355,7 @@ async def test_t11b_concurrent_watermark_recheck_prevents_duplicate_work(
     async def _gated_to_thread(fn: Any, /, *args: Any, **kwargs: Any) -> Any:
         nonlocal prepared_count
         result = await real_to_thread(fn, *args, **kwargs)
-        if getattr(fn, "__module__", "") == "nika.search_index":
+        if getattr(fn, "__module__", "") == "nika.storage.search_index":
             prepared_count += 1
             if prepared_count >= 2:
                 both_prepared.set()

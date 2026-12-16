@@ -6,7 +6,7 @@ from collections import deque
 
 from tests.support import REPO_ROOT, run_web_module
 
-_STATIC = (REPO_ROOT / "src/nika/static").as_uri() + "/"
+_STATIC = (REPO_ROOT / "src/nika/web/static").as_uri() + "/"
 
 
 def test_agent_bar_cross_card_busy_and_local_stop_preserves_remote() -> None:

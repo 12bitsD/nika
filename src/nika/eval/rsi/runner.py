@@ -16,17 +16,22 @@ from typing import Any, cast
 import httpx
 from nextloop import ModelProvider, OpenAIProvider
 
-from ...config import DEFAULT_EVAL_MAX_TOKENS
-from ...daemon.assembly import ALL_DECLARED_TOOLS
-from ...packs import load_specialist_packs
-from ...rsi_sandbox import SandboxProfile
+from nika.config import DEFAULT_EVAL_MAX_TOKENS
+from nika.contracts import ALL_DECLARED_TOOLS
+from nika.skills.packs import load_specialist_packs
+from nika.workspace.rsi_sandbox import SandboxProfile
+
 from ..runner import LiveProviderSettings, load_provider_settings
 from .harness import (
     RetryingProvider,
     execute_rsi_case,
     pack_role_for_specialist,
 )
-from .judges import duel_pairwise, judge_craft, score_register_density
+from .judges import (
+    duel_pairwise,
+    judge_craft,
+    score_register_density,
+)
 from .schema import CraftVerdict, DuelVerdict, RsiCase
 from .suites.coder import select_cases
 

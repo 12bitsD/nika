@@ -29,8 +29,6 @@ from nextloop import (
 from nextloop.events.codec import message_to_data
 from nextloop.events.pending import pending_inputs
 
-from nika.attachments import AttachmentStore, format_attachments_block
-from nika.auth import SingleUserAuth
 from nika.config import ModelEntry
 from nika.contracts import (
     IngressEnvelope,
@@ -41,18 +39,20 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.db import ChildTaskSpec, NikaLedger
-from nika.delivery import SchedulerDeps
-from nika.events import OutputEventBus
-from nika.feishu import RecordedFeishuTransport
-from nika.history_boundary import _is_clean_prefix
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_client_api import _web_envelope
+from nika.core.attachments import AttachmentStore, format_attachments_block
+from nika.core.history_boundary import _is_clean_prefix
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import RecordedFeishuTransport
 from nika.model_routes import ModelRouteStore
-from nika.models import RoutingModelProvider
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.trace_tools import purge_eligible_threads
+from nika.models.models import RoutingModelProvider
+from nika.runtime.delivery import SchedulerDeps
+from nika.runtime.events import OutputEventBus
+from nika.runtime.scheduler import NikaScheduler
+from nika.skills.trace_tools import purge_eligible_threads
+from nika.storage.db import ChildTaskSpec, NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_client_api import _web_envelope
 from tests.support import (
     STATIC_URI as _STATIC,
 )
@@ -1284,7 +1284,7 @@ async def test_clean_session_task_ids_keeps_handoff_alongside_direct_turn(
     tmp_path: Path,
 ) -> None:
     """Resident coder session with H1(handoff) + T2(direct) keeps both."""
-    from nika.fork_ops import _clean_session_task_ids, prepare_fork
+    from nika.runtime.fork_ops import _clean_session_task_ids, prepare_fork
 
     stack = await _make_stack(tmp_path)
     tk = "web:regen_handoff_mixed"
@@ -1734,8 +1734,8 @@ async def test_regenerate_earlier_turn_rejected_while_later_turn_running(
 async def test_commit_regenerate_rejects_source_events_appended_after_snapshot(
     tmp_path: Path,
 ) -> None:
-    from nika.fork_ops import commit_fork, prepare_fork
-    from nika.history_boundary import ForkBusyError
+    from nika.core.history_boundary import ForkBusyError
+    from nika.runtime.fork_ops import commit_fork, prepare_fork
 
     stack = await _make_stack(tmp_path)
     tk = "web:regen_fence_max_seq"

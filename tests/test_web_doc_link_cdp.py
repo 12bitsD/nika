@@ -54,12 +54,12 @@ import sys
 from pathlib import Path
 
 import uvicorn
-from nika.auth import SingleUserAuth
+from nika.web.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, IngressSource, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import OutputEventBus
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
+from nika.storage.db import NikaLedger
+from nika.runtime.events import OutputEventBus
+from nika.im.feishu import FeishuAdapter
+from nika.web.http_app import HttpDaemonDeps, create_http_app
 
 
 async def main() -> None:
@@ -344,7 +344,7 @@ def test_chromium_click_relative_doc_link_opens_preview() -> None:
             sys.executable,
             "-c",
             _SERVER_SCRIPT,
-            str(tmp / "db" / "nika.db"),
+            str(tmp / "db" / "nika.storage.db"),
             str(ws),
             THREAD_KEY,
             DOC_REL,

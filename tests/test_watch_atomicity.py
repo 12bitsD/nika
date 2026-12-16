@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from nika.db import NikaLedger
+from nika.storage.db import NikaLedger
 
 
 def _table_write(sql: str) -> str | None:

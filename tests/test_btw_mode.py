@@ -22,16 +22,6 @@ from nextloop import (
     ToolCall,
 )
 
-from nika.auth import SingleUserAuth
-from nika.btw_mode import (
-    BTW_ALLOWED_TOOLS,
-    BTW_CONTEXT_MAX_BYTES,
-    BTW_CONTEXT_MAX_CHARS,
-    extract_btw_body,
-    is_btw_prompt,
-    make_btw_guard,
-    render_btw_snapshot,
-)
 from nika.contracts import (
     RESERVED_SLASH_NAMES,
     ApprovalScope,
@@ -42,21 +32,31 @@ from nika.contracts import (
     SessionIdentity,
     TaskKind,
     TaskStatus,
+    extract_btw_body,
+    is_btw_prompt,
 )
-from nika.feishu import FeishuAdapter, RecordedFeishuTransport
-from nika.feishu_commands import HELP_TEXT, handle_feishu_slash_command
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.lark_tools import register_lark_cli_tools
-from nika.plan_mode import classify_plan_bash, register_plan_tools
-from nika.pocket import PocketRpcClient, register_pocket_tools
-from nika.scheduler import NikaScheduler
-from nika.schedules import register_schedule_tools
-from nika.sessions import register_session_tools
-from nika.skill_admin import SkillAdmin, register_skill_admin
-from nika.tools import NikaToolRuntime
-from nika.watches import register_watch_tools
-from nika.wiki import WikiMount, register_wiki_tools
-from nika.workspace import (
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
+from nika.im.lark_tools import register_lark_cli_tools
+from nika.im.pocket import PocketRpcClient, register_pocket_tools
+from nika.memory.wiki import WikiMount, register_wiki_tools
+from nika.runtime.btw_mode import (
+    BTW_ALLOWED_TOOLS,
+    BTW_CONTEXT_MAX_BYTES,
+    BTW_CONTEXT_MAX_CHARS,
+    make_btw_guard,
+    render_btw_snapshot,
+)
+from nika.runtime.feishu_commands import HELP_TEXT, handle_feishu_slash_command
+from nika.runtime.scheduler import NikaScheduler
+from nika.runtime.sessions import register_session_tools
+from nika.skills.skill_admin import SkillAdmin, register_skill_admin
+from nika.watch.schedules import register_schedule_tools
+from nika.watch.watches import register_watch_tools
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.workspace.plan_mode import classify_plan_bash, register_plan_tools
+from nika.workspace.workspace import (
     WorkspaceMount,
     _BashLimit,
     register_workspace_tools,
@@ -114,7 +114,7 @@ class BtwProbeProvider:
 
 
 def _auth_headers(sched_or_auth: Any = None) -> dict[str, str]:
-    from nika.auth import SESSION_COOKIE_NAME
+    from nika.web.auth import SESSION_COOKIE_NAME
 
     auth = (
         sched_or_auth
@@ -325,7 +325,7 @@ async def test_btw_readonly_tool_veto_matrix_dynamic_refiner(
         ident = SessionIdentity(sid, "btw_t1", "btw", TaskKind.INGRESS, 1)
         from nextloop import InMemoryEventStore
 
-        from nika.btw_mode import BtwHandle
+        from nika.runtime.btw_mode import BtwHandle
 
         handle = BtwHandle("btw_t1", sid, "web:v", "q")
         tools, _ = runner._build_tools_and_config(handle, InMemoryEventStore())
@@ -904,7 +904,7 @@ async def test_btw_usage_recorded_only_in_usage_stats(tmp_path: Path) -> None:
     from nextloop import ModelUsage
 
     from nika.config import ModelEntry
-    from nika.models import RoutingModelProvider
+    from nika.models.models import RoutingModelProvider
 
     class UsageBackend:
         async def complete(
@@ -1005,7 +1005,7 @@ async def test_btw_readonly_recursive_symlink_follow_flags_denied(
     storage = build_ledger_store(tmp_path / "btw_follow.db")
     runtime = NikaToolRuntime()
     register_workspace_tools(runtime, WorkspaceMount(roots=(ws,)))
-    from nika.workspace import _minimal_plan_env
+    from nika.workspace.workspace import _minimal_plan_env
 
     for cmd in denied:
         res = await run_plan_readonly_command(
@@ -1390,7 +1390,7 @@ async def test_btw_minimal_plan_env_blocks_ripgrep_config_and_lazy_fetch(
 ) -> None:
     """R3: strip RIPGREP_CONFIG_PATH and set GIT_NO_LAZY_FETCH=1."""
     require_rg()
-    from nika.workspace import _minimal_plan_env
+    from nika.workspace.workspace import _minimal_plan_env
 
     ws = tmp_path / "ws"
     outside = tmp_path / "outside"
@@ -1606,7 +1606,10 @@ async def test_btw_bare_dollar_guard_blocks_home_and_ifs(
 def test_readonly_guard_rejects_brace_expansion_outside_single_quotes() -> None:
     import shlex
 
-    from nika.plan_mode import classify_plan_bash, validate_readonly_operands
+    from nika.workspace.plan_mode import (
+        classify_plan_bash,
+        validate_readonly_operands,
+    )
 
     for cmd in (
         "cat {/etc/passwd,}",

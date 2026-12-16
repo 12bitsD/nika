@@ -11,6 +11,7 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -526,3 +527,56 @@ class UsageEvent:
     thread_key: str = ""
     task_id: str = ""
     watch_id: str = ""
+
+
+BTW_USAGE_TEXT = "用法: /btw <问题>（只读旁路快问，不打断当前主任务）"
+
+_BTW_RE = re.compile(r"^\s*/btw(?:\s+([\s\S]*))?$", re.IGNORECASE)
+
+
+def is_btw_prompt(raw: str) -> bool:
+    return bool(_BTW_RE.match(raw))
+
+
+def extract_btw_body(raw: str) -> str:
+    match = _BTW_RE.match(raw)
+    return (match.group(1) or "").strip() if match else raw.strip()
+
+
+class BtwBusyError(RuntimeError):
+    """Per-thread or global `/btw` concurrency limit reached (HTTP 429)."""
+
+
+class BtwClosedError(RuntimeError):
+    """Scheduler is shutting down."""
+
+
+ALL_DECLARED_TOOLS: tuple[str, ...] = (
+    "wiki",
+    "wiki_locate",
+    "wiki_read",
+    "wiki_propose_or_write",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "bash",
+    "git_host_push",
+    "feishu_doc",
+    "lark_read",
+    "lark_full",
+    "pocket",
+    "session_ctl",
+    "shard_merge",
+    "search_trace",
+    "schedule_ctl",
+    "watch_ctl",
+    *ORCHESTRATION_TOOLS,
+    "tool_manage",
+    "skill_manage",
+    "device_link",
+    "device_transfer",
+    "worktree_ctl",
+    "job_ctl",
+    "memory_ctl",
+)
