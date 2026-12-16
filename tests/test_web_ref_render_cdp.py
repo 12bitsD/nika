@@ -359,6 +359,96 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
                         max_seconds=5.0,
                     )
                 )
+                race_copy = await cdp.eval(
+                    """(() => {
+                      const feed = window.__nikaApp.feed;
+                      const att = {
+                        attachment_id: 'att_cdp_race', filename: 'race.png',
+                        mime_type: 'image/png', width: 40, height: 20,
+                        url: '/api/attachments/att_cdp_race',
+                      };
+                      const prompt = '@coder 看 @[file:scratch/flow.png]';
+                      // A1: task_started SSE arrives before POST echo
+                      feed.historicalOnly = false;
+                      feed.applyEvent({
+                        kind: 'task_started', task_id: 'cdp_race', specialist: 'main',
+                        session_id: 's_race',
+                        payload: { kind: 'ingress', prompt, status: 'running' },
+                      });
+                      feed.appendUserMessage(prompt, 'cdp_race', {
+                        specialist: 'main', sessionId: 's_race', attachments: [att],
+                      });
+                      const view = feed.turns.get('cdp_race');
+                      const raceAtts = view.root.querySelectorAll('.att-out').length;
+                      const raceLines = view.root.querySelectorAll('.user-line').length;
+                      // A2: real browser selection copy on .user-line
+                      const line = view.root.querySelector('.user-line-text');
+                      const range = document.createRange();
+                      range.selectNodeContents(line);
+                      const sel = document.getSelection();
+                      sel.removeAllRanges();
+                      sel.addRange(range);
+                      const dt = new DataTransfer();
+                      const ev = new ClipboardEvent('copy', {
+                        clipboardData: dt, bubbles: true, cancelable: true,
+                      });
+                      view.root.querySelector('.user-line').dispatchEvent(ev);
+                      sel.removeAllRanges();
+                      view.root.remove();
+                      feed.turns.delete('cdp_race');
+                      return {
+                        raceAtts, raceLines,
+                        copied: dt.getData('text/plain'),
+                        prevented: ev.defaultPrevented,
+                      };
+                    })()"""
+                )
+                stream_img = await cdp.eval(
+                    """(async () => {
+                      const { MarkdownStreamView } = await import('/static/stream_markdown.js');
+                      const { mountChatImages, createChatImageLazyLoader } = await import('/static/ref_render.js');
+                      const host = document.createElement('div');
+                      host.style.cssText = 'position:fixed;left:0;top:0;width:400px;height:300px;z-index:9999';
+                      document.body.appendChild(host);
+                      const lazy = createChatImageLazyLoader();
+                      let activeObserved = 0;
+                      const OrigIO = globalThis.IntersectionObserver;
+                      globalThis.IntersectionObserver = class extends OrigIO {
+                        constructor(cb, opts) {
+                          const live = new Set();
+                          super((entries, obs) => {
+                            cb(entries.filter((e) => live.has(e.target)), obs);
+                          }, opts);
+                          this._live = live;
+                        }
+                        observe(el) { this._live.add(el); activeObserved = this._live.size; super.observe(el); }
+                        unobserve(el) { this._live.delete(el); activeObserved = this._live.size; super.unobserve(el); }
+                      };
+                      const view = new MarkdownStreamView(document, host);
+                      view.onBlockMounted = (el) => mountChatImages(el, document, {
+                        threadKey: 'web:ref_cdp',
+                        observeImage: (im) => lazy.observe(im),
+                        lazyLoader: lazy,
+                      });
+                      view.update('前文 ![流程图](scratch/flow.png)', true);
+                      const first = host.querySelector('img');
+                      first.dataset.probe = 'original';
+                      lazy.load(first);
+                      const firstSrc = first.getAttribute('src');
+                      let maxLive = activeObserved;
+                      for (let k = 1; k <= 5; k++) {
+                        view.update('前文 ![流程图](scratch/flow.png) 追加片段 ' + k, true);
+                        maxLive = Math.max(maxLive, activeObserved);
+                      }
+                      globalThis.IntersectionObserver = OrigIO;
+                      const last = host.querySelector('img');
+                      const sameNode = first === last && last.dataset.probe === 'original';
+                      const srcKept = last.getAttribute('src') === firstSrc;
+                      lazy.disconnect();
+                      host.remove();
+                      return { sameNode, srcKept, maxLive };
+                    })()"""
+                )
                 return {
                     "att_inline": att_inline,
                     "att_304": att_304,
@@ -367,6 +457,8 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
                     "mid_att_requested_offscreen": mid_att_requested,
                     "after_scroll": after_scroll,
                     "preview_open": preview_open,
+                    "race_copy": race_copy,
+                    "stream_img": stream_img,
                 }
         finally:
             if chrome is not None:
@@ -396,3 +488,10 @@ def test_cdp_chat_refs_images_lazy_loading_and_external_gate(
     assert out["mid_att_requested_offscreen"] is False, out
     assert any(im["ok"] for im in out["after_scroll"]), out
     assert out["preview_open"] is True, out
+    rc = out["race_copy"]
+    assert rc["raceAtts"] == 1 and rc["raceLines"] == 1, out
+    assert rc["prevented"] is True, out
+    assert rc["copied"] == "@coder 看 @[file:scratch/flow.png]", out
+    si = out["stream_img"]
+    assert si["sameNode"] is True and si["srcKept"] is True, out
+    assert si["maxLive"] <= 1, out

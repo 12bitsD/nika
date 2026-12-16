@@ -479,62 +479,25 @@ process.stdout.write(JSON.stringify({ clip, prevented }));
     assert out["clip"]["text/plain"] == "@coder 看 @[file:scratch/flow.png]", out
 
 
-def test_streaming_tail_preserves_inflight_chat_image_node() -> None:
-    """A3: streaming deltas in the same paragraph must not recreate <img>."""
+def test_harden_chat_image_marks_processed_nodes() -> None:
+    """A3/B4: hardened images carry marker used by stream diff preservation."""
     out = _run_node(
-        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
-        + f"import {{ mountChatImages, createChatImageLazyLoader }} from '{_STATIC}ref_render.js';\n"
+        f"import {{ mountChatImages }} from '{_STATIC}ref_render.js';\n"
         + r"""
-const observed = [];
-globalThis.IntersectionObserver = class {
-  observe(el) { observed.push(el); }
-  unobserve() {}
-  disconnect() {}
-};
-const lazy = createChatImageLazyLoader();
-const host = fakeDoc.createElement('div');
-function buildDom(md) {
-  const p = fakeDoc.createElement('p');
-  const m = md.match(/!\[([^\]]*)\]\(([^)]+)\)/);
-  if (m) {
-    const idx = md.indexOf(m[0]);
-    if (idx > 0) p.appendChild(fakeDoc.createTextNode(md.slice(0, idx)));
-    const im = fakeDoc.createElement('img');
-    im.setAttribute('alt', m[1]);
-    im.setAttribute('src', m[2]);
-    p.appendChild(im);
-    const rest = md.slice(idx + m[0].length);
-    if (rest) p.appendChild(fakeDoc.createTextNode(rest));
-  } else {
-    p.textContent = md;
-  }
-  return [{ key: JSON.stringify([['paragraph', md]]), html: '', dom: p }];
-}
-const fakeRender = (text) => buildDom(text);
-const view = new MarkdownStreamView(fakeDoc, host, { render: fakeRender });
-view.onBlockMounted = (el) => mountChatImages(el, fakeDoc, {
-  threadKey: 'web:t1', observeImage: (im) => lazy.observe(im), lazyLoader: lazy,
-});
-view.update('前文 ![图](scratch/flow.png)', true);
-const firstImg = host.querySelector('img');
-lazy.cb([{ target: firstImg, isIntersecting: true }]);
-firstImg.complete = false; // slow image still downloading
-const srcAfterFirst = firstImg.getAttribute('src');
-view.update('前文 ![图](scratch/flow.png) 后续 delta 1', true);
-const secondImg = host.querySelector('img');
-view.update('前文 ![图](scratch/flow.png) 后续 delta 1 delta 2', true);
-const thirdImg = host.querySelector('img');
+const p = fakeDoc.createElement('p');
+const im = fakeDoc.createElement('img');
+im.setAttribute('alt', '图');
+im.setAttribute('src', 'scratch/a.png');
+p.appendChild(im);
+mountChatImages(p, fakeDoc, { threadKey: 'web:t1' });
 process.stdout.write(JSON.stringify({
-  sameNode1: firstImg === secondImg,
-  sameNode2: firstImg === thirdImg,
-  srcKept: thirdImg.getAttribute('src') === srcAfterFirst,
-  observedCount: observed.length,
+  hardened: im.getAttribute('data-chat-hardened'),
+  lazySrc: im.dataset.lazySrc,
 }));
 """
     )
-    assert out["sameNode1"] is True and out["sameNode2"] is True, out
-    assert out["srcKept"] is True, out
-    assert out["observedCount"] == 1, out
+    assert out["hardened"] == "1", out
+    assert "workspace/raw" in out["lazySrc"], out
 
 
 def test_mount_chat_images_idempotent_on_repeated_mount() -> None:
@@ -635,11 +598,14 @@ async def test_attachment_weird_mime_falls_back_to_octet_stream(
     store, ledger, client = await _authed_client(tmp_path)
     try:
         bad1 = store.save_bytes("web:t1", "a.png", "image/图", b"x")
-        bad2 = store.save_bytes("web:t1", "b.png", "image/png; charset=utf-8", b"x")
+        bad2 = store.save_bytes(
+            "web:t1", "b.png", "image/png; charset=utf-8", b"x"
+        )
         for ref in (bad1, bad2):
             r = await client.get(f"/api/attachments/{ref.attachment_id}")
             assert r.status_code == 200
-            assert r.headers["content-type"].startswith("application/octet-stream")
+            ct = r.headers["content-type"]
+            assert ct.startswith("application/octet-stream")
             assert r.headers["content-disposition"].startswith("attachment")
             assert "no-cache" in r.headers["cache-control"]
             assert "Cookie" in r.headers.get("vary", "")

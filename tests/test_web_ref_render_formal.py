@@ -46,6 +46,23 @@ const MUTATIONS = {
       "((el, t) => { el.textContent = t; })(content, text, this.doc, {",
     ],
   ],
+  echo_hydrate_after_return: [
+    [
+      'turns.js',
+      "    if (Array.isArray(opts?.attachments) && opts.attachments.length) {\n"
+      + "      this.hydrateTurnAttachments(view, opts.attachments);\n"
+      + "    }\n"
+      + "    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {\n"
+      + "      return;\n"
+      + "    }",
+      "    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {\n"
+      + "      return;\n"
+      + "    }\n"
+      + "    if (Array.isArray(opts?.attachments) && opts.attachments.length) {\n"
+      + "      this.hydrateTurnAttachments(view, opts.attachments);\n"
+      + "    }",
+    ],
+  ],
 };
 
 function buildFeedView(mutant) {
@@ -230,7 +247,8 @@ export async function runBfs(mutant) {
 """
 
 
-def test_formal_bfs_history_sse_echo_interleaving_preserves_idempotency() -> None:
+def test_formal_bfs_history_sse_echo_interleaving_preserves_idempotency(
+) -> None:
     """[机器穷举已证] BFS over all H/SSE/ECHO interleavings (depth <= 6).
 
     Invariants on every reachable state of the real FeedView + TurnView:
@@ -255,7 +273,7 @@ def test_formal_bfs_kills_regressions_via_mutation() -> None:
     out = _run_node(
         _BFS_HARNESS.replace("STATIC_URI", _STATIC)
         + "\nconst res = {};\n"
-        + "for (const m of ['no_attach_dedup', 'no_prehistory_hydrate', 'no_chip_render']) {\n"
+        + "for (const m of ['no_attach_dedup', 'no_prehistory_hydrate', 'no_history_hydrate', 'no_chip_render', 'echo_hydrate_after_return']) {\n"
         + "  res[m] = await runBfs(m);\n"
         + "}\n"
         + "process.stdout.write(JSON.stringify(res));\n"
@@ -336,7 +354,8 @@ process.stdout.write(JSON.stringify({ checked, failures: failures.slice(0, 5) })
     assert out["failures"] == [], out
 
 
-def test_formal_image_url_policy_blocks_active_schemes_and_gates_external() -> None:
+def test_formal_image_url_policy_blocks_active_schemes_and_gates_external(
+) -> None:
     """[机器穷举已证] No javascript:/data:/blob:/file: URL ever reaches img.src.
 
     External http(s) images are gated (no src until explicit user click).
@@ -407,7 +426,14 @@ def test_static_module_graph_has_no_ref_render_cycles() -> None:
     """Structural invariant: ref_render.js & mention_tokens.js stay leaf-level."""
     static = _STATIC_DIR
     imports: dict[str, set[str]] = {}
-    for name in ("ref_render.js", "mention_tokens.js", "mentions.js", "turn_view.js", "turns.js"):
+    mods = (
+        "ref_render.js",
+        "mention_tokens.js",
+        "mentions.js",
+        "turn_view.js",
+        "turns.js",
+    )
+    for name in mods:
         src = (static / name).read_text(encoding="utf-8")
         deps = set()
         for line in src.splitlines():
@@ -417,4 +443,5 @@ def test_static_module_graph_has_no_ref_render_cycles() -> None:
     assert "mentions.js" not in imports["ref_render.js"]
     assert "mentions.js" not in imports["mention_tokens.js"]
     assert imports["mention_tokens.js"] <= {"store.js"}
-    assert imports["ref_render.js"] <= {"file_kinds.js", "mention_tokens.js", "path_links.js"}
+    allowed = {"file_kinds.js", "mention_tokens.js", "path_links.js"}
+    assert imports["ref_render.js"] <= allowed
