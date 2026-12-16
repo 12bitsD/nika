@@ -356,7 +356,7 @@ def search_knowledge(
     context: int = 2,
     limit: int = 0,
     offset: int = 0,
-    role: str = "main",
+    role: str = "anonymous",
     workspace: str = "",
 ) -> Completed:
     """Search authorized Wiki / Memory / Skill sources with literal + semantic."""
@@ -1060,6 +1060,7 @@ def _wiki_specs_for_repos(
     desc = WIKI_TOOL_SPEC.description
     if not names:
         desc = "跨 Memory/Skill 混合检索（行号保底+语义）；未挂载 Git Wiki 仅支持 search"
+        top_props["action"] = {**top_props["action"], "enum": ["search"]}
     spec = replace(
         WIKI_TOOL_SPEC,
         description=desc,
@@ -1068,14 +1069,11 @@ def _wiki_specs_for_repos(
     actions: dict[str, ActionSpec] = {}
     for name, action in WIKI_ACTION_SCHEMA.actions.items():
         props = dict(action.properties)
-        if "repo" in props:
+        if not names and name != "search":
+            props.pop("repo", None)
+        elif "repo" in props:
             allowed = ["all", *names] if name == "search" else names
             props["repo"] = {**props["repo"], "enum": allowed}
-            if not names:
-                props["repo"] = {
-                    **props["repo"],
-                    "description": "未挂载 Git Wiki，仅支持 action=search 检索 Memory/Skill",
-                }
         required = action.required
         if not names and name != "search":
             required = tuple(k for k in required if k != "repo")
@@ -1105,18 +1103,19 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
     ) -> Completed:
         action = str(args["action"])
         repo_name = str(args.get("repo", "all"))
+        ident = runtime.get_identity(ctx.session_id)
         if action == "search":
-            ident = runtime.get_identity(ctx.session_id)
-            role = str(ident.specialist) if ident is not None else "main"
+            role = str(ident.specialist) if ident is not None else "anonymous"
             ws_mount = getattr(runtime, "workspace_mount", None)
             ws_roots: Sequence[Path] = getattr(ws_mount, "roots", ())
-            ws = (
-                await _session_explicit_workspace(
-                    runtime, ctx.session_id, ws_roots
-                )
-                if ws_roots
-                else None
-            )
+            ws = None
+            if ws_roots and ident is not None:
+                try:
+                    ws = await _session_explicit_workspace(
+                        runtime, ctx.session_id, ws_roots
+                    )
+                except RuntimeError:
+                    ws = None
             return await asyncio.to_thread(
                 search_knowledge,
                 mount,
@@ -1132,6 +1131,15 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
                 role=role,
                 workspace=str(ws) if ws is not None else "",
             )
+        if (
+            ident is None
+            or ident.kind == TaskKind.CONSULT
+            or str(ident.specialist) not in ("main", "doc_research")
+        ):
+            return Completed(
+                "Wiki 写入仅限已绑定的 main/doc_research 会话；请使用 action='search' 只读检索",
+                is_error=True,
+            )
         if not repos:
             return Completed(
                 "未挂载 Git Wiki：当前仅支持 action='search' 检索 Memory/Skill",
@@ -1146,17 +1154,6 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
             known = ", ".join(repos) or "none configured"
             return Completed(
                 f"Unknown Wiki repo '{repo_name}' (available: {known})",
-                is_error=True,
-            )
-        ident = runtime.get_identity(ctx.session_id)
-        if ident is not None and ident.kind == TaskKind.CONSULT:
-            return Completed("Consult peer review is read-only", is_error=True)
-        if ident is not None and str(ident.specialist) not in (
-            "main",
-            "doc_research",
-        ):
-            return Completed(
-                "Wiki 写入仅限 main/doc_research；当前角色请使用 action='search' 只读检索",
                 is_error=True,
             )
 

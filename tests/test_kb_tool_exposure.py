@@ -99,3 +99,65 @@ def test_specialists_expose_wiki_and_sp_retrieval_guidance() -> None:
         assert "wiki" in packs[role].tools, role
     sp = packs["main"].loop_config.system_prompt
     assert 'wiki(action="search"' in sp
+
+
+async def test_unbound_identity_cannot_write_or_see_main_private_memory(
+    tmp_path: Path,
+) -> None:
+    from nika.memory.wiki import WikiMount, register_wiki_tool
+
+    wiki_repo = tmp_path / "work"
+    wiki_repo.mkdir()
+    mem = tmp_path / "memory"
+    (mem / "roles").mkdir(parents=True)
+    (mem / "MEMORY.md").write_text(
+        "# Memory\n\n"
+        "- main_private_atom_xyz 主线私有 <!-- scope:main -->\n"
+        "- shared_public_atom_xyz 全局共享\n",
+        encoding="utf-8",
+    )
+    (mem / "roles" / "main.md").write_text(
+        "# Main Persona\nmain_persona_secret_xyz\n", encoding="utf-8"
+    )
+    runtime = NikaToolRuntime()
+    register_wiki_tool(
+        runtime,
+        WikiMount(work=wiki_repo, memory_dir=mem, cache_dir=tmp_path / "cache"),
+    )
+    write_out = await runtime.invoke_direct(
+        "wiki",
+        {"action": "upsert", "repo": "work", "path": "a.md", "content": "x"},
+    )
+    assert write_out.is_error is True
+
+    search_out = await runtime.invoke_direct(
+        "wiki", {"action": "search", "query": "_xyz", "mode": "literal"}
+    )
+    assert search_out.is_error is False
+    assert "shared_public_atom_xyz" in search_out.content
+    assert "main_private_atom_xyz" not in search_out.content
+    assert "main_persona_secret_xyz" not in search_out.content
+
+
+def test_unmounted_wiki_schema_exposes_only_search_without_empty_enums() -> (
+    None
+):
+    from nika.memory.wiki import _wiki_specs_for_repos
+
+    spec, actions = _wiki_specs_for_repos([])
+    assert spec.parameters["properties"]["action"]["enum"] == ["search"]
+    assert "repo" not in actions.actions["upsert"].properties
+    assert "repo" not in actions.actions["revert"].properties
+
+
+def test_packs_without_wiki_tool_do_not_advertise_wiki_search() -> None:
+    packs = load_specialist_packs(
+        REPO_ROOT / "specialists", available_tools=ALL_DECLARED_TOOLS
+    )
+    assert "wiki" in packs["coder"].tools
+    assert 'wiki(action="search"' in packs["coder"].loop_config.system_prompt
+    if "wish" in packs and "wiki" not in packs["wish"].tools:
+        assert (
+            'wiki(action="search"'
+            not in packs["wish"].loop_config.system_prompt
+        )

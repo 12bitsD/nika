@@ -220,8 +220,11 @@ def _align_compaction_prompt(prompt: str, *, ledger_enabled: bool) -> str:
     _, _, summary_body = rest.partition(_TASK_SUMMARY_MARK)
     summary_body = summary_body.strip()
     if ledger_enabled:
-        return head.rstrip() + "\n\n" + _LEDGER_PROMPT_BLOCK + (
-            f"{_TASK_SUMMARY_MARK}\n{summary_body}"
+        return (
+            head.rstrip()
+            + "\n\n"
+            + _LEDGER_PROMPT_BLOCK
+            + (f"{_TASK_SUMMARY_MARK}\n{summary_body}")
         )
     return head.rstrip() + "\n\n" + _SUMMARY_ONLY_HEADER + summary_body
 
@@ -238,9 +241,7 @@ def _build_loop_config(
     loop_raw.pop("max_steps", None)  # Legacy unbounded-loop key: ignored.
     unknown = sorted(set(loop_raw) - _ALLOWED_LOOP_KEYS)
     if unknown:
-        raise HarnessError(
-            f"Unknown [loop] config keys: {', '.join(unknown)}"
-        )
+        raise HarnessError(f"Unknown [loop] config keys: {', '.join(unknown)}")
     context_window = _loop_int(
         loop_raw.get("context_window", DEFAULT_CONTEXT_WINDOW),
         "context_window",
@@ -326,15 +327,39 @@ def _parse_single_pack(
     if not isinstance(raw_hidden, bool):
         raise HarnessError(f"{toml_path}: hidden must be a boolean")
     agents_prompt = agents_path.read_text(encoding="utf-8").strip()
+    role_sp = _role_system_prompt(system_prompt, tools)
     return SpecialistPack(
         specialist=specialist,
         tools=tools,
         skills=tuple(str(s) for s in raw.get("skills", [])),
         loop_config=_build_loop_config(
-            raw, f"{system_prompt}\n\n{agents_prompt}", compaction_prompt
+            raw, f"{role_sp}\n\n{agents_prompt}", compaction_prompt
         ),
         hidden=raw_hidden,
     )
+
+
+_KB_SEARCH_GUIDANCE = (
+    "- **先跨源检索再精读**：需要查证过往约定、用户偏好、项目事实、配置/排障记录"
+    '或不确定该用哪个技能时，先用 `wiki(action="search", scope="all", query=...)` '
+    "跨 Wiki/Memory/Skill 检索（字面行号保底 + 中文/语义匹配），再按返回的 `路径:行号` "
+    "用 `read` 或 `skill_view` 精读，避免盲目用 `bash grep` 猜词。"
+)
+
+
+def _role_system_prompt(system_prompt: str, tools: frozenset[str]) -> str:
+    has_wiki = "wiki" in tools
+    if "{{WIKI_LOOKUP_NOTE}}" in system_prompt:
+        lookup = (
+            "项目文档和决策原文在本机挂载的 Git Wiki；需要出处或细节时，"
+            "用 wiki 工具先定位页面，再读相关章节。"
+            if has_wiki
+            else "项目文档和决策原文请使用本轮实际可用的检索/读取工具查阅。"
+        )
+        system_prompt = system_prompt.replace("{{WIKI_LOOKUP_NOTE}}", lookup)
+    if has_wiki and 'wiki(action="search"' not in system_prompt:
+        return f"{system_prompt}\n{_KB_SEARCH_GUIDANCE}"
+    return system_prompt
 
 
 def _build_pack_skills(
@@ -410,13 +435,13 @@ def _load_user_packs(
                 entry, system_prompt, compaction_prompt, available
             )
         except (HarnessError, OSError, ValueError) as exc:
-            logger.warning(
-                "Skipping invalid user specialist %s: %s", name, exc
-            )
+            logger.warning("Skipping invalid user specialist %s: %s", name, exc)
             continue
         cleaned = replace(
             parsed,
-            tools=strip_custom_specialist_tools(parsed.specialist, parsed.tools),
+            tools=strip_custom_specialist_tools(
+                parsed.specialist, parsed.tools
+            ),
         )
         found[str(cleaned.specialist)] = cleaned
     return found
