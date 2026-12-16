@@ -1339,6 +1339,7 @@ export class FeedView {
     const prevPreKeys = this._preHistoryKeys;
     const turns = Array.isArray(data.turns) ? data.turns : [];
     const events = Array.isArray(data.events) ? data.events : [];
+    const keepPagination = this.hasEarlierThanSnapshot(turns);
     const pinned = this.scroller.pinned;
     const snap = pinned ? null : this.scroller.captureAnchor?.();
     this._preHistoryKeys = new Set(this.turns.keys());
@@ -1361,10 +1362,29 @@ export class FeedView {
     this.board = null;
     try {
       for (const turn of turns) {
-        if (!turn?.task_id || this.turns.has(turn.task_id)) {
+        if (!turn?.task_id) {
+          continue;
+        }
+        if (
+          turn.queue_state === 'queue_deleted'
+          || turn.queue_state === 'queue_steered'
+        ) {
+          this.loadHistoryTurn(turn);
+          continue;
+        }
+        if (this.turns.has(turn.task_id)) {
           continue;
         }
         const view = this.loadHistoryTurn(turn);
+        if (
+          !view
+          || view.terminal
+          || this.hasLocalDecision(view, turn.task_id)
+          || this.isStaleSnapshotTurn(turn)
+        ) {
+          if (view?.isHistorical) view.markSettled();
+          continue;
+        }
         if (view?.isHistorical) {
           view.markSettled();
         } else if (turn.status === 'need_decision') {
@@ -1417,6 +1437,16 @@ export class FeedView {
         const view = this.turns.get(id);
         const seq = Number(ev.seq) || 0;
         const isTerm = Boolean(terminalEventStatus(ev));
+        if (ev.kind === 'need_decision' && view) {
+          const apId = ev.payload?.approval_id || id || 'default';
+          if (
+            view.approval?.id === apId
+            || (!view.terminal && this.hasLocalDecision(view, id))
+          ) {
+            if (seq > (view.lastSeq || 0)) this.placeTurn(view, ev.seq);
+            continue;
+          }
+        }
         if (view?.terminal && !(isTerm && seq > (view.lastSeq || 0))) {
           continue;
         }
@@ -1466,13 +1496,20 @@ export class FeedView {
         }
         const serverTerminal =
           TERMINAL.has(turn.status) || turn.status === 'blocked';
-        if (turn.status === 'need_decision' && !view.terminal) {
+        const turnSeq = Number(turn.last_seq) || 0;
+        const staleRow = Boolean(turnSeq && view.lastSeq > turnSeq);
+        if (
+          turn.status === 'need_decision'
+          && !view.terminal
+          && !staleRow
+          && !this.hasLocalDecision(view, turn.task_id)
+        ) {
           this.advancePhase(turn.task_id, 'approval', {
             specialist: turn.specialist,
           });
           this.waitingTasks.add(turn.task_id);
         }
-        if (serverTerminal && !view.terminal) {
+        if (serverTerminal && !view.terminal && !staleRow) {
           if (turn.status === 'blocked') {
             view.isBlocked = true;
           }
@@ -1542,8 +1579,12 @@ export class FeedView {
           this.board?.upsertFromCard(view.dispatchCard);
         }
       }
+      const hasMore = keepPagination
+        ? Boolean(this.historyMeta?.hasMoreTurns)
+        : Boolean(data.has_more_turns ?? this.historyMeta?.hasMoreTurns);
+      this.historyMeta = { ...this.historyMeta, hasMoreTurns: hasMore };
       this.syncLoadMore(
-        Boolean(data.has_more_turns ?? this.historyMeta?.hasMoreTurns),
+        hasMore,
         meta.onLoadEarlier || this.historyMeta?.onLoadEarlier,
       );
       if (Array.isArray(data.dispatch_tasks)) {

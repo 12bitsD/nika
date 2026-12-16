@@ -1853,3 +1853,76 @@ process.stdout.write(JSON.stringify({
     assert out["hasOlder"] is True
     assert out["hasIngress"] is True
     assert out["navCount"] == "2"
+
+
+def test_upstream_reconcile_respects_local_decide_and_pagination() -> None:
+    """Merged upstream FeedView.reconcileHistory (wake/reconnect path) must obey
+    the same watermark/local-decision and pagination-frontier invariants."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[1], first_seq: 160, last_seq: 165 }],
+  events: [],
+  has_more_turns: true,
+});
+await p0;
+await settle();
+w.nav.deps.api = async () => ({
+  ok: true,
+  json: async () => ({ ...HIST, turns: [HIST.turns[0]], events: [], has_more_turns: false }),
+});
+await w.nav.loadEarlier('task_disp_tt');
+// Live need_decision (seq 502) then local decide (seq 503) on main turn.
+w.feed.applyEvent({
+  seq: 502, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { approval_id: 'AP_REC', text: '继续？' },
+});
+w.feed.applyEvent({
+  seq: 503, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { state: 'decided', decision: 'approve' },
+});
+const seqBefore = w.feed.approvalSeq;
+// Stale wake/reconnect snapshot still shows need_decision at seq 502.
+w.feed.reconcileHistory({
+  ...HIST,
+  latest_seq: 502,
+  turns: [{ ...HIST.turns[1], first_seq: 160, last_seq: 165 }],
+  events: [],
+  has_more_turns: true,
+});
+// Replay same approval_id via reconcile on an undecided turn.
+w.feed.applyEvent({
+  seq: 600, thread_key: TK, kind: 'need_decision', task_id: 'task_disp_tt',
+  session_id: 'sess_tt_1', specialist: 'top_talent',
+  payload: { approval_id: 'AP_TT', text: '分身请示' },
+});
+const seqApTt = w.feed.approvalSeq;
+w.feed.reconcileHistory({
+  ...HIST,
+  latest_seq: 601,
+  turns: [
+    { ...HIST.turns[1], status: 'need_decision', first_seq: 160, last_seq: 601 },
+  ],
+  events: [
+    { seq: 601, thread_key: TK, kind: 'need_decision', task_id: 'task_disp_tt', session_id: 'sess_tt_1', specialist: 'top_talent', payload: { approval_id: 'AP_TT', text: '分身请示' } },
+  ],
+  has_more_turns: true,
+});
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  approvalResurrected: Boolean(u.approval) || w.feed.waitingTasks.has('task_ingress_main'),
+  seqUnchangedAfterDecide: w.feed.approvalSeq >= seqBefore,
+  seqApTtStable: w.feed.approvalSeq === seqApTt,
+  loadMoreHidden: !w.feed.loadMoreBtn,
+}));
+"""
+    )
+    assert out["approvalResurrected"] is False
+    assert out["seqApTtStable"] is True
+    assert out["loadMoreHidden"] is True
