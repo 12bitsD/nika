@@ -168,6 +168,7 @@ export function suggestAlias(modelId, existing = []) {
 const SETTINGS_TABS = [
   { key: 'model', tabId: 'settingsTabModel', panelId: 'modelCfgBody' },
   { key: 'skills', tabId: 'settingsTabSkills', panelId: 'skillsCfgPanel' },
+  { key: 'plugins', tabId: 'settingsTabPlugins', panelId: 'pluginsCfgPanel' },
 ];
 
 export function switchSettingsTab(doc, tab) {
@@ -187,11 +188,10 @@ export function switchSettingsTab(doc, tab) {
 }
 
 export function bindSettingsTabs(doc, openTab) {
-  SETTINGS_TABS.forEach(({ key, tabId }, idx) => {
+  // Navigate only across tab buttons actually mounted in the document.
+  const tabs = SETTINGS_TABS.filter(({ tabId }) => doc.getElementById(tabId));
+  tabs.forEach(({ key, tabId }, idx) => {
     const btn = doc.getElementById(tabId);
-    if (!btn) {
-      return;
-    }
     btn.onclick = () => openTab(key);
     btn.addEventListener?.('keydown', (e) => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) {
@@ -202,12 +202,12 @@ export function bindSettingsTabs(doc, openTab) {
       if (e.key === 'Home') {
         next = 0;
       } else if (e.key === 'End') {
-        next = SETTINGS_TABS.length - 1;
+        next = tabs.length - 1;
       } else {
         const step = e.key === 'ArrowRight' ? 1 : -1;
-        next = (idx + step + SETTINGS_TABS.length) % SETTINGS_TABS.length;
+        next = (idx + step + tabs.length) % tabs.length;
       }
-      const target = SETTINGS_TABS[next];
+      const target = tabs[next];
       openTab(target.key);
       doc.getElementById(target.tabId)?.focus?.();
     });

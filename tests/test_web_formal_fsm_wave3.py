@@ -1126,3 +1126,52 @@ def test_n3_round11_streaming_delta_skips_provenance_reparse_and_memoizes_prompt
     assert out["receiptWrites"] == 0
     assert out["childrenBefore"] == out["childrenAfter"]
     assert "[execution_receipt: steps=1]" in out["promptText"]
+
+
+def test_n2_round13_escape_closes_top_palette_before_inline_stop_confirm() -> None:
+    import json as _json
+    import subprocess as _sp
+
+    from tests.support import STATIC_URI, WEB_DOM_STUB
+
+    script = (
+        WEB_DOM_STUB
+        + f"""
+import fs from 'node:fs';
+const src = fs.readFileSync(new URL('app.js', '{STATIC_URI}'), 'utf8');
+const grab = (sig) => {{ const s = src.indexOf(sig); let d = 0, i = src.indexOf('{{', s); for (; i < src.length; i++) {{ if (src[i] === '{{') d++; else if (src[i] === '}}' && --d === 0) return src.slice(s, i + 1); }} throw new Error(sig); }};
+const IDS = {{ appView: 'appView' }};
+const byId = (doc, id) => doc.getElementById(id);
+const cls = new Function('byId', 'IDS', 'return class T {{' +
+  grab('setMobilePage(page) {{') + grab('syncInert() {{') +
+  grab('canInterceptFileSearch() {{') + grab('handleEscape() {{') + '}}');
+const Ctor = cls(byId, IDS);
+const order = [];
+const app = new Ctor();
+app.doc = fakeDoc;
+fakeDoc.getElementById('appView').dataset.mobilePage = 'chat';
+const stopBar = fakeDoc.getElementById('stopConfirmBar');
+stopBar.classList.remove('hidden');
+let cancelledStop = 0;
+app.feed = {{ cancelStopConfirm: () => {{ cancelledStop++; stopBar.classList.add('hidden'); }} }};
+app.palette = {{ isOpen: () => true, backOrClose: () => {{ order.push('palette'); app.palette.isOpen = () => false; }} }};
+app.dashboard = {{ isOpen: () => false }};
+app.groupMenu = {{ isOpen: () => false }};
+app.wsDrawer = {{ isRollbackOpen: () => false, isOverlayOpen: () => false, isPreviewMaximized: () => false }};
+app.promptNav = {{ root: new FakeEl() }};
+app.findBar = {{ isOpen: () => false }};
+app.syncInert = () => {{}};
+app.handleEscape();
+const stopStillOpenAfterFirstEsc = !stopBar.classList.contains('hidden');
+app.handleEscape();
+const stopClosedAfterSecondEsc = stopBar.classList.contains('hidden');
+process.stdout.write(JSON.stringify({{ order, stopStillOpenAfterFirstEsc, stopClosedAfterSecondEsc, cancelledStop }}));
+"""
+    )
+    proc = _sp.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    out = _json.loads(proc.stdout)
+    assert out["order"] == ["palette"]
+    assert out["stopStillOpenAfterFirstEsc"] is True
+    assert out["stopClosedAfterSecondEsc"] is True
+    assert out["cancelledStop"] == 1
