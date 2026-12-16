@@ -22,6 +22,7 @@ export class ThreadSession {
     this.source = null;
     this.reconnectTimer = null;
     this.retryFailures = 0;
+    this._loadingCtx = null;
   }
 
   isCurrent(ctx) {
@@ -30,7 +31,20 @@ export class ThreadSession {
     );
   }
 
-  close() {
+  _endLoading(ctx) {
+    if (this._loadingCtx !== ctx) {
+      return;
+    }
+    this._loadingCtx = null;
+    ctx.handlers.onLoadingChange?.(false);
+  }
+
+  close({ keepLoading = false } = {}) {
+    if (!keepLoading && this._loadingCtx) {
+      const pending = this._loadingCtx;
+      this._loadingCtx = null;
+      pending.handlers.onLoadingChange?.(false);
+    }
     this.generation += 1;
     if (this.abortController) {
       this.abortController.abort();
@@ -48,7 +62,7 @@ export class ThreadSession {
   }
 
   begin(threadKey) {
-    this.close();
+    this.close({ keepLoading: threadKey === this.threadKey });
     this.threadKey = threadKey;
     this.lastSeq = 0;
     this.retryFailures = 0;
@@ -61,7 +75,8 @@ export class ThreadSession {
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
-    ctx.handlers.onLoadingChange?.(false);
+    // Keep the initial loading indicator steady across retry backoff instead
+    // of clearing and re-flashing it on every attempt; close() / settle ends it.
     ctx.handlers.onConnState('retry…');
     if (!isRetry) {
       ctx.handlers.onError(message);
@@ -87,8 +102,15 @@ export class ThreadSession {
   }
 
   open(threadKey, handlers, isRetry = false) {
+    const hadHistory = isRetry && this.lastSeq > 0;
     const next = makeContext(this, threadKey, handlers);
-    handlers.onLoadingChange?.(true);
+    if (!hadHistory) {
+      const continuing = Boolean(this._loadingCtx);
+      this._loadingCtx = next;
+      if (!continuing) {
+        handlers.onLoadingChange?.(true);
+      }
+    }
     return this.openHistory(next, isRetry);
   }
 
@@ -113,7 +135,7 @@ export class ThreadSession {
         return;
       }
       ctx.handlers.onHistory(data);
-      ctx.handlers.onLoadingChange?.(false);
+      this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
         return;
       }

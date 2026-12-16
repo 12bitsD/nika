@@ -11,7 +11,6 @@ import {
 
 const PILL_BASE_CLASS = 'scroll-pill';
 const SCROLLBAR_TRACK_PX = 18;
-const SMOOTH_JUMP_MAX_PX = 1600;
 
 export class SmartScrollController {
   constructor(doc, feedEl) {
@@ -24,21 +23,21 @@ export class SmartScrollController {
     this._progRaf = 0;
     this._progTimer = null;
     this._touchY = null;
-    this._smoothTarget = false;
     this._settle = { active: false };
     this._settleRaf = 0;
-    this._observedInner = null;
+    this._observedChildren = new Set();
     this.pill = doc.createElement('button');
     this.pill.type = 'button';
     this.pill.className = PILL_BASE_CLASS + ' hidden';
     this.pill.textContent = '↓ 新消息';
     this.pill.addEventListener('click', () =>
-      this.scrollToBottom(true, { settle: true }),
+      this.scrollToBottom(false, { settle: true }),
     );
     this.feedEl.parentNode?.appendChild(this.pill);
     this.feedEl.addEventListener('scroll', () => this.onScroll());
     this.bindGestures();
     this._lastClientHeight = feedEl.clientHeight || 0;
+    this._lastScrollHeight = feedEl.scrollHeight || 0;
     if (typeof globalThis.ResizeObserver === 'function') {
       this._resizeObs = new globalThis.ResizeObserver(() => this.onViewportResize());
       this._resizeObs.observe(feedEl);
@@ -53,7 +52,6 @@ export class SmartScrollController {
     if (!value) {
       this.cancelBottomSettle();
       this._programmatic = false;
-      this._smoothTarget = false;
     }
     this.state = transitionScroll(this.state, {
       type: 'restore',
@@ -73,13 +71,13 @@ export class SmartScrollController {
       'wheel',
       (e) => {
         this.cancelAnchorSettle();
-        if (e.deltaY < -1) {
+        if (e.deltaY < 0) {
           this._clearProgrammatic();
           this.applyAction({
             type: 'wheel-up',
             canScrollUp: el.scrollTop > 1,
           });
-        } else if (e.deltaY > 1) {
+        } else if (e.deltaY > 0) {
           this._clearProgrammatic();
           this.applyAction({
             type: 'wheel-down',
@@ -93,6 +91,13 @@ export class SmartScrollController {
       'touchstart',
       (e) => {
         this._touchY = e.touches?.[0]?.clientY ?? null;
+        if (this._settle.active) {
+          this._clearProgrammatic();
+          this.applyAction({
+            type: 'wheel-up',
+            canScrollUp: el.scrollTop > 1,
+          });
+        }
       },
       { passive: true },
     );
@@ -108,7 +113,10 @@ export class SmartScrollController {
         if (Math.abs(dy) > 3) {
           this.cancelAnchorSettle();
         }
-        if (dy > 3) {
+        if (dy > 0 && this._settle.active) {
+          this._clearProgrammatic();
+          this.applyAction({ type: 'wheel-up', canScrollUp: el.scrollTop > 1 });
+        } else if (dy > 3) {
           this._clearProgrammatic();
           this.applyAction({ type: 'wheel-up', canScrollUp: el.scrollTop > 1 });
         } else if (dy < -3) {
@@ -183,19 +191,25 @@ export class SmartScrollController {
   _clearProgrammatic() {
     this.cancelBottomSettle();
     this._programmatic = false;
-    this._smoothTarget = false;
     this._progQueue.length = 0;
   }
 
-  observeContent(inner) {
-    if (!this._resizeObs || !inner || inner === this._observedInner) {
+  observeContent() {
+    if (!this._resizeObs) {
       return;
     }
-    if (this._observedInner) {
-      this._resizeObs.unobserve?.(this._observedInner);
+    const next = new Set(Array.from(this.feedEl.children || []));
+    for (const el of this._observedChildren) {
+      if (!next.has(el)) {
+        this._resizeObs.unobserve?.(el);
+      }
     }
-    this._observedInner = inner;
-    this._resizeObs.observe(inner);
+    for (const el of next) {
+      if (!this._observedChildren.has(el)) {
+        this._resizeObs.observe(el);
+      }
+    }
+    this._observedChildren = next;
   }
 
   cancelBottomSettle() {
@@ -241,7 +255,6 @@ export class SmartScrollController {
       if (step.done || !this._settle.active) {
         this._settle = { active: false };
         this._programmatic = false;
-        this._smoothTarget = false;
         return;
       }
       this._settleRaf = raf(tick);
@@ -269,19 +282,17 @@ export class SmartScrollController {
   }
 
   onViewportResize() {
-    const inner = this.feedEl.querySelector?.('.feed-inner');
-    if (inner && inner !== this._observedInner) {
-      this.observeContent(inner);
-    }
     const ch = this.feedEl.clientHeight || 0;
-    const viewportChanged = ch !== this._lastClientHeight;
+    const sh = this.feedEl.scrollHeight || 0;
+    const changed =
+      ch !== this._lastClientHeight || sh !== this._lastScrollHeight;
     this._lastClientHeight = ch;
-    // Content growth (async highlight, images, fonts, content-visibility
-    // materialization, batched turns) also fires this observer via .feed-inner.
+    this._lastScrollHeight = sh;
+    // Observed children (.feed-inner, .dispatch-board) fire here when async
+    // highlight, images, fonts, batched turns, or board rows change height.
     if (
-      (viewportChanged || this.distanceFromBottom() > 2) &&
-      shouldFollow(this.state) &&
-      !this._settle.active
+      (changed || this.distanceFromBottom() > 2) &&
+      shouldFollow(this.state)
     ) {
       this.scrollToBottom();
     }
@@ -298,10 +309,6 @@ export class SmartScrollController {
       this._progQueue.splice(0, qIdx + 1);
     }
     if (this._programmatic) {
-      if (this._smoothTarget && this.distanceFromBottom() <= 2) {
-        this._smoothTarget = false;
-        this._programmatic = false;
-      }
       if (qIdx < 0) {
         this._progQueue.length = 0;
       }
@@ -365,57 +372,19 @@ export class SmartScrollController {
     }
   }
 
-  scrollToBottom(smooth = false, { settle = false } = {}) {
-    if (!settle) {
-      this.cancelBottomSettle();
-    }
+  scrollToBottom(_smooth = false, { settle = false } = {}) {
+    // Automatic follow while already PINNED (streaming frames, image loads,
+    // viewport/content resize) must not interrupt an active click-settle.
     this.cancelAnchorSettle();
     this.applyAction({ type: 'pin' });
     const el = this.feedEl;
-    const inner = el.querySelector?.('.feed-inner');
-    if (inner && inner !== this._observedInner) {
-      this.observeContent(inner);
-    }
-    const win = this.doc.defaultView || globalThis;
-    const reducedMotion = Boolean(
-      win?.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches,
-    );
-    // Long jumps through content-visibility:auto placeholders materialize
-    // dozens of offscreen turns mid-glide; jump straight to the tail instead.
-    // Keep distanceFromBottom behind smooth so the streaming hot path does no
-    // extra scrollHeight layout reads.
-    const useSmooth = Boolean(
-      smooth &&
-        !reducedMotion &&
-        typeof el.scrollTo === 'function' &&
-        el.isConnected &&
-        this.distanceFromBottom() <=
-          Math.max(SMOOTH_JUMP_MAX_PX, (el.clientHeight || 0) * 1.5),
-    );
-    this._smoothTarget = useSmooth;
     this.runProgrammatic(() => {
       const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (useSmooth) {
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-        return;
-      }
       el.scrollTop = el.scrollHeight;
       if (!Number.isFinite(el.scrollTop) || el.scrollTop < target) {
         el.scrollTop = target;
       }
     });
-    if (useSmooth) {
-      if (this._progTimer !== null) {
-        clearTimeout(this._progTimer);
-      }
-      this._progTimer = setTimeout(() => {
-        this._smoothTarget = false;
-        if (!this._settle.active) {
-          this._programmatic = false;
-        }
-        this._progTimer = null;
-      }, 600);
-    }
     if (settle) {
       this.startBottomSettle();
     }
@@ -423,6 +392,7 @@ export class SmartScrollController {
   }
 
   restore(savedTop) {
+    this.cancelBottomSettle();
     this.applyAction({ type: 'restore', mode: READING });
     this.runProgrammatic(() => {
       this.feedEl.scrollTop = Math.max(0, Number(savedTop) || 0);
