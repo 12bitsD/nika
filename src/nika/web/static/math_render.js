@@ -83,48 +83,60 @@ function memoKeyFor(closer, multiline, blankLines) {
 // natural barriers (newline / blank line / EOF) where a closer is absent so
 // dense unclosed openers like "\(x \(x ..." fail in O(1) instead of O(N^2).
 function findBlankLineBefore(src, start, end) {
-  let nl = src.indexOf('\n', start);
-  while (nl !== -1 && nl < end) {
+  let search = start;
+  while (search < end) {
+    const nlRel = src.slice(search, end).indexOf('\n');
+    if (nlRel === -1) {
+      return -1;
+    }
+    const nl = search + nlRel;
     let k = nl + 1;
     while (k < end && (src[k] === ' ' || src[k] === '\t' || src[k] === '\r')) k += 1;
     if (k < src.length && src[k] === '\n') {
       return nl;
     }
-    nl = src.indexOf('\n', k);
+    search = k;
   }
   return -1;
 }
 
-// Locate the closing delimiter via native indexOf first, then audit only the
-// candidate span [start, close) for barriers. failMemo maps memoKey -> index up
-// to which no unescaped closer exists, so dense unclosed openers advance a
-// shared cursor in O(N) total instead of rescanning the suffix.
+// Memo encoding per closer+mode: a negative value ~pos marks a hard natural
+// barrier (newline / blank line / EOF) at pos with no closer before it, so any
+// later opener before pos fails in O(1); a non-negative pos is a soft 16KB
+// cursor where the bounded indexOf scan resumes. Every indexOf is bounded by
+// slice(searchFrom, maxEnd) so it never scans past the window to EOF.
 function findMathClose(src, start, closer, { multiline = false, blankLines = false } = {}, failMemo = null) {
   const maxEnd = Math.min(src.length, start + MAX_MATH_LEN);
   const memoKey = failMemo ? memoKeyFor(closer, multiline, blankLines) : '';
   let searchFrom = start;
   if (failMemo) {
-    const scannedUntil = failMemo.get(memoKey);
-    if (scannedUntil !== undefined && start < scannedUntil) {
-      searchFrom = scannedUntil;
+    const cached = failMemo.get(memoKey);
+    if (cached !== undefined && start < (cached < 0 ? ~cached : cached)) {
+      if (cached < 0) {
+        return -1;
+      }
+      searchFrom = cached;
     }
   }
   while (searchFrom < maxEnd) {
-    const close = src.indexOf(closer, searchFrom);
-    if (close === -1 || close >= maxEnd) {
+    const closeRel = src.slice(searchFrom, maxEnd).indexOf(closer);
+    if (closeRel === -1) {
       if (failMemo) {
-        let end = maxEnd;
-        if (!multiline) {
-          const nl = src.indexOf('\n', searchFrom);
-          if (nl !== -1 && nl < end) end = nl;
+        let barrier = -1;
+        if (maxEnd === src.length) {
+          barrier = src.length;
+        } else if (!multiline) {
+          const nlRel = src.slice(searchFrom, maxEnd).indexOf('\n');
+          if (nlRel !== -1) barrier = searchFrom + nlRel;
         } else if (!blankLines) {
           const blankIdx = findBlankLineBefore(src, searchFrom, maxEnd);
-          if (blankIdx !== -1) end = blankIdx;
+          if (blankIdx !== -1) barrier = blankIdx;
         }
-        failMemo.set(memoKey, end);
+        failMemo.set(memoKey, barrier === -1 ? maxEnd : ~barrier);
       }
       return -1;
     }
+    const close = searchFrom + closeRel;
     const seg = src.slice(start, close);
     if (!multiline) {
       if (seg.includes('\n') || seg.includes('\r') || seg.includes('`') || MD_LINK_DEST_RE.test(seg)) {
@@ -148,7 +160,7 @@ function findMathClose(src, start, closer, { multiline = false, blankLines = fal
 // whitespace; the first unescaped '$' on the same line closes only when
 // preceded by non-space and not followed by a digit (so "$5 and $10",
 // "$5, $10", "$100和$200" stay currency while "$2^n$", "$0.5$" are math).
-function scanInlineDollar(src, start = 0) {
+function scanInlineDollar(src, start = 0, failMemo = null) {
   const contentStart = start + 1;
   const first = src[contentStart];
   if (!first || first === '$' || /\s/.test(first)) {
@@ -156,12 +168,32 @@ function scanInlineDollar(src, start = 0) {
   }
   const maxEnd = Math.min(src.length, contentStart + MAX_MATH_LEN);
   let searchFrom = contentStart;
+  if (failMemo) {
+    const cached = failMemo.get('$');
+    if (cached !== undefined && contentStart < (cached < 0 ? ~cached : cached)) {
+      if (cached < 0) {
+        return null;
+      }
+      searchFrom = cached;
+    }
+  }
   while (searchFrom < maxEnd) {
-    const close = src.indexOf('$', searchFrom);
-    if (close === -1 || close >= maxEnd) {
+    const closeRel = src.slice(searchFrom, maxEnd).indexOf('$');
+    if (closeRel === -1) {
+      if (failMemo) {
+        let barrier = -1;
+        if (maxEnd === src.length) {
+          barrier = src.length;
+        } else {
+          const nlRel = src.slice(searchFrom, maxEnd).indexOf('\n');
+          if (nlRel !== -1) barrier = searchFrom + nlRel;
+        }
+        failMemo.set('$', barrier === -1 ? maxEnd : ~barrier);
+      }
       return null;
     }
-    const seg = src.slice(searchFrom, close);
+    const close = searchFrom + closeRel;
+    const seg = src.slice(contentStart, close);
     if (seg.includes('\n') || seg.includes('\r') || seg.includes('`') || MD_LINK_DEST_RE.test(seg)) {
       return null;
     }
@@ -226,7 +258,7 @@ function scanMathAt(src, start = 0, failMemo = null) {
     return null;
   }
   if (src.charCodeAt(start) === DOLLAR_CODE) {
-    return scanInlineDollar(src, start);
+    return scanInlineDollar(src, start, failMemo);
   }
   return null;
 }
@@ -360,6 +392,23 @@ function maskMathForEmphasis(text) {
   return out;
 }
 
+// Distance from the end of the current inline source to its last '$'.
+// Marked only shrinks `src` from the front within a pass, so this distance is
+// invariant and lets startInline bound its search to the last '$' instead of
+// scanning the whole remaining suffix on every token.
+const lexerDollarDist = new WeakMap();
+
+function startInlineDollar(src) {
+  const dist = lexerDollarDist.get(this?.lexer);
+  if (dist === undefined) {
+    return src.indexOf('$');
+  }
+  if (src.length < dist) {
+    return -1;
+  }
+  return src.slice(0, src.length - dist + 1).indexOf('$');
+}
+
 // Only run Marked's emphasis-masking pass (#r) on paragraphs that actually
 // contain emphasis delimiters alongside math; plain/link-heavy paragraphs keep
 // Marked's zero-mask fast path. hooks.emStrongMask is restored in finally so
@@ -368,19 +417,28 @@ class MathLexer extends Lexer {
   inlineTokens(src, tokens = []) {
     const hooks = this.options.hooks;
     const mask = hooks?.emStrongMask;
+    const prevDist = lexerDollarDist.get(this);
+    const lastDollar = src.lastIndexOf('$');
+    lexerDollarDist.set(this, lastDollar === -1 ? Infinity : src.length - lastDollar);
     const needsMask = Boolean(
       mask &&
       (src.includes('*') || src.includes('_') || src.includes('~')) &&
-      (src.includes('$') || src.includes('\\')),
+      (lastDollar !== -1 || src.includes('\\')),
     );
-    if (!mask || needsMask) {
-      return super.inlineTokens(src, tokens);
+    if (hooks && mask && !needsMask) {
+      hooks.emStrongMask = undefined;
     }
-    hooks.emStrongMask = undefined;
     try {
       return super.inlineTokens(src, tokens);
     } finally {
-      hooks.emStrongMask = mask;
+      if (prevDist === undefined) {
+        lexerDollarDist.delete(this);
+      } else {
+        lexerDollarDist.set(this, prevDist);
+      }
+      if (hooks && mask) {
+        hooks.emStrongMask = mask;
+      }
     }
   }
 }
@@ -401,7 +459,7 @@ export function mathMarkedOptions() {
       {
         name: 'math',
         level: 'inline',
-        start: (src) => src.indexOf('$'),
+        start: startInlineDollar,
         tokenizer: mathInlineTokenizer,
         renderer: renderMathPlaceholder,
       },

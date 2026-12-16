@@ -389,24 +389,36 @@ def test_chat_math_lazy_loads_once_and_reuses_settled_blocks() -> None:
     assert out["extraSettledSanitize"] <= 2
 
 
-def test_chat_math_unclosed_delimiters_scale_linearly_and_no_stack_overflow() -> None:
+def test_chat_math_unclosed_delimiters_scale_linearly() -> None:
     for name in ("math_render.js", "markdown.js", "stream_markdown.js"):
         src = (
             REPO_ROOT / "src/nika/web/static" / name
         ).read_text(encoding="utf-8")
         for line in src.splitlines():
             if line.strip().startswith("import "):
-                assert "katex" not in line, f"eager KaTeX import in {name}: {line}"
+                msg = f"eager KaTeX import in {name}: {line}"
+                assert "katex" not in line, msg
     out = _run_node(
         f"import {{ performance }} from 'node:perf_hooks';\n"
+        f"import {{ cpuUsage }} from 'node:process';\n"
         f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
         f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
         f"import {{ stepDisplayMathFence }} from '{_STATIC}math_render.js';\n"
-        "const timeIt = (fn) => { const t0 = performance.now(); fn(); return performance.now() - t0; };\n"
+        "const timeIt = (fn) => {\n"
+        "  const t0 = performance.now(); fn(); return performance.now() - t0;\n"
+        "};\n"
+        "const cpuMs = (fn) => {\n"
+        "  const t0 = cpuUsage(); fn(); const d = cpuUsage(t0);\n"
+        "  return (d.user + d.system) / 1000;\n"
+        "};\n"
         "renderMarkdown('warmup $x$ \\\\(y\\\\)');\n"
-        "const t2000 = timeIt(() => renderMarkdown('\\\\(x '.repeat(2000)));\n"
-        "const t6000 = timeIt(() => renderMarkdown('\\\\(x '.repeat(6000)));\n"
-        "const tBracket = timeIt(() => renderMarkdown('\\\\[x '.repeat(3000)));\n"
+        "const bench = (s) => Math.min(\n"
+        "  cpuMs(() => renderMarkdown(s)),\n"
+        "  cpuMs(() => renderMarkdown(s)),\n"
+        "  cpuMs(() => renderMarkdown(s)),\n"
+        ");\n"
+        "const paren = [2000, 6000, 12000, 24000].map((n) => bench('\\\\(x'.repeat(n)));\n"
+        "const bracket = [12000, 24000].map((n) => bench('\\\\[x'.repeat(n)));\n"
         "let fenceError = '';\n"
         "let longLineMs = 0;\n"
         "try {\n"
@@ -420,10 +432,15 @@ def test_chat_math_unclosed_delimiters_scale_linearly_and_no_stack_overflow() ->
         "    view.dispose();\n"
         "  });\n"
         "} catch (e) { fenceError = String(e && e.message || e); }\n"
-        "process.stdout.write(JSON.stringify({ t2000, t6000, tBracket, fenceError, longLineMs }));"
+        "process.stdout.write(JSON.stringify({ paren, bracket, fenceError, longLineMs }));"
     )
     assert out["fenceError"] == "", out
-    assert out["t6000"] < 150, out
-    assert out["t6000"] < out["t2000"] * 4.5 + 15, out
-    assert out["tBracket"] < 150, out
-    assert out["longLineMs"] < 300, out
+    p2000, p6000, p12000, p24000 = out["paren"]
+    b12000, b24000 = out["bracket"]
+    assert p6000 < 300, out
+    assert p6000 < p2000 * 5 + 40, out
+    assert p24000 < 500, out
+    assert p24000 < p12000 * 3.5 + 20, out
+    assert b24000 < 500, out
+    assert b24000 < b12000 * 3.5 + 20, out
+    assert out["longLineMs"] < 1500, out

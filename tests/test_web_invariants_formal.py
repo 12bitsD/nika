@@ -1009,8 +1009,8 @@ def test_formal_bfs_dispatch_card_real_js_invariants() -> None:
 
 
 def test_formal_math_stream_all_chunk_partitions_match_batch() -> None:
-    """Exhaustively enumerate all 2^(n-1) chunk partitions of representative
-    math/currency/code snippets and prove streaming output equals batch output."""
+    """Enumerate all 2^(n-1) chunk partitions of math/currency/code snippets
+    and prove streaming output equals batch output."""
     out = _run_node(
         f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
         f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
