@@ -15,6 +15,9 @@ import { threadStore } from './thread_store.js';
 const ACTIVITY_ACTIVE_MS = 4000;
 const ACTIVITY_IDLE_MS = 15000;
 const ACTIVITY_SSE_DEBOUNCE_MS = 350;
+const RECONCILE_DEBOUNCE_MS = 250;
+const RECONCILE_MIN_INTERVAL_MS = 5000;
+const WAKE_RECONCILE_MS = 15000;
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
@@ -33,6 +36,14 @@ export class ThreadNavigator {
     this.activityDirty = false;
     this.sseActivitySeq = 0;
     this.sseWasRetry = false;
+    this.connLive = false;
+    this.hiddenAt = 0;
+    this.reconcileTimer = null;
+    this.reconcileInFlight = false;
+    this.reconcileDirty = false;
+    this.reconcileOnLive = false;
+    this.lastReconcileAt = 0;
+    this.reconcileSeq = 0;
     this.threadSseStamp = new Map();
     this.deps.model.select(initialThread);
   }
@@ -181,6 +192,7 @@ export class ThreadNavigator {
 
   handleVisibility() {
     if (this.isDocHidden()) {
+      this.hiddenAt = Date.now();
       if (this.activityTimer !== null) {
         clearTimeout(this.activityTimer);
         this.activityTimer = null;
@@ -189,9 +201,131 @@ export class ThreadNavigator {
         clearTimeout(this.activityDebounce);
         this.activityDebounce = null;
       }
+      if (this.reconcileTimer !== null) {
+        clearTimeout(this.reconcileTimer);
+        this.reconcileTimer = null;
+      }
       return;
     }
+    const awayMs = this.hiddenAt ? Math.max(0, Date.now() - this.hiddenAt) : 0;
+    this.hiddenAt = 0;
     void this.refreshActivity();
+    if (!this.connLive) {
+      this.reconcileOnLive = true;
+    } else if (awayMs >= WAKE_RECONCILE_MS) {
+      this.scheduleReconcile();
+    }
+  }
+
+  scheduleReconcile() {
+    const { api, feed } = this.deps;
+    if (typeof api !== 'function' || !feed?.domReady || this.isDocHidden()) {
+      return;
+    }
+    if (!this.connLive) {
+      this.reconcileOnLive = true;
+      return;
+    }
+    if (this.reconcileInFlight) {
+      this.reconcileDirty = true;
+      return;
+    }
+    if (this.reconcileTimer !== null) {
+      return;
+    }
+    const elapsed = Date.now() - this.lastReconcileAt;
+    const wait = Math.max(
+      RECONCILE_DEBOUNCE_MS,
+      RECONCILE_MIN_INTERVAL_MS - elapsed,
+    );
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      void this.reconcileHistory();
+    }, wait);
+    this.reconcileTimer?.unref?.();
+  }
+
+  async reconcileHistory() {
+    const { api, feed, session, agentBar, model } = this.deps;
+    const tk = this.curThread;
+    if (
+      !tk ||
+      typeof api !== 'function' ||
+      !feed?.domReady ||
+      this.isDocHidden() ||
+      !this.connLive
+    ) {
+      return;
+    }
+    if (this.reconcileInFlight) {
+      this.reconcileDirty = true;
+      return;
+    }
+    this.reconcileInFlight = true;
+    this.lastReconcileAt = Date.now();
+    const reqSeq = this.reconcileSeq;
+    const startStamp = threadStore.stamp;
+    const baseLifecycleSeq = agentBar?.lifecycleSeq || 0;
+    try {
+      const r = await api(threadApiUrl(tk, '/history'), {
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      if (!r?.ok || reqSeq !== this.reconcileSeq || tk !== this.curThread || this.isDocHidden()) {
+        return;
+      }
+      const data = await r.json();
+      if (reqSeq !== this.reconcileSeq || tk !== this.curThread || this.isDocHidden()) {
+        return;
+      }
+      const merged = threadStore.mergeHistoryActivity(tk, data, {
+        row: model?.byKey?.get?.(tk),
+        startStamp,
+      });
+      if (merged.dropped) {
+        return;
+      }
+      if (merged.epochChanged) {
+        // mergeHistoryActivity adopted the new epoch; route through the
+        // existing full reload so session/feed/agentBar reset cleanly.
+        void this.refresh();
+        void this.reloadCurrent();
+        return;
+      }
+      const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
+      session?.noteSeq?.(data.latest_seq || 0);
+      for (const ev of data.events || []) {
+        session?.noteSeq?.(ev.seq);
+      }
+      if (data?.thread?.thread_key) {
+        threadStore.bindRows([data.thread]);
+        model?.applyHistoryThread?.(data.thread);
+      }
+      if (
+        agentBar &&
+        agentBar.threadKey === tk &&
+        Array.isArray(data.agents) &&
+        (agentBar.lifecycleSeq || 0) === baseLifecycleSeq
+      ) {
+        agentBar.refreshAgents(data.agents, histSeq);
+      }
+      feed.reconcileHistory?.(data, {
+        onLoadEarlier: (tid) => this.loadEarlier(tid),
+      });
+      if (data?.thread_activity && merged.applied) {
+        this.syncRunningUi(feed.activeTasks.size > 0, '');
+        if (!this.deps.sidebar?.dragTk) {
+          this.renderLists();
+        }
+      }
+    } catch {
+      // Keep current state on transient reconcile errors; SSE remains live.
+    } finally {
+      this.reconcileInFlight = false;
+      if (this.reconcileDirty) {
+        this.reconcileDirty = false;
+        this.scheduleReconcile();
+      }
+    }
   }
 
   applySseActivity(tk, detail, seq = 0) {
@@ -1212,17 +1346,25 @@ export class ThreadNavigator {
         this.deps.onUnreadEvent?.(this.curThread, ev, feed);
       },
       onConnState: (text) => {
-        if (text === 'live') {
+        const isLive = text === 'live';
+        this.connLive = isLive;
+        feed?.setConnectionState?.(text);
+        if (isLive) {
           feed?.setConnectionNotice?.('');
         }
-        if (text === 'retry…') {
+        if (text === 'retry…' || text === '连接失败') {
           this.sseWasRetry = true;
-        } else if (text === 'live' && this.sseWasRetry) {
+        } else if (isLive && (this.sseWasRetry || this.reconcileOnLive)) {
+          const needReconcile = this.sseWasRetry || this.reconcileOnLive;
           this.sseWasRetry = false;
+          this.reconcileOnLive = false;
           if (agentBar) {
             void this.refreshAgents(this.curThread, agentBar.lifecycleSeq || 0);
           }
           this.scheduleActivityRefreshSoon();
+          if (needReconcile) {
+            this.scheduleReconcile();
+          }
         }
         if (this.deps.onConnState) {
           this.deps.onConnState(text);
@@ -1292,6 +1434,11 @@ export class ThreadNavigator {
       history.replaceState(null, '', targetHash);
     }
     this.deps.onThreadWillOpen?.(tk);
+    this.reconcileSeq += 1;
+    if (this.reconcileTimer !== null) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
     feed.reset();
     if (agentBar) {
       agentBar.reset(tk);
