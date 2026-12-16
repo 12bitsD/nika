@@ -32,11 +32,17 @@ _SECRET_KEY_PATTERN = (
 )
 
 # Case-sensitive token prefixes; only Bearer/Basic scheme is case-insensitive.
+# "sk-" is short enough to appear inside hyphenated prose ("task-scoped"),
+# so short/lowercase fragments require a non-word, non-hyphen left boundary;
+# longer bodies carrying early key entropy (uppercase/digit/underscore) stay
+# unanchored so high-confidence keys embedded in log blobs are still masked.
 REDACT_TOKEN_RE = re.compile(
     r"(-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?"
     r"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*$"
-    r"|sk-[A-Za-z0-9_-]{6,}"
+    r"|(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{6,}"
+    r"|sk-(?=[A-Za-z0-9_-]{12,})(?=[A-Za-z0-9_-]{0,11}[A-Z0-9_])"
+    r"[A-Za-z0-9_-]{6,}"
     r"|(?i:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"
     r"|(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{16,}"
     r"|github_pat_[A-Za-z0-9_]{12,}"
@@ -63,11 +69,13 @@ _TYPE_OR_LITERAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PY_STR_PREFIX_RE = re.compile(r"^([rRbBuUfF]{1,2})([\"'])")
+
 REDACT_ENV_KV_RE = re.compile(
     rf"(?P<prefix>(?<![A-Za-z0-9_\[-])(?:export[ \t]+)?(?P<quote>[\"']?)"
     rf"{_SECRET_KEY_PATTERN}"
     r"(?P=quote))(?P<spacing>[ \t]*(?:=(?!=)|:)[ \t]*)"
-    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
+    r"(?P<value>[rRbBuUfF]{0,2}\"(?:\\.|[^\"\\])*\"|[rRbBuUfF]{0,2}'(?:\\.|[^'\\])*'"
     r"|(?!\s*\[REDACTED\])"
     r"[^\r\n,;\"'\]\})]+?(?=\s+#|\r?$|[\"'\]\},;)]))",
     re.IGNORECASE | re.MULTILINE,
@@ -117,7 +125,12 @@ def redact_secrets(text: str) -> str:
                 or (match.group("quote") and value[:1] not in ('"', "'"))
             ):
                 return match.group(0)
-            redacted = "[REDACTED]"
+            prefixed = _PY_STR_PREFIX_RE.match(value)
+            if prefixed:
+                head, quote_ch = prefixed.group(1), prefixed.group(2)
+                redacted = f"{head}{quote_ch}[REDACTED]{quote_ch}"
+            else:
+                redacted = "[REDACTED]"
         return f"{match.group('prefix')}{match.group('spacing')}{redacted}"
 
     step3 = REDACT_ENV_KV_RE.sub(_replace_env_secret, step2)

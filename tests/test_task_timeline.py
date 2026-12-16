@@ -23,9 +23,7 @@ from nextloop import (
     ProviderError,
     ToolCall,
 )
-from support import StaticModelProvider, build_ledger_store, make_scheduler_deps
 
-from nika.auth import SingleUserAuth
 from nika.contracts import (
     ControlAction,
     ControlActionKind,
@@ -35,12 +33,18 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_timeline import TimelineApi
-from nika.ledger_records import ChildTaskSpec
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.ledger_records import ChildTaskSpec
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_timeline import TimelineApi
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 _HOTPATH_WRITE_SOURCES = frozenset(
     {
@@ -796,9 +800,12 @@ def test_async_fire_and_forget_child_does_not_mask_parent_work() -> None:
     parent's concurrent model/tool phases with peer_wait (finding #2)."""
     from dataclasses import replace
 
-    from test_task_timeline_properties import _model_trace, _task, _tool_trace
-
-    from nika.timeline import build_task_timeline
+    from nika.runtime.timeline import build_task_timeline
+    from tests.test_task_timeline_properties import (
+        _model_trace,
+        _task,
+        _tool_trace,
+    )
 
     parent = _task("p_async", 0.0, 1000.0)
     child = replace(
@@ -823,10 +830,9 @@ def test_async_fire_and_forget_child_does_not_mask_parent_work() -> None:
 def test_waiting_approval_and_final_failure_are_not_mislabeled() -> None:
     """NEED_DECISION is not 'completed'; final failed attempt gap is not
     'retry_backoff' when no retry follows (finding #3)."""
-    from test_task_timeline_properties import _model_trace, _task
-
     from nika.contracts import OutputEvent
-    from nika.timeline import build_task_timeline
+    from nika.runtime.timeline import build_task_timeline
+    from tests.test_task_timeline_properties import _model_trace, _task
 
     nd_task = _task("t_nd", 0.0, 5000.0, status=TaskStatus.NEED_DECISION)
     oe = [
@@ -839,7 +845,7 @@ def test_waiting_approval_and_final_failure_are_not_mislabeled() -> None:
             kind="need_decision",
             payload={"approval": {"prompt": "approve?"}},
             created_at=__import__(
-                "nika.timeline", fromlist=["format_ts_ms"]
+                "nika.runtime.timeline", fromlist=["format_ts_ms"]
             ).format_ts_ms(1_700_000_001_000.0),
         )
     ]
@@ -1119,7 +1125,7 @@ async def test_timeline_output_queries_use_thread_index_and_find_early_inputs(
     their earliest inputs."""
     import json
 
-    from test_task_timeline_properties import _task
+    from tests.test_task_timeline_properties import _task
 
     storage = build_ledger_store(tmp_path / "idx_tl.db")
     sched = NikaScheduler(
@@ -1297,7 +1303,7 @@ async def test_running_task_over_4000_events_keeps_queued_and_open_tool_phases(
     import json
     from dataclasses import replace
 
-    from test_task_timeline_properties import _iso_ms
+    from tests.test_task_timeline_properties import _iso_ms
 
     storage = build_ledger_store(tmp_path / "running_big.db")
     sched = NikaScheduler(
@@ -1441,7 +1447,7 @@ async def test_running_task_over_4000_events_keeps_queued_and_open_tool_phases(
         now_ms = t0 + 6000.0
 
         monkeypatch.setattr(
-            "nika.http_timeline.now_iso", lambda: _iso_ms(now_ms)
+            "nika.web.http_timeline.now_iso", lambda: _iso_ms(now_ms)
         )
         app = _app(storage, sched)
         async with httpx.AsyncClient(
@@ -1551,9 +1557,8 @@ def test_unfinished_async_child_peer_wait_extends_to_live_parent_window() -> (
     truncate the parent's peer_wait while the parent is still alive."""
     from dataclasses import replace
 
-    from test_task_timeline_properties import _iso_ms, _model_trace, _task
-
-    from nika.timeline import build_task_timeline, parse_ts_ms
+    from nika.runtime.timeline import build_task_timeline, parse_ts_ms
+    from tests.test_task_timeline_properties import _iso_ms, _model_trace, _task
 
     t0 = 1_700_000_000_000.0
     now5 = parse_ts_ms(_iso_ms(t0 + 5000.0))
@@ -1585,9 +1590,8 @@ def test_interrupted_task_open_tool_call_does_not_fill_post_crash_gap() -> None:
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from test_task_timeline_properties import _iso_ms, _task
-
-    from nika.timeline import build_task_timeline, parse_ts_ms
+    from nika.runtime.timeline import build_task_timeline, parse_ts_ms
+    from tests.test_task_timeline_properties import _iso_ms, _task
 
     t0 = 1_700_000_000_000.0
     raw = [

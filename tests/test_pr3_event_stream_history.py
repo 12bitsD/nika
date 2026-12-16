@@ -12,19 +12,22 @@ import httpx
 from nextloop import PreviewEvent, PreviewKind
 from starlette.requests import Request
 
-from nika.auth import SingleUserAuth
 from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
-from nika.db import NikaLedger
-from nika.events import (
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import (
     _BRIDGE_QUEUE_MAX,
     _DELTA_BYTES_MAX,
     OutputEventBus,
     UnifiedPreviewBridge,
 )
-from nika.feishu import FeishuAdapter
-from nika.http_app import HttpDaemonDeps, create_http_app
-from nika.http_sse import _format_sse_event, _sse_event_stream
-from nika.workspace_browser import EffectiveRoot, collect_touched_files
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+from nika.web.http_sse import _format_sse_event, _sse_event_stream
+from nika.workspace.workspace_browser import (
+    EffectiveRoot,
+    collect_touched_files,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -404,7 +407,7 @@ async def test_history_earlier_pages_40_turns_consistent_under_inserts(
                 (tk,),
             )
         )
-        nav_js = (REPO_ROOT / "src/nika/static/thread_nav.js").read_text()
+        nav_js = (REPO_ROOT / "src/nika/web/static/thread_nav.js").read_text()
         assert "/history?turn_limit=0&before_turn=" not in nav_js
 
         app = _app(ledger, bus)
@@ -522,7 +525,7 @@ class _RefRun:
         self.run_bytes = 0
 
     def flush(self) -> None:
-        from nika.http_sse import _format_merged_run
+        from nika.web.http_sse import _format_merged_run
 
         if self.run:
             self.chunks.append(_format_merged_run(self.run))
@@ -549,7 +552,7 @@ def _legacy_wire(ev: Any) -> dict[str, Any]:
 
 
 def _ref_flush_if_needed(state: _RefRun, ev: Any, nb: int) -> None:
-    from nika.http_sse import (
+    from nika.web.http_sse import (
         _DELTA_COALESCE_MAX_BYTES,
         _DELTA_COALESCE_MAX_EVENTS,
         _same_delta_stream,
@@ -588,7 +591,7 @@ def _ref_feed(
 async def _reference_buffered(
     bus: OutputEventBus, tk: str, after_seq: int, remaining: int
 ) -> list[bytes]:
-    from nika.events import _SSE_REPLAY_PAGE_SIZE
+    from nika.runtime.events import _SSE_REPLAY_PAGE_SIZE
 
     state = _RefRun()
     cursor = after_seq

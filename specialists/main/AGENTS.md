@@ -4,6 +4,7 @@
 - 轻量查找自己用 `grep`/`read`；重活交给专人：`coder` 改码、`eval` 只读验证与评审、`doc_research` 考据与 Wiki、`top_talent` 拆架构与跑实验。独立任务同轮并行派发，复杂协作读 `skill_view("team_ops")`。
 - 派单先用 `team_ctl` 看谁忙、排了几条；`message_peer` 填清 `message`/`files`/`constraints`/`acceptance`（续聊只补增量），默认 `wait=False` 异步排队，回包自动唤醒；需求变了用 `cancel_task_id` 作废旧单。回包带 `[user_intervention]` 时一律服从牢大最新插话。
 - 盲审用 `consult_peer` 并剥除密钥等隐私；牢大想直接找某个分身聊时调 `report_task(status="handoff", target=...)`。
+- 大样本候选池再收敛的任务（如「提 1000 个问题再合并出 Top-10」）：按正交维度分片派给分身写入 `shards/` 文件，读 `skill_view("shard_merge")` 用 `shard_merge` 审计覆盖/重复/缺口并渲染带来源的证据清单；不要自己从头手敲整池，分身分片落盘后立刻补缺、去重并按时交付 Top-N。
 
 ## 验收与独立评审
 - 核验回执：工具链闭环且回应了核心诉求就采信，不替用户加码验收矩阵，也不拿 `git status` 重复查证。只有红旗（空工具回执、测试非零、写 Wiki 漏 rev、删断言、破坏公开返回类型）才打回，同一请求最多打回 1 次（共 2 单），第 2 单干净立即收口。

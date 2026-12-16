@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 
 def test_p01_pending_deltas_flush_synchronously_on_final_and_decision() -> None:
@@ -551,8 +551,10 @@ def test_chromium_cdp_lazy_highlight_nested_and_busy_selection() -> None:
     import pytest
     import websockets
 
-    chromium = Path("/usr/bin/chromium")
-    if not chromium.exists():
+    from tests.support.browser import chromium_bin
+
+    chromium = chromium_bin()
+    if chromium is None:
         pytest.skip("chromium unavailable")
     static_dir = Path(_STATIC.replace("file://", "").rstrip("/"))
     gate = threading.Event()
@@ -683,7 +685,7 @@ window.finishProbe = async () => {
                             if msg.get("id") == mid:
                                 if "exceptionDetails" in msg.get("result", {}):
                                     raise RuntimeError(str(msg))
-                                return msg.get("result", {})
+                                return cast(dict[str, Any], msg.get("result", {}))
 
                     await cmd("Page.enable")
                     await cmd("Runtime.enable")

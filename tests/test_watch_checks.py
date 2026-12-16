@@ -6,12 +6,16 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from support import StaticModelProvider, build_ledger_store, make_scheduler_deps
 
-from nika.scheduler import NikaScheduler
-from nika.tools import NikaToolRuntime
-from nika.watch_expr import evaluate
-from nika.watches import WatchRunner, _event_matches, collect_watch_facts
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler
+from nika.storage.watch_expr import evaluate
+from nika.watch.watches import WatchRunner, _event_matches, collect_watch_facts
+from tests.support import (
+    StaticModelProvider,
+    build_ledger_store,
+    make_scheduler_deps,
+)
 
 
 def _ci_http(
@@ -160,7 +164,7 @@ async def test_watch_ctl_create_github_checks_sets_ci_defaults(
     tmp_path: Path,
 ) -> None:
     from nika.contracts import SessionIdentity, SpecialistId, TaskKind
-    from nika.watches import register_watch_tools
+    from nika.watch.watches import register_watch_tools
 
     storage = build_ledger_store(tmp_path / "ctl.db")
     runtime = NikaToolRuntime()
@@ -308,7 +312,7 @@ async def test_watch_ci_completes_on_poll_when_checks_turn_green(
 
 
 def test_watch_ctl_schema_exposes_github_checks() -> None:
-    from nika.watches import WATCH_CTL_ACTION_SCHEMA
+    from nika.watch.watches import WATCH_CTL_ACTION_SCHEMA
 
     assert "github_checks" in WATCH_CTL_ACTION_SCHEMA.actions["create"].properties
 
@@ -373,7 +377,7 @@ async def test_watch_checks_aggregates_latest_runs_not_last_item(
         await sched.drain()
         fresh = await storage.ledger.get_watch(w.watch_id)
         assert fresh is not None and fresh.cursor.get("conclusion") == "failure"
-        task = await storage.ledger.get_task(fresh.lease_task_id)
+        task = await storage.ledger.get_task(fresh.lease_task_id)  # type: ignore[arg-type]
         await runner._settle_watch(fresh, task, datetime.now(UTC))
         after_fail = await storage.ledger.get_watch(w.watch_id)
         assert after_fail is not None and after_fail.state != "done"

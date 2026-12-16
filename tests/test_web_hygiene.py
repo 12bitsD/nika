@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 
-from support import REPO_ROOT
-from support import STATIC_URI as _STATIC
-from support import run_web_module as _run_node
+from tests.support import REPO_ROOT
+from tests.support import STATIC_URI as _STATIC
+from tests.support import run_web_module as _run_node
 
 EXPORT_RE = re.compile(
     r"export\s+(?:async\s+)?(?:function|class|const|let)\s+([A-Za-z0-9_]+)"
@@ -15,7 +15,7 @@ DEAD_SYMBOLS = ("CONTROL_PATH", "staleLinks")
 
 
 def test_static_modules_have_no_unused_exports_or_dead_aliases() -> None:
-    static = REPO_ROOT / "src/nika/static"
+    static = REPO_ROOT / "src/nika/web/static"
     files = sorted(static.glob("*.js"))
     sources = {p.name: p.read_text(encoding="utf-8") for p in files}
     test_files = sorted((REPO_ROOT / "tests").glob("*.py"))
@@ -102,7 +102,7 @@ def test_all_static_es_modules_parse_as_esm() -> None:
     node = shutil.which("node")
     if not node:
         return
-    for js in sorted((REPO_ROOT / "src/nika/static").glob("*.js")):
+    for js in sorted((REPO_ROOT / "src/nika/web/static").glob("*.js")):
         proc = subprocess.run(
             [node, "--input-type=module", "--check"],
             input=js.read_text(encoding="utf-8"),

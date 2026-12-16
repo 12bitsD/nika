@@ -10,6 +10,8 @@ if [[ -n "${NIKA_VENV_BIN:-}" ]]; then
   VENV_BIN="$NIKA_VENV_BIN"
 elif [[ -x "$ROOT/.venv/bin/python" ]]; then
   VENV_BIN="$ROOT/.venv/bin"
+elif [[ -x "$ROOT/.local/venv/bin/python" ]]; then
+  VENV_BIN="$ROOT/.local/venv/bin"
 else
   echo "error: no project venv; set NIKA_VENV_BIN or create $ROOT/.venv" >&2
   exit 1
@@ -52,7 +54,7 @@ if ! NEXTLOOP_SRC="$("$VENV_BIN/python" -c "import nextloop, pathlib; print(path
   echo "error: nextloop is not importable from $VENV_BIN/python; install -e '.[dev]'" >&2
   exit 2
 fi
-export PYTHONPATH="$ROOT/src:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$ROOT:$ROOT/src:$ROOT/tests:$NEXTLOOP_SRC${PYTHONPATH:+:$PYTHONPATH}"
 
 LEGACY_BASELINES=0
 
@@ -74,6 +76,11 @@ trap 'rm -f "$MYPY_LOG"' EXIT
   src tests scripts | tee "$MYPY_LOG"
 if grep -q "strict full-tree mypy is NOT clean yet" "$MYPY_LOG"; then
   LEGACY_BASELINES=1
+fi
+
+if ! command -v rg >/dev/null 2>&1; then
+  echo "error: ripgrep (rg) executable not found on PATH; install ripgrep" >&2
+  exit 1
 fi
 
 echo "==> [4/5] pytest"
