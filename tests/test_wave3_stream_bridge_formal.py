@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections import deque
 from typing import Any
 
@@ -294,3 +295,64 @@ async def test_bridge_overflow_drain_close_exhaustive_bfs() -> None:
     assert violations == {}, violations
     assert max_overflow_seen > 0, "BFS never forced queue overflow compaction"
     assert states >= 20 and edges >= 40, (states, edges)
+
+
+def test_pagination_cursor_preserved_when_backfill_turn_aliases_cursor() -> None:
+    """Approval-resume sibling turns and eventless cancelled turns must not reset the upward cursor."""
+    turns_json = [
+        _turn("t1", 1),
+        _turn("t41", 41),
+        {**_turn("t81", 81), "session_id": "s_resume"},
+        {
+            **_turn("t82", 82),
+            "session_id": "s_resume",
+            "prompt": "[Decision from web: 已批准，继续执行]",
+        },
+        {
+            **_turn("t83", 83),
+            "session_id": "s_cancel",
+            "status": "failed",
+            "first_seq": None,
+            "last_seq": None,
+        },
+    ]
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        (async () => {{
+          const all = {json.dumps(turns_json)};
+          const byId = (id) => all.find((t) => t.task_id === id);
+          const feed = makeFeedView(FeedView, {{ currentThread: () => 'web:b' }});
+          const noop = () => {{}};
+
+          // Scenario A: approval-resume turns t81/t82 alias one TurnView. After a new
+          // turn arrives, the latest window shifts to [t82, t83] with cursor t82,
+          // which aliases the current cursor t81 (firstSeq 81 > 81 is false).
+          feed.applyHistory([byId('t81'), byId('t82')], [], {{
+            hasMoreTurns: true, nextBeforeTurn: 't81', onLoadEarlier: noop,
+          }});
+          feed.applyHistory([byId('t82'), byId('t83')], [], {{
+            hasMoreTurns: true, nextBeforeTurn: 't82', onLoadEarlier: noop,
+            preserveScroll: true, historicalOnly: true, backfillOpen: true,
+          }});
+          const afterResumeBackfill = feed.nextBeforeTurn;
+
+          // Scenario B: cursor points at an eventless cancelled turn (firstSeq=Infinity);
+          // no incoming turn can ever have firstSeq > Infinity, so a shifted window
+          // pushes the cursor forward from t83 to t81.
+          const feed2 = makeFeedView(FeedView, {{ currentThread: () => 'web:c' }});
+          feed2.applyHistory([byId('t83'), byId('t81')], [], {{
+            hasMoreTurns: true, nextBeforeTurn: 't83', onLoadEarlier: noop,
+          }});
+          feed2.applyHistory([byId('t81'), byId('t82')], [], {{
+            hasMoreTurns: true, nextBeforeTurn: 't81', onLoadEarlier: noop,
+            preserveScroll: true, historicalOnly: true, backfillOpen: true,
+          }});
+          const afterEventlessBackfill = feed2.nextBeforeTurn;
+
+          process.stdout.write(JSON.stringify({{ afterResumeBackfill, afterEventlessBackfill }}));
+        }})();
+        """
+    )
+    assert out["afterResumeBackfill"] == "t81", out
+    assert out["afterEventlessBackfill"] == "t83", out
