@@ -14,6 +14,7 @@ from nextloop import ModelProvider, SQLiteEventStore
 from nika.config import NikaConfig
 from nika.config import load_nika_config as load_nika_config
 from nika.core.attachments import AttachmentStore
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS,
 )
@@ -237,7 +238,7 @@ def _cmd_fork(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
 
     async def _run() -> str:
         ledger = NikaLedger(db_path)
-        store = SQLiteEventStore(str(db_path))
+        store = ProvenanceEventStore(SQLiteEventStore(str(db_path)))
         try:
             result = await fork_thread(
                 ledger,
@@ -250,7 +251,7 @@ def _cmd_fork(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
             )
             return result.thread_key
         finally:
-            store.close()
+            await store.close()
             await ledger.close()
 
     print(asyncio.run(_run()))

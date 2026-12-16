@@ -76,6 +76,7 @@ from nika.core.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
+from nika.core.tool_provenance import TOOL_PROVENANCE
 from nika.core.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
@@ -503,6 +504,7 @@ class NikaScheduler:
             self._release_prefix(sid)
 
     def _release_prefix(self, session_id: str) -> None:
+        TOOL_PROVENANCE.evict(session_id)
         CONTEXT_METERS.evict(session_id)
         self._prefixes.release(session_id)
         self._deps.runtime.release_session_state(session_id)

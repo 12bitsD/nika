@@ -1,0 +1,963 @@
+"""End-to-end provenance pairing (F*) + differential optimality verification.
+
+Drives real ProvenanceEventStore(SQLiteEventStore), AgentLoop.recover(), and
+ProjectionState, then checks invariants I1-I6 of production pair_with_provenance
+against an exact DP minimum-indel oracle, plus a zero-extra-SQL trace check.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import random
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from nextloop import (
+    CandidateRequest,
+    EventType,
+    FinishReason,
+    LoopConfig,
+    Message,
+    ModelResponse,
+    NewEvent,
+    SQLiteEventStore,
+    SurfaceOp,
+    ToolCall,
+    ToolEffect,
+    ToolExecutionMode,
+    ToolSpec,
+)
+from nextloop.events.project import ProjectionState
+from nextloop.events.repair import repair_events
+
+from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.core.tool_provenance import (
+    INTERRUPTED_TOOL_RESULT,
+    TOOL_PROVENANCE,
+    ProvenanceEventStore,
+    ToolProvenanceRegistry,
+    pair_with_provenance,
+)
+from nika.core.tools import NikaToolRuntime
+from nika.runtime.scheduler import NikaScheduler
+from tests.support import build_ledger_store, make_scheduler_deps
+from tests.test_tool_pairing_order import _validate_all_protocols
+
+
+class _Owner:
+    async def deliver(self, message: Any) -> None:
+        return None
+
+
+@dataclass(frozen=True)
+class _Call:
+    op: str
+    cid: str
+    name: str
+
+
+def _turn_events(
+    turn: int, calls: list[_Call], fates: tuple[str, ...], texts: Sequence[str]
+) -> list[NewEvent]:
+    evs: list[NewEvent] = [
+        NewEvent(
+            EventType.INPUT_ACCEPTED,
+            turn,
+            0,
+            payload={"input_id": f"in_{turn}", "content": f"u{turn}"},
+        ),
+        NewEvent(EventType.TURN_START, turn, 0, payload={}),
+        NewEvent(EventType.STEP_START, turn, 1, payload={}),
+        NewEvent(
+            EventType.USER_MESSAGE,
+            turn,
+            1,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "input_id": f"in_{turn}",
+                "message": {"role": "user", "content": f"u{turn}"},
+            },
+        ),
+    ]
+    if calls:
+        call_dicts = [
+            {
+                "call_id": c.cid,
+                "name": c.name,
+                "arguments": "{}",
+                "operation_id": c.op,
+            }
+            for c in calls
+        ]
+        evs.append(NewEvent(EventType.STEP_START, turn, 2, payload={}))
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                turn,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": call_dicts,
+                    },
+                },
+            )
+        )
+        for c in calls:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    turn,
+                    2,
+                    payload={
+                        "call_id": c.cid,
+                        "name": c.name,
+                        "arguments": "{}",
+                        "operation_id": c.op,
+                        "resources": [],
+                    },
+                )
+            )
+        si = 0
+        for c, fate in zip(calls, fates, strict=True):
+            if fate == "sync":
+                evs.append(_sync_result(turn, c, f"{texts[si]}::s{turn}_{si}"))
+                si += 1
+    unclosed = "late" in fates
+    if not unclosed:
+        evs.append(
+            NewEvent(
+                EventType.TURN_END,
+                turn,
+                2,
+                payload={
+                    "status": (
+                        "completed"
+                        if all(f == "sync" for f in fates)
+                        else "failed"
+                    )
+                },
+            )
+        )
+    return evs
+
+
+def _sync_result(turn: int, c: _Call, content: str) -> NewEvent:
+    return NewEvent(
+        EventType.TOOL_RESULT,
+        turn,
+        2,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "call_id": c.cid,
+            "operation_id": c.op,
+            "message": {
+                "role": "tool",
+                "content": content,
+                "name": c.name,
+                "tool_call_id": c.cid,
+            },
+            "outcome": {"kind": "completed", "content": content},
+        },
+    )
+
+
+_TurnSpec = tuple[
+    Sequence[tuple[str, str, str]], tuple[str, ...], Sequence[str]
+]
+
+
+def _build_case(
+    turn_specs: Sequence[_TurnSpec],
+) -> tuple[list[NewEvent], dict[str, tuple[int, str]]]:
+    """Return (events, op -> (turn, content_or_EMPTY))."""
+    evs: list[NewEvent] = []
+    truth: dict[str, tuple[int, str]] = {}
+    for t_idx, (raw_calls, fates, texts) in enumerate(turn_specs, start=1):
+        calls = [
+            _Call(op=f"op_{t_idx}_{k}", cid=cid, name=name)
+            for k, (cid, name, _) in enumerate(raw_calls)
+        ]
+        evs.extend(_turn_events(t_idx, calls, fates, texts))
+        si = 0
+        for c, fate in zip(calls, fates, strict=True):
+            if fate == "sync":
+                truth[c.op] = (t_idx, f"{texts[si]}::s{t_idx}_{si}")
+                si += 1
+            elif fate == "late" or (fate == "lost" and "late" in fates):
+                truth[c.op] = (t_idx, "__HANGING__")
+            else:
+                truth[c.op] = (t_idx, "__MISSING__")
+    return evs, truth
+
+
+async def _run_logged(
+    db_path: Path,
+    sid: str,
+    turn_specs: Sequence[_TurnSpec],
+    reg: ToolProvenanceRegistry,
+    *,
+    epoch_cut: bool = False,
+) -> tuple[tuple[Message, ...], dict[str, tuple[int, str]]]:
+    store = ProvenanceEventStore(SQLiteEventStore(str(db_path)), reg)
+    try:
+        evs, truth = _build_case(turn_specs)
+        if epoch_cut:
+            # Simulate an EPOCH compaction cutting history before the last turn.
+            evs = [
+                NewEvent(
+                    EventType.COMPACTION,
+                    1,
+                    3,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={"summary": "earlier history folded"},
+                ),
+                *[e for e in evs if e.turn >= 2],
+            ]
+            truth = {op: v for op, v in truth.items() if v[0] >= 2}
+        epoch, seq, _ = await store.attach_writer(sid, force=True)
+        if evs:
+            await store.append(sid, epoch, seq + 1, evs)
+        history = await store.load_recovery(sid)
+        repaired = repair_events(history)
+        if repaired.events:
+            epoch, seq, _ = await store.attach_writer(sid, force=True)
+            await store.append(sid, epoch, seq + 1, repaired.events)
+        last_turn = len(turn_specs) + 1
+        surface = await store.load_surface(sid)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=last_turn,
+        )
+        proj.seed(surface)
+        return proj.project(turn=last_turn, step=1).request.messages, truth
+    finally:
+        await store.close()
+
+
+def _truth_result_ops(
+    truth: dict[str, tuple[int, str]],
+) -> list[str]:
+    """Ground truth: TOOL_RESULT commit order (sync turns, then repair)."""
+    sync_ops = [
+        op
+        for op, (_, k) in truth.items()
+        if k not in ("__HANGING__", "__MISSING__")
+    ]
+    late_ops = [op for op, (_, k) in truth.items() if k == "__HANGING__"]
+    return sync_ops + late_ops
+
+
+def _verify_owner_attribution(
+    msgs: tuple[Message, ...],
+    out: tuple[Message, ...],
+    truth: dict[str, tuple[int, str]],
+) -> None:
+    in_tool_indices = [j for j, m in enumerate(msgs) if m.role == "tool"]
+    ordered_ops = _truth_result_ops(truth)
+    assert len(in_tool_indices) == len(ordered_ops)
+    op_of_tool = dict(zip(in_tool_indices, ordered_ops, strict=True))
+    used_in: dict[int, str] = {}
+    missing_calls = 0
+    i = 0
+    while i < len(out):
+        m = out[i]
+        if m.role != "assistant" or not m.tool_calls:
+            i += 1
+            continue
+        k = len(m.tool_calls)
+        block = out[i + 1 : i + 1 + k]
+        assert len(block) == k and all(t.role == "tool" for t in block)
+        assistant_ops = {c.operation_id for c in m.tool_calls}
+        for t in block:
+            if t.content == INTERRUPTED_TOOL_RESULT:
+                missing_calls += 1
+                continue
+            cand = _find_unmatched_input_tool(msgs, in_tool_indices, used_in, t)
+            true_op = op_of_tool[cand]
+            assert true_op in assistant_ops, (
+                f"result {t.content[:40]!r} (owner {true_op}) "
+                f"emitted under {assistant_ops}"
+            )
+            used_in[cand] = true_op
+        i += 1 + k
+    assert len(used_in) == len(in_tool_indices)
+    assert missing_calls == sum(
+        1 for v in truth.values() if v[1] == "__MISSING__"
+    )
+
+
+def _find_unmatched_input_tool(
+    msgs: tuple[Message, ...],
+    indices: list[int],
+    used: dict[int, str],
+    t: Message,
+) -> int:
+    cand = next(
+        (
+            j
+            for j in indices
+            if j not in used
+            and msgs[j].content == t.content
+            and msgs[j].name == t.name
+        ),
+        None,
+    )
+    assert cand is not None, (
+        f"fabricated or duplicate output: {t.content[:40]!r}"
+    )
+    return cand
+
+
+def _check_i2_i5_i6(
+    sid: str,
+    msgs: tuple[Message, ...],
+    truth: dict[str, tuple[int, str]],
+    reg: ToolProvenanceRegistry,
+    *,
+    check_indel: bool = True,
+) -> None:
+    out = pair_with_provenance(sid, msgs, registry=reg)
+    _validate_all_protocols(out)
+    # I5: object-identity idempotence on repaired transcript.
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _verify_owner_attribution(msgs, out, truth)
+    if not check_indel:
+        return
+    in_tool_indices = [j for j, m in enumerate(msgs) if m.role == "tool"]
+    ordered = _truth_result_ops(truth)
+    op_of_tool = dict(zip(in_tool_indices, ordered, strict=True))
+    owners_a = {
+        j: next(
+            a_idx
+            for a_idx, am in enumerate(msgs)
+            if am.role == "assistant"
+            and any(c.operation_id == op for c in am.tool_calls)
+        )
+        for j, op in op_of_tool.items()
+    }
+    assert _indel(msgs, out) == _exact_min_indel_dp(msgs, owners_a)
+
+
+def _wire(m: Message) -> tuple[str, str, str, tuple[str, ...]]:
+    return (
+        m.role,
+        m.content,
+        m.tool_call_id or "",
+        tuple(c.call_id for c in m.tool_calls),
+    )
+
+
+def _indel(a: tuple[Message, ...], b: tuple[Message, ...]) -> int:
+    wa = [_wire(m) for m in a]
+    wb = [_wire(m) for m in b]
+    dp = [0] * (len(wb) + 1)
+    for x in wa:
+        ndp = [0] * (len(wb) + 1)
+        for j, y in enumerate(wb, start=1):
+            ndp[j] = dp[j - 1] + 1 if x == y else max(dp[j], ndp[j - 1])
+        dp = ndp
+    return len(wa) + len(wb) - 2 * dp[-1]
+
+
+def _reachable_cutoffs(p_idx: int, cand: list[int]) -> list[tuple[int, int]]:
+    """Yield (last_index_after_match, gain) for reachable cutoffs >= p_idx."""
+    out: list[tuple[int, int]] = []
+    gain = 0
+    for s_idx in cand:
+        if s_idx >= p_idx:
+            gain += 1
+            out.append((s_idx + 1, gain))
+    return out
+
+
+def _advance_block_dp(ndp: list[int], cand: list[int], neg: int) -> list[int]:
+    ndp2 = [neg] * len(ndp)
+    for p_idx, val in enumerate(ndp):
+        if val <= neg // 2:
+            continue
+        ndp2[p_idx] = max(ndp2[p_idx], val)
+        for last, gain in _reachable_cutoffs(p_idx, cand):
+            ndp2[last] = max(ndp2[last], val + gain)
+    return ndp2
+
+
+def _can_match_unchanged(m: Message) -> bool:
+    return not (
+        m.role == "assistant" and any(not c.call_id for c in m.tool_calls)
+    )
+
+
+def _exact_min_indel_dp(
+    msgs: tuple[Message, ...], owners: dict[int, int]
+) -> int:
+    """Exact O(N*K) DP for min wire-indel over all owner-valid I1/I2 outputs."""
+    n = len(msgs)
+    owned_by_a: dict[int, list[int]] = {}
+    for t_idx, a_idx in owners.items():
+        if msgs[t_idx].tool_call_id:
+            owned_by_a.setdefault(a_idx, []).append(t_idx)
+    neg = -(10**9)
+    dp = [neg] * (n + 1)
+    dp[0] = 0
+    out_len = sum(1 for m in msgs if m.role != "tool") + sum(
+        len(m.tool_calls) for m in msgs if m.role == "assistant"
+    )
+    for i, m in enumerate(msgs):
+        if m.role == "tool":
+            continue
+        ndp = dp[:]
+        if _can_match_unchanged(m):
+            ndp[i + 1] = max(ndp[i + 1], max(dp[: i + 1], default=neg) + 1)
+        if m.role == "assistant" and m.tool_calls:
+            dp = _advance_block_dp(ndp, owned_by_a.get(i, []), neg)
+        else:
+            dp = ndp
+    return n + out_len - 2 * max(dp)
+
+
+# ---------------------------------------------------------------------------
+# Named counterexamples CE1..CE5 + 2-world collision through real SQLite store
+# ---------------------------------------------------------------------------
+
+
+async def test_ce1_and_ce4_reused_call_id_local_turn_keeps_real_output(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "sess_ce1"
+    specs: list[_TurnSpec] = [
+        ([("call_0", "read", "")], ("lost",), []),
+        ([("call_0", "read", "")], ("sync",), ["t2 real output"]),
+    ]
+    raw, truth = await _run_logged(tmp_path / "ce1.db", sid, specs, reg)
+    _check_i2_i5_i6(sid, raw, truth, reg)
+    out = pair_with_provenance(sid, raw, registry=reg)
+    tools = [m.content for m in out if m.role == "tool"]
+    assert tools[0] == INTERRUPTED_TOOL_RESULT
+    assert tools[1].startswith("t2 real output")
+
+
+async def test_ce2_two_interrupted_turns_recovered_in_turn_order(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "sess_ce2"
+    specs: list[_TurnSpec] = [
+        ([("call_0", "read", "")], ("late",), []),
+        ([("call_0", "bash", "")], ("late",), []),
+    ]
+    raw, truth = await _run_logged(tmp_path / "ce2.db", sid, specs, reg)
+    _check_i2_i5_i6(sid, raw, truth, reg)
+    out = pair_with_provenance(sid, raw, registry=reg)
+    tools = [m for m in out if m.role == "tool"]
+    assert [t.name for t in tools] == ["read", "bash"]
+    assert all(
+        t.content.startswith("[UNCERTAIN_EFFECT_HANGING]\n") for t in tools
+    )
+
+
+async def test_ce3_real_file_mentioning_hanging_marker_never_stolen(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "sess_ce3"
+    source = '_HANGING_MARKER = "UNCERTAIN_EFFECT_HANGING"\nprint(1)\n'
+    specs: list[_TurnSpec] = [
+        ([("call_0", "read", "")], ("lost",), []),
+        ([("call_0", "read", "")], ("sync",), [source]),
+    ]
+    raw, truth = await _run_logged(tmp_path / "ce3.db", sid, specs, reg)
+    _check_i2_i5_i6(sid, raw, truth, reg)
+    out = pair_with_provenance(sid, raw, registry=reg)
+    contents = [m.content for m in out if m.role == "tool"]
+    assert contents[0] == INTERRUPTED_TOOL_RESULT
+    assert contents[1].startswith(source)
+
+
+async def test_ce5_empty_call_id_real_output_preserved_via_operation_id(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "sess_ce5"
+    specs: list[_TurnSpec] = [
+        ([("", "bash", "")], ("sync",), ["real empty-id output"]),
+    ]
+    raw, truth = await _run_logged(tmp_path / "ce5.db", sid, specs, reg)
+    _check_i2_i5_i6(sid, raw, truth, reg, check_indel=False)
+    out = pair_with_provenance(sid, raw, registry=reg)
+    tool = next(m for m in out if m.role == "tool")
+    call = next(c for m in out for c in m.tool_calls)
+    assert tool.content.startswith("real empty-id output")
+    assert call.call_id == "call_op_1_0"
+    assert tool.tool_call_id == "call_op_1_0"
+
+
+async def test_two_world_indistinguishable_messages_resolved_by_provenance(
+    tmp_path: Path,
+) -> None:
+    """W1 (T1 recovered, T2 lost) vs W2 (T1 lost, T2 real file): same M."""
+    reg1, reg2 = ToolProvenanceRegistry(), ToolProvenanceRegistry()
+    # First learn the exact recovered placeholder body from a real recover().
+    probe_reg = ToolProvenanceRegistry()
+    m_probe, _ = await _run_logged(
+        tmp_path / "probe.db",
+        "sess_probe",
+        [([("call_0", "read", "")], ("late",), [])],
+        probe_reg,
+    )
+    hanging_body = next(m.content for m in m_probe if m.role == "tool")
+    assert hanging_body.startswith("[UNCERTAIN_EFFECT_HANGING]\n")
+
+    c1 = [_Call("op_1_0", "call_0", "read")]
+    c2 = [_Call("op_2_0", "call_0", "read")]
+    # W2: Turn 1 closed without result; Turn 2 wrote a real log file whose
+    # bytes are identical to W1's recovered placeholder.
+    store2b = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "w2b.db")), reg2
+    )
+    evs_exact = _turn_events(1, c1, ("lost",), []) + _turn_events(
+        2, c2, ("lost",), []
+    )
+    evs_exact = [
+        e
+        for e in evs_exact
+        if e.event_type != EventType.TURN_END or e.turn == 1
+    ]
+    evs_exact.append(
+        NewEvent(
+            EventType.TOOL_RESULT,
+            2,
+            2,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "call_id": "call_0",
+                "operation_id": "op_2_0",
+                "message": {
+                    "role": "tool",
+                    "content": hanging_body,
+                    "name": "read",
+                    "tool_call_id": "call_0",
+                },
+            },
+        )
+    )
+    evs_exact.append(
+        NewEvent(EventType.TURN_END, 2, 2, payload={"status": "completed"})
+    )
+    ep, sq, _ = await store2b.attach_writer("sess_w2b", force=True)
+    await store2b.append("sess_w2b", ep, sq + 1, evs_exact)
+    surf2 = await store2b.load_surface("sess_w2b")
+    p2 = ProjectionState(
+        session_id="sess_w2b",
+        config=LoopConfig(system_prompt="sys"),
+        tools=(),
+        turn=3,
+    )
+    p2.seed(surf2)
+    m2 = p2.project(turn=3, step=1).request.messages
+    await store2b.close()
+
+    # W1: Turn 1 interrupted (recovered), Turn 2 closed without result.
+    store1 = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "w1.db")), reg1
+    )
+    ep, sq, _ = await store1.attach_writer("sess_w1", force=True)
+    evs1 = _turn_events(1, c1, ("late",), []) + _turn_events(
+        2, c2, ("lost",), []
+    )
+    await store1.append("sess_w1", ep, sq + 1, evs1)
+    ep, sq, _ = await store1.attach_writer("sess_w1", force=True)
+    repaired = repair_events(await store1.load_recovery("sess_w1")).events
+    await store1.append("sess_w1", ep, sq + 1, repaired)
+    surf1 = await store1.load_surface("sess_w1")
+    p1 = ProjectionState(
+        session_id="sess_w1",
+        config=LoopConfig(system_prompt="sys"),
+        tools=(),
+        turn=3,
+    )
+    p1.seed(surf1)
+    m1 = p1.project(turn=3, step=1).request.messages
+    await store1.close()
+
+    # Identical Message sequence (ignoring operation_id on assistant calls).
+    assert [_wire(m) for m in m1] == [_wire(m) for m in m2]
+    o1 = pair_with_provenance("sess_w1", m1, registry=reg1)
+    o2 = pair_with_provenance("sess_w2b", m2, registry=reg2)
+    # W1: real result belongs to Turn 1; W2: real result belongs to Turn 2!
+    t1_out = [m for m in o1 if m.role == "tool"]
+    t2_out = [m for m in o2 if m.role == "tool"]
+    is_stub1 = [m.content == INTERRUPTED_TOOL_RESULT for m in t1_out]
+    is_stub2 = [m.content == INTERRUPTED_TOOL_RESULT for m in t2_out]
+    assert is_stub1 == [False, True]
+    assert is_stub2 == [True, False]
+
+
+async def test_rewind_and_epoch_evict_provenance_index(tmp_path: Path) -> None:
+    reg = ToolProvenanceRegistry()
+    store = ProvenanceEventStore(SQLiteEventStore(str(tmp_path / "rw.db")), reg)
+    sid = "sess_rw"
+    try:
+        specs: list[_TurnSpec] = [
+            ([("c1", "read", "")], ("sync",), ["old epoch result"])
+        ]
+        evs, _ = _build_case(specs)
+        epoch, seq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, epoch, seq + 1, evs)
+        await store.load_surface(sid)
+        assert len(reg.get(sid).results) == 1  # type: ignore[union-attr]
+        # Epoch compaction clears prior results from the index.
+        epoch, seq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            epoch,
+            seq + 1,
+            [
+                NewEvent(
+                    EventType.COMPACTION,
+                    2,
+                    1,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={"summary": "folded"},
+                )
+            ],
+        )
+        assert reg.get(sid).results == []  # type: ignore[union-attr]
+        TOOL_PROVENANCE.reset(sid)
+        TOOL_PROVENANCE.evict(sid)
+        assert TOOL_PROVENANCE.get(sid) is None
+    finally:
+        await store.close()
+
+
+async def test_zero_extra_sql_queries_with_provenance_wrapper(
+    tmp_path: Path,
+) -> None:
+    """Trace every SQLite statement: wrapped store executes ZERO extra SQL."""
+
+    async def _run_session(
+        wrap_store: Any, db_name: str
+    ) -> list[str]:
+        storage = build_ledger_store(tmp_path / db_name)
+        raw_sqlite = storage.store
+        statements: list[str] = []
+        raw_sqlite._connection.set_trace_callback(
+            lambda sql: statements.append(" ".join(sql.split()))
+        )
+        store = wrap_store(raw_sqlite)
+        runtime = NikaToolRuntime()
+        entered = asyncio.Event()
+
+        async def _blocking(*args: Any, **kwargs: Any) -> Any:
+            from nextloop import Completed
+
+            entered.set()
+            await asyncio.Event().wait()
+            return Completed(content="unreachable")
+
+        runtime.register(
+            ToolSpec(
+                name="read",
+                description="read",
+                parameters={"type": "object", "properties": {}},
+                mode=ToolExecutionMode.PARALLEL,
+                effect=ToolEffect.READ_ONLY,
+            ),
+            _blocking,
+        )
+        captured: list[CandidateRequest] = []
+
+        class _Provider:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def complete(
+                self,
+                request: CandidateRequest,
+                *,
+                attempt: int,
+                cancel: asyncio.Event,
+            ) -> ModelResponse:
+                self.calls += 1
+                captured.append(request)
+                # Exercise production pairing path on the live request.
+                pair_with_provenance(request.session_id, request.messages)
+                if self.calls == 1:
+                    return ModelResponse(
+                        content="",
+                        finish_reason=FinishReason.TOOL_CALLS,
+                        tool_calls=(ToolCall("call_0", "read", "{}"),),
+                    )
+                return ModelResponse(
+                    content="done", finish_reason=FinishReason.STOP
+                )
+
+        from nika.contracts import SpecialistId
+        from nika.skills.packs import SpecialistPack
+
+        packs = {
+            s: SpecialistPack(
+                specialist=s,
+                tools=frozenset({"read"}),
+                skills=(),
+                loop_config=LoopConfig(system_prompt=str(s)),
+            )
+            for s in (SpecialistId.MAIN, SpecialistId.CODER)
+        }
+        provider = _Provider()
+        deps = make_scheduler_deps(storage, provider, runtime, packs=packs)
+        deps.store = store
+        sched = NikaScheduler(deps)
+        tk = "web:sql_trace"
+        statements.clear()
+        try:
+            await sched.ingest(
+                IngressEnvelope(
+                    "ev_sql_1",
+                    "web",
+                    tk,
+                    "run tool",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            await sched.close()
+            deps2 = make_scheduler_deps(storage, provider, runtime, packs=packs)
+            deps2.store = store
+            sched2 = NikaScheduler(deps2)
+            try:
+                await sched2.recover()
+                await sched2.ingest(
+                    IngressEnvelope(
+                        "ev_sql_2",
+                        "web",
+                        tk,
+                        "next",
+                        ReplyTarget(ReplyKind.WEB_ONLY),
+                    )
+                )
+                await sched2.drain()
+            finally:
+                await sched2.close()
+        finally:
+            raw_sqlite._connection.set_trace_callback(None)
+            await storage.close()
+        return statements
+
+    import re
+
+    def _shape(stmts: list[str]) -> list[str]:
+        return [re.sub(r"'[^']*'", "?", s) for s in stmts]
+
+    plain_sql = _shape(await _run_session(lambda s: s, "plain.db"))
+    wrapped_sql = _shape(await _run_session(ProvenanceEventStore, "wrapped.db"))
+    # Wrapped store never runs more SQL on the live scheduler path.
+    counts = (len(plain_sql), len(wrapped_sql))
+    assert len(wrapped_sql) <= len(plain_sql), counts
+
+    # Deterministic hot-path trace: identical SQL statements, zero extras.
+    async def _store_ops_trace(
+        wrap_store: Any, name: str
+    ) -> list[str]:
+        raw = SQLiteEventStore(str(tmp_path / name))
+        st: Any = wrap_store(raw)
+        trace: list[str] = []
+        raw._connection.set_trace_callback(
+            lambda q: trace.append(" ".join(q.split()))
+        )
+        try:
+            evs, _ = _build_case(
+                [
+                    ([("call_0", "read", "")], ("late",), []),
+                    ([("call_0", "read", "")], ("sync",), ["ok"])],
+            )
+            trace.clear()
+            ep, sq, _ = await st.attach_writer("s_hot", force=True)
+            await st.append("s_hot", ep, sq + 1, evs)
+            await st.load_surface("s_hot")
+            ep, sq, _ = await st.attach_writer("s_hot", force=True)
+            rep = repair_events(await st.load_recovery("s_hot")).events
+            await st.append("s_hot", ep, sq + 1, rep)
+            surf = await st.load_surface("s_hot")
+            proj = ProjectionState(
+                session_id="s_hot",
+                config=LoopConfig(system_prompt="s"),
+                tools=(),
+                turn=3,
+            )
+            proj.seed(surf)
+            pair_with_provenance(
+                "s_hot",
+                proj.project(turn=3, step=1).request.messages,
+                registry=TOOL_PROVENANCE,
+            )
+            return _shape(trace)
+        finally:
+            raw._connection.set_trace_callback(None)
+            TOOL_PROVENANCE.evict("s_hot")
+            res = st.close()
+            if hasattr(res, "__await__"):
+                await res
+
+    t_plain = await _store_ops_trace(lambda s: s, "hot_plain.db")
+    t_wrapped = await _store_ops_trace(ProvenanceEventStore, "hot_wrapped.db")
+    assert t_plain == t_wrapped
+    # Direct probe: pair_with_provenance itself issues zero SQL statements.
+    raw_sqlite = SQLiteEventStore(str(tmp_path / "direct.db"))
+    store = ProvenanceEventStore(raw_sqlite)
+    hits: list[str] = []
+    raw_sqlite._connection.set_trace_callback(hits.append)
+    try:
+        reg = TOOL_PROVENANCE
+        evs, _ = _build_case([([("c0", "read", "")], ("sync",), ["hello"])])
+        ep, sq, _ = await store.attach_writer("s0", force=True)
+        await store.append("s0", ep, sq + 1, evs)
+        surf = await store.load_surface("s0")
+        hits.clear()
+        pair_with_provenance(
+            "s0",
+            (
+                Message(
+                    role="assistant",
+                    tool_calls=(
+                        ToolCall("c0", "read", "{}", operation_id="op_1_0"),
+                    ),
+                ),
+                Message(
+                    role="tool",
+                    tool_call_id="c0",
+                    name="read",
+                    content="hello::s1_0",
+                ),
+            ),
+            registry=reg,
+        )
+        assert hits == []
+        assert len(surf) > 0
+    finally:
+        raw_sqlite._connection.set_trace_callback(None)
+        TOOL_PROVENANCE.evict("s0")
+        await store.close()
+
+
+# ---------------------------------------------------------------------------
+# Exhaustive bounded + randomized differential check against exact DP oracle
+# ---------------------------------------------------------------------------
+
+
+def _cid_for(cid_mode: str, i: int) -> str:
+    if cid_mode == "reuse":
+        return f"call_{i}"
+    if cid_mode == "empty":
+        return ""
+    return f"c{i}"
+
+
+def _one_turn_specs() -> list[list[_TurnSpec]]:
+    out: list[list[_TurnSpec]] = []
+    for k in (1, 2, 3):
+        for fates in itertools.product(("sync", "late", "lost"), repeat=k):
+            for cid_mode in ("reuse", "unique", "empty"):
+                eff_k = 1 if cid_mode == "empty" else k
+                f = fates[:eff_k]
+                calls = [
+                    (_cid_for(cid_mode, i), "read", "") for i in range(eff_k)
+                ]
+                texts = [f"t1_out_{i}" for i in range(f.count("sync"))]
+                out.append([(calls, f, texts)])
+    return out
+
+
+def _turn_calls(
+    cid_mode: str, prefix: str, k: int
+) -> list[tuple[str, str, str]]:
+    return [
+        (
+            f"call_{i}" if cid_mode == "reuse" else f"{prefix}{i}",
+            "read" if i % 2 == 0 else "bash",
+            "",
+        )
+        for i in range(k)
+    ]
+
+
+def _two_turn_fate_pair(
+    k1: int, k2: int, cid_mode: str
+) -> list[list[_TurnSpec]]:
+    out: list[list[_TurnSpec]] = []
+    c1 = _turn_calls(cid_mode, "a", k1)
+    c2 = _turn_calls(cid_mode, "b", k2)
+    for f1 in itertools.product(("sync", "late", "lost"), repeat=k1):
+        for f2 in itertools.product(("sync", "late", "lost"), repeat=k2):
+            t1 = [f"t1_{i}" for i in range(f1.count("sync"))]
+            t2 = [f"t2_{i}" for i in range(f2.count("sync"))]
+            out.append([(c1, f1, t1), (c2, f2, t2)])
+    return out
+
+
+def _two_turn_specs() -> list[list[_TurnSpec]]:
+    return [
+        spec
+        for k1, k2 in itertools.product((1, 2), repeat=2)
+        for cid_mode in ("reuse", "unique")
+        for spec in _two_turn_fate_pair(k1, k2, cid_mode)
+    ]
+
+
+def _random_specs(count: int = 200) -> list[list[_TurnSpec]]:
+    rng = random.Random(42)
+    out: list[list[_TurnSpec]] = []
+    for _ in range(count):
+        turns: list[_TurnSpec] = []
+        for t in range(rng.randint(1, 4)):
+            k = rng.randint(1, 3)
+            fates = tuple(
+                rng.choice(("sync", "late", "lost")) for _ in range(k)
+            )
+            calls = [
+                (f"call_{i}", rng.choice(("read", "bash")), "")
+                for i in range(k)
+            ]
+            texts = [
+                "[UNCERTAIN_EFFECT_HANGING]\nreal log"
+                if rng.random() < 0.2
+                else f"sync_{t}_{i}"
+                for i in range(fates.count("sync"))
+            ]
+            turns.append((calls, fates, texts))
+        out.append(turns)
+    return out
+
+
+async def test_bounded_and_random_differential_against_exact_dp(
+    tmp_path: Path,
+) -> None:
+    specs_list = _one_turn_specs() + _two_turn_specs() + _random_specs(200)
+    reg = ToolProvenanceRegistry()
+    healthy_hits = 0
+    t0 = time.perf_counter()
+    for idx, spec in enumerate(specs_list):
+        sid = f"sess_diff_{idx}"
+        raw, truth = await _run_logged(tmp_path / "diff.db", sid, spec, reg)
+        if pair_with_provenance(sid, raw, registry=reg) is raw:
+            healthy_hits += 1
+        has_empty = any(c[0] == "" for turns in spec for c in turns[0])
+        _check_i2_i5_i6(sid, raw, truth, reg, check_indel=not has_empty)
+        reg.evict(sid)
+    elapsed = time.perf_counter() - t0
+    assert len(specs_list) >= 500
+    assert healthy_hits > 0
+    print(
+        f"\nDifferential check: {len(specs_list)} states "
+        f"({healthy_hits} healthy identity hits) in {elapsed:.2f}s"
+    )

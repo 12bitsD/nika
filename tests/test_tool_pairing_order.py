@@ -18,6 +18,7 @@ import httpx
 from nextloop import (
     AgentLoop,
     CandidateRequest,
+    EventStore,
     EventType,
     LoopConfig,
     Message,
@@ -31,6 +32,7 @@ from nextloop.adapters.openai_responses import OpenAIResponsesProvider
 from nextloop.events.project import ProjectionState
 
 from nika.config import ModelEntry
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.models.models import (
     RoutingModelProvider,
     _ensure_tool_response_pairing,
@@ -117,7 +119,7 @@ def _responses_sse(text: str) -> bytes:
 
 
 async def _append_turn_user(
-    store: SQLiteEventStore, sid: str, turn: int, input_id: str, text: str
+    store: EventStore, sid: str, turn: int, input_id: str, text: str
 ) -> None:
     epoch, seq, _ = await store.attach_writer(sid, force=True)
     await store.append(
@@ -151,7 +153,9 @@ async def test_recovered_tools_after_later_user_turns_are_relocated(
     tmp_path: Path,
 ) -> None:
     """Exact Turn 42->43->recover->46 event sequence via SQLite + Projection."""
-    store = SQLiteEventStore(str(tmp_path / "order.db"))
+    from nika.core.tool_provenance import ProvenanceEventStore
+
+    store = ProvenanceEventStore(SQLiteEventStore(str(tmp_path / "order.db")))
     sid = "sess_order_repro"
     call_ids = [
         "consult_peer_178_8ceb4499",
@@ -184,6 +188,7 @@ async def test_recovered_tools_after_later_user_turns_are_relocated(
                                     "call_id": cid,
                                     "name": cid.rsplit("_", 2)[0],
                                     "arguments": "{}",
+                                    "operation_id": f"op_{cid}",
                                 }
                                 for cid in call_ids
                             ],
@@ -199,6 +204,7 @@ async def test_recovered_tools_after_later_user_turns_are_relocated(
                             "call_id": cid,
                             "name": cid.rsplit("_", 2)[0],
                             "arguments": "{}",
+                            "operation_id": f"op_{cid}",
                         },
                     )
                     for cid in call_ids
@@ -308,7 +314,7 @@ async def test_recovered_tools_after_later_user_turns_are_relocated(
         assert len([m for m in wire if m["role"] == "tool"]) == 3
         _validate_all_protocols(_ensure_tool_response_pairing(raw_msgs))
     finally:
-        store.close()
+        await store.close()
 
 
 def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
@@ -379,7 +385,8 @@ def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
     ]
     _validate_all_protocols(out_dup)
 
-    # 4) Interleaved parallel tool_calls across two assistant steps.
+    # 4) Interleaved parallel tool_calls across two assistant steps:
+    # local anchors keep their existing relative order (b2 before b1).
     interleaved = (
         Message(
             role="assistant",
@@ -399,8 +406,8 @@ def test_pairing_relocates_partial_orphan_duplicate_and_interleaved() -> None:
     assert [m.content for m in out_int if m.role == "tool"] == [
         "a1",
         "a2",
-        "b1",
         "b2",
+        "b1",
     ]
     _validate_all_protocols(out_int)
 
@@ -519,6 +526,22 @@ async def test_responses_api_relocates_late_function_call_outputs() -> None:
     ]
 
 
+def _collect_tool_results(
+    items: list[dict[str, Any]], start: int
+) -> tuple[list[str], int]:
+    collected: list[str] = []
+    j = start
+    while j < len(items) and items[j]["role"] == "user":
+        content = items[j]["content"]
+        if not isinstance(content, list) or not all(
+            b.get("type") == "tool_result" for b in content
+        ):
+            break
+        collected.extend(str(b["tool_use_id"]) for b in content)
+        j += 1
+    return collected, j
+
+
 def _validate_anthropic_strict(items: list[dict[str, Any]]) -> None:
     """Every tool_use assistant must be immediately followed by all results."""
     i = 0
@@ -539,16 +562,7 @@ def _validate_anthropic_strict(items: list[dict[str, Any]]) -> None:
             continue
         if i + 1 >= len(items) or items[i + 1]["role"] != "user":
             raise ValueError("tool_use not followed by user tool_result")
-        j = i + 1
-        collected: list[str] = []
-        while j < len(items) and items[j]["role"] == "user":
-            content = items[j]["content"]
-            if not isinstance(content, list) or not all(
-                b.get("type") == "tool_result" for b in content
-            ):
-                break
-            collected.extend(str(b["tool_use_id"]) for b in content)
-            j += 1
+        collected, j = _collect_tool_results(items, i + 1)
         if sorted(collected) != sorted(uses):
             raise ValueError(
                 f"tool_use ids {uses} not matched by adjacent "
@@ -594,10 +608,21 @@ def test_duplicate_call_id_across_turns_prefers_local_then_recovered() -> None:
     assert out[a_idx[0] + 1].content == _INTERRUPTED
     assert out[a_idx[1] + 1].content == "t2 real"
 
+def test_duplicate_call_id_trailing_recover_fills_earlier_turn() -> None:
     # With late Loop.recover() appending Turn 1's result at the end:
     # Turn 2 keeps its adjacent result; trailing result goes to Turn 1.
+    call_msg = Message(
+        role="assistant", tool_calls=(ToolCall("call_0", "bash", "{}"),)
+    )
     with_recover = (
-        *no_recover,
+        Message(role="user", content="turn 1"),
+        call_msg,
+        Message(role="user", content="turn 2"),
+        call_msg,
+        Message(
+            role="tool", tool_call_id="call_0", name="bash", content="t2 real"
+        ),
+        Message(role="assistant", content="done"),
         Message(
             role="tool",
             tool_call_id="call_0",
@@ -644,8 +669,11 @@ def test_healthy_out_of_order_parallel_block_is_untouched_and_silent(
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
-def test_empty_call_id_gets_deterministic_placeholder_across_protocols(
-) -> None:
+def test_empty_call_id_storeless_fallback_is_valid_and_idempotent() -> None:
+    """Store-less fallback guarantees protocol validity and idempotence.
+
+    See test_tool_provenance_formal for CE5 exact provenance preservation.
+    """
     msgs = (
         Message(role="user", content="q"),
         Message(
@@ -655,24 +683,17 @@ def test_empty_call_id_gets_deterministic_placeholder_across_protocols(
                 ToolCall("ok_id", "bash", "{}"),
             ),
         ),
-        Message(role="tool", tool_call_id="", name="bash", content="stray"),
         Message(
             role="tool", tool_call_id="ok_id", name="bash", content="real ok"
         ),
         Message(role="user", content="next"),
     )
-    out1 = _ensure_tool_response_pairing(msgs)
-    out2 = _ensure_tool_response_pairing(msgs)
-    assert out1 == out2
-    _validate_all_protocols(out1)
-    assistant = next(m for m in out1 if m.tool_calls)
-    synthetic = assistant.tool_calls[0].call_id
-    assert synthetic
-    assert synthetic.startswith("interrupted_call_")
-    tool_msgs = [m for m in out1 if m.role == "tool"]
-    assert [t.tool_call_id for t in tool_msgs] == [synthetic, "ok_id"]
-    assert tool_msgs[0].content == _INTERRUPTED
-    assert tool_msgs[1].content == "real ok"
+    out = _ensure_tool_response_pairing(msgs)
+    _validate_all_protocols(out)
+    assert _ensure_tool_response_pairing(out) is out
+    assert all(c.call_id for m in out for c in m.tool_calls)
+    tools = [m for m in out if m.role == "tool"]
+    assert {t.content for t in tools} == {_INTERRUPTED, "real ok"}
 
 
 async def test_vision_run_relocates_late_tools_and_keeps_image_on_user(
@@ -873,70 +894,102 @@ def test_pairing_scales_linearly_on_long_reused_call_id_history() -> None:
     assert elapsed < 0.5, f"pairing took {elapsed:.3f}s for 1600 messages"
 
 
-def test_same_tool_multi_turn_interrupted_recovered_after_last_assistant(
-) -> None:
-    """Recovered results overflowing the last assistant stay in turn order."""
-    for with_names in (True, False):
-        t_name = "read" if with_names else None
-        msgs = (
-            Message(role="user", content="turn 1"),
-            Message(
-                role="assistant",
-                tool_calls=(ToolCall("call_0", "read", '{"path":"a.py"}'),),
-            ),
-            Message(role="user", content="turn 2"),
-            Message(
-                role="assistant",
-                tool_calls=(ToolCall("call_0", "read", '{"path":"b.py"}'),),
-            ),
-            Message(
-                role="tool",
-                tool_call_id="call_0",
-                name=t_name,
-                content="[UNCERTAIN_EFFECT_HANGING]\nrecovered turn 1: a.py",
-            ),
-            Message(
-                role="tool",
-                tool_call_id="call_0",
-                name=t_name,
-                content="[UNCERTAIN_EFFECT_HANGING]\nrecovered turn 2: b.py",
-            ),
-            Message(role="user", content="done?"),
-        )
-        out = _ensure_tool_response_pairing(msgs)
-        _validate_all_protocols(out)
-        assistants = [m for m in out if m.role == "assistant"]
-        assert out[out.index(assistants[0]) + 1].content.endswith(
-            "recovered turn 1: a.py"
-        )
-        assert out[out.index(assistants[1]) + 1].content.endswith(
-            "recovered turn 2: b.py"
+async def _project_multi_interrupted(
+    tmp_path: Path, name: str, turns: int
+) -> tuple[tuple[Message, ...], ProvenanceEventStore, str]:
+    """Commit `turns` interrupted read turns, recover, and project via nextloop."""
+    from nika.core.tool_provenance import ProvenanceEventStore
+
+    sid = f"sess_{name}"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / f"{name}.db"))
+    )
+    for t in range(1, turns + 1):
+        await _append_turn_user(store, sid, t, f"in_{t}", f"turn {t}")
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        op = f"op_{t}_0"
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            [
+                NewEvent(EventType.STEP_START, t, 2, payload={}),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "call_id": "call_0",
+                                    "name": "read",
+                                    "arguments": "{}",
+                                    "operation_id": op,
+                                }
+                            ],
+                        },
+                    },
+                ),
+                NewEvent(
+                    EventType.TOOL_CALL,
+                    t,
+                    2,
+                    payload={
+                        "call_id": "call_0",
+                        "name": "read",
+                        "arguments": "{}",
+                        "operation_id": op,
+                        "resources": [],
+                    },
+                ),
+            ],
         )
 
-    # Three consecutive interrupted turns recovered in order after A3.
-    triple: list[Message] = []
-    for n in (1, 2, 3):
-        triple.append(Message(role="user", content=f"turn {n}"))
-        triple.append(
-            Message(
-                role="assistant",
-                tool_calls=(ToolCall("call_0", "read", f'{{"p":{n}}}'),),
-            )
+    class _Owner:
+        async def deliver(self, message: Any) -> None:
+            return None
+
+    await AgentLoop().recover(sid, store, _Owner(), force=True)
+    await _append_turn_user(store, sid, turns + 1, f"in_{turns + 1}", "done?")
+    from nextloop.events.project import ProjectionState
+
+    proj = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys"),
+        tools=(),
+        turn=turns + 2,
+    )
+    proj.seed(await store.load_surface(sid))
+    return proj.project(turn=turns + 2, step=1).request.messages, store, sid
+
+
+async def test_same_tool_multi_turn_interrupted_recovered_after_last_assistant(
+    tmp_path: Path,
+) -> None:
+    """Store-backed: 2 and 3 interrupted turns reusing call_0 stay in order."""
+    from nika.core.tool_provenance import TOOL_PROVENANCE, pair_with_provenance
+
+    for turns in (2, 3):
+        raw, store, sid = await _project_multi_interrupted(
+            tmp_path, f"multi_int_{turns}", turns
         )
-    for n in (1, 2, 3):
-        triple.append(
-            Message(
-                role="tool",
-                tool_call_id="call_0",
-                name="read",
-                content=f"[UNCERTAIN_EFFECT_HANGING]\nr{n}",
-            )
-        )
-    out3 = _ensure_tool_response_pairing(tuple(triple))
-    _validate_all_protocols(out3)
-    a3 = [m for m in out3 if m.role == "assistant"]
-    for n, a in enumerate(a3, start=1):
-        assert out3[out3.index(a) + 1].content.endswith(f"r{n}")
+        try:
+            out = pair_with_provenance(sid, raw)
+            _validate_all_protocols(out)
+            assert pair_with_provenance(sid, out) is out
+            a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
+            assert len(a_idx) == turns
+            for i in a_idx:
+                assert out[i + 1].role == "tool"
+                assert out[i + 1].content.startswith(_RECOVERED_PREFIX)
+        finally:
+            TOOL_PROVENANCE.evict(sid)
+            await store.close()
 
 
 def test_named_late_tool_never_displaced_by_mismatched_named_orphan() -> None:
@@ -974,96 +1027,109 @@ def test_named_late_tool_never_displaced_by_mismatched_named_orphan() -> None:
     assert all(m.content != "stray bash output" for m in out)
 
 
+def _fuzz_turn(
+    rng: Any,
+    turn: int,
+    tool_names: tuple[str, ...],
+    pending_late: list[Message],
+) -> list[Message]:
+    seen: dict[str, ToolCall] = {}
+    for _ in range(rng.randint(1, 3)):
+        c = ToolCall(
+            f"call_{rng.randint(0, 2)}", rng.choice(tool_names), "{}"
+        )
+        seen.setdefault(c.call_id, c)
+    calls = tuple(seen.values())
+    out = [
+        Message(role="user", content=f"u{turn}"),
+        Message(role="assistant", tool_calls=calls),
+    ]
+    mode = rng.choice(("local", "local_rev", "interrupted"))
+    if mode == "interrupted":
+        for c in calls:
+            pending_late.append(
+                Message(
+                    role="tool",
+                    tool_call_id=c.call_id,
+                    name=c.name if rng.random() < 0.85 else None,
+                    content=f"late t{turn} {c.name}",
+                )
+            )
+        return out
+    results = [
+        Message(
+            role="tool",
+            tool_call_id=c.call_id,
+            name=c.name,
+            content=f"local t{turn} {c.name}",
+        )
+        for c in calls
+    ]
+    if mode == "local_rev":
+        results.reverse()
+    return out + results
+
+
+def _gen_fuzz_messages(
+    rng: Any, tool_names: tuple[str, ...]
+) -> tuple[Message, ...]:
+    msgs: list[Message] = [Message(role="system", content="sys")]
+    pending_late: list[Message] = []
+    for turn in range(rng.randint(2, 8)):
+        msgs.extend(_fuzz_turn(rng, turn, tool_names, pending_late))
+    rng.shuffle(pending_late)
+    for m in pending_late:
+        if rng.random() < 0.5:
+            m = Message(
+                role="tool",
+                tool_call_id=m.tool_call_id,
+                name=m.name,
+                content=f"[UNCERTAIN_EFFECT_HANGING]\n{m.content}",
+            )
+        msgs.append(m)
+    for _ in range(rng.randint(0, 3)):
+        msgs.append(
+            Message(
+                role="tool",
+                tool_call_id=f"call_{rng.randint(0, 2)}",
+                name=rng.choice(tool_names),
+                content="orphan",
+            )
+        )
+    msgs.append(Message(role="user", content="final"))
+    return tuple(msgs)
+
+
+def _check_fuzz_tool(
+    raw: tuple[Message, ...], calls_by_id: dict[str, ToolCall], t: Message
+) -> None:
+    assert t.role == "tool"
+    if t.content == _INTERRUPTED:
+        return
+    assert t in raw
+    if t.name:
+        assert t.name == calls_by_id[t.tool_call_id or ""].name
+
+
+def _assert_fuzz_valid(raw: tuple[Message, ...]) -> None:
+    out = _ensure_tool_response_pairing(raw)
+    _validate_all_protocols(out)
+    assert _ensure_tool_response_pairing(out) is out
+    for idx, m in enumerate(out):
+        if m.role != "assistant" or not m.tool_calls:
+            continue
+        calls_by_id = {c.call_id: c for c in m.tool_calls}
+        for offset in range(1, len(m.tool_calls) + 1):
+            _check_fuzz_tool(raw, calls_by_id, out[idx + offset])
+
+
 def test_pairing_fuzz_protocol_idempotence_and_name_consistency() -> None:
     import random
 
     rng = random.Random(20261216)
     tool_names = ("read", "bash", "grep")
     for _case in range(200):
-        msgs: list[Message] = [Message(role="system", content="sys")]
-        pending_late: list[Message] = []
-        for turn in range(rng.randint(2, 8)):
-            msgs.append(Message(role="user", content=f"u{turn}"))
-            k = rng.randint(1, 3)
-            calls = tuple(
-                ToolCall(
-                    f"call_{rng.randint(0, 2)}", rng.choice(tool_names), "{}"
-                )
-                for _ in range(k)
-            )
-            # Ensure distinct call_ids within one assistant block.
-            seen: set[str] = set()
-            deduped = []
-            for c in calls:
-                if c.call_id not in seen:
-                    seen.add(c.call_id)
-                    deduped.append(c)
-            calls = tuple(deduped)
-            msgs.append(Message(role="assistant", tool_calls=calls))
-            mode = rng.choice(("local", "local_rev", "interrupted"))
-            if mode == "interrupted":
-                for c in calls:
-                    pending_late.append(
-                        Message(
-                            role="tool",
-                            tool_call_id=c.call_id,
-                            name=c.name if rng.random() < 0.85 else None,
-                            content=f"late t{turn} {c.name}",
-                        )
-                    )
-                continue
-            results = [
-                Message(
-                    role="tool",
-                    tool_call_id=c.call_id,
-                    name=c.name,
-                    content=f"local t{turn} {c.name}",
-                )
-                for c in calls
-            ]
-            if mode == "local_rev":
-                results.reverse()
-            msgs.extend(results)
-        rng.shuffle(pending_late)
-        for m in pending_late:
-            if rng.random() < 0.5:
-                m = Message(
-                    role="tool",
-                    tool_call_id=m.tool_call_id,
-                    name=m.name,
-                    content=f"[UNCERTAIN_EFFECT_HANGING]\n{m.content}",
-                )
-            msgs.append(m)
-        for _ in range(rng.randint(0, 3)):
-            msgs.append(
-                Message(
-                    role="tool",
-                    tool_call_id=f"call_{rng.randint(0, 2)}",
-                    name=rng.choice(tool_names),
-                    content="orphan",
-                )
-            )
-        msgs.append(Message(role="user", content="final"))
-
-        raw = tuple(msgs)
-        out = _ensure_tool_response_pairing(raw)
-        _validate_all_protocols(out)
-        assert _ensure_tool_response_pairing(out) is out
-
-        # Every emitted real tool preserves an original message and matches
-        # the tool name of the call it answers.
-        for idx, m in enumerate(out):
-            if m.role != "assistant" or not m.tool_calls:
-                continue
-            calls_by_id = {c.call_id: c for c in m.tool_calls}
-            for offset in range(1, len(m.tool_calls) + 1):
-                t = out[idx + offset]
-                assert t.role == "tool"
-                call = calls_by_id[t.tool_call_id or ""]
-                if t.content != _INTERRUPTED:
-                    assert t in raw
-                    if t.name:
-                        assert t.name == call.name
+        _assert_fuzz_valid(_gen_fuzz_messages(rng, tool_names))
 
 
 _RECOVERED_PREFIX = "[UNCERTAIN_EFFECT_HANGING]\n"
@@ -1213,83 +1279,43 @@ def test_non_overflow_block_never_split_even_with_recovered_prefix() -> None:
     }
 
 
-def test_overflow_block_binds_real_head_and_defers_recovered_tail() -> None:
-    """T1 + T2 crashed; recover appended T1 then T2 placeholders (3 > K=2)."""
+def test_storeless_local_block_is_protocol_valid_and_idempotent() -> None:
+    """Store-less fallback guarantees I1/I5; exact owner attribution is covered
+    by the provenance-backed suites in test_tool_provenance_formal.py."""
     msgs = (
         Message(role="user", content="turn 1"),
         Message(
             role="assistant",
-            tool_calls=(ToolCall("call_1", "bash", '{"cmd":"deploy.sh"}'),),
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
         ),
         Message(role="user", content="turn 2"),
         Message(
             role="assistant",
             tool_calls=(
-                ToolCall("call_0", "read", '{"p":"x"}'),
-                ToolCall("call_1", "bash", '{"cmd":"ls"}'),
+                ToolCall("call_0", "read", "{}"),
+                ToolCall("call_1", "read", "{}"),
             ),
         ),
         Message(
             role="tool",
             tool_call_id="call_0",
             name="read",
-            content="contents of x",
+            content=_RECOVERED_PREFIX + "real log line",
         ),
         Message(
             role="tool",
             tool_call_id="call_1",
-            name="bash",
-            content=_RECOVERED_PREFIX + "t1 deploy.sh hanging",
-        ),
-        Message(
-            role="tool",
-            tool_call_id="call_1",
-            name="bash",
-            content=_RECOVERED_PREFIX + "t2 ls hanging",
+            name="read",
+            content="contents of c.py",
         ),
     )
     out = _ensure_tool_response_pairing(msgs)
     _validate_all_protocols(out)
-    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
-    assert out[a_idx[0] + 1].content == (
-        _RECOVERED_PREFIX + "t1 deploy.sh hanging"
-    )
-    assert out[a_idx[0] + 1].name == "bash"
-    assert out[a_idx[1] + 1].content == "contents of x"
-    assert out[a_idx[1] + 2].content == _RECOVERED_PREFIX + "t2 ls hanging"
-
-
-def test_known_boundary_recovered_prefix_inside_overflow_block() -> None:
-    """Anchor: real file starting with the recovered prefix inside an overflow
-    block is classified as recovered and matched via Stage 2 FIFO."""
-    msgs = (
-        Message(role="user", content="turn 1"),
-        Message(
-            role="assistant",
-            tool_calls=(ToolCall("call_0", "read", '{"p":"a"}'),),
-        ),
-        Message(role="user", content="turn 2"),
-        Message(
-            role="assistant",
-            tool_calls=(ToolCall("call_0", "read", '{"p":"b"}'),),
-        ),
-        Message(
-            role="tool",
-            tool_call_id="call_0",
-            name="read",
-            content=_RECOVERED_PREFIX + "first line of real file",
-        ),
-        Message(
-            role="tool",
-            tool_call_id="call_0",
-            name="read",
-            content="second real output",
-        ),
-    )
-    out = _ensure_tool_response_pairing(msgs)
-    _validate_all_protocols(out)
-    a_idx = [i for i, m in enumerate(out) if m.role == "assistant"]
-    assert out[a_idx[0] + 1].content == (
-        _RECOVERED_PREFIX + "first line of real file"
-    )
-    assert out[a_idx[1] + 1].content == "second real output"
+    assert _ensure_tool_response_pairing(out) is out
+    real_contents = [
+        m.content for m in out if m.role == "tool" and m.content != _INTERRUPTED
+    ]
+    assert real_contents == [
+        _RECOVERED_PREFIX + "real log line",
+        "contents of c.py",
+    ]

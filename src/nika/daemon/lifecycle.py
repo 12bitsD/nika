@@ -26,6 +26,7 @@ from nika.config import (
     load_secrets_env,
 )
 from nika.core.attachments import AttachmentStore
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.wish_mode import WISH_SPECIALIST
 from nika.im.feishu import FeishuTransport
 from nika.im.feishu_live import (
@@ -564,7 +565,7 @@ async def serve_async(
             sched = NikaScheduler(
                 SchedulerDeps(
                     ledger=ledger,
-                    store=store,
+                    store=ProvenanceEventStore(store),
                     provider=resources.active_provider,
                     provider_resolver=provider_resolver,
                     runtime=runtime,
