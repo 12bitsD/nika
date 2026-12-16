@@ -681,3 +681,40 @@ def test_rg_excludes_nested_git_and_node_modules(tmp_path: Path) -> None:
         "public_visible_token", [src], kb.LiteralOptions()
     )
     assert len(pub_hits) == 1 and pub_hits[0].relpath == "ok.md"
+
+
+def test_memory_unicode_workspace_scope_isolation(tmp_path: Path) -> None:
+    mem = tmp_path / "memory"
+    mem.mkdir()
+    (mem / "MEMORY.md").write_text(
+        "# Memory\n\n"
+        "- <!-- m_w1 | kind:fact | scope:workspace:毕业设计 | status:active | updated:2026-04-01 --> thesis_atom_secret\n"
+        "- 毕业设计手写笔记 thesis_handwritten_secret <!-- scope:workspace:毕业设计 -->\n"
+        "- 公共说明 public_thesis_note\n",
+        encoding="utf-8",
+    )
+    mount = WikiMount(memory_dir=mem, cache_dir=tmp_path / "cache")
+    own = search_knowledge(
+        mount,
+        query="thesis_",
+        scope="memory",
+        mode="literal",
+        role="coder",
+        workspace="/Users/user/Desktop/毕业设计",
+    )
+    assert "thesis_atom_secret" in own.content
+    assert "thesis_handwritten_secret" in own.content
+
+    for role in ("coder", "eval"):
+        other = search_knowledge(
+            mount,
+            query="thesis_",
+            scope="memory",
+            mode="hybrid",
+            role=role,
+            workspace="/Users/user/Projects/other",
+            context=3,
+        )
+        assert "public_thesis_note" in other.content
+        assert "thesis_atom_secret" not in other.content
+        assert "thesis_handwritten_secret" not in other.content
