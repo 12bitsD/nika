@@ -56,7 +56,7 @@ async def test_read_fast_and_locked_reads_run_off_event_loop(
 ) -> None:
     ledger = NikaLedger(tmp_path / "offloop.db")
     try:
-        assert ledger._read_conn is not None
+        assert ledger._read_conns
         runners: list[
             Callable[[Callable[[Any], int]], Coroutine[Any, Any, int]]
         ] = [
@@ -229,10 +229,18 @@ const timers = installFakeTimers();
 const states = [];
 const loading = [];
 const errors = [];
+const delays = [];
+const origSetTimeout = globalThis.setTimeout;
+let recovered = false;
+let historyLoaded = 0;
 let abortedCount = 0;
-let calls = 0;
 const fetchImpl = (_url, opts) => {{
-  calls += 1;
+  if (recovered) {{
+    return Promise.resolve({{
+      ok: true,
+      json: async () => ({{ events: [], turns: [], latest_seq: 7 }}),
+    }});
+  }}
   return new Promise((_resolve, reject) => {{
     opts.signal.addEventListener('abort', () => {{
       abortedCount += 1;
@@ -244,7 +252,11 @@ const fetchImpl = (_url, opts) => {{
 }};
 const session = new ThreadSession({{
   fetchImpl,
-  eventSourceFactory: () => ({{ close() {{}} }}),
+  eventSourceFactory: () => {{
+    const s = {{ close() {{}} }};
+    queueMicrotask(() => s.onopen?.());
+    return s;
+  }},
 }});
 const origError = console.error;
 console.error = () => {{}};
@@ -252,24 +264,339 @@ session.open('web:hang', {{
   onConnState: (s) => states.push(s),
   onLoadingChange: (v) => loading.push(v),
   onError: (m) => errors.push(m),
-  onHistory: () => {{}},
+  onHistory: () => {{ historyLoaded += 1; }},
   onEvent: () => {{}},
 }});
-const p = (async () => {{
-  for (let i = 0; i < 6; i += 1) {{
-    timers.advance(40000);
-    await Promise.resolve();
-    await Promise.resolve();
+const flush = async () => {{
+  for (let i = 0; i < 4; i += 1) await Promise.resolve();
+}};
+for (let i = 0; i < 9; i += 1) {{
+  timers.advance(16000);
+  await flush();
+  if (session.reconnectTimer !== null) {{
+    // Advance to the scheduled retry (or cap check).
+    timers.advance(30000);
+    await flush();
   }}
-}})();
-await p;
+}}
+const loadingAfterBurst = loading.slice();
+const timersStillScheduled = session.reconnectTimer !== null;
+recovered = true;
+timers.advance(30000);
+await flush();
 console.error = origError;
-console.log(JSON.stringify({{ calls, abortedCount, states, loading, errors }}));
+console.log(JSON.stringify({{
+  abortedCount, states, loading: loadingAfterBurst,
+  errors, historyLoaded, timersStillScheduled,
+}}));
 """
     )
     assert out["abortedCount"] >= 1, "Hung /history fetch was never timed out"
     assert out["loading"] == [True, False]
-    assert "连接失败" in out["states"]
+    assert out["timersStillScheduled"], "Retries stopped permanently after 5 failures"
+    assert out["historyLoaded"] == 1, "Session did not self-heal after recovery"
+    assert out["states"][-1] == "live"
+
+
+def test_history_retry_with_prior_seq_ends_loading_before_reconnect() -> None:
+    out = _run_node(
+        f"""
+import {{ ThreadSession }} from '{_STATIC}session.js';
+{_FAKE_TIMERS_JS}
+const timers = installFakeTimers();
+const loading = [];
+let connected = false;
+const session = new ThreadSession({{
+  fetchImpl: async () => ({{ ok: false, status: 503 }}),
+  eventSourceFactory: () => {{
+    connected = true;
+    return {{ close() {{}} }};
+  }},
+}});
+session.open('web:prior', {{
+  onConnState: () => {{}},
+  onLoadingChange: (v) => loading.push(v),
+  onError: () => {{}},
+  onHistory: (d) => {{ session.noteSeq(d.latest_seq); }},
+  onEvent: () => {{}},
+}});
+await Promise.resolve();
+await Promise.resolve();
+session.noteSeq(12);
+timers.advance(5000);
+await Promise.resolve();
+console.log(JSON.stringify({{ loading, connected }}));
+"""
+    )
+    assert out["connected"] is True
+    assert out["loading"] == [True, False]
+
+
+async def test_task_event_queries_use_composite_index_not_full_scans(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "idx.db")
+    try:
+        await ledger.ensure_thread("web:target", "web")
+        rows: list[tuple[Any, ...]] = []
+        for i in range(30_000):
+            rows.append(
+                (
+                    f"web:t{i % 30}",
+                    f"task_{i % 300}",
+                    "s1",
+                    "coder",
+                    "step",
+                    '{"step":1}',
+                    "2026-01-01T00:00:00+00:00",
+                )
+            )
+        dispatch_ids = [f"disp_{i}" for i in range(10)]
+        for tid in dispatch_ids:
+            await ledger.create_card_agent_task(
+                _child_spec("web:target", tid)
+            )
+            rows.append(
+                (
+                    "web:target",
+                    tid,
+                    "s1",
+                    "coder",
+                    "task_started",
+                    '{"kind":"dispatch"}',
+                    "2026-01-01T00:00:01+00:00",
+                )
+            )
+        from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+
+        dec = await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev-idx",
+                "web",
+                "web:target",
+                "hi",
+                ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        target_tid = dec.task.task_id
+        rows.append(
+            (
+                "web:target",
+                target_tid,
+                "s1",
+                "main",
+                "final",
+                '{"alert_reason":"done"}',
+                "2026-01-01T00:00:02+00:00",
+            )
+        )
+        _seed_raw_events(tmp_path / "idx.db", rows)
+
+        steps = {"has": 0, "started": 0, "ranges": 0}
+
+        def _make_counter(key: str) -> Callable[[], int]:
+            def _count() -> int:
+                steps[key] += 1
+                return 0
+
+            return _count
+
+        conns = [*ledger._read_conns, ledger._conn]
+        for c in conns:
+            c.set_progress_handler(_make_counter("has"), 100)
+        try:
+            assert await ledger.has_output_event(target_tid, "final")
+        finally:
+            for c in conns:
+                c.set_progress_handler(None, 0)
+
+        for c in conns:
+            c.set_progress_handler(_make_counter("started"), 100)
+        try:
+            started = await ledger.get_task_started_map(
+                "web:target", dispatch_ids
+            )
+            assert len(started) == 10
+        finally:
+            for c in conns:
+                c.set_progress_handler(None, 0)
+
+        for c in conns:
+            c.set_progress_handler(_make_counter("ranges"), 100)
+        try:
+            ranges = await ledger.task_output_seq_ranges(
+                "web:target", dispatch_ids
+            )
+            assert len(ranges) == 10
+        finally:
+            for c in conns:
+                c.set_progress_handler(None, 0)
+
+        # A full scan of 30k output_events costs >300k VM steps; composite
+        # index seeks over 10 tasks cost well under 5k VM steps.
+        assert steps["has"] < 5_000, f"has_output_event VM steps={steps['has']}"
+        assert steps["started"] < 10_000, (
+            f"get_task_started_map VM steps={steps['started']}"
+        )
+        assert steps["ranges"] < 15_000, (
+            f"task_output_seq_ranges VM steps={steps['ranges']}"
+        )
+    finally:
+        await ledger.close()
+
+
+def _child_spec(thread_key: str, call_id: str) -> Any:
+    from nika.contracts import TaskKind
+    from nika.storage.ledger_records import ChildTaskSpec
+
+    return ChildTaskSpec(
+        parent_task_id="parent",
+        origin_event_id="origin",
+        origin_call_id=call_id,
+        thread_key=thread_key,
+        kind=TaskKind.DISPATCH,
+        specialist="coder",
+        depth=0,
+        prompt="work",
+    )
+
+
+async def test_slow_read_does_not_head_of_line_block_other_reads(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "pool.db")
+    try:
+        await ledger.ensure_thread("web:pool", "web")
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow(_conn: Any) -> int:
+            entered.set()
+            release.wait(3.0)
+            return 1
+
+        slow_task = asyncio.create_task(ledger._read_fast(_slow))
+        try:
+            assert await asyncio.to_thread(entered.wait, 1.0)
+            # Metadata reads and writes must proceed while one reader is stuck.
+            await asyncio.wait_for(ledger.get_thread("web:pool"), timeout=0.5)
+            await asyncio.wait_for(ledger.list_threads(), timeout=0.5)
+            await asyncio.wait_for(
+                ledger.list_attention_tasks(), timeout=0.5
+            )
+            await asyncio.wait_for(
+                ledger.get_card_agents("web:pool"), timeout=0.5
+            )
+        finally:
+            release.set()
+            await slow_task
+    finally:
+        await ledger.close()
+
+
+async def test_cancelled_queued_read_is_dequeued_and_close_is_prompt(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "cancel.db")
+    entered = threading.Barrier(5)
+    release = threading.Event()
+    ran_queued = False
+
+    def _blocker(_conn: Any) -> int:
+        try:
+            entered.wait(timeout=2.0)
+        except threading.BrokenBarrierError:
+            pass
+        release.wait(3.0)
+        return 1
+
+    blockers = [
+        asyncio.create_task(ledger._read_fast(_blocker)) for _ in range(4)
+    ]
+
+    def _queued(_conn: Any) -> int:
+        nonlocal ran_queued
+        ran_queued = True
+        return 2
+
+    queued = asyncio.create_task(ledger._read_fast(_queued))
+    try:
+        # Wait until all 4 workers have started; queued task is now waiting.
+        await asyncio.sleep(0.05)
+        queued.cancel()
+        try:
+            await queued
+        except asyncio.CancelledError:
+            pass
+        release.set()
+        await asyncio.gather(*blockers)
+        assert not ran_queued, "Cancelled read still executed on worker"
+    finally:
+        release.set()
+        entered.abort()
+        await asyncio.gather(*blockers, return_exceptions=True)
+
+    # Queued reads on close must not delay shutdown.
+    release2 = threading.Event()
+
+    def _slow_close(_conn: Any) -> int:
+        release2.wait(2.0)
+        return 1
+
+    t_slow = asyncio.create_task(ledger._read_fast(_slow_close))
+    await asyncio.sleep(0.05)
+    release2.set()
+    await asyncio.wait_for(ledger.close(), timeout=1.0)
+    await asyncio.gather(t_slow, return_exceptions=True)
+
+
+async def test_dispatch_started_at_filters_state_sync_in_sql(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "board.db"
+    ledger = NikaLedger(db_path)
+    try:
+        from nika.runtime.dispatch_view import build_dispatch_board
+
+        spec = _child_spec("web:board", "call-1")
+        task = await ledger.create_card_agent_task(spec)
+        await ledger.mark_task_running(task.task_id)
+        _seed_raw_events(
+            db_path,
+            [
+                (
+                    "web:board",
+                    task.task_id,
+                    "s1",
+                    "coder",
+                    "step",
+                    "{broken-step-json",
+                    "2026-01-01T00:00:00+00:00",
+                ),
+                (
+                    "web:board",
+                    task.task_id,
+                    "s1",
+                    "coder",
+                    "state_sync",
+                    json.dumps(
+                        {
+                            "state": "running",
+                            "started_at": "2026-01-01T00:00:01+00:00",
+                        }
+                    ),
+                    "2026-01-01T00:00:01+00:00",
+                ),
+            ],
+        )
+        board = await build_dispatch_board(
+            ledger, "web:board", include_started_at=True
+        )
+        assert board["dispatch_tasks"][0]["started_at"] == (
+            "2026-01-01T00:00:01+00:00"
+        )
+    finally:
+        await ledger.close()
 
 
 def test_sse_connect_watchdog_recovers_from_silent_socket() -> None:
