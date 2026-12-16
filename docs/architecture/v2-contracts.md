@@ -267,6 +267,14 @@ idle_trigger_seconds = 300
 nightly_time = "03:00"
 catchup_max_age_hours = 24
 
+[skills]
+# 全量精简技能目录进系统提示词：保留全部可见技能名，超预算逐级压缩描述。
+catalog_budget_chars = 16000        # 总目录字符预算；<=0 表示不限总预算（仍做单条清洗与软截断）
+catalog_entry_chars = 160           # 每条技能描述软上限（字符），超预算时按 140/80/40/16/1 逐级压缩
+
+[skill_routing]
+enabled = false                     # 实验性前置场景路由，默认关闭（对照实验召回低于全量精简目录）
+
 [wiki.personal]
 root_path = "~/Desktop/0h"
 scope = "个人非工作项目、技术探索与项目炼化"
