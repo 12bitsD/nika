@@ -1197,26 +1197,38 @@ export class FeedView {
           continue;
         }
         if (ev.kind === 'text_delta' && view && !view.isHistorical) {
-          // /history compacts each step's deltas into one event stamped with
-          // the last delta's seq; replay only the unseen suffix of a step
-          // that was already streaming locally.
+          // /history compacts active deltas per (step, attempt) stamped with
+          // first_seq..seq. Compare against that stream's applied prefix (not
+          // the whole-turn _rawText, which spans steps and rolls back on retry)
+          // so reconnect fills only the unseen suffix without dropping text.
           const step = Number(ev.payload?.step) || 0;
           const delta = String(ev.payload?.delta || '');
-          const local = view._rawText || '';
-          if (step && step === view._lastStep && local) {
-            if (local.startsWith(delta)) {
+          const hasFirst = ev.payload?.first_seq !== undefined;
+          const firstSeq = Number(hasFirst ? ev.payload.first_seq : seq) || 0;
+          const dKey =
+            typeof view.deltaAttemptKey === 'function'
+              ? view.deltaAttemptKey(step, ev.payload?.attempt)
+              : `${Number(ev.payload?.attempt) || view.steps?.attemptByStep?.get(step) || 1}:${step}`;
+          const prefix = view.appliedDeltaByStep?.get(dKey) || '';
+          if (prefix) {
+            if (prefix.startsWith(delta)) {
               this.placeTurn(view, ev.seq);
               continue;
             }
-            if (!delta.startsWith(local)) {
-              continue;
-            }
-            const tail = delta.slice(local.length);
-            if (!tail) {
+            if (delta.startsWith(prefix)) {
+              const tail = delta.slice(prefix.length);
+              if (!tail) {
+                this.placeTurn(view, ev.seq);
+                continue;
+              }
+              ev = { ...ev, payload: { ...ev.payload, delta: tail } };
+            } else if (
+              (firstSeq > 0 && firstSeq <= (view.appliedDeltaSeq || 0))
+              || seq <= (view.appliedDeltaSeq || 0)
+            ) {
               this.placeTurn(view, ev.seq);
               continue;
             }
-            ev = { ...ev, payload: { ...ev.payload, delta: tail } };
           }
         }
         this.historicalOnly = false;
