@@ -1403,6 +1403,7 @@ export class DashboardController {
     search.addEventListener('compositionend', () => {
       this.filterComposing = false;
       this.automationFilters = { ...this.automationFilters, q: search.value };
+      this.syncWatchesFilterChrome();
       if (this.watchListEl) {
         this.renderWatchList(this.watchListEl);
       }
@@ -1414,6 +1415,7 @@ export class DashboardController {
       clearTimeout(this.filterSearchTimer);
       this.filterSearchTimer = setTimeout(() => {
         this.automationFilters = { ...this.automationFilters, q: search.value };
+        this.syncWatchesFilterChrome();
         if (this.watchListEl) {
           this.renderWatchList(this.watchListEl);
         }

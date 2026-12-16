@@ -47,18 +47,33 @@ proto.replaceChildren = function (...nodes) {{
 }};
 const origQsa = proto.querySelectorAll;
 proto.querySelectorAll = function (sel) {{
-  if (sel.startsWith('[data-focus-key="')) {{
-    return walk(this, (e) => e.dataset?.focusKey === sel.slice(17, -2));
-  }}
-  if (sel === '[data-wake-watch]') {{
-    return walk(this, (e) => Boolean(e.dataset?.wakeWatch));
-  }}
-  if (sel === '[data-focus-key]') {{
-    return walk(this, (e) => Boolean(e.dataset?.focusKey));
+  if (sel === '.dash-hit') {{
+    return walk(this, (e) => e.classList?.contains('dash-hit'));
   }}
   return origQsa.call(this, sel);
 }};
-const origDocQsa = fakeDoc.querySelectorAll.bind(fakeDoc);
+// Mirror SVG <rect class="dash-hit" data-focus-key=...> emitted via innerHTML
+// into focusable stub nodes so restoreBodyFocus runs through the real poll path.
+const htmlDesc = Object.getOwnPropertyDescriptor(proto, 'innerHTML');
+Object.defineProperty(proto, 'innerHTML', {{
+  configurable: true,
+  get() {{ return htmlDesc.get.call(this); }},
+  set(v) {{
+    htmlDesc.set.call(this, v);
+    if (this.classList?.contains('dash-chart-wrap')) {{
+      for (const m of String(v).matchAll(/data-focus-key="([^"]+)"/g)) {{
+        const r = fakeDoc.createElement('rect');
+        r.classList.add('dash-hit');
+        r.dataset.focusKey = m[1];
+        this.appendChild(r);
+      }}
+      const cross = fakeDoc.createElement('g');
+      cross.classList.add('dash-crosshair');
+      cross.setAttribute('visibility', 'hidden');
+      this.appendChild(cross);
+    }}
+  }},
+}});
 fakeDoc.querySelectorAll = (sel) => proto.querySelectorAll.call(
   fakeDoc.getElementById('dashboardBody'), sel
 );
@@ -118,6 +133,13 @@ fireTimers();
 const qAfterDebounce = dash.automationFilters.q;
 const valueAfterDebounce = searchBox()?.value;
 const listAfterDebounce = fakeDoc.getElementById('dashboardBody').textContent;
+const clearShownWhileFiltered = !dash.clearFiltersBtn?.classList.contains('hidden');
+// Clear the query via IME compositionend: clear button must hide again.
+const inputClear = searchBox();
+inputClear.listeners.compositionstart();
+inputClear.value = '';
+inputClear.listeners.compositionend();
+const clearHiddenAfterEmpty = dash.clearFiltersBtn?.classList.contains('hidden');
 
 // Case B: IME composition in progress when a changed poll arrives.
 const inputB = searchBox();
@@ -134,6 +156,7 @@ process.stdout.write(JSON.stringify({
   sameAfterChanged, valueAfterChanged, qAfterDebounce, valueAfterDebounce,
   alphaShown: listAfterDebounce.includes('Alpha'),
   betaHidden: !listAfterDebounce.includes('Beta'),
+  clearShownWhileFiltered, clearHiddenAfterEmpty,
   composingFlag, sameDuringIme, imeValueKept,
 }));
 """
@@ -143,6 +166,8 @@ process.stdout.write(JSON.stringify({
     assert out["qAfterDebounce"] == "Al", out
     assert out["valueAfterDebounce"] == "Al", out
     assert out["alphaShown"] is True and out["betaHidden"] is True, out
+    assert out["clearShownWhileFiltered"] is True, out
+    assert out["clearHiddenAfterEmpty"] is True, out
     assert out["composingFlag"] is True, out
     assert out["sameDuringIme"] is True, out
     assert out["imeValueKept"] == "zhi", out
@@ -181,33 +206,16 @@ await dash.refresh(true);
 const upcomingAfter = body.querySelectorAll('[data-wake-watch]')
   .find((e) => e.dataset.wakeWatch === 'w1')?.textContent || null;
 
-// Materialize SVG hit rects from the generated markup into stub nodes so
-// focus restoration can be exercised across a changed-data poll.
-const materializeHits = () => {
-  const wrap = body.querySelectorAll('.dash-chart-wrap')[0];
-  const keys = [...wrap.innerHTML.matchAll(/data-focus-key="([^"]+)"/g)].map((m) => m[1]);
-  const hits = keys.map((k) => {
-    const r = fakeDoc.createElement('rect');
-    r.classList.add('dash-hit');
-    r.dataset.focusKey = k;
-    wrap.appendChild(r);
-    return r;
-  });
-  const cross = fakeDoc.createElement('g');
-  cross.classList.add('dash-crosshair');
-  cross.setAttribute('visibility', 'hidden');
-  wrap.appendChild(cross);
-  return { wrap, hits, cross };
-};
-let { wrap, hits, cross } = materializeHits();
-const hit = hits[1];
+// Focus a chart hit rect, then change chart data on poll; production
+// renderBody -> restoreBodyFocus must restore focus without any manual call.
+const wrap = body.querySelectorAll('.dash-chart-wrap')[0];
+const hit = body.querySelectorAll('.dash-hit')[1];
 const hitFocusKey = hit ? hit.dataset?.focusKey : null;
 if (hit) hit.focus();
 srv.dashData.usage_daily[1].input_tokens = 999;
 await dash.refresh(true);
-({ wrap, hits, cross } = materializeHits());
-dash.restoreBodyFocus(body, hitFocusKey);
 const focusedAfterPoll = fakeDoc.activeElement?.dataset?.focusKey || null;
+const cross = body.querySelectorAll('.dash-chart-wrap')[0]?.querySelector('.dash-crosshair');
 if (cross) cross.setAttribute('visibility', 'visible');
 dash.hideTooltip();
 const crossAfterHide = cross ? cross.getAttribute('visibility') : null;
@@ -291,14 +299,16 @@ function extract(st) {
     pendingDebounceValue: timers.length ? 'Al' : null,
     composing: Boolean(dash.filterComposing),
     focusKey,
+    clearHidden: dash.clearFiltersBtn ? dash.clearFiltersBtn.classList.contains('hidden') : null,
     renderedWake99: body.textContent.includes('99 次'),
   };
 }
 
 function keyOf(L) {
   return JSON.stringify([
-    L.tab, L.serverVer, L.watches[0].wake_count, L.filters.q, L.searchDomValue,
-    L.pendingDebounceValue, L.composing, L.detailsOpen, L.scrollTop, L.focusKey, L.renderedWake99,
+    L.tab, L.lastRenderedView, L.lastDataSig, L.serverVer, L.watches,
+    L.filters, L.searchDomValue, L.pendingDebounceValue, L.composing,
+    L.detailsOpen, L.scrollTop, L.focusKey, L.clearHidden,
   ]);
 }
 
@@ -317,7 +327,7 @@ function check(prev, next, action, searchSurvived, trace) {
       record('I1_QUIET_LOST_UI_STATE', trace, 'lost details/scroll/focus on unchanged poll');
     }
   }
-  if (action === 'poll_changed' && next.serverVer === 99) {
+  if (action === 'poll_changed' && next.serverVer === 99 && next.tab === 'watches') {
     const alphaFilteredOut = next.tab === 'watches' && next.filters.q && !'alpha'.includes(next.filters.q.toLowerCase());
     if (!alphaFilteredOut && !next.renderedWake99) record('I2_STALE_AFTER_CHANGE', trace, 'wake_count=99 not rendered');
     if (next.watches[0].wake_count !== 99) record('I2_MODEL_NOT_UPDATED', trace, 'watches state not updated');
@@ -329,6 +339,11 @@ function check(prev, next, action, searchSurvived, trace) {
   if (next.tab === 'watches' && next.pendingDebounceValue === null && !next.composing) {
     if (next.searchDomValue !== next.filters.q) {
       record('I3_SEARCH_DIVERGES_FROM_FILTER', trace, `input=${JSON.stringify(next.searchDomValue)} vs q=${JSON.stringify(next.filters.q)}`);
+    }
+    const f = next.filters;
+    const expectHidden = !(f.kind !== 'all' || f.status !== 'active' || f.target !== 'all' || f.group || f.q);
+    if (next.clearHidden !== null && next.clearHidden !== expectHidden) {
+      record('I5_FILTER_CHROME_STALE', trace, `clearHidden=${next.clearHidden} expected=${expectHidden}`);
     }
   }
   if (action === 'poll_changed' && prev.tab === 'watches' && prev.composing && !searchSurvived) {
@@ -379,6 +394,9 @@ while (queue.length) {
   });
   await step('scroll', async (st) => { st.body.scrollTop = st.body.scrollTop ? 0 : 240; });
   await step('focus_tab', async () => { fakeDoc.getElementById('dashTabs').children[1]?.focus(); });
+  await step('switch_tab', async (st) => {
+    st.dash.switchTab(st.dash.tab === 'watches' ? 'overview' : 'watches');
+  });
   if (L.tab === 'watches') {
     await step('focus_select_w1', async (st) => {
       st.body.querySelectorAll('[data-focus-key="watch-target:w1"]')[0]?.focus();
