@@ -2,6 +2,7 @@ import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_HISTORY_RETRIES = 5;
 
 function makeContext(session, threadKey, handlers) {
   return Object.freeze({
@@ -22,6 +23,7 @@ export class ThreadSession {
     this.source = null;
     this.reconnectTimer = null;
     this.retryFailures = 0;
+    this._loadingCtx = null;
   }
 
   isCurrent(ctx) {
@@ -30,7 +32,20 @@ export class ThreadSession {
     );
   }
 
-  close() {
+  _endLoading(ctx) {
+    if (this._loadingCtx !== ctx) {
+      return;
+    }
+    this._loadingCtx = null;
+    ctx.handlers.onLoadingChange?.(false);
+  }
+
+  close({ keepLoading = false } = {}) {
+    if (!keepLoading && this._loadingCtx) {
+      const pending = this._loadingCtx;
+      this._loadingCtx = null;
+      pending.handlers.onLoadingChange?.(false);
+    }
     this.generation += 1;
     if (this.abortController) {
       this.abortController.abort();
@@ -48,7 +63,7 @@ export class ThreadSession {
   }
 
   begin(threadKey) {
-    this.close();
+    this.close({ keepLoading: threadKey === this.threadKey });
     this.threadKey = threadKey;
     this.lastSeq = 0;
     this.retryFailures = 0;
@@ -61,6 +76,15 @@ export class ThreadSession {
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
+    // Keep the initial loading indicator steady across bounded retry backoff;
+    // terminal failure or close() ends it and leaves the error notice visible.
+    this.retryFailures += 1;
+    if (this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES) {
+      this._endLoading(ctx);
+      ctx.handlers.onConnState('连接失败');
+      ctx.handlers.onError(message + '（已停止自动重试，可重新打开会话重试）');
+      return;
+    }
     ctx.handlers.onConnState('retry…');
     if (!isRetry) {
       ctx.handlers.onError(message);
@@ -68,7 +92,6 @@ export class ThreadSession {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    this.retryFailures += 1;
     const backoff = Math.min(this.retryFailures - 1, 3);
     const delay = Math.min(15000, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
@@ -81,13 +104,20 @@ export class ThreadSession {
         this.connect(ctx);
         return;
       }
-      void this.open(ctx.threadKey, ctx.handlers, true);
+      // Internal history retry: reuse ctx so retryFailures and backoff keep
+      // advancing instead of being reset by open()/begin().
+      void this.openHistory(ctx, true);
     }, delay);
   }
 
-  open(threadKey, handlers, isRetry = false) {
+  open(threadKey, handlers) {
     const next = makeContext(this, threadKey, handlers);
-    return this.openHistory(next, isRetry);
+    const continuing = Boolean(this._loadingCtx);
+    this._loadingCtx = next;
+    if (!continuing) {
+      handlers.onLoadingChange?.(true);
+    }
+    return this.openHistory(next, false);
   }
 
   async openHistory(ctx, isRetry) {
@@ -111,6 +141,7 @@ export class ThreadSession {
         return;
       }
       ctx.handlers.onHistory(data);
+      this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
         return;
       }
