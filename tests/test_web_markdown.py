@@ -716,10 +716,14 @@ def test_chat_math_does_not_cross_code_links_or_blank_paragraphs() -> None:
     assert 'href="https://e.com/$y"' in out["linkUrl"], out["linkUrl"]
     assert ">a</a>" in out["linkUrl"]
     assert "正文段落保持原样。" in out["strayBlock"]
-    assert out["strayBlock"].count('data-md-math="block"') == 1, out["strayBlock"]
+    assert out["strayBlock"].count('data-md-math="block"') == 1, (
+        out["strayBlock"]
+    )
     assert out["strayBlock"].startswith("<p>$$x</p>"), out["strayBlock"]
     assert out["realMultiline"].startswith('<span data-md-math="block">')
-    assert out["trailingSpaces"].startswith('<span data-md-math="block">'), out["trailingSpaces"]
+    assert out["trailingSpaces"].startswith('<span data-md-math="block">'), (
+        out["trailingSpaces"]
+    )
 
 
 def test_chat_math_clamps_oversized_tex_rules() -> None:
@@ -808,8 +812,7 @@ def test_chat_math_frontier_container_and_codespan_consistency() -> None:
     )
     for key, item in out.items():
         assert item["equal"] is True, (key, item)
-    assert out["quoteMath"]["got"].count('data-md-math="block"') == 1, out["quoteMath"]
-    assert out["listMath"]["got"].count('data-md-math="block"') == 1, out["listMath"]
-    assert out["orderedListMath"]["got"].count('data-md-math="block"') == 1, out["orderedListMath"]
+    for key in ("quoteMath", "listMath", "orderedListMath"):
+        assert out[key]["got"].count('data-md-math="block"') == 1, out[key]
     assert out["multilineCode"]["settledBeforeEnd"] >= 1, out["multilineCode"]
     assert out["backtickInMath"]["settledBeforeEnd"] >= 1, out["backtickInMath"]

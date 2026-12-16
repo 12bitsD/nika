@@ -653,11 +653,10 @@ class BlockRenderCache {
     if (this.onLex) {
       this.onLex(source.length);
     }
-    if (!knownLinks || Object.keys(knownLinks).length === 0) {
-      return this.active.lexer(source);
-    }
     const lexer = createMathLexer(this.active.defaults);
-    Object.assign(lexer.tokens.links, knownLinks);
+    if (knownLinks && Object.keys(knownLinks).length > 0) {
+      Object.assign(lexer.tokens.links, knownLinks);
+    }
     return lexer.lex(source);
   }
 
