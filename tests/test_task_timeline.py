@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import functools
 import os
+import sqlite3
 import traceback
 from collections import Counter
 from collections.abc import Iterator, Mapping
@@ -15,6 +16,7 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import (
+    EVENT_SCHEMA_VERSION,
     CandidateRequest,
     FinishReason,
     ModelResponse,
@@ -1094,6 +1096,372 @@ async def test_thread_timeline_aggregates_before_segment_truncation(
             thread_unobserved_ms,
             task_unobserved_ms,
         )
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+def _bulk_seed(c: sqlite3.Connection, *, tk: str, tid: str) -> None:
+    c.executemany(
+        "INSERT INTO output_events (thread_key, task_id, session_id, "
+        "specialist, kind, payload_json, created_at) "
+        "VALUES (?, ?, 's', 'main', 'text_delta', '{}', "
+        "'2026-05-01T00:00:00+00:00')",
+        [(tk, tid)] * 1200,
+    )
+
+
+async def test_timeline_output_queries_use_thread_index_and_find_early_inputs(
+    tmp_path: Path,
+) -> None:
+    """output_events lookups must hit (thread_key, task_id, seq) instead of
+    scanning globally per task, and >4000-input sessions must still resolve
+    their earliest inputs."""
+    import json
+
+    from test_task_timeline_properties import _task
+
+    storage = build_ledger_store(tmp_path / "idx_tl.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), NikaToolRuntime())
+    )
+    try:
+        for tk in ("web:idx_a", "web:idx_b"):
+            dec = await storage.ledger.accept_ingress(
+                IngressEnvelope(
+                    f"ev_seed_{tk}",
+                    "web",
+                    tk,
+                    "seed",
+                    ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+            assert dec.task is not None
+            tid = dec.task.task_id
+            await storage.ledger.settle_delivered(tid, f"fm_{tk}", "ok")
+            seed_fn = functools.partial(_bulk_seed, tk=tk, tid=tid)
+            await storage.ledger._run_write(seed_fn)
+
+        app = _app(storage, sched)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            sql_log: list[str] = []
+            snap = storage.ledger._snapshot_conn
+            assert snap is not None
+            snap.set_trace_callback(
+                lambda s: (
+                    sql_log.append(s) if "FROM output_events" in s else None
+                )
+            )
+            try:
+                await client.get("/api/threads/web:idx_a/timeline?limit=8")
+            finally:
+                snap.set_trace_callback(None)
+            assert sql_log, "expected output_events queries"
+            for sql in sql_log:
+                if "SELECT * FROM output_events" in sql and "LIMIT 4000" in sql:
+                    assert "thread_key" in sql, (
+                        f"missing thread_key filter: {sql}"
+                    )
+            plan = snap.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM output_events "
+                "WHERE thread_key = 'web:idx_a' AND task_id = ? "
+                "ORDER BY seq DESC LIMIT 4000",
+                (tid,),
+            ).fetchall()
+            assert any("USING INDEX" in str(r[3]) for r in plan), plan
+
+        # >4000 accepted inputs in one session; locate input #1.
+        sid = "sess_huge"
+        task_early = _task("t_early", 1_700_000_000_000.0, 1_700_000_005_000.0)
+        await storage.ledger._run_write(
+            lambda c: c.execute(
+                "INSERT INTO tasks (task_id, session_id, thread_key, kind, "
+                "specialist, origin_event_id, depth, status, prompt, "
+                "reply_target_json, created_at, updated_at) VALUES "
+                "(?, ?, 'web:idx_a', 'ingress', 'main', 'ev_early_0', 0, 'done', "
+                "'hi', NULL, ?, ?)",
+                (
+                    task_early.task_id,
+                    sid,
+                    task_early.created_at,
+                    task_early.updated_at,
+                ),
+            )
+        )
+
+        def _seed_events(c: sqlite3.Connection) -> None:
+            rows = []
+            seq = 1
+            for turn in range(1, 4101):
+                ts = f"2023-11-14T22:{13 + turn // 3600:02d}:{(turn // 60) % 60:02d}.{turn % 60:02d}000+00:00"
+                rows.append(
+                    (
+                        sid,
+                        seq,
+                        turn,
+                        f"evt_acc_{seq}",
+                        "input/accepted",
+                        json.dumps(
+                            {"input_id": f"ev_early_{turn - 1}", "content": "q"}
+                        ),
+                        ts,
+                    )
+                )
+                seq += 1
+                rows.append(
+                    (
+                        sid,
+                        seq,
+                        turn,
+                        f"evt_ts_{seq}",
+                        "turn/start",
+                        "{}",
+                        ts,
+                    )
+                )
+                seq += 1
+                for st in ("started", "success"):
+                    rows.append(
+                        (
+                            sid,
+                            seq,
+                            turn,
+                            f"evt_at_{seq}",
+                            "assistant/attempt",
+                            json.dumps(
+                                {
+                                    "purpose": "inference",
+                                    "status": st,
+                                    "model": "m",
+                                    "started_at": ts,
+                                    "ended_at": ts,
+                                    "duration_ms": 5.0,
+                                    "finish_reason": "stop",
+                                    "tool_call_count": 0,
+                                }
+                            ),
+                            ts,
+                        )
+                    )
+                    seq += 1
+                rows.append(
+                    (
+                        sid,
+                        seq,
+                        turn,
+                        f"evt_te_{seq}",
+                        "turn/end",
+                        json.dumps(
+                            {
+                                "status": "succeeded",
+                                "final_message_id": f"fm_{turn}",
+                            }
+                        ),
+                        ts,
+                    )
+                )
+                seq += 1
+            c.executemany(
+                "INSERT INTO session_events (session_id, seq, turn, step, attempt, "
+                "writer_epoch, event_id, event_type, surface_op, payload_json, "
+                "occurred_at, schema_version) VALUES (?, ?, ?, 1, 1, 1, ?, ?, 'none', ?, ?, ?)",
+                [(*r, EVENT_SCHEMA_VERSION) for r in rows],
+            )
+
+        await storage.ledger._run_write(_seed_events)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            early_url = f"/api/threads/web:idx_a/tasks/{task_early.task_id}"
+            body = (await client.get(f"{early_url}/timeline")).json()
+        assert body["explanation"]["coverage"]["level"] in (
+            "measured",
+            "partial_ttft",
+        ), body["explanation"]
+        assert body["explanation"]["coverage"]["model_calls"] == 1
+    finally:
+        await sched.close()
+        await storage.close()
+
+
+async def test_running_task_over_4000_events_keeps_queued_and_open_tool_phases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running task with >4000 tail output events must keep its 5s queue wait
+    (head task_started fetched by index) and show in-flight tool/call spans
+    (bash -> tool_exec, message_peer wait=True -> peer_wait)."""
+    import json
+    from dataclasses import replace
+
+    from test_task_timeline_properties import _iso_ms
+
+    storage = build_ledger_store(tmp_path / "running_big.db")
+    sched = NikaScheduler(
+        make_scheduler_deps(storage, StaticModelProvider(), NikaToolRuntime())
+    )
+    try:
+        tk = "web:running_big"
+        t0 = 1_700_000_000_000.0
+        dec = await storage.ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_run_big", "web", tk, "go", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        assert dec.task is not None
+        task = replace(
+            dec.task,
+            created_at=_iso_ms(t0),
+            updated_at=_iso_ms(t0 + 5000.0),
+            status=TaskStatus.RUNNING,
+        )
+        sid = task.session_id
+
+        def _reset(c: Any) -> None:
+            c.execute(
+                "DELETE FROM output_events WHERE task_id = ?", (task.task_id,)
+            )
+            c.execute(
+                "UPDATE tasks SET created_at = ?, updated_at = ?, status = 'running' "
+                "WHERE task_id = ?",
+                (task.created_at, task.updated_at, task.task_id),
+            )
+
+        await storage.ledger._run_write(_reset)
+
+        def _seed(c: sqlite3.Connection) -> None:
+            # Head task_started at t0+5s (after 5s queue), then >4000 deltas.
+            c.execute(
+                "INSERT INTO output_events (thread_key, task_id, session_id, "
+                "specialist, kind, payload_json, created_at) VALUES "
+                "(?, ?, ?, 'main', 'task_started', '{}', ?)",
+                (tk, task.task_id, sid, _iso_ms(t0 + 5000.0)),
+            )
+            delta_json = json.dumps({"step": 1, "delta": "x"})
+            c.executemany(
+                "INSERT INTO output_events (thread_key, task_id, session_id, "
+                "specialist, kind, payload_json, created_at) VALUES "
+                "(?, ?, ?, 'main', 'text_delta', ?, ?)",
+                [
+                    (
+                        tk,
+                        task.task_id,
+                        sid,
+                        delta_json,
+                        _iso_ms(t0 + 5100.0 + i),
+                    )
+                    for i in range(4200)
+                ],
+            )
+            events = [
+                (
+                    1,
+                    0,
+                    1,
+                    "input/accepted",
+                    {"input_id": "ev_run_big", "content": "go"},
+                    _iso_ms(t0 + 5000.0),
+                ),
+                (2, 1, 1, "turn/start", {}, _iso_ms(t0 + 5000.0)),
+                (
+                    3,
+                    1,
+                    1,
+                    "assistant/attempt",
+                    {
+                        "purpose": "inference",
+                        "status": "started",
+                        "model": "m",
+                        "started_at": _iso_ms(t0 + 5050.0),
+                    },
+                    _iso_ms(t0 + 5050.0),
+                ),
+                (
+                    4,
+                    1,
+                    1,
+                    "assistant/attempt",
+                    {
+                        "purpose": "inference",
+                        "status": "success",
+                        "model": "m",
+                        "started_at": _iso_ms(t0 + 5050.0),
+                        "ended_at": _iso_ms(t0 + 5200.0),
+                        "duration_ms": 150.0,
+                        "finish_reason": "tool_calls",
+                        "tool_call_count": 2,
+                    },
+                    _iso_ms(t0 + 5200.0),
+                ),
+                (
+                    5,
+                    1,
+                    1,
+                    "tool/call",
+                    {"call_id": "c_bash", "name": "bash", "arguments": "{}"},
+                    _iso_ms(t0 + 5300.0),
+                ),
+                (
+                    6,
+                    1,
+                    1,
+                    "tool/call",
+                    {
+                        "call_id": "c_peer",
+                        "name": "message_peer",
+                        "arguments": "{}",
+                    },
+                    _iso_ms(t0 + 5700.0),
+                ),
+            ]
+            c.executemany(
+                "INSERT INTO session_events (session_id, seq, turn, step, attempt, "
+                "writer_epoch, event_id, event_type, surface_op, payload_json, "
+                "occurred_at, schema_version) VALUES (?, ?, 1, ?, ?, 1, ?, ?, 'none', ?, ?, ?)",
+                [
+                    (
+                        sid,
+                        seq,
+                        step,
+                        att,
+                        f"evt_rb_{seq}",
+                        et,
+                        json.dumps(pl),
+                        ts,
+                        EVENT_SCHEMA_VERSION,
+                    )
+                    for seq, step, att, et, pl, ts in events
+                ],
+            )
+
+        await storage.ledger._run_write(_seed)
+        now_ms = t0 + 6000.0
+
+        monkeypatch.setattr(
+            "nika.http_timeline.now_iso", lambda: _iso_ms(now_ms)
+        )
+        app = _app(storage, sched)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            body = (
+                await client.get(
+                    f"/api/threads/{tk}/tasks/{task.task_id}/timeline"
+                )
+            ).json()
+        assert body["phases"]["queued"]["wall_ms"] >= 4900.0, body["phases"][
+            "queued"
+        ]
+        assert body["phases"]["tool_exec"]["wall_ms"] >= 390.0, body["phases"][
+            "tool_exec"
+        ]
+        assert body["phases"]["peer_wait"]["wall_ms"] >= 290.0, body["phases"][
+            "peer_wait"
+        ]
     finally:
         await sched.close()
         await storage.close()
