@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
@@ -42,6 +43,7 @@ from nextloop import (
     new_id,
     utc_now,
 )
+from nextloop.adapters.capabilities import read_last_seq
 from nextloop.execute.result_read import with_result_reads
 
 from nika.contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
@@ -401,10 +403,18 @@ class DecisionContext:
         return self.action.approval_id
 
 
+class _NoopDeliveryOwner:
+    """Fallback owner for closing orphaned turns whose task row is gone."""
+
+    async def deliver(self, message: FinalMessage) -> None:
+        return None
+
+
 class NikaScheduler:
     """Async coordinator owning ingress routing, turn execution, and recovery."""
 
     def __init__(self, deps: SchedulerDeps) -> None:
+        self._closing = False
         self._recovery_task_ids: set[str] = set()
         verify_nextloop_version()
         self._deps = deps
@@ -2013,6 +2023,9 @@ class NikaScheduler:
                 await start_fn()
             if await self._stopped_before_loop(task_id):
                 return self._pre_loop_cancelled(ctx.session_id)
+            await self._repair_unclosed_turns_before_run(
+                ctx.session_id, ctx.delivery
+            )
             latest = await self._deps.ledger.get_task(task_id)
             grant = (latest.granted_approval_scope if latest else "") or ""
             if grant.startswith("native:") or (
@@ -2040,10 +2053,18 @@ class NikaScheduler:
             return await self._loop.run(ctx)
         except asyncio.CancelledError:
             latest = await self._deps.ledger.get_task(task_id)
-            if latest is not None and latest.status not in (
-                TaskStatus.DONE,
-                TaskStatus.NEED_DECISION,
-                TaskStatus.BLOCKED,
+            # On daemon shutdown leave in-flight tasks RUNNING/QUEUED so the
+            # next process startup recovers their sessions (closing open turns
+            # and redelivering pending finals) instead of stranding them FAILED.
+            if (
+                not self._closing
+                and latest is not None
+                and latest.status
+                not in (
+                    TaskStatus.DONE,
+                    TaskStatus.NEED_DECISION,
+                    TaskStatus.BLOCKED,
+                )
             ):
                 await self._deps.ledger.set_task_status(
                     task_id, TaskStatus.FAILED
@@ -2702,6 +2723,95 @@ class NikaScheduler:
         for settled in pending:
             await self._spawn_wish_main_followup(settled, start=False)
 
+    async def _session_has_open_turns(self, session_id: str) -> bool:
+        """True when the store has committed events with an unclosed turn."""
+        load_state = getattr(self._deps.store, "load_session_state", None)
+        if not callable(load_state):
+            return False
+        if await load_state(session_id) is not None:
+            return False
+        # load_session_state returns None when summary.open_turns is non-empty
+        # (or when the session has no events yet).
+        return await read_last_seq(self._deps.store, session_id) > 0
+
+    async def _repair_unclosed_turns_before_run(
+        self, session_id: str, delivery: Any
+    ) -> None:
+        """Close orphaned historical turns before starting a new turn."""
+        if not await self._session_has_open_turns(session_id):
+            return
+        logger.warning(
+            "Repairing unclosed historical turn(s) in session %s "
+            "before starting new turn",
+            session_id,
+        )
+        await self._loop.recover(
+            session_id, self._deps.store, delivery, force=True
+        )
+
+    async def _candidate_open_turn_sessions(self) -> tuple[str, ...] | None:
+        """Read session_meta.open_turns when sharing the ledger's SQLite DB."""
+
+        def _query(
+            conn: sqlite3.Connection, _seq: int
+        ) -> tuple[str, ...] | None:
+            has_meta = conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'session_meta'"
+            ).fetchone()
+            if has_meta is None:
+                return None
+            rows = conn.execute(
+                "SELECT session_id FROM session_meta "
+                "WHERE json_valid(summary_json) "
+                "AND COALESCE(json_array_length("
+                "json_extract(summary_json, '$.open_turns')), 0) > 0"
+            ).fetchall()
+            return tuple(str(row[0]) for row in rows)
+
+        _, sessions = await self._deps.ledger.read_snapshot(_query)
+        return sessions
+
+    async def _recover_unclosed_sessions(
+        self, skip_sessions: set[str]
+    ) -> None:
+        """Repair sessions left with open turns after tasks settled FAILED.
+
+        Shutdown cancellation or SIGKILL can mark a task FAILED before its
+        turn/end is committed; startup recovery of RUNNING tasks alone misses
+        those sessions, leaving dangling tool_calls that permanently 400.
+        """
+        candidates = await self._candidate_open_turn_sessions()
+        if candidates is None:
+            candidates = tuple(await self._deps.store.session_ids())
+        for sid in candidates:
+            if sid in skip_sessions:
+                continue
+            try:
+                if not await self._session_has_open_turns(sid):
+                    continue
+                latest = await self._deps.ledger.get_task_by_session(sid)
+                delivery: Any = (
+                    TaskDeliveryOwner(latest, self._deps, None, offline=True)
+                    if latest is not None
+                    else _NoopDeliveryOwner()
+                )
+                logger.warning(
+                    "Startup recovery closing orphaned open turn(s) "
+                    "in session %s",
+                    sid,
+                )
+                await self._loop.recover(
+                    sid, self._deps.store, delivery, force=True
+                )
+            except Exception:
+                # A legacy/corrupt archived session must not block daemon
+                # startup; pre-turn repair and the request-layer guard still
+                # protect it if the user opens it again.
+                logger.exception(
+                    "Failed to repair orphaned open turn(s) in session %s", sid
+                )
+
     async def _recover(self, *, resume_queued: bool) -> RecoverySummary:
         """Two-phase recovery: settle RUNNING/NEED_DECISION, then QUEUED."""
         with observe("turn.recovery_settle"):
@@ -2737,6 +2847,10 @@ class NikaScheduler:
                 if t.task_id not in initial_ids
             ]
         )
+        settled_sessions = {
+            t.session_id for t in running
+        } | {t.session_id for t in waiting}
+        await self._recover_unclosed_sessions(settled_sessions)
         await self._deps.ledger.clear_terminal_task_grants()
         if resume_queued:
             await self._recover_unwoken_async_replies()
@@ -3937,6 +4051,7 @@ class NikaScheduler:
 
     async def close(self) -> None:
         """Cancel and await all background runners during shutdown."""
+        self._closing = True
         if self._search_index_task is not None:
             self._search_index_task.cancel()
             await asyncio.gather(self._search_index_task, return_exceptions=True)
