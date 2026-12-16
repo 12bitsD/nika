@@ -25,7 +25,7 @@ import time
 import types
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, is_dataclass, replace
+from dataclasses import dataclass, field, is_dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -40,6 +40,31 @@ from nika.workspace.workspace import resolve_read_path
 DEFAULT_MAX_STATES = 50_000
 MAX_ALLOWED_STATES = 200_000
 _BRIDGE_PATH = Path(__file__).with_name("node_bridge.mjs")
+_KNOWN_SPEC_KEYS = frozenset(
+    {
+        "task_id",
+        "lang",
+        "module",
+        "step_fn",
+        "step",
+        "state_of",
+        "initial_fn",
+        "initial_factory",
+        "initials",
+        "events",
+        "events_expr",
+        "key_of",
+        "key_expr",
+        "invariants",
+        "mutants",
+        "max_states",
+        "allow_no_mutants",
+        "scan_bypass",
+        "managed_fields",
+        "unmodeled_entrypoints",
+        "out_dir",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -66,6 +91,7 @@ class ExplorationResult:
     truncated: bool
     invariants: dict[str, str]
     shortest_counterexample: Counterexample | None
+    invariant_errors: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -196,19 +222,29 @@ def _eval_invariants(
     state: Any,
     event: Any = ...,
     next_state: Any = ...,
+    *,
+    arity_filter: int | None = None,
 ) -> tuple[str, str] | None:
     transition_check = event is not ...
     for name, fn, arity in predicates:
-        if transition_check and arity == 1:
+        if arity_filter is not None:
+            if arity_filter == 1 and arity != 1:
+                continue
+            if arity_filter == 3 and arity == 1:
+                continue
+        elif (transition_check and arity == 1) or (
+            not transition_check and arity >= 2
+        ):
             continue
-        if not transition_check and arity >= 2:
-            continue
-        if arity == 1:
-            ok = bool(fn(state))
-        elif arity == 2:
-            ok = bool(fn(state, next_state))
-        else:
-            ok = bool(fn(state, event, next_state))
+        try:
+            if arity == 1:
+                ok = bool(fn(state))
+            elif arity == 2:
+                ok = bool(fn(state, next_state))
+            else:
+                ok = bool(fn(state, event, next_state))
+        except Exception as exc:
+            return name, f"__ERROR__:{type(exc).__name__}: {exc}"
         if not ok:
             return name, "predicate returned false"
     return None
@@ -224,13 +260,16 @@ def explore_python(
     max_states: int = DEFAULT_MAX_STATES,
     state_of: Callable[[Any], Any] | None = None,
     target: str = "",
+    timeout: float = 60.0,
 ) -> ExplorationResult:
     """Exhaustive bounded BFS over `key_of(state)` with shortest counterexamples."""
+    deadline = time.monotonic() + timeout
     extract = state_of if state_of is not None else (lambda x: x)
     predicates = [
         (name, fn, _pred_arity(fn)) for name, fn in invariants.items()
     ]
     inv_status = {name: "PASS" for name in invariants}
+    inv_errors: dict[str, str] = {}
     cexs: dict[str, Counterexample] = {}
     parents: dict[Any, tuple[Any, Any] | None] = {}
     states: dict[Any, Any] = {}
@@ -240,6 +279,10 @@ def explore_python(
 
     def record(key: Any, ev: Any, st: Any, bad: tuple[str, str]) -> None:
         name, detail = bad
+        if detail.startswith("__ERROR__:"):
+            inv_status[name] = "ERROR"
+            inv_errors.setdefault(name, detail[len("__ERROR__:") :])
+            return
         inv_status[name] = "FAIL"
         if name not in cexs:
             last = ... if ev is ... else ev
@@ -251,29 +294,48 @@ def explore_python(
             )
 
     for init in initials:
-        k = _freeze(key_of(init))
+        if time.monotonic() > deadline:
+            truncated = True
+            break
+        snap_init = copy.deepcopy(init)
+        k = _freeze(key_of(snap_init))
+        bad = _eval_invariants(predicates, snap_init, arity_filter=1)
+        if bad is not None:
+            parents.setdefault(k, None)
+            record(k, ..., snap_init, bad)
         if k in states:
             continue
         if len(states) >= max_states:
             truncated = True
             break
         parents[k] = None
-        states[k] = init
+        states[k] = snap_init
         queue.append(k)
-        bad = _eval_invariants(predicates, init)
-        if bad is not None:
-            record(k, ..., init, bad)
 
     while queue and not truncated:
+        if time.monotonic() > deadline:
+            truncated = True
+            break
         key = queue.popleft()
         state = states[key]
-        evs = events(state) if callable(events) else events
+        evs = events(copy.deepcopy(state)) if callable(events) else events
         for ev in evs:
-            next_state = extract(step(state, ev))
+            if time.monotonic() > deadline:
+                truncated = True
+                break
+            before = copy.deepcopy(state)
+            next_state = extract(step(copy.deepcopy(before), copy.deepcopy(ev)))
             transitions += 1
-            bad_tr = _eval_invariants(predicates, state, ev, next_state)
+            bad_tr = _eval_invariants(
+                predicates, before, ev, next_state, arity_filter=3
+            )
             if bad_tr is not None:
                 record(key, ev, next_state, bad_tr)
+            bad_st = _eval_invariants(
+                predicates, next_state, arity_filter=1
+            )
+            if bad_st is not None:
+                record(key, ev, next_state, bad_st)
             nk = _freeze(key_of(next_state))
             if nk in states:
                 continue
@@ -281,11 +343,8 @@ def explore_python(
                 truncated = True
                 break
             parents[nk] = (key, ev)
-            states[nk] = next_state
+            states[nk] = copy.deepcopy(next_state)
             queue.append(nk)
-            bad_st = _eval_invariants(predicates, next_state)
-            if bad_st is not None:
-                record(nk, ..., next_state, bad_st)
 
     shortest = (
         min(cexs.values(), key=lambda c: len(c.events)) if cexs else None
@@ -297,6 +356,7 @@ def explore_python(
         truncated=truncated,
         invariants=inv_status,
         shortest_counterexample=shortest,
+        invariant_errors=inv_errors,
     )
 
 
@@ -321,6 +381,44 @@ def _load_py_module(path: Path, tag: str) -> types.ModuleType:
     return mod
 
 
+_DENIED_CALLBACK_ROOTS = frozenset(
+    {
+        "builtins",
+        "os",
+        "sys",
+        "subprocess",
+        "importlib",
+        "shutil",
+        "socket",
+        "ctypes",
+        "pty",
+        "posix",
+        "nt",
+        "pathlib",
+        "asyncio",
+    }
+)
+
+
+def _resolve_module_attr(mod: types.ModuleType, attr: str) -> Callable[..., Any]:
+    """Resolve `fn` or `Class.method` (binding a zero-arg instance for methods)."""
+    obj: Any = mod
+    parts = attr.split(".")
+    for part in parts:
+        obj = getattr(obj, part)
+    if isinstance(obj, type):
+        raise TypeError(f"{attr!r} is a class, expected function or method")
+    if len(parts) >= 2:
+        parent: Any = mod
+        for part in parts[:-1]:
+            parent = getattr(parent, part)
+        if isinstance(parent, type):
+            obj = getattr(parent(), parts[-1])
+    if not callable(obj):
+        raise TypeError(f"{attr!r} is not callable")
+    return cast(Callable[..., Any], obj)
+
+
 def _resolve_callable(
     ref: Any, cwd: Path, read_roots: Sequence[Path]
 ) -> Callable[..., Any]:
@@ -329,26 +427,51 @@ def _resolve_callable(
     if not isinstance(ref, str) or ":" not in ref:
         raise ValueError(f"expected callable or 'module.py:attr', got {ref!r}")
     mod_part, attr = ref.rsplit(":", 1)
+    root_name = mod_part.split(".", 1)[0].split("/", 1)[0]
+    if root_name in _DENIED_CALLBACK_ROOTS:
+        raise PermissionError(f"denied callback module: {mod_part!r}")
     if mod_part.endswith(".py") or "/" in mod_part:
         mod = _load_py_module(_resolve_path(mod_part, cwd, read_roots), "ref")
     else:
+        if mod_part in sys.stdlib_module_names:
+            raise PermissionError(
+                f"stdlib callback module denied (use a workspace .py file): {mod_part!r}"
+            )
+        found = importlib.util.find_spec(mod_part)
+        if found is None or not found.origin:
+            raise ImportError(f"callback module not found: {mod_part!r}")
+        origin = Path(found.origin).resolve()
+        allowed = tuple(r.resolve() for r in read_roots) if read_roots else (cwd,)
+        if not any(origin == r or r in origin.parents for r in allowed):
+            raise PermissionError(
+                f"callback module outside allowed read roots: {mod_part!r}"
+            )
         mod = importlib.import_module(mod_part)
-    fn = getattr(mod, attr)
-    if not callable(fn):
-        raise TypeError(f"{ref!r} is not callable")
-    return cast(Callable[..., Any], fn)
+    return _resolve_module_attr(mod, attr)
+
+
+def _iter_named_functions(
+    body: Sequence[ast.stmt], target_name: str, prefix: str = ""
+) -> Iterable[ast.FunctionDef | ast.AsyncFunctionDef]:
+    for node in body:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            qual = f"{prefix}{node.name}"
+            if node.name == target_name or qual == target_name:
+                yield node
+        elif isinstance(node, ast.ClassDef):
+            yield from _iter_named_functions(
+                node.body, target_name, prefix=f"{prefix}{node.name}."
+            )
 
 
 def _guard_mutated_step(
     module_path: Path, step_fn: str, guard_substr: str, value: bool
 ) -> Callable[[Any, Any], Any]:
-    """Compile an in-memory copy of `step_fn` with one `if` guard forced."""
+    """Compile an in-memory copy of `step_fn` (function or Class.method) with one `if` guard forced."""
     source = module_path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(module_path))
     flipped = 0
-    for node in tree.body:
-        if not isinstance(node, ast.FunctionDef) or node.name != step_fn:
-            continue
+    for node in _iter_named_functions(tree.body, step_fn):
         for sub in ast.walk(node):
             if isinstance(sub, ast.If) and guard_substr in ast.unparse(sub.test):
                 sub.test = ast.Constant(value=value)
@@ -363,9 +486,7 @@ def _guard_mutated_step(
     mutant_mod.__file__ = str(module_path)
     sys.modules[mod_name] = mutant_mod
     exec(compile(tree, str(module_path), "exec"), mutant_mod.__dict__)  # noqa: S102
-    fn = getattr(mutant_mod, step_fn)
-    if not callable(fn):
-        raise TypeError(f"{module_path}:{step_fn} is not callable")
+    fn = _resolve_module_attr(mutant_mod, step_fn)
     return cast(Callable[[Any, Any], Any], fn)
 
 
@@ -413,11 +534,14 @@ def _build_python_mutant_step(
     elif "disable_guard" in mutant:
         if module_path is None:
             raise ValueError("disable_guard requires a file-backed module")
+        force_val = bool(
+            mutant.get("force_guard_value", mutant.get("value", False))
+        )
         base = _guard_mutated_step(
             module_path,
             step_fn,
             str(mutant["disable_guard"]),
-            bool(mutant.get("value", False)),
+            force_val,
         )
     when = mutant.get("when")
     fields = mutant.get("set_fields")
@@ -481,6 +605,10 @@ def _explore_node(
         truncated=bool(raw.get("truncated", True)),
         invariants={str(k): str(v) for k, v in (raw.get("invariants") or {}).items()},
         shortest_counterexample=cex,
+        invariant_errors={
+            str(k): str(v)
+            for k, v in (raw.get("invariant_errors") or {}).items()
+        },
     )
 
 
@@ -530,7 +658,7 @@ def _scan_bypass_writes(
             lines = py.read_text(encoding="utf-8").splitlines()
             for node in ast.walk(tree):
                 if isinstance(node, ast.FunctionDef):
-                    if same_module and node.name == step_fn:
+                    if same_module and node.name == step_fn.rsplit(".", 1)[-1]:
                         continue
                     for sub in ast.walk(node):
                         if not isinstance(
@@ -579,6 +707,9 @@ def run_state_check(
     timeout: float = 60.0,
 ) -> StateCheckResult:
     """Run bounded state exploration + mandatory mutation self-check."""
+    unknown = set(spec) - _KNOWN_SPEC_KEYS
+    if unknown:
+        raise ValueError(f"unknown state_check spec keys: {sorted(unknown)}")
     started = time.monotonic()
     base_dir = (cwd if cwd is not None else Path.cwd()).resolve()
     roots = tuple(read_roots) if read_roots else (base_dir,)
@@ -599,9 +730,10 @@ def run_state_check(
         raise ValueError("state_check requires at least one invariant")
 
     if lang == "python":
+        mod: types.ModuleType | None = None
         if module_path is not None:
             mod = _load_py_module(module_path, "target")
-            orig_step = getattr(mod, step_fn)
+            orig_step = _resolve_module_attr(mod, step_fn)
         elif callable(spec.get("step")):
             orig_step = spec["step"]
         elif "step" in spec:
@@ -619,6 +751,20 @@ def run_state_check(
                 spec["initial_factory"], base_dir, roots
             )
             initials = list(factory(spec.get("initials") or []))
+        elif "initial_fn" in spec and spec["initial_fn"]:
+            init_ref = str(spec["initial_fn"])
+            init_fn = (
+                _resolve_callable(init_ref, base_dir, roots)
+                if ":" in init_ref
+                else _resolve_module_attr(mod, init_ref)
+                if mod is not None
+                else None
+            )
+            if init_fn is None:
+                raise ValueError(
+                    "python initial_fn requires 'module' or 'module.py:fn'"
+                )
+            initials = [init_fn()]
         else:
             initials = list(spec.get("initials") or [])
         raw_events = spec.get("events") or ()
@@ -645,6 +791,7 @@ def run_state_check(
             max_states=max_states,
             state_of=extract,
             target=target,
+            timeout=timeout,
         )
         outcomes: list[MutantOutcome] = []
         for idx, mutant in enumerate(mutants):
@@ -667,6 +814,7 @@ def run_state_check(
                 max_states=max_states,
                 state_of=mut_extract,
                 target=f"{target}#{mname}",
+                timeout=timeout,
             )
             killed = any(v == "FAIL" for v in mres.invariants.values())
             outcomes.append(
@@ -712,9 +860,15 @@ def run_state_check(
     killed_names = tuple(m.name for m in outcomes if m.killed)
     survived_names = tuple(m.name for m in outcomes if not m.killed)
     allow_no_mutants = bool(spec.get("allow_no_mutants", False))
-    vacuous = bool(survived_names) or (not mutants and not allow_no_mutants)
+    vacuous = (
+        bool(survived_names)
+        or (not mutants and not allow_no_mutants)
+        or base_res.reachable_states == 0
+    )
     base_clean = (
         not base_res.truncated
+        and base_res.reachable_states > 0
+        and not base_res.invariant_errors
         and all(v == "PASS" for v in base_res.invariants.values())
     )
     ok = base_clean and not vacuous

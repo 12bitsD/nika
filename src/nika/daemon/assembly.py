@@ -821,7 +821,9 @@ def _assemble_serve_tool_runtime(
         local_jobs=jobs,
     )
     register_shard_merge_tool(runtime, mount)
-    register_state_check_tool(runtime, mount)
+    register_state_check_tool(
+        runtime, mount, receipts_dir=cfg.runtime.home_dir / "formal_receipts"
+    )
     register_spec_card_tool(runtime, mount)
     register_prove_audit_tool(runtime, mount)
     wt_manager = WorktreeManager(
