@@ -3051,12 +3051,23 @@ class NikaLedger:
     def _read_card_agents_sync(
         self, conn: sqlite3.Connection, thread_key: str
     ) -> list[TaskRecord]:
+        # Unresolved attention states (need_decision / blocked) must never be
+        # masked by a newer queued/running dispatch on the same specialist.
         rows = conn.execute(
             "SELECT t.* FROM tasks t JOIN ("
-            "  SELECT specialist, MAX(rowid) AS max_rowid FROM tasks "
-            "  WHERE thread_key = ? AND kind != 'consult' "
-            "  GROUP BY specialist"
-            ") latest ON t.rowid = latest.max_rowid "
+            "  SELECT rid FROM ("
+            "    SELECT rowid AS rid, ROW_NUMBER() OVER ("
+            "      PARTITION BY specialist ORDER BY CASE status "
+            "        WHEN 'need_decision' THEN 0 "
+            "        WHEN 'blocked' THEN 1 "
+            "        WHEN 'running' THEN 2 "
+            "        WHEN 'queued' THEN 3 "
+            "        WHEN 'failed' THEN 4 "
+            "        WHEN 'interrupted' THEN 4 "
+            "        ELSE 5 END, rowid DESC"
+            "    ) AS rn FROM tasks WHERE thread_key = ? AND kind != 'consult'"
+            "  ) WHERE rn = 1"
+            ") picked ON t.rowid = picked.rid "
             "ORDER BY t.created_at ASC, t.rowid ASC",
             (thread_key,),
         ).fetchall()

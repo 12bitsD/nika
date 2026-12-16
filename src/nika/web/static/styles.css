@@ -365,12 +365,13 @@ a:hover { border-bottom-color: var(--accent); }
   gap: 6px;
   align-items: center;
   margin-top: 6px;
-  opacity: .55;
+  opacity: 1;
   transition: opacity .12s ease;
 }
 .turn:hover .turn-actions, .turn-actions:focus-within { opacity: 1; }
 .turn-actions button {
-  padding: 1px 7px;
+  min-height: 26px;
+  padding: 2px 8px;
   border: 1px solid var(--line);
   border-radius: 5px;
   background: transparent;
@@ -4287,3 +4288,99 @@ mark.find-hit.active,
   color: var(--dispatch-fg, var(--accent));
 }
 .peer-input-line-text { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+/* Wave 2 HCI: overview strip, connection banner, touch affordances & hit targets */
+.conn-banner, .route-notice {
+  max-width: var(--measure); margin: 0 auto 6px; padding: 6px 12px;
+  border-radius: var(--radius-sm); font-size: 12.5px; line-height: 1.4;
+}
+.conn-banner {
+  border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  color: var(--fg);
+}
+.route-notice {
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--line));
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+  color: var(--fg);
+}
+
+.agent-bar-more {
+  flex-shrink: 0; align-self: center; width: 32px; height: 32px; padding: 0;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--surface);
+  color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer;
+}
+.agent-bar-more:hover { color: var(--fg); border-color: var(--accent); }
+.agent-tab[data-status="waiting"] { color: var(--warn); }
+.agent-tab[data-status="blocked"], .agent-tab[data-status="failed"] { color: var(--danger); }
+
+.agent-picker-sheet {
+  position: fixed; left: 50%; bottom: 84px; transform: translateX(-50%);
+  z-index: 75; width: min(360px, calc(100vw - 24px)); padding: 8px;
+  border: 1px solid var(--line); border-radius: var(--radius-md);
+  background: var(--surface); box-shadow: var(--shadow-pop);
+  display: flex; flex-direction: column; gap: 4px;
+}
+.agent-picker-item, .agent-picker-close {
+  min-height: 44px; padding: 8px 12px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg); font-size: 13.5px; text-align: left; cursor: pointer;
+}
+.agent-picker-item:hover, .agent-picker-item.is-bound { background: var(--surface-2); }
+.agent-picker-close { text-align: center; color: var(--muted); border-top: 1px solid var(--line); margin-top: 4px; }
+
+.queue-item-status { padding: 0 10px 6px; font-size: 11px; line-height: 1.35; }
+.dispatch-board-row.status-done .dispatch-board-badge { color: var(--muted); }
+
+/* Never leave invisible hover-only buttons clickable over thread rows */
+.th-rename-btn:not(:focus-visible), .th-fork-btn:not(:focus-visible) { pointer-events: none; }
+.thread-item:hover .th-rename-btn, .thread-item:hover .th-fork-btn,
+.th-rename-btn:focus-visible, .th-fork-btn:focus-visible { pointer-events: auto; }
+
+@media (hover: none), (pointer: coarse), (max-width: 760px) {
+  .th-rename-btn, .th-fork-btn { display: none !important; pointer-events: none !important; }
+}
+
+@media (max-width: 768px) {
+  .studio-topbar { min-height: 52px; gap: 4px; padding: 4px 8px; }
+  .studio-topbar .icon-btn { width: 44px; height: 44px; min-width: 44px; min-height: 44px; margin: 0; }
+  .studio-topbar .btn { min-height: 44px; padding: 0 10px; }
+  .studio-topbar .thread-crumb { min-width: 64px; max-width: 140px; }
+  kbd { display: none !important; }
+  .agent-bar-more { width: 44px; height: 44px; }
+  #mCtxHudBtn {
+    min-width: 44px; min-height: 44px; height: 44px; padding: 0 8px;
+    display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box;
+  }
+  #mCtxHudBtn #mCtxHudLabel { font-size: 11px; line-height: 1; }
+  .composer-box { flex-wrap: wrap; gap: 12px; padding: 6px 8px; }
+  .composer-input-wrap { flex: 1 1 200px; min-width: 200px; }
+  .composer-box #pickFileBtn { width: 44px; height: 44px; min-height: 44px; margin: 0; }
+  .composer-box .send-mode-toggle {
+    min-height: 44px; margin: 0; padding: 0 12px; align-self: center; flex-shrink: 0;
+  }
+  .composer-box .stop-btn {
+    min-width: 44px; min-height: 44px; height: 44px; margin: 0; align-self: center;
+  }
+  .composer-box .send-btn { width: 44px; height: 44px; min-height: 44px; margin: 0; }
+}
+
+/* Wave 2.1: keep '+' picker reachable without horizontal scrolling; card-wide board empty state */
+.agent-bar-more {
+  position: sticky;
+  right: 0;
+  margin-left: auto;
+  z-index: 2;
+  background: var(--surface);
+  box-shadow: -8px 0 10px -4px var(--surface);
+}
+.dispatch-board-empty {
+  padding: 8px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.dispatch-board-row.status-failed .dispatch-board-badge { color: var(--danger); }
+
+/* Round 2.2: touch target floor for turn action buttons on coarse/mobile pointers */
+@media (hover: none), (pointer: coarse), (max-width: 768px) {
+  .turn-actions button { min-height: 32px; min-width: 32px; padding: 3px 8px; }
+}

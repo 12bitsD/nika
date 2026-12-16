@@ -1,4 +1,5 @@
 import { describeSendUi } from './composer_state.js';
+import { resolveThreadLocation } from './connection_state.js';
 import {
   createDecisionState,
   describeDecisionQueue,
@@ -24,17 +25,24 @@ export function byId(doc, id) {
   return doc.getElementById(id);
 }
 
-export function threadFromHash() {
-  let fromHash = '';
+export function threadFromHash(knownThreads = null, lastThread = '') {
+  const loc = resolveThreadLocation({
+    hash: globalThis.location?.hash || '',
+    search: globalThis.location?.search || '',
+    lastThread: lastThread || readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD,
+    knownThreads,
+  });
+  globalThis.__lastRouteNotice = loc.notice;
+  globalThis.__lastRouteFound = loc.found;
+  return loc.openThread;
+}
+
+function safeDecodeHash(raw) {
   try {
-    fromHash = decodeURIComponent(location.hash.slice(1));
-  } catch (err) {
-    fromHash = '';
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
   }
-  if (fromHash) {
-    return fromHash;
-  }
-  return readText(STORAGE_KEYS.lastThread, '') || DEFAULT_THREAD;
 }
 
 export function postControl(threadKey, payload, api = fetch) {
@@ -52,12 +60,12 @@ export function announceStatus(doc, text) {
   }
 }
 
-function safeDecodeHash(raw) {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+function localizeRunLabel(label) {
+  return String(label || '')
+    .replace(/· running\b/g, '· 运行中')
+    .replace(/· active\b/g, '· 处理中')
+    .replace(/· queued\b/g, '· 排队中')
+    .replace(/· waiting approval\b/g, '· 等待拍板');
 }
 
 function findScopedAnchor(turn, ids) {
@@ -220,7 +228,8 @@ export function setRunningUi(doc, running, label, ctx = {}) {
   });
   applySendAffordance(doc, sendUi);
   const state = doc.getElementById(IDS.runState);
-  const next = running ? label || 'running' : '';
+  const localized = running ? localizeRunLabel(label || '运行中') : '';
+  const next = localized + (running ? String(ctx.runningSuffix || '') : '');
   if (state.textContent !== next) {
     state.textContent = next;
   }
@@ -530,10 +539,16 @@ export function bindGlobalUi(doc, win, handlers) {
     }
   });
   win.addEventListener('hashchange', () => {
-    const tk = threadFromHash();
-    if (!appView().classList.contains('hidden')) {
-      handlers.onHashThread(tk);
+    if (appView().classList.contains('hidden')) {
+      return;
     }
+    const known = handlers.getKnownThreads ? handlers.getKnownThreads() : null;
+    const last = handlers.getLastThread ? handlers.getLastThread() : '';
+    const tk = threadFromHash(known, last);
+    handlers.onHashThread(tk, {
+      notice: globalThis.__lastRouteNotice || '',
+      found: globalThis.__lastRouteFound !== false,
+    });
   });
 }
 

@@ -1049,6 +1049,7 @@ class ClientThreadApi:
                 {
                     "epoch": epoch,
                     "activity_seq": activity_seq,
+                    "thread_exists": thread is not None or bool(snap["card_agents"]),
                     "agents": agents,
                     "focus_specialist": focus,
                 },
@@ -1096,6 +1097,7 @@ class ClientThreadApi:
             {
                 "epoch": epoch,
                 "activity_seq": activity_seq,
+                "thread_exists": snap_thread is not None or bool(snap["card_agents"]),
                 "thread": snap.get("thread_wire"),
                 "events": evs,
                 "turns": turns,
