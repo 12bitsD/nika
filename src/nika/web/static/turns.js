@@ -1322,7 +1322,9 @@ export class FeedView {
         }
       }
       this.syncLoadMore(
-        Boolean(data.has_more_turns ?? this.historyMeta?.hasMoreTurns),
+        this._paginationReady
+          ? this.hasMoreTurns
+          : Boolean(data.has_more_turns ?? this.historyMeta?.hasMoreTurns),
         meta.onLoadEarlier || this.historyMeta?.onLoadEarlier,
       );
       if (Array.isArray(data.dispatch_tasks)) {
