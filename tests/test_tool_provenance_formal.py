@@ -20,6 +20,7 @@ from nextloop import (
     CandidateRequest,
     EventType,
     FinishReason,
+    InMemoryEventStore,
     LoopConfig,
     Message,
     ModelResponse,
@@ -1278,3 +1279,289 @@ async def test_bootstrap_identical_few_shot_idempotency_differential(
     finally:
         await store.close()
     assert cases == 36
+
+
+_LOW_ENTROPY_BODIES = ("", "ok", "done", "{}")
+
+
+def _le_cid(turn: int, k: int, idx: int, cid_mode: str) -> str:
+    if cid_mode == "reuse":
+        return f"call_{idx % 2}"
+    if cid_mode == "blank" and idx == 0:
+        return " "
+    return f"c_{turn}_{k}_{idx}"
+
+
+def _le_call(
+    turn: int, k: int, idx: int, op_mode: str, cid_mode: str
+) -> dict[str, Any]:
+    op = _ab_op(f"{turn}_{k}_{idx}", op_mode)
+    return {
+        "call_id": _le_cid(turn, k, idx, cid_mode),
+        "name": "read" if idx % 2 == 0 else "bash",
+        "arguments": "{}",
+        **({"operation_id": op} if op else {}),
+    }
+
+
+def _le_result_event(
+    commit_turn: int, origin_turn: int, call: dict[str, Any], body: str
+) -> NewEvent:
+    return NewEvent(
+        EventType.TOOL_RESULT,
+        commit_turn,
+        2,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "call_id": call["call_id"],
+            **(
+                {"operation_id": call["operation_id"]}
+                if "operation_id" in call
+                else {}
+            ),
+            "origin_turn": origin_turn,
+            "origin_step": 2,
+            "message": {
+                "role": "tool",
+                "content": body,
+                "name": call["name"],
+                "tool_call_id": call["call_id"],
+            },
+            "outcome": {"kind": "completed", "content": body},
+        },
+    )
+
+
+def _le_turn_events(
+    turn: int,
+    calls: list[dict[str, Any]],
+    fates: tuple[str, ...],
+    bodies: list[str],
+    perm: tuple[int, ...],
+) -> list[NewEvent]:
+    evs: list[NewEvent] = [
+        _ab_user(turn, f"u{turn}"),
+        NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            turn,
+            2,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": calls,
+                },
+            },
+        ),
+    ]
+    sync_idxs = [i for i, f in enumerate(fates) if f == "sync"]
+    for pos, dst in enumerate(perm):
+        i = sync_idxs[dst]
+        evs.append(_le_result_event(turn, turn, calls[i], bodies[pos]))
+    if "late" not in fates:
+        evs.append(
+            NewEvent(
+                EventType.TURN_END, turn, 2, payload={"status": "completed"}
+            )
+        )
+    return evs
+
+
+def _le_boot(boot_mode: str) -> tuple[Message, ...]:
+    if boot_mode == "no_boot":
+        return ()
+    return (
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(role="tool", tool_call_id="call_0", name="read", content="ok"),
+    )
+
+
+def _le_random_case(
+    rng: random.Random, op_mode: str, cid_mode: str
+) -> tuple[list[NewEvent], int]:
+    n_turns = rng.randint(2, 3)
+    evs: list[NewEvent] = []
+    late: list[tuple[int, dict[str, Any], str]] = []
+    total_calls = 0
+    for t in range(1, n_turns + 1):
+        k = rng.randint(1, 2)
+        calls = [_le_call(t, k, i, op_mode, cid_mode) for i in range(k)]
+        fates = tuple(rng.choice(("sync", "late", "lost")) for _ in range(k))
+        n_sync = fates.count("sync")
+        bodies = [rng.choice(_LOW_ENTROPY_BODIES) for _ in range(n_sync)]
+        perm = tuple(rng.sample(range(n_sync), n_sync))
+        evs.extend(_le_turn_events(t, calls, fates, bodies, perm))
+        for i, fate in enumerate(fates):
+            if fate == "late":
+                late.append((t, calls[i], rng.choice(_LOW_ENTROPY_BODIES)))
+        total_calls += k
+    evs.append(_ab_user(n_turns + 1, "tail"))
+    for t, call, body in late:
+        evs.append(_le_result_event(n_turns + 1, t, call, body))
+    return evs, total_calls
+
+
+def _le_check_dp(
+    sid: str,
+    raw: tuple[Message, ...],
+    out: tuple[Message, ...],
+    evs: list[NewEvent],
+    op_mode: str,
+    boot_mode: str,
+) -> None:
+    if op_mode != "with_op" or boot_mode != "no_boot":
+        return
+    committed_ops = [
+        str(e.payload["operation_id"])
+        for e in evs
+        if e.event_type == EventType.TOOL_RESULT
+    ]
+    tool_indices = [j for j, m in enumerate(raw) if m.role == "tool"]
+    owners_a = {
+        j: next(
+            a_idx
+            for a_idx, am in enumerate(raw)
+            if am.role == "assistant"
+            and any(c.operation_id == op for c in am.tool_calls)
+        )
+        for j, op in zip(tool_indices, committed_ops, strict=True)
+    }
+    assert _indel(raw, out) == _exact_min_indel_dp(raw, owners_a), sid
+
+
+def _le_verify(
+    sid: str,
+    raw: tuple[Message, ...],
+    out: tuple[Message, ...],
+    boot: tuple[Message, ...],
+    total_calls: int,
+) -> None:
+    _validate_all_protocols(out)
+    boot_end = 1 + len(boot)
+    for b_i in range(1, boot_end):
+        assert out[b_i] is raw[b_i], f"{sid} bootstrap mutated"
+    in_real = sorted(
+        (m.name or "", m.content or "")
+        for m in raw[boot_end:]
+        if m.role == "tool"
+    )
+    out_real = sorted(
+        (m.name or "", m.content or "")
+        for m in out[boot_end:]
+        if m.role == "tool" and m.content != INTERRUPTED_TOOL_RESULT
+    )
+    assert in_real == out_real, f"{sid} real results altered"
+    n_slots = sum(
+        len(m.tool_calls) for m in out[boot_end:] if m.role == "assistant"
+    )
+    assert n_slots == total_calls
+
+
+async def test_low_entropy_outputs_differential_idempotency_and_dp(
+    tmp_path: Path, caplog: Any
+) -> None:
+    """Low-entropy repeated outputs ('', 'ok', 'done', '{}') preserve I1-I6."""
+    import logging
+
+    reg = ToolProvenanceRegistry(max_sessions=2048)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    sql = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "low_entropy.db")), reg
+    )
+    rng = random.Random(2026)
+    caplog.set_level(logging.WARNING)
+    configs = itertools.product(
+        ("with_op", "no_op"), ("no_boot", "boot"), ("reuse", "unique")
+    )
+    cases = 0
+    try:
+        for op_mode, boot_mode, cid_mode in configs:
+            for _trial in range(80):
+                cases += 1
+                sid = f"s_le_{cases}"
+                st = sql if cases % 15 == 0 else mem
+                evs, total_calls = _le_random_case(rng, op_mode, cid_mode)
+                ep, sq, _ = await st.attach_writer(sid, force=True)
+                await st.append(sid, ep, sq + 1, evs)
+                boot = _le_boot(boot_mode)
+                proj = ProjectionState(
+                    session_id=sid,
+                    config=LoopConfig(
+                        system_prompt="sys", bootstrap_messages=boot
+                    ),
+                    tools=(),
+                    turn=99,
+                )
+                proj.seed(await st.load_surface(sid))
+                raw = proj.project(turn=99, step=1).request.messages
+                out = pair_with_provenance(sid, raw, registry=reg)
+                caplog.clear()
+                out2 = pair_with_provenance(sid, out, registry=reg)
+                out3 = pair_with_provenance(sid, out2, registry=reg)
+                assert out2 is out, f"{sid} pass2 not identity"
+                assert out3 is out, f"{sid} pass3 not identity"
+                assert not caplog.records, f"{sid} unexpected warnings"
+                _le_verify(sid, raw, out, boot, total_calls)
+                _le_check_dp(sid, raw, out, evs, op_mode, boot_mode)
+                reg.evict(sid)
+    finally:
+        await sql.close()
+    assert cases == 640
+
+
+def _all_ok_events(op_mode: str, fates: tuple[str, ...]) -> list[NewEvent]:
+    evs: list[NewEvent] = []
+    late: list[tuple[int, dict[str, Any]]] = []
+    for t, fate in enumerate(fates, start=1):
+        call = _le_call(t, 1, 0, op_mode, "reuse")
+        bodies = ["ok"] if fate == "sync" else []
+        perm = (0,) if fate == "sync" else ()
+        evs.extend(_le_turn_events(t, [call], (fate,), bodies, perm))
+        if fate == "late":
+            late.append((t, call))
+    evs.append(_ab_user(4, "u4"))
+    for t, call in late:
+        evs.append(_le_result_event(4, t, call, "ok"))
+    return evs
+
+
+async def test_all_identical_ok_three_turn_exhaustive(tmp_path: Path) -> None:
+    """All 3-turn sync/late combinations where every tool returns 'ok'."""
+    del tmp_path
+    reg = ToolProvenanceRegistry(max_sessions=256)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    cases = 0
+    combos = itertools.product(
+        ("with_op", "no_op"),
+        ("no_boot", "boot"),
+        itertools.product(("sync", "late"), repeat=3),
+    )
+    for op_mode, boot_mode, fates in combos:
+        if "late" not in fates:
+            continue
+        cases += 1
+        sid = f"s_allok_{cases}"
+        ep, sq, _ = await mem.attach_writer(sid, force=True)
+        await mem.append(sid, ep, sq + 1, _all_ok_events(op_mode, fates))
+        boot = _le_boot(boot_mode)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+            tools=(),
+            turn=5,
+        )
+        proj.seed(await mem.load_surface(sid))
+        raw = proj.project(turn=5, step=1).request.messages
+        out = pair_with_provenance(sid, raw, registry=reg)
+        assert pair_with_provenance(sid, out, registry=reg) is out, sid
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 3 + len(boot) // 2
+        assert all(out[pos + 1].content == "ok" for pos in asst_pos), sid
+        reg.evict(sid)
+    assert cases == 28
