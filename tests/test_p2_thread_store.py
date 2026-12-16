@@ -905,7 +905,8 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
         try:
             from nika.storage import turn_projection_store as tps
 
-            orig_read = tps.read_task_projection_sync
+            spied_tps: Any = tps
+            orig_read = spied_tps.read_task_projection_sync
             fired = {"hit": False}
 
             def _spy_events(conn: sqlite3.Connection, task: Any, *, after_seq: int = 0) -> Any:
@@ -933,7 +934,6 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
                         other.close()
                 return orig_read(conn, task, after_seq=after_seq)
 
-            spied_tps: Any = tps
             spied_tps.read_task_projection_sync = _spy_events
             try:
                 body = (
@@ -1217,14 +1217,14 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
 
             from nika.web import http_client_api as hca
 
+            spied_hca: Any = hca
             threads_seen: set[int] = set()
-            orig_win = hca.read_projected_window_sync
+            orig_win = spied_hca.read_projected_window_sync
 
             def _spy_win(*a: Any, **k: Any) -> Any:
                 threads_seen.add(threading.get_ident())
                 return orig_win(*a, **k)
 
-            spied_hca: Any = hca
             spied_hca.read_projected_window_sync = _spy_win
             loop_tid = threading.get_ident()
             tick_max = 0.0
@@ -1363,7 +1363,8 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
             # Writer can commit on ledger thread while WAL snapshot is open.
             from nika.web import http_client_api as hca
 
-            orig_win2 = hca.read_projected_window_sync
+            spied_hca2: Any = hca
+            orig_win2 = spied_hca2.read_projected_window_sync
             wrote = threading.Event()
             can_finish = threading.Event()
 
@@ -1373,7 +1374,6 @@ async def test_blind_wal_history_snapshot_does_not_hold_writer_lock(
                     can_finish.wait(timeout=5)
                 return orig_win2(*a, **k)
 
-            spied_hca2: Any = hca
             spied_hca2.read_projected_window_sync = _slow_tasks
             hist_task = asyncio.create_task(
                 client.get("/api/threads/web:nl/history")
