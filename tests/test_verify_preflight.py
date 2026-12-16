@@ -193,7 +193,16 @@ def test_verify_renders_localized_bits_baseline_when_present(
         "severity": "violation",
     }
     scan_file = tmp_path / "scan.json"
-    scan_file.write_text(json.dumps({"results": [known], "scan_errors": [], "summary": {"files_scanned": 1}}), encoding="utf-8")
+    scan_file.write_text(
+        json.dumps(
+            {
+                "results": [known],
+                "scan_errors": [],
+                "summary": {"files_scanned": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
     _write_executable(bits_stub, f'cat "{scan_file}"\nexit 1\n')
     proc = _run_verify(
         venv_bin,
@@ -333,7 +342,14 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "severity": "violation",
     }
     (amp_root / "bits-baseline.json").write_text(
-        json.dumps({"results": [baseline_violation], "scan_errors": [], "summary": {"files_scanned": 1}}), encoding="utf-8"
+        json.dumps(
+            {
+                "results": [baseline_violation],
+                "scan_errors": [],
+                "summary": {"files_scanned": 1},
+            }
+        ),
+        encoding="utf-8",
     )
     _write_executable(
         amp_root / ".venv" / "bin" / "python", "/usr/bin/env true"
@@ -388,7 +404,14 @@ def test_verify_bits_baseline_handles_ampersand_root_and_line_drift(
         "range": {"start": {"line": 3, "column": 81}},
     }
     bits_out.write_text(
-        json.dumps({"results": [shifted, new_violation], "scan_errors": [], "summary": {"files_scanned": 1}}), encoding="utf-8"
+        json.dumps(
+            {
+                "results": [shifted, new_violation],
+                "scan_errors": [],
+                "summary": {"files_scanned": 1},
+            }
+        ),
+        encoding="utf-8",
     )
     proc2 = subprocess.run(
         ["bash", str(amp_root / "scripts" / "verify.sh")],
