@@ -658,7 +658,10 @@ async def test_prefix_repeating_tool_name_chunks_accumulate_verbatim(
             specialist="coder",
         )
         seq = 0
-        for idx, chunks in ((0, ("re", "re", "ad")), (1, ("mcp__", "mcp__read"))):
+        for idx, chunks in (
+            (0, ("re", "re", "ad")),
+            (1, ("mcp__", "mcp__read")),
+        ):
             for chunk in chunks:
                 seq += 1
                 bridge.publish(
@@ -743,7 +746,12 @@ async def test_full_queue_interleaved_tools_and_close_keep_tail_bounded_tasks(
                 step=1,
                 attempt=1,
                 kind=PreviewKind.DELTA,
-                delta={"channel": "tool_call", "index": 0, "name_delta": "read", "arguments_delta": "{"},
+                delta={
+                    "channel": "tool_call",
+                    "index": 0,
+                    "name_delta": "read",
+                    "arguments_delta": "{",
+                },
             )
         )
         await asyncio.wait_for(entered.wait(), timeout=2.0)
@@ -803,14 +811,18 @@ async def test_full_queue_interleaved_tools_and_close_keep_tail_bounded_tasks(
 
         rows = await ledger.list_output_events(task.thread_key, limit=10000)
         assert rows, "no events persisted"
-        assert any(r.kind == "step" and r.payload.get("step") == 99 for r in rows), (
+        assert any(
+            r.kind == "step" and r.payload.get("step") == 99 for r in rows
+        ), (
             "tail event published before flush() was lost!",
             rows[-1].payload if rows else None,
         )
         tool_texts: dict[int, list[str]] = {0: [], 1: []}
         for r in rows:
             if r.kind == "step" and r.payload.get("channel") == "tool_call":
-                tool_texts[int(r.payload["index"])].append(str(r.payload["args_delta"]))
+                tool_texts[int(r.payload["index"])].append(
+                    str(r.payload["args_delta"])
+                )
         assert "".join(tool_texts[0]).endswith("a" * 3000)
         assert "".join(tool_texts[1]) == "b" * 3000
     finally:
