@@ -245,6 +245,9 @@ _MEASURE_JS = r"""
   const kbdVisible = kbdHint ? getComputedStyle(kbdHint).display !== 'none' && kbdHint.getBoundingClientRect().width > 0 : false;
   return {
     nav: rect('#mobileNavBtn'), newBtn: rect('#mobileNewBtn'),
+    mCtxHud: rect('#mCtxHudBtn'),
+    turnActionBtn: rect('.turn-actions button'),
+    moreBtn: rect('#agentBar .agent-bar-more'),
     mode, stop, stopGap,
     inputWrap: rect('.composer-input-wrap'),
     invisibleHot, actionContrast, actionDebug,
@@ -410,6 +413,8 @@ def test_wave2_n6_n7_dom_invariants_mobile_and_desktop() -> None:
     assert m["stopGap"] is not None and m["stopGap"] >= 12, m["stopGap"]
     assert m["inputWrap"] and m["inputWrap"]["w"] >= 200, m["inputWrap"]
     assert m["kbdVisible"] is False
+    assert m["mCtxHud"] and m["mCtxHud"]["w"] >= 44 and m["mCtxHud"]["h"] >= 44, m["mCtxHud"]
+    assert m["turnActionBtn"] and m["turnActionBtn"]["h"] >= 32, m["turnActionBtn"]
     assert not m["dashTitle"].lstrip().startswith("{"), m["dashTitle"]
     assert out["routeQuery"] == T2, out["routeQuery"]
     assert out["mobileBanner"]["top"] >= 0 and out["mobileBanner"]["bottom"] <= 844, out["mobileBanner"]
@@ -418,6 +423,7 @@ def test_wave2_n6_n7_dom_invariants_mobile_and_desktop() -> None:
     d = out["desktop"]
     assert d["actionContrast"] is not None and d["actionContrast"] >= 4.5, (d["actionContrast"], d["actionDebug"])
     assert d["topbarIconsMissingAria"] == 0, d["topbarIconsMissingAria"]
+    assert d["moreBtn"] and d["moreBtn"]["w"] >= 32 and d["moreBtn"]["h"] >= 32, d["moreBtn"]
     assert d["promptNavAria"], "promptNavBtn missing aria-label"
     assert not d["dashTitle"].lstrip().startswith("{"), d["dashTitle"]
 

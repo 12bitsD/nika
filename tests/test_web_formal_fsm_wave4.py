@@ -683,3 +683,80 @@ def test_n5_round21_board_title_strips_message_context_envelope() -> None:
     )
     assert "[MessageContext]" not in out["shown"]
     assert out["shown"].startswith("修复审批队列覆盖问题")
+
+
+# ---------------------------------------------------------------------------
+# Round 2.2 final convergence: DB card-agent status priority + touch targets
+# ---------------------------------------------------------------------------
+
+
+async def test_n5_round22_card_agents_prioritize_waiting_and_blocked_over_queued(
+    tmp_path,
+) -> None:
+    from nika.contracts import ReportStatus, TaskKind, TaskStatus
+    from nika.runtime.dispatch_view import build_card_agents
+    from nika.storage.ledger_records import ChildTaskSpec
+    from tests.support import scheduler_stack
+
+    async with scheduler_stack(tmp_path) as st:
+        tk = "web:round22_prio"
+        await st.ledger.ensure_thread(thread_key=tk, source="web")
+        root = await st.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None, origin_event_id="ev_r", origin_call_id=None,
+                thread_key=tk, kind=TaskKind.INGRESS, specialist="main", depth=0, prompt="root",
+            )
+        )
+        await st.ledger.mark_task_running(root.task_id)
+        task_a = await st.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=root.task_id, origin_event_id="ev_a", origin_call_id="c_a",
+                thread_key=tk, kind=TaskKind.DISPATCH, specialist="eval", depth=0, prompt="任务A 待拍板",
+            )
+        )
+        await st.ledger.mark_task_running(task_a.task_id)
+        await st.ledger.record_report(task_a.task_id, ReportStatus.NEED_DECISION, "请拍板")
+        await st.ledger.set_task_status(task_a.task_id, TaskStatus.NEED_DECISION)
+        # Newer dispatch B on the SAME specialist is queued behind A.
+        task_b = await st.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=root.task_id, origin_event_id="ev_b", origin_call_id="c_b",
+                thread_key=tk, kind=TaskKind.DISPATCH, specialist="eval", depth=0, prompt="任务B 排队",
+            )
+        )
+        agents_raw = {str(t.specialist): t for t in await st.ledger.get_card_agents(tk)}
+        assert agents_raw["eval"].status == TaskStatus.NEED_DECISION
+        payload = {a["specialist"]: a for a in await build_card_agents(st.ledger, tk, focus="main")}
+        assert payload["eval"]["status"] == "need_decision"
+        assert payload["eval"].get("local_queued_count", 0) >= 1
+        assert task_b.task_id != payload["eval"]["task_id"]
+
+        # After A is decided and finishes, B (queued) becomes the active status;
+        # once B runs, running > done.
+        await st.ledger.record_report(task_a.task_id, ReportStatus.DONE, "已拍板完成")
+        await st.ledger.settle_delivered(task_a.task_id, "fm_a", "ok")
+        payload2 = {a["specialist"]: a for a in await build_card_agents(st.ledger, tk, focus="main")}
+        assert payload2["eval"]["status"] == "queued"
+        await st.ledger.mark_task_running(task_b.task_id)
+        await st.ledger.set_task_status(task_b.task_id, TaskStatus.BLOCKED)
+        payload3 = {a["specialist"]: a for a in await build_card_agents(st.ledger, tk, focus="main")}
+        assert payload3["eval"]["status"] == "blocked"
+
+
+def test_n5_round22_agent_bar_keeps_waiting_when_new_dispatch_queued_live() -> None:
+    out = run_web_module(
+        f"import {{ AgentBar }} from '{STATIC_URI}agent_bar.js';\n"
+        "const host = new FakeEl();\n"
+        "const bar = new AgentBar(fakeDoc, host, { onFocus() {} });\n"
+        "bar.load({ focus_specialist: 'main', thread_key: 'web:t1', agents: [\n"
+        "  { specialist: 'eval', status: 'need_decision', task_id: 'tA', session_id: 's1' },\n"
+        "] });\n"
+        "bar.applyEvent({ kind: 'task_started', thread_key: 'web:t1', task_id: 'tB', specialist: 'eval', seq: 2, payload: { kind: 'dispatch', status: 'queued' } });\n"
+        "bar.applySync({ state: 'queued', queue_position: 1 }, { thread_key: 'web:t1', task_id: 'tB', specialist: 'eval', seq: 3 });\n"
+        "const st = bar.agents.get('eval');\n"
+        "const btn = host.children.find((c) => c.dataset?.agent === 'eval');\n"
+        "bar.dispose?.();\n"
+        "process.stdout.write(JSON.stringify({ st, label: btn?.textContent || '' }));"
+    )
+    assert out["st"] == "waiting"
+    assert "待拍板" in out["label"]

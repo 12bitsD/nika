@@ -383,6 +383,13 @@ export class AgentBar {
       if (status === 'done' && this.hasWaiting(ev.specialist)) {
         status = 'waiting';
       }
+      if (
+        (status === 'queued' || status === 'running') &&
+        this.agents.get(ev.specialist) === 'waiting' &&
+        this.hasWaiting(ev.specialist)
+      ) {
+        status = 'waiting';
+      }
       const keepWaiting = this.agents.get(ev.specialist) === 'waiting'
         && (ev.kind === 'step' || ev.kind === 'text_delta');
       if (
@@ -613,7 +620,9 @@ export class AgentBar {
       if (payload.state === 'running' || isResumePayload(payload)) {
         this.clearWaiting(spec, syncTid || payload.approval_id || '');
         if (this.allowsLiveStatus(spec, ev)) {
-          this.agents.set(spec, 'running');
+          if (!(this.agents.get(spec) === 'waiting' && this.hasWaiting(spec))) {
+            this.agents.set(spec, 'running');
+          }
           const prev = this.presence.get(spec) || {};
           this.presence.set(spec, { ...prev, busyElsewhere: false });
         }
