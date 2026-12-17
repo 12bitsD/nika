@@ -43,6 +43,7 @@ class PendingProjection:
     """Computed projection awaiting asynchronous read-through persistence."""
 
     thread_key: str
+    thread_epoch: str
     task_id: str
     task_updated_at: str
     is_terminal: bool
@@ -143,9 +144,19 @@ def _read_thread_visible_events(
     return [_event_wire_dict(e) for e in compact_history_events(kept)]
 
 
-def _pending_for(task: TaskRecord, built: BuiltProjection) -> PendingProjection:
+def _thread_epoch_sync(conn: sqlite3.Connection, thread_key: str) -> str:
+    row = conn.execute(
+        "SELECT epoch FROM threads WHERE thread_key = ?", (thread_key,)
+    ).fetchone()
+    return str(row["epoch"] or "") if row is not None else ""
+
+
+def _pending_for(
+    task: TaskRecord, built: BuiltProjection, thread_epoch: str
+) -> PendingProjection:
     return PendingProjection(
         thread_key=task.thread_key,
+        thread_epoch=thread_epoch,
         task_id=task.task_id,
         task_updated_at=task.updated_at,
         is_terminal=task.status in TASK_TERMINAL_STATUSES,
@@ -160,13 +171,14 @@ def _load_or_build_task(
     proj_row: Any,
     max_seq: int,
     pending: list[PendingProjection],
+    thread_epoch: str,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     terminal = task.status in TASK_TERMINAL_STATUSES
     if proj_row is not None:
         proj_terminal = bool(proj_row["is_terminal"])
         proj_last_seq = int(proj_row["last_seq"])
         fresh_stamp = str(proj_row["task_updated_at"]) == task.updated_at
-        if fresh_stamp and proj_last_seq >= max_seq and (
+        if fresh_stamp and proj_last_seq == max_seq and (
             (terminal and proj_terminal) or (not terminal and not proj_terminal)
         ):
             turn = json.loads(str(proj_row["turn_json"]))
@@ -213,7 +225,7 @@ def _load_or_build_task(
     events, parent_spec = read_task_projection_sync(conn, task)
     built = build_task_projection(task, events, parent_specialist=parent_spec)
     if terminal or len(events) >= _ACTIVE_CHECKPOINT_MIN_EVENTS:
-        pending.append(_pending_for(task, built))
+        pending.append(_pending_for(task, built, thread_epoch))
     return built.turn, built.events
 
 
@@ -298,7 +310,7 @@ def read_projected_window_sync(
             str(live_by_id[tid]["updated_at"]) == str(r["task_updated_at"])
             and str(live_by_id[tid]["status"])
             in ("done", "failed", "interrupted", "blocked")
-            and int(r["last_seq"]) >= int(live_by_id[tid]["max_seq"] or 0)
+            and int(r["last_seq"]) == int(live_by_id[tid]["max_seq"] or 0)
             for r in proj_rows
             for tid in (str(r["task_id"]),)
         )
@@ -336,6 +348,7 @@ def read_projected_window_sync(
         ).fetchall()
     tasks = [_row_to_task(r) for r in task_rows]
     max_seqs = _task_max_seqs(conn, thread_key, [t.task_id for t in tasks])
+    thread_epoch = _thread_epoch_sync(conn, thread_key)
     turns = []
     events = []
     for task in tasks:
@@ -346,6 +359,7 @@ def read_projected_window_sync(
             by_task.get(task.task_id),
             max_seqs.get(task.task_id, 0),
             pending,
+            thread_epoch,
         )
         turns.append(turn)
         events.extend(task_evs)
@@ -366,14 +380,20 @@ def read_projected_window_sync(
 def persist_pending_projections_sync(
     conn: sqlite3.Connection, items: Sequence[PendingProjection]
 ) -> int:
-    """Write read-through projections; skip if the task has moved on."""
+    """Write read-through projections; skip if the task or thread epoch moved on."""
     written = 0
     for item in items:
         cur = conn.execute(
-            "SELECT updated_at, status FROM tasks WHERE task_id = ?",
+            "SELECT t.updated_at, t.status, "
+            "(SELECT epoch FROM threads WHERE thread_key = t.thread_key) AS epoch "
+            "FROM tasks t WHERE t.task_id = ?",
             (item.task_id,),
         ).fetchone()
-        if cur is None or str(cur["updated_at"]) != item.task_updated_at:
+        if (
+            cur is None
+            or str(cur["updated_at"]) != item.task_updated_at
+            or str(cur["epoch"] or "") != item.thread_epoch
+        ):
             continue
         terminal_now = str(cur["status"]) in (
             "done",
@@ -428,6 +448,7 @@ def read_older_open_tasks_sync(
     ).fetchall()
     turns: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
+    thread_epoch = _thread_epoch_sync(conn, thread_key)
     for row in rows:
         if str(row["task_id"]) in existing_ids:
             continue
@@ -455,7 +476,13 @@ def read_older_open_tasks_sync(
             (thread_key, task.task_id),
         ).fetchone()
         turn, task_evs = _load_or_build_task(
-            conn, thread_key, task, proj_row, int(max_row[0] or 0) if max_row else 0, pending
+            conn,
+            thread_key,
+            task,
+            proj_row,
+            int(max_row[0] or 0) if max_row else 0,
+            pending,
+            thread_epoch,
         )
         turns.append(turn)
         events.extend(task_evs)
@@ -566,6 +593,7 @@ def read_incremental_sync(
 
     if delta_tids:
         max_seqs = _task_max_seqs(conn, thread_key, delta_tids)
+        thread_epoch = _thread_epoch_sync(conn, thread_key)
         marks = ",".join("?" for _ in delta_tids)
         task_rows = conn.execute(
             "SELECT t.*, p.is_terminal AS proj_term, p.task_updated_at AS proj_stamp, "
@@ -592,7 +620,7 @@ def read_incremental_sync(
                 )
                 turn, full_evs = _load_or_build_task(
                     conn, thread_key, task, proj_row,
-                    max_seqs.get(task.task_id, 0), pending,
+                    max_seqs.get(task.task_id, 0), pending, thread_epoch,
                 )
                 turns_by_id[task.task_id] = turn
                 replace_events[task.task_id] = full_evs
@@ -611,7 +639,7 @@ def read_incremental_sync(
                 )
                 turn, _ = _load_or_build_task(
                     conn, thread_key, task, proj_row,
-                    max_seqs.get(task.task_id, 0), pending,
+                    max_seqs.get(task.task_id, 0), pending, thread_epoch,
                 )
                 f_seq, l_seq, started_at, started = _active_turn_context_sync(
                     conn, thread_key, task.task_id

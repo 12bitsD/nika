@@ -192,12 +192,15 @@ async def test_b3_restore_rotates_epoch_and_reindexes_projections(
     con = sqlite3.connect(str(dbp))
     con.row_factory = sqlite3.Row
     try:
+        from datetime import datetime, timedelta
+
         t2 = dict(
             con.execute(
                 "SELECT * FROM tasks WHERE thread_key='web:rw' ORDER BY rowid DESC LIMIT 1"
             ).fetchone()
         )
-        t2["created_at"] = "2026-12-17T00:00:02+00:00"
+        base_ts = datetime.fromisoformat(str(t2["created_at"]))
+        t2["created_at"] = (base_ts + timedelta(seconds=1)).isoformat()
         con.execute("BEGIN IMMEDIATE")
         con.execute(
             "DELETE FROM tasks WHERE task_id=?", (t2["task_id"],)
@@ -211,8 +214,8 @@ async def test_b3_restore_rotates_epoch_and_reindexes_projections(
         ).fetchone()[0]
         t3_row = dict(t2)
         t3_row["task_id"] = "t3_new"
-        t3_row["created_at"] = "2026-12-17T00:00:05+00:00"
-        t3_row["updated_at"] = "2026-12-17T00:00:05+00:00"
+        t3_row["created_at"] = (base_ts + timedelta(seconds=4)).isoformat()
+        t3_row["updated_at"] = (base_ts + timedelta(seconds=4)).isoformat()
         cols = [k for k in t3_row if k != "rowid"]
         con.execute(
             f"INSERT INTO tasks({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
@@ -374,3 +377,63 @@ def test_p2_2_restore_refuses_when_daemon_or_db_handle_is_live(
     )
     assert res.returncode != 0
     assert "running" in (res.stderr + res.stdout).lower()
+
+
+async def test_b5_stage2_purge_drops_concurrent_read_through_backfill(
+    tmp_path: Path,
+) -> None:
+    """Stage-2 purge must not be undone by an in-flight read-through backfill."""
+    from nika.storage.turn_projection_store import read_projected_window_sync
+
+    ledger = NikaLedger(tmp_path / "b5.db")
+    bus = OutputEventBus(ledger)
+    tk = "web:b5_purge"
+    secret = "PURGED_SECRET_PAYLOAD_9f3a"
+    c = await _client(ledger, bus)
+    try:
+        t = await _seed(ledger, tk, "purge me", 1, terminal=False)
+        await ledger.mark_task_running(t.task_id)
+        await ledger.append_output_events_batch(
+            thread_key=tk,
+            task_id=t.task_id,
+            session_id=t.session_id,
+            specialist="main",
+            items=[
+                ("text_delta", {"delta": secret}),
+                ("final", {"text": secret}),
+            ],
+        )
+        await ledger.settle_delivered(t.task_id, "m_purge", "done")
+        # Ensure a clean slate so the next /history read computes a pending projection.
+        await ledger._run_write(
+            lambda conn: conn.execute(
+                "DELETE FROM turn_projections WHERE thread_key = ?", (tk,)
+            )
+        )
+
+        _, pending = await ledger.read_snapshot_locked(
+            lambda conn, _a: read_projected_window_sync(conn, tk, turn_limit=40).pending
+        )
+        assert pending, "expected a read-through projection to be pending"
+        assert any(secret in str(p.built.events) for p in pending)
+
+        # Stage-2 purge runs BEFORE the async read-through write lands.
+        await ledger.delete_thread_search_and_events(tk, [])
+        ledger.schedule_projection_persistence(pending)
+        await ledger.drain_projection_tasks()
+
+        leaked = await ledger._submit(
+            lambda: ledger._conn.execute(
+                "SELECT COUNT(*) FROM turn_projections WHERE thread_key = ? "
+                "AND (events_json LIKE ? OR turn_json LIKE ?)",
+                (tk, f"%{secret}%", f"%{secret}%"),
+            ).fetchone()[0]
+        )
+        assert leaked == 0, "purged projection was resurrected by read-through backfill"
+
+        r = await c.get(f"/api/threads/{tk}/history")
+        assert r.status_code == 200
+        assert secret not in r.text
+    finally:
+        await c.aclose()
+        await ledger.close()
