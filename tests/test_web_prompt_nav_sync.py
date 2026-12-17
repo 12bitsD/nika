@@ -4832,3 +4832,91 @@ process.stdout.write(JSON.stringify({
     )
     assert out["sameView"] is True
     assert out["domReady"] is True
+
+
+def test_reload_current_epoch_switch_older_db_with_sse_ahead_resets() -> None:
+    """R15-1: E1 snapshot 100 (T1@100) + SSE pushes T2 to 150 while
+    historyMeta stays 100; server swaps to E2@120; reloadCurrent() must treat
+    base as 150 (prevSessionSeq) and reset the feed."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'old q', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 95, last_seq: 100,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 100, turns: [t1], events: [] });
+await p0;
+await settle();
+const oldView = w.feed.turns.get('T1');
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({ data: JSON.stringify({
+  seq: 150, thread_key: TK, kind: 'text_delta', task_id: 'T2',
+  session_id: 'S_main', specialist: 'main', payload: { step: 1, delta: 'old live' },
+}) });
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 120,
+  turns: [{ ...t1, prompt: 'new db q', last_seq: 120 }], events: [],
+});
+await p1;
+await settle();
+const newView = w.feed.turns.get('T1');
+process.stdout.write(JSON.stringify({
+  replaced: newView !== oldView,
+  lastSeq: newView?.lastSeq || 0,
+  hasT2: w.feed.turns.has('T2'),
+}));
+"""
+    )
+    assert out["replaced"] is True
+    assert out["lastSeq"] == 120
+    assert out["hasT2"] is False
+
+
+def test_same_epoch_rewind_below_live_cursor_triggers_full_reload() -> None:
+    """R15-2: same epoch E1@500, SSE pushes live cursor to 550, then /history
+    returns E1@520 (< 550 baseline) due to /rewind. Must full reload."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'old q', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 500, turns: [t1], events: [] });
+await p0;
+await settle();
+const oldView = w.feed.turns.get('T1');
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({ data: JSON.stringify({
+  seq: 550, thread_key: TK, kind: 'text_delta', task_id: 'T2',
+  session_id: 'S_main', specialist: 'main', payload: { step: 1, delta: ' live' },
+}) });
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E1', latest_seq: 520,
+  turns: [{ ...t1, prompt: 'rewound q', last_seq: 520 }], events: [],
+});
+await p1;
+await settle();
+const newView = w.feed.turns.get('T1');
+process.stdout.write(JSON.stringify({
+  replaced: newView !== oldView,
+  lastSeq: newView?.lastSeq || 0,
+  hasT2: w.feed.turns.has('T2'),
+}));
+"""
+    )
+    assert out["replaced"] is True
+    assert out["lastSeq"] == 520
+    assert out["hasT2"] is False

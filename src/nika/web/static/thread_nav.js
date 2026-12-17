@@ -1266,9 +1266,16 @@ export class ThreadNavigator {
     // Applied cursor at request start: a response head below this is a true
     // server-side rollback; a response head >= this with a live view ahead is
     // merely an in-flight lagging snapshot.
+    // Only same-thread reloads carry the previous live cursor; thread switches
+    // must not inherit the old thread's seq into the new thread's baseline.
+    const sameThreadPrevSeq = session?.threadKey === tk
+      ? Number(prevSessionSeq) || 0
+      : 0;
+    // Fallback baseline for direct handler calls: do NOT read live
+    // session.lastSeq (SSE may have advanced it after the request started).
     const requestBaseSeq = () => Math.max(
       Number(feed?.historyMeta?.latestSeq) || 0,
-      Number(session?.lastSeq) || 0,
+      sameThreadPrevSeq,
     );
     return {
       requestBaseSeq,
@@ -1364,9 +1371,33 @@ export class ThreadNavigator {
         const baseSeqAtRequest = baseSeqArg === null || baseSeqArg === undefined
           ? Number(requestBaseSeq())
           : Number(baseSeqArg) || 0;
+        // Same-epoch /rewind: snapshot head fell below the pre-request live
+        // cursor AND the turn set/rows actually regressed (a purely lagging
+        // snapshot only trails the live view without dropping or rewriting
+        // turns ahead of its head).
+        const snapshotIds = new Set(
+          (data.turns || []).map((t) => t?.task_id).filter(Boolean),
+        );
+        const sameEpochTurnRegression = Boolean(
+          latestSeq > 0
+          && latestSeq < baseSeqAtRequest
+          && (
+            [...new Set(feed?.turns?.values?.() || [])].some((v) => {
+              const id = v?.key || v?.taskId;
+              return Boolean(id)
+                && !snapshotIds.has(id)
+                && (Number(v.lastSeq) || 0) > latestSeq;
+            })
+            || (data.turns || []).some((t) => {
+              const v = t?.task_id && feed?.turns?.get(t.task_id);
+              const tSeq = Number(t?.last_seq) || 0;
+              return Boolean(v) && tSeq > (Number(v.lastSeq) || 0);
+            })
+          ),
+        );
         const rewound = !retired && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
-          || (epochSwitched && latestSeq < baseSeqAtRequest)
+          || (latestSeq > 0 && latestSeq < baseSeqAtRequest && (epochSwitched || sameEpochTurnRegression))
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
           || perTurnRegressed
         );
