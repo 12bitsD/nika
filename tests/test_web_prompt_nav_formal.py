@@ -1461,7 +1461,11 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
         (
             (
                 "mutant_Z1_rewind_uses_global_thread_seq",
-                ("I22_snapshot_forced_view_reset", "I7_reading_reset_to_pinned"),
+                (
+                    "I22_snapshot_forced_view_reset",
+                    "I7_reading_reset_to_pinned",
+                    "I8_shell_approval_missing",
+                ),
             ),
             (
                 "mutant_Z2_replay_without_watermark_guard",
@@ -1481,7 +1485,7 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
             ),
             (
                 "mutant_Z6_live_event_behind_view_cursor",
-                ("I20_idempotent_replay",),
+                ("I20_idempotent_replay", "I21_waiting_and_active_overlap"),
             ),
         ),
     )
