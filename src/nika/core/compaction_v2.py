@@ -411,11 +411,7 @@ class _HandleScanner:
                 )
                 if is_error or missing or status in _TERMINAL_JOB_STATUSES:
                     self.closed_jobs.add(jid)
-            elif jid and action == "logs":
-                parsed = _parse_json_args(text)
-                status = str(parsed.get("status") or "").lower()
-                if status in _TERMINAL_JOB_STATUSES:
-                    self.closed_jobs.add(jid)
+
         job_matches = [m.group(1) for m in _JOB_OPEN_RE.finditer(text)]
         if not job_matches:
             job_matches = [m.group(1) for m in _JOB_JSON_RE.finditer(text)]
