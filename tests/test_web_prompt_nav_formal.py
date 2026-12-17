@@ -1366,7 +1366,10 @@ def _run_real_bfs(
             }
         return cast(dict[str, Any], json.loads(proc.stdout)[0])
 
-    with ThreadPoolExecutor(max_workers=min(8, max(1, len(variants)))) as pool:
+    # Each variant is a full Node BFS: 8 parallel workers peaked at ~2.4GB and
+    # got OOM-killed under a 2GB sandbox/CI cap. Two at a time keeps the peak
+    # under ~1.2GB and the whole formal file inside ~3 minutes.
+    with ThreadPoolExecutor(max_workers=min(2, max(1, len(variants)))) as pool:
         return list(pool.map(run_one, variants))
 
 
