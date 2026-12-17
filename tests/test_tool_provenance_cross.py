@@ -3922,9 +3922,9 @@ async def test_pairing_2000_misaligned_blocks_bounded_work(
         calls["matches"] += 1
         return orig_matches(cls, calls_tc, step)
 
-    def _count_align(self: Any, m: Any) -> Any:
+    def _count_align(self: Any, m: Any, *args: Any, **kwargs: Any) -> Any:
         calls["align"] += 1
-        return orig_align(self, m)
+        return orig_align(self, m, *args, **kwargs)
 
     monkeypatch.setattr(
         tp_mod._SessionToolIndex,
@@ -4183,7 +4183,8 @@ async def test_fast_align_never_skips_middle_rejected_block() -> None:
     committed = await store.load_recovery(sid)
     # Live index saw the rejection (attempts=[T1,T3]); surface-only projection
     # kept T2's tool_calls (blocks=[T1,T2,T3]).
-    assert reg.get(sid) is not None and len(reg.get(sid)._attempts) == 2  # type: ignore[union-attr]
+    live = reg.get(sid)
+    assert live is not None and len(live._attempts) == 2
     proj = ProjectionState(
         session_id=sid, config=LoopConfig(system_prompt="sys"), tools=(), turn=5
     )
@@ -4367,3 +4368,211 @@ async def test_pairing_2000_noop_half_interrupted_bounded_work(
     assert second is first
     assert calls["matches"] <= n_turns * 20
     assert elapsed < 0.05, f"took {elapsed:.3f}s, matches={calls['matches']}"
+
+
+# ---------------------------------------------------------------------------
+# 18. Round-15 review: conversational bootstrap (with user), prefix_end base,
+# and leading rejected block vs non-adjacent late result.
+# ---------------------------------------------------------------------------
+
+
+def _r15_user(t: int, text: str) -> NewEvent:
+    return NewEvent(
+        EventType.USER_MESSAGE,
+        t,
+        1,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "input_id": f"in_{t}",
+            "message": {"role": "user", "content": text},
+        },
+    )
+
+
+def _r15_asst(t: int, cid: str = "call_0", op: str = "") -> NewEvent:
+    call: dict[str, str] = {"call_id": cid, "name": "read", "arguments": "{}"}
+    if op:
+        call["operation_id"] = op
+    return NewEvent(
+        EventType.ASSISTANT_MESSAGE,
+        t,
+        2,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call],
+            },
+        },
+    )
+
+
+def _r15_res(
+    t: int,
+    body: str,
+    *,
+    ot: int | None = None,
+    cid: str = "call_0",
+    op: str = "",
+) -> NewEvent:
+    payload: dict[str, Any] = {
+        "call_id": cid,
+        "message": {
+            "role": "tool",
+            "content": body,
+            "name": "read",
+            "tool_call_id": cid,
+        },
+        "outcome": {"kind": "completed", "content": body},
+    }
+    if op:
+        payload["operation_id"] = op
+    if ot is not None:
+        payload["origin_turn"] = ot
+        payload["origin_step"] = 2
+    return NewEvent(
+        EventType.TOOL_RESULT,
+        t,
+        2,
+        surface_op=SurfaceOp.APPEND,
+        payload=payload,
+    )
+
+
+@pytest.mark.parametrize("op_mode", ["no_op", "with_op"])
+@pytest.mark.parametrize("boot_mode", ["unregistered", "registered"])
+async def test_conversational_bootstrap_same_text_keeps_first_turn_result(
+    op_mode: str, boot_mode: str
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_r15_conv_ok"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    op1, op2 = ("op_1", "op_2") if op_mode == "with_op" else ("", "")
+    boot = (
+        Message(role="user", content="demo"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(role="tool", tool_call_id="call_0", name="read", content="ok"),
+    )
+    evs = [
+        _r15_user(1, "q1"),
+        _r15_asst(1, op=op1),
+        _r15_res(1, "ok", op=op1),
+        _r15_user(2, "q2"),
+        _r15_asst(2, op=op2),
+        _r15_res(2, "R2", op=op2),
+    ]
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    await store.load_surface(sid)
+    if boot_mode == "registered":
+        reg.set_bootstrap(sid, boot)
+    proj = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=3,
+    )
+    proj.seed(await store.load_recovery(sid))
+    raw = proj.project(turn=3, step=1).request.messages
+    out = pair_with_provenance(sid, raw, registry=reg)
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _validate_all_protocols(out)
+    assert out[3] is raw[3], "bootstrap 'ok' tool must stay untouched"
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert len(asst_pos) == 3
+    assert [out[p + 1].content for p in asst_pos] == ["ok", "ok", "R2"]
+
+
+async def test_conv_bootstrap_late_prefix_end_matches_skipped_base() -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_r15_conv_late"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    boot = (
+        Message(role="user", content="demo"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_demo", "read", "{}"),),
+        ),
+        Message(
+            role="tool", tool_call_id="call_demo", name="read", content="ok"
+        ),
+    )
+    evs = [
+        _r15_user(1, "q1"),
+        _r15_asst(1, cid="call_1"),
+        _r15_user(2, "q2"),
+        _r15_asst(2, cid="call_2"),
+        _r15_res(2, "done", cid="call_2"),
+        _r15_res(3, "ok", ot=1, cid="call_1"),
+    ]
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    await store.load_surface(sid)
+    proj = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=4,
+    )
+    proj.seed(await store.load_recovery(sid))
+    raw = proj.project(turn=4, step=1).request.messages
+    idx = reg.get(sid)
+    assert idx is not None
+    resolved = idx.resolve(raw)
+    assert resolved is not None and resolved.prefix_end == 4
+    out = pair_with_provenance(sid, raw, registry=reg)
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _validate_all_protocols(out)
+    assert out[3] is raw[3]
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert [out[p + 1].content for p in asst_pos] == ["ok", "ok", "done"]
+
+
+async def test_late_result_never_binds_to_leading_rejected_block() -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_r15_lead_rej_late"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    evs = [
+        _r15_user(1, "q1"),
+        _r15_asst(1),
+        NewEvent(
+            EventType.TOOL_BATCH_REJECTED,
+            1,
+            2,
+            surface_op=SurfaceOp.NONE,
+            payload={"issues": [], "executed": False},
+        ),
+        _r15_user(2, "q2"),
+        _r15_asst(2),
+        _r15_user(3, "q3"),
+        _r15_asst(3),
+        _r15_res(3, "R3"),
+        _r15_res(4, "R2", ot=2),
+    ]
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    committed = await store.load_recovery(sid)
+    await store.load_surface(sid)
+    live = reg.get(sid)
+    assert live is not None and len(live._attempts) == 2
+    # Surface projection missed the non-surface rejection and kept T1's block.
+    proj = ProjectionState(
+        session_id=sid, config=LoopConfig(system_prompt="sys"), tools=(), turn=5
+    )
+    proj.seed([e for e in committed if e.surface_op != SurfaceOp.NONE])
+    raw = proj.project(turn=5, step=1).request.messages
+    out = pair_with_provenance(sid, raw, registry=reg)
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _validate_all_protocols(out)
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert len(asst_pos) == 3
+    assert [out[p + 1].content for p in asst_pos] == [
+        INTERRUPTED_TOOL_RESULT,
+        "R2",
+        "R3",
+    ]

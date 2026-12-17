@@ -182,20 +182,71 @@ def _block_tools(
     return tools if k and len(tools) == k else None
 
 
-def _is_demo_tools(
-    tools: Sequence[Message] | None,
-    entry_fps: set[tuple[str, int, int]],
-    *,
-    seen_user: bool,
-) -> bool:
-    if tools is None:
-        return not seen_user
-    if not tools and seen_user:
-        return True
-    return all(
-        t.content != INTERRUPTED_TOOL_RESULT
-        and _fp_key(t.name, t.content or "") not in entry_fps
-        for t in tools
+def _head_end(
+    messages: Sequence[Message], bootstrap: Sequence[Message] | None
+) -> int | None:
+    """Exact end of [system?, *bootstrap] when LoopConfig bootstrap is known."""
+    if bootstrap is None:
+        return None
+    offset = 1 if messages and messages[0].role == "system" else 0
+    end = offset + len(bootstrap)
+    if len(messages) >= end and all(
+        messages[offset + k] == m for k, m in enumerate(bootstrap)
+    ):
+        return end
+    return offset
+
+
+def _match_user_turns(
+    messages: Sequence[Message],
+    user_events: Sequence[tuple[int, int, str]],
+    head_end: int | None,
+) -> dict[int, int]:
+    """Map projected user message indices to their committed event turns."""
+    if not user_events:
+        return {}
+    # Without a known head, anchor from the end so leading bootstrap user
+    # messages (even identical to turn 1) are never mistaken for event turns.
+    if head_end is None:
+        indices = range(len(messages) - 1, -1, -1)
+        events = user_events[::-1]
+    else:
+        indices = range(head_end, len(messages))
+        events = user_events
+    matched: dict[int, int] = {}
+    u = 0
+    for i in indices:
+        if u >= len(events):
+            break
+        m = messages[i]
+        if m.role == "user" and (m.content or "") == events[u][2]:
+            matched[i] = events[u][1]
+            u += 1
+    return matched
+
+
+def _first_event_pos(
+    messages: Sequence[Message],
+    user_events: Sequence[tuple[int, int, str]],
+    matched: dict[int, int],
+    head_end: int | None,
+) -> int:
+    if head_end is not None:
+        return head_end
+    first_user = min(matched) if matched else len(messages)
+    summaries = [i for i in range(first_user) if _is_summary_user(messages[i])]
+    if summaries:
+        return summaries[-1]
+    if matched:
+        return first_user
+    if user_events or all(m.role != "user" for m in messages):
+        return 0
+    return len(messages)
+
+
+def _is_summary_user(m: Message) -> bool:
+    return m.role == "user" and (m.content or "").startswith(
+        ("[Task summary]", "[compaction summary]")
     )
 
 
@@ -243,8 +294,8 @@ class _AlignCtx:
     blocks: Sequence[int]
     entries: Sequence[_ResultEntry]
     owned: dict[int, list[int]]
-    first_user_idx: int
     event_start: int
+    block_turns: Sequence[int | None]
     owned_fp: dict[tuple[str, int, int], list[int]] = field(
         default_factory=dict
     )
@@ -275,16 +326,18 @@ class _AlignCtx:
         return False
 
     def can_pair(self, j: int, step: _CallStep) -> bool:
-        pos = self.blocks[j]
+        if j < self.event_start:
+            return False  # static bootstrap blocks are never event attempts
         if not _SessionToolIndex._attempt_matches(
-            self.messages[pos].tool_calls, step
+            self.messages[self.blocks[j]].tool_calls, step
         ):
             return False
         if any(c[2] for c in step.calls):
             return True
-        if pos < self.first_user_idx:
-            return False  # static _head examples are never event attempts
-        tools = _leading_tools(self.messages, pos)
+        turn = self.block_turns[j]
+        if turn is not None and step.origin[0] >= 0 and turn != step.origin[0]:
+            return False
+        tools = _leading_tools(self.messages, self.blocks[j])
         if not tools or step.seq in self.owned:
             return True
         return not any(self._owns_tool(t) for t in tools)
@@ -335,8 +388,6 @@ class _AlignCtx:
     def _skip(
         self, attempts: Sequence[_CallStep], i: int, j: int
     ) -> tuple[int, int]:
-        if j < self.event_start:
-            return 0, 1  # never pull later event attempts into pre-user blocks
         di = self.next_attempt(attempts, i, j)
         dj = self.next_block(attempts, i, j)
         keep_anchor = di > 0 and attempts[i].seq in self.owned
@@ -387,6 +438,7 @@ class _SessionToolIndex:
         self._by_origin: dict[tuple[int, int], list[_CallStep]] = {}
         self._consumed: dict[int, set[int]] = {}
         self._rejected: dict[tuple[int, int], int] = {}
+        self._user_turns: list[tuple[int, int, str]] = []
 
     def _rebuild_attempts(self) -> None:
         self._ord_by_seq = {s.seq: i for i, s in enumerate(self._attempts)}
@@ -422,12 +474,14 @@ class _SessionToolIndex:
         self._rejected = {
             o: sq for o, sq in self._rejected.items() if sq >= cut
         }
+        self._user_turns = [u for u in self._user_turns if u[0] >= cut]
         # Surface snapshots list EPOCH(seq=N) before the retained tail
         # [cut, N). Lower the cursor to accept that tail on a fresh rebuild,
         # without re-accepting retained events already indexed live.
         indexed = max(
             [cut - 1, *(r.seq for r in self.results)]
             + [s.seq for s in self._attempts]
+            + [u[0] for u in self._user_turns]
         )
         self.last_seq = max(cut - 1, indexed)
 
@@ -561,6 +615,10 @@ class _SessionToolIndex:
             and role == _ROLE_TOOL
         ):
             self._record_result(e, msg)
+        elif e.event_type == EventType.USER_MESSAGE and role == "user":
+            self._user_turns.append(
+                (e.seq, e.turn, str(msg.get("content") or ""))
+            )
 
     def feed(self, events: Sequence[Event]) -> None:
         if not events:
@@ -611,36 +669,37 @@ class _SessionToolIndex:
             end += 1
         return end
 
-    def _example_prefix_len(
-        self, messages: Sequence[Message], blocks: list[int], first_user: int
-    ) -> int:
-        """Count leading few-shot blocks before the first real event block.
+    def _event_layout(
+        self,
+        messages: Sequence[Message],
+        blocks: list[int],
+        bootstrap: Sequence[Message] | None,
+    ) -> tuple[int, list[int | None]]:
+        """Locate the first event block and each event block's committed turn.
 
-        Blocks before the first user turn are static _head examples. Later
-        examples (e.g. a user+assistant+tool demo in bootstrap_messages) have
-        complete non-placeholder tool replies belonging to no event entry;
-        unexecuted blocks and [interrupted] placeholders are never examples.
+        Uses the exact LoopConfig bootstrap prefix when supplied; otherwise
+        anchors on committed USER_MESSAGE events matched in order, so static
+        bootstrap demos (even containing user messages or identical outputs)
+        are never mistaken for event turns.
         """
-        has_user = first_user < len(messages)
-        entry_fps: set[tuple[str, int, int]] | None = None
-        count = 0
-        for pos in blocks:
-            seen_user = pos >= first_user
-            if any(c.operation_id for c in messages[pos].tool_calls):
-                break
-            if not seen_user and has_user:
-                count += 1
-                continue
-            if entry_fps is None:
-                entry_fps = {
-                    (_fold_name(e.name), e.char_len, e.str_hash)
-                    for e in self.results
-                }
-            tools = _block_tools(messages, pos)
-            if not _is_demo_tools(tools, entry_fps, seen_user=seen_user):
-                break
-            count += 1
-        return count
+        head_end = _head_end(messages, bootstrap)
+        matched = _match_user_turns(messages, self._user_turns, head_end)
+        event_pos = _first_event_pos(
+            messages, self._user_turns, matched, head_end
+        )
+        event_start = next(
+            (k for k, pos in enumerate(blocks) if pos >= event_pos), len(blocks)
+        )
+        block_turns: list[int | None] = [None] * len(blocks)
+        cur_turn: int | None = None
+        bi = event_start
+        for i in range(event_pos, len(messages)):
+            if i in matched:
+                cur_turn = matched[i]
+            if bi < len(blocks) and blocks[bi] == i:
+                block_turns[bi] = cur_turn
+                bi += 1
+        return event_start, block_turns
 
     def _fast_align(self, ctx: _AlignCtx, prefix: int) -> _Alignment | None:
         blocks = ctx.blocks
@@ -660,7 +719,11 @@ class _SessionToolIndex:
         )
         return _Alignment(prefix, prefix_end)
 
-    def _align(self, messages: Sequence[Message]) -> _Alignment:
+    def _align(
+        self,
+        messages: Sequence[Message],
+        bootstrap: Sequence[Message] | None = None,
+    ) -> _Alignment:
         attempts = self._attempts
         blocks = [
             i
@@ -674,28 +737,21 @@ class _SessionToolIndex:
                 else 0
             )
             return _Alignment(len(blocks), end)
-        first_user = next(
-            (i for i, m in enumerate(messages) if m.role == "user"),
-            len(messages),
-        )
+        start, block_turns = self._event_layout(messages, blocks, bootstrap)
         owned = _entries_by_owner(self.results, attempts)
-        event_start = next(
-            (k for k, pos in enumerate(blocks) if pos >= first_user),
-            len(blocks),
-        )
         ctx = _AlignCtx(
-            messages, blocks, self.results, owned, first_user, event_start
+            messages, blocks, self.results, owned, start, block_turns
         )
-        start = self._example_prefix_len(messages, blocks, first_user)
         if len(blocks) - len(attempts) == start:
             fast = self._fast_align(ctx, start)
             if fast is not None:
                 return fast
         ord_map = ctx.run(attempts, start)
         prefix = min(ord_map.values()) if ord_map else start
+        skip = max(start, prefix)
         prefix_end = (
-            self._skip_few_shot_tools(messages, blocks[start - 1] + 1)
-            if start
+            self._skip_few_shot_tools(messages, blocks[skip - 1] + 1)
+            if skip
             else 0
         )
         return _Alignment(prefix, prefix_end, ord_map)
@@ -752,9 +808,11 @@ class _SessionToolIndex:
         return -1
 
     def _resolve_alignment(
-        self, messages: Sequence[Message]
+        self,
+        messages: Sequence[Message],
+        bootstrap: Sequence[Message] | None = None,
     ) -> _Alignment | None:
-        align = self._align(messages)
+        align = self._align(messages, bootstrap)
         if not self.results and any(
             m.role == _ROLE_TOOL for m in messages[align.prefix_end :]
         ):
@@ -866,6 +924,21 @@ class ToolProvenanceRegistry:
         self._loads: dict[str, list[_LoadGuard]] = {}
         self._generations: dict[str, int] = {}
         self._seeded: dict[str, tuple[int, int]] = {}
+        self._bootstrap: dict[str, tuple[Message, ...]] = {}
+
+    def set_bootstrap(
+        self, session_id: str, bootstrap: Sequence[Message]
+    ) -> None:
+        """Pin the session's static LoopConfig bootstrap prefix (if any)."""
+        if bootstrap:
+            self._bootstrap[session_id] = tuple(bootstrap)
+        else:
+            self._bootstrap.pop(session_id, None)
+
+    def bootstrap_for(
+        self, session_id: str | None
+    ) -> tuple[Message, ...] | None:
+        return self._bootstrap.get(session_id) if session_id else None
 
     def _bump(self, session_id: str) -> None:
         if session_id in self._loads:
@@ -890,11 +963,13 @@ class ToolProvenanceRegistry:
         while len(self._by_session) > self._max:
             evicted_sid, _ = self._by_session.popitem(last=False)
             self._seeded.pop(evicted_sid, None)
+            self._bootstrap.pop(evicted_sid, None)
         return idx
 
     def evict(self, session_id: str) -> None:
         self._by_session.pop(session_id, None)
         self._seeded.pop(session_id, None)
+        self._bootstrap.pop(session_id, None)
         self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
             guard.pending.clear()
@@ -1501,11 +1576,13 @@ class _Out:
 
 
 def _indexed_resolution(
-    idx: _SessionToolIndex | None, messages: tuple[Message, ...]
+    idx: _SessionToolIndex | None,
+    messages: tuple[Message, ...],
+    bootstrap: Sequence[Message] | None = None,
 ) -> tuple[_Resolution | None, _Alignment | None]:
     if idx is None:
         return None, None
-    align = idx._resolve_alignment(messages)
+    align = idx._resolve_alignment(messages, bootstrap)
     if align is None:
         return None, None
     return idx.resolve(messages, align=align), align
@@ -1528,6 +1605,7 @@ def pair_with_provenance(
     messages: tuple[Message, ...],
     *,
     registry: ToolProvenanceRegistry | None = None,
+    bootstrap: Sequence[Message] | None = None,
 ) -> tuple[Message, ...]:
     """Pair assistant tool_calls with owned results (F*); identity if healthy."""
     if not any(m.tool_calls for m in messages):
@@ -1535,8 +1613,11 @@ def pair_with_provenance(
             return messages
         return tuple(m for m in messages if m.role != _ROLE_TOOL)
     prov = registry if registry is not None else TOOL_PROVENANCE
+    boot = (
+        bootstrap if bootstrap is not None else prov.bootstrap_for(session_id)
+    )
     idx = prov.get(session_id)
-    resolved, align = _indexed_resolution(idx, messages)
+    resolved, align = _indexed_resolution(idx, messages, boot)
     pairing = _Pairing(
         messages, prefix_end=resolved.prefix_end if resolved else 0
     )

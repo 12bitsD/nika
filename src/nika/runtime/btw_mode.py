@@ -539,6 +539,9 @@ class BtwRunner:
             tools, loop_cfg = self._build_tools_and_config(
                 handle, mem_store, provider
             )
+            TOOL_PROVENANCE.set_bootstrap(
+                handle.session_id, loop_cfg.bootstrap_messages
+            )
             ctx = TurnContext(
                 session_id=handle.session_id,
                 initial_input=initial_input,

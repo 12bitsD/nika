@@ -2126,6 +2126,9 @@ class NikaScheduler:
             initial_input = await self._drain_initial_prompt(task)
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"
+            TOOL_PROVENANCE.set_bootstrap(
+                task.session_id, loop_cfg.bootstrap_messages
+            )
             ctx = TurnContext(
                 session_id=task.session_id,
                 initial_input=f"{skills_block}{initial_input}",

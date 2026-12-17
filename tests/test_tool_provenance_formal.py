@@ -1382,13 +1382,16 @@ def _le_turn_events(
 def _le_boot(boot_mode: str) -> tuple[Message, ...]:
     if boot_mode == "no_boot":
         return ()
-    return (
-        Message(
-            role="assistant",
-            tool_calls=(ToolCall("call_0", "read", "{}"),),
-        ),
-        Message(role="tool", tool_call_id="call_0", name="read", content="ok"),
+    demo_asst = Message(
+        role="assistant",
+        tool_calls=(ToolCall("call_0", "read", "{}"),),
     )
+    demo_tool = Message(
+        role="tool", tool_call_id="call_0", name="read", content="ok"
+    )
+    if boot_mode == "conv_boot":
+        return (Message(role="user", content="demo"), demo_asst, demo_tool)
+    return (demo_asst, demo_tool)
 
 
 def _le_random_case(
@@ -1498,7 +1501,9 @@ async def test_low_entropy_outputs_differential_idempotency_and_dp(
     rng = random.Random(2026)
     caplog.set_level(logging.WARNING)
     configs = itertools.product(
-        ("with_op", "no_op"), ("no_boot", "boot"), ("reuse", "unique")
+        ("with_op", "no_op"),
+        ("no_boot", "boot", "conv_boot"),
+        ("reuse", "unique"),
     )
     cases = 0
     try:
@@ -1511,6 +1516,8 @@ async def test_low_entropy_outputs_differential_idempotency_and_dp(
                 ep, sq, _ = await st.attach_writer(sid, force=True)
                 await st.append(sid, ep, sq + 1, evs)
                 boot = _le_boot(boot_mode)
+                if boot and cases % 2 == 0:
+                    reg.set_bootstrap(sid, boot)
                 proj = ProjectionState(
                     session_id=sid,
                     config=LoopConfig(
@@ -1533,7 +1540,7 @@ async def test_low_entropy_outputs_differential_idempotency_and_dp(
                 reg.evict(sid)
     finally:
         await sql.close()
-    assert cases == 640
+    assert cases == 960
 
 
 def _all_ok_events(op_mode: str, fates: tuple[str, ...]) -> list[NewEvent]:
@@ -1560,7 +1567,7 @@ async def test_all_identical_ok_three_turn_exhaustive(tmp_path: Path) -> None:
     cases = 0
     combos = itertools.product(
         ("with_op", "no_op"),
-        ("no_boot", "boot"),
+        ("no_boot", "boot", "conv_boot"),
         itertools.product(("sync", "late"), repeat=3),
     )
     for op_mode, boot_mode, fates in combos:
@@ -1571,6 +1578,8 @@ async def test_all_identical_ok_three_turn_exhaustive(tmp_path: Path) -> None:
         ep, sq, _ = await mem.attach_writer(sid, force=True)
         await mem.append(sid, ep, sq + 1, _all_ok_events(op_mode, fates))
         boot = _le_boot(boot_mode)
+        if boot and cases % 2 == 0:
+            reg.set_bootstrap(sid, boot)
         proj = ProjectionState(
             session_id=sid,
             config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
@@ -1582,11 +1591,14 @@ async def test_all_identical_ok_three_turn_exhaustive(tmp_path: Path) -> None:
         out = pair_with_provenance(sid, raw, registry=reg)
         assert pair_with_provenance(sid, out, registry=reg) is out, sid
         _validate_all_protocols(out)
+        for b_i in range(1, 1 + len(boot)):
+            assert out[b_i] is raw[b_i], f"{sid} bootstrap mutated"
+        boot_blocks = sum(1 for m in boot if m.tool_calls)
         asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
-        assert len(asst_pos) == 3 + len(boot) // 2
+        assert len(asst_pos) == 3 + boot_blocks
         assert all(out[pos + 1].content == "ok" for pos in asst_pos), sid
         reg.evict(sid)
-    assert cases == 28
+    assert cases == 42
 
 
 async def test_post_epoch_orphan_placeholder_low_entropy_differential(
@@ -1836,10 +1848,9 @@ async def test_noop_rejected_bootstrap_low_entropy_fuzz() -> None:
     reg = ToolProvenanceRegistry(max_sessions=512)
     mem = ProvenanceEventStore(InMemoryEventStore(), reg)
     rng = random.Random(1313)
-    boot = _le_boot("boot")
     for case in range(160):
         op_mode = "with_op" if case % 2 == 0 else "no_op"
-        with_boot = case % 4 < 2
+        boot = _le_boot(("no_boot", "boot", "conv_boot")[case % 3])
         sid = f"s_rej_fuzz_{case}"
         evs, late, expected, n_turns = _rej_fuzz_events(rng, op_mode)
         ep, sq, _ = await mem.attach_writer(sid, force=True)
@@ -1856,12 +1867,11 @@ async def test_noop_rejected_bootstrap_low_entropy_fuzz() -> None:
                 last + 1,
                 [_le_result_event(n_turns + 1, t, call, body)],
             )
+        if boot and case % 2 == 0:
+            reg.set_bootstrap(sid, boot)
         proj = ProjectionState(
             session_id=sid,
-            config=LoopConfig(
-                system_prompt="sys",
-                bootstrap_messages=boot if with_boot else (),
-            ),
+            config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
             tools=(),
             turn=n_turns + 2,
         )
@@ -1870,9 +1880,118 @@ async def test_noop_rejected_bootstrap_low_entropy_fuzz() -> None:
         out = pair_with_provenance(sid, raw, registry=reg)
         _validate_all_protocols(out)
         assert pair_with_provenance(sid, out, registry=reg) is out, sid
-        if with_boot:
-            assert out[2] is raw[2], f"{sid} bootstrap example mutated"
+        for b_i in range(1, 1 + len(boot)):
+            assert out[b_i] is raw[b_i], f"{sid} bootstrap example mutated"
+        boot_blocks = sum(1 for m in boot if m.tool_calls)
         asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
-        event_pos = asst_pos[1 if with_boot else 0 :]
+        event_pos = asst_pos[boot_blocks:]
         assert [out[p + 1].content for p in event_pos] == expected, sid
         reg.evict(sid)
+
+
+def _conv_demo_asst(turn: int, op: str) -> NewEvent:
+    call: dict[str, str] = {
+        "call_id": "call_0",
+        "name": "read",
+        "arguments": "{}",
+    }
+    if op:
+        call["operation_id"] = op
+    return NewEvent(
+        EventType.ASSISTANT_MESSAGE,
+        turn,
+        2,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [call],
+            },
+        },
+    )
+
+
+def _conv_demo_events(op_mode: str, f1: str, f2: str) -> list[NewEvent]:
+    op1, op2 = ("op_1", "op_2") if op_mode == "with_op" else ("", "")
+    c1: dict[str, Any] = {"call_id": "call_0", "name": "read"}
+    c2: dict[str, Any] = {"call_id": "call_0", "name": "read"}
+    if op1:
+        c1["operation_id"] = op1
+        c2["operation_id"] = op2
+    evs = [_ab_user(1, "q1"), _conv_demo_asst(1, op1)]
+    if f1 == "sync":
+        evs.append(_le_result_event(1, 1, c1, "ok"))
+    elif f1 == "rejected":
+        evs.append(
+            NewEvent(
+                EventType.TOOL_BATCH_REJECTED,
+                1,
+                2,
+                surface_op=SurfaceOp.NONE,
+                payload={"issues": [], "executed": False},
+            )
+        )
+    evs.extend([_ab_user(2, "q2"), _conv_demo_asst(2, op2)])
+    if f2.startswith("sync"):
+        evs.append(
+            _le_result_event(2, 2, c2, "ok" if f2 == "sync_ok" else "R2")
+        )
+    if f1 == "late":
+        evs.append(_le_result_event(3, 1, c1, "ok"))
+    if f2 == "late":
+        evs.append(_le_result_event(3, 2, c2, "R2"))
+    return evs
+
+
+async def test_conversational_bootstrap_multi_demo_exhaustive() -> None:
+    """Multi-turn conversational bootstrap (user+asst+tool 'ok') vs real turns."""
+    reg = ToolProvenanceRegistry(max_sessions=512)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    demo_pair = (
+        Message(role="user", content="q1"),  # identical to real turn 1 user!
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(role="tool", tool_call_id="call_0", name="read", content="ok"),
+    )
+    boot = (*demo_pair, *demo_pair)
+    cases = 0
+    for op_mode, boot_mode, f1, f2 in itertools.product(
+        ("no_op", "with_op"),
+        ("unregistered", "registered"),
+        ("sync", "late", "rejected"),
+        ("sync_ok", "sync_r2", "late"),
+    ):
+        cases += 1
+        sid = f"s_conv_ex_{cases}"
+        evs = _conv_demo_events(op_mode, f1, f2)
+        ep, sq, _ = await mem.attach_writer(sid, force=True)
+        await mem.append(sid, ep, sq + 1, evs)
+        committed = await mem.load_recovery(sid)
+        await mem.load_surface(sid)
+        if boot_mode == "registered":
+            reg.set_bootstrap(sid, boot)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+            tools=(),
+            turn=4,
+        )
+        # Surface-only projection keeps rejected T1's assistant block.
+        proj.seed([e for e in committed if e.surface_op != SurfaceOp.NONE])
+        raw = proj.project(turn=4, step=1).request.messages
+        out = pair_with_provenance(sid, raw, registry=reg)
+        assert pair_with_provenance(sid, out, registry=reg) is out, sid
+        _validate_all_protocols(out)
+        for b_i in range(1, 1 + len(boot)):
+            assert out[b_i] is raw[b_i], f"{sid} bootstrap demo mutated"
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        event_pos = asst_pos[2:]
+        want1 = "ok" if f1 in ("sync", "late") else INTERRUPTED_TOOL_RESULT
+        want2 = {"sync_ok": "ok", "sync_r2": "R2", "late": "R2"}[f2]
+        assert [out[p + 1].content for p in event_pos] == [want1, want2], sid
+        reg.evict(sid)
+    assert cases == 36
