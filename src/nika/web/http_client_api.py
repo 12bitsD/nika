@@ -1607,10 +1607,16 @@ class ClientThreadApi:
                 ),
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
-                "tail_turn_ids": select_tail_turn_ids(
-                    snap["tasks"],
-                    turn_limit=turn_limit,
-                    before_turn=before_turn,
+                **(
+                    {
+                        "tail_turn_ids": select_tail_turn_ids(
+                            snap["tasks"],
+                            turn_limit=turn_limit,
+                            before_turn=before_turn,
+                        )
+                    }
+                    if not after and compact
+                    else {}
                 ),
                 "last_read_seq": (
                     snap_thread.last_read_seq if snap_thread is not None else 0

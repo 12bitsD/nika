@@ -1280,7 +1280,7 @@ export class ThreadNavigator {
         && threadStore.epoch
         && feed.historyMeta.epoch !== threadStore.epoch
       ),
-      onHistory: (data, meta = {}, baseSeqArg = 0) => {
+      onHistory: (data, meta = {}, baseSeqArg = null) => {
         if (meta.missing) {
           this.renderedEpoch = '';
           session.close();
@@ -1362,7 +1362,9 @@ export class ThreadNavigator {
         // request start, while live SSE pushed some view ahead of that head,
         // is a lagging in-flight snapshot (not a DB rollback). A response head
         // below requestBaseSeq is always a true rewind and must reset.
-        const baseSeqAtRequest = Number(baseSeqArg) || Number(requestBaseSeq());
+        const baseSeqAtRequest = baseSeqArg === null || baseSeqArg === undefined
+          ? Number(requestBaseSeq())
+          : Number(baseSeqArg) || 0;
         const inFlightAdvanced = Boolean(
           epochSwitched
           && latestSeq >= baseSeqAtRequest

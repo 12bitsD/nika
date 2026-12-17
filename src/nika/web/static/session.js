@@ -372,7 +372,12 @@ export class ThreadSession {
     const mem = this.cache?.getMemory?.(ctx.threadKey) || null;
     if (mem) {
       if (this.applyCached(ctx, mem, requestBaseSeq)) {
-        await this.revalidate(ctx, signal, mem.etag, requestBaseSeq);
+        // Cache render advances the applied cursor (e.g. cold open from E1
+        // cache at 500): the revalidate request's baseline must include it.
+        const revalBaseSeq = Math.max(
+          requestBaseSeq, Number(this.lastSeq) || 0,
+        );
+        await this.revalidate(ctx, signal, mem.etag, revalBaseSeq);
       }
       return;
     }

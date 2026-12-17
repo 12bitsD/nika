@@ -213,14 +213,23 @@ class _EventCompactor:
         else:
             key = (ev.task_id, snum)
             prev = self.state_steps.get(key)
-            if (
-                prev is not None
-                and prev.payload.get("tools")
-                and not p.get("tools")
-            ):
-                ev = replace(
-                    ev, payload={**p, "tools": prev.payload["tools"]}
-                )
+            if prev is not None:
+                merged_payload = {**prev.payload, **p}
+                if prev.payload.get("tools") and not p.get("tools"):
+                    merged_payload["tools"] = prev.payload["tools"]
+                # Carry TTFT metrics forward when a later settled-tools step
+                # omits them (first-token timing lands on earlier step events).
+                for field in ("ttft_ms", "turn_ttft_ms"):
+                    if p.get(field) is None:
+                        inherited = prev.payload.get(field)
+                        if inherited is None:
+                            for (tid2, snum2, _idx), tool_ev in self.tool_steps.items():
+                                if tid2 == ev.task_id and snum2 == snum and tool_ev.payload.get(field) is not None:
+                                    inherited = tool_ev.payload.get(field)
+                                    break
+                        if inherited is not None:
+                            merged_payload[field] = inherited
+                ev = replace(ev, payload=merged_payload)
             self.state_steps[key] = ev
 
     def add_delta(self, ev: OutputEvent) -> None:

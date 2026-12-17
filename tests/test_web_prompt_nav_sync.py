@@ -4421,3 +4421,74 @@ process.stdout.write(JSON.stringify({ before, text: u.composeText() }));
     )
     assert out["before"] == "你好\n\nX"
     assert "好新内容" in out["text"]
+
+
+def test_cold_cache_revalidate_with_lagging_e2_snapshot_does_not_reset() -> None:
+    """R12-1: cold open seeded with E1 cache (500) + live SSE pushes to 560;
+    revalidate /history returns E2 latest_seq=520 (>= cached 500). Must not
+    treat 520 < 560 as a rewind or reset the feed."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+w.session.cache.put(TK, {
+  epoch: 'E1', activity_seq: 500, latest_seq: 500, turns: [t1], events: [],
+}, '"etag-e1"');
+const p0 = w.nav.open(TK);
+await settle();
+const view = w.feed.turns.get('T1');
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({ data: JSON.stringify({
+  seq: 560, thread_key: TK, kind: 'state_sync', task_id: 'T1',
+  session_id: 'S_main', specialist: 'main', payload: { state: 'notice', text: 'tick' },
+}) });
+if (w.pendingHist.length > 0) {
+  w.pendingHist[0].resolve({ ...HIST, epoch: 'E2', latest_seq: 520, turns: [{ ...t1, last_seq: 520 }], events: [] });
+}
+await p0;
+await settle();
+process.stdout.write(JSON.stringify({
+  sameView: w.feed.turns.get('T1') === view,
+  domReady: w.feed.domReady,
+  lastSeq: view.lastSeq,
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["domReady"] is True
+    assert out["lastSeq"] == 560
+
+
+def test_tool_only_step_keeps_ttft_on_compaction() -> None:
+    """R12-3: a tool-only step loses ttft_ms when a later settled-tools step
+    (without ttft_ms) overwrites its state_steps entry during compaction."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:ttft", task_id="t_ttft", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    evs = [
+        _ev(10, "task_started", {"prompt": "q", "kind": "ingress", "status": "running"}),
+        _ev(11, "step", {"step": 2, "channel": "tool_call", "index": 0, "tool": "bash", "status": "running"}),
+        _ev(12, "step", {"step": 2, "status": "running", "tools": [{"name": "bash", "status": "running"}], "ttft_ms": 420, "turn_ttft_ms": 380}),
+        _ev(13, "step", {"step": 2, "status": "done", "tools": [{"name": "bash", "status": "done"}], "context": {"k": 1}}),
+    ]
+    compacted = compact_history_events(evs)
+    step2 = [
+        e for e in compacted
+        if e.kind == "step" and int(e.payload.get("step") or 0) == 2
+    ]
+    assert step2
+    assert step2[-1].payload.get("ttft_ms") == 420
+    assert step2[-1].payload.get("turn_ttft_ms") == 380
