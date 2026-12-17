@@ -60,7 +60,7 @@ def _utf8_head(text: str, max_bytes: int) -> str:
     raw = text.encode("utf-8", errors="replace")
     if len(raw) <= max_bytes:
         return text
-    return raw[:max(0, max_bytes)].decode("utf-8", errors="ignore")
+    return raw[: max(0, max_bytes)].decode("utf-8", errors="ignore")
 
 
 def _utf8_tail(text: str, max_bytes: int) -> str:
@@ -70,9 +70,7 @@ def _utf8_tail(text: str, max_bytes: int) -> str:
     return raw[-max_bytes:].decode("utf-8", errors="ignore")
 
 
-def _clip(
-    text: str, cap_bytes: int = _TOOL_FIELD_CAP
-) -> tuple[str, bool, int]:
+def _clip(text: str, cap_bytes: int = _TOOL_FIELD_CAP) -> tuple[str, bool, int]:
     """Redact before clipping; bound regex work on huge outputs to head+tail."""
     total = len(text)
     omitted: int | None = None
@@ -80,9 +78,7 @@ def _clip(
         raw_head = text[:_PRE_SLICE_CHARS]
         cut_tail = _SEAM_TAIL_RE.sub("", raw_head[-1024:])
         head_src = (
-            raw_head[:-1024] + cut_tail
-            if len(raw_head) > 1024
-            else cut_tail
+            raw_head[:-1024] + cut_tail if len(raw_head) > 1024 else cut_tail
         )
         seam = _DANGLING_KV_RE.sub("", head_src[-640:])
         head_src = head_src[:-640] + seam if len(head_src) > 640 else seam
@@ -487,9 +483,7 @@ class UnifiedPreviewBridge:
         prev: Mapping[str, Any], nxt: Mapping[str, Any]
     ) -> dict[str, Any]:
         merged = dict(prev)
-        merged["delta"] = str(prev.get("delta", "")) + str(
-            nxt.get("delta", "")
-        )
+        merged["delta"] = str(prev.get("delta", "")) + str(nxt.get("delta", ""))
         if "ttft_ms" in nxt and "ttft_ms" not in merged:
             merged["ttft_ms"] = nxt["ttft_ms"]
         return merged
@@ -517,6 +511,7 @@ class UnifiedPreviewBridge:
                 and prev[0] == "text_delta"
                 and item[0] == "text_delta"
                 and prev[1].get("step") == item[1].get("step")
+                and prev[1].get("attempt") == item[1].get("attempt")
             ):
                 out[-1] = (
                     "text_delta",
@@ -569,10 +564,7 @@ class UnifiedPreviewBridge:
         self, batch: list[tuple[OutputEventKind, Mapping[str, Any]]]
     ) -> None:
         try:
-            if (
-                len(batch) > 1
-                and type(self._bus).emit is OutputEventBus.emit
-            ):
+            if len(batch) > 1 and type(self._bus).emit is OutputEventBus.emit:
                 await self._bus.emit_batch(
                     thread_key=self._thread_key,
                     task_id=self._task_id,
@@ -606,10 +598,7 @@ class UnifiedPreviewBridge:
         if stop or any(kind != "text_delta" for kind, _ in batch):
             return stop
         now = self._loop.time()
-        if (
-            now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S
-            or self._queue.full()
-        ):
+        if now - last_delta_at >= _DELTA_FLUSH_INTERVAL_S or self._queue.full():
             # Idle fast path (or full-queue relief): persist immediately.
             return False
         nbytes = sum(self._delta_nbytes(payload) for _, payload in batch)
@@ -674,7 +663,19 @@ class UnifiedPreviewBridge:
                         last_delta_at = 0.0
                     else:
                         last_delta_at = self._loop.time()
-                    await self._emit_batch_safely(batch)
+                    # Shield persistence of the already-dequeued batch: if
+                    # flush() is cancelled mid-emit, the finally block below
+                    # marks these items task_done(), so an interrupted write
+                    # would silently drop them from both queue and ledger.
+                    emit_task = asyncio.create_task(
+                        self._emit_batch_safely(batch)
+                    )
+                    try:
+                        await asyncio.shield(emit_task)
+                    except asyncio.CancelledError:
+                        with suppress(asyncio.CancelledError):
+                            await emit_task
+                        raise
                 finally:
                     # +1 balances the None stop sentinel popped by
                     # _collect_batch/_pop_ready_batch but not added to batch.
@@ -868,6 +869,7 @@ class UnifiedPreviewBridge:
             if channel == "content" and delta:
                 return "text_delta", {
                     "step": event.step,
+                    "attempt": event.attempt,
                     "delta": delta,
                 }
             if channel == "tool_call":
@@ -884,9 +886,8 @@ class UnifiedPreviewBridge:
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:
             return "step", {"step": event.step, "status": "running"}
-        is_retry = (
-            event.kind == PreviewKind.ATTEMPT_ENDED
-            and event.delta.get("will_retry")
+        is_retry = event.kind == PreviewKind.ATTEMPT_ENDED and event.delta.get(
+            "will_retry"
         )
         if is_retry:
             return "step", {

@@ -953,9 +953,8 @@ async def serve_async(
             watch_settle_task = resources.watch_settle_task = (
                 asyncio.create_task(watch_runner.run_fast_settle())
             )
-            poll_task = resources.poll_task = asyncio.create_task(
-                _poll_schedules()
-            )
+            poll_task = asyncio.create_task(_poll_schedules())
+            resources.poll_task = poll_task
             maintenance_task = resources.maintenance_task = (
                 asyncio.create_task(_maintenance_loop())
             )

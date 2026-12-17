@@ -2719,3 +2719,69 @@ process.stdout.write(JSON.stringify({
     assert out["hadApproval"] is True
     assert out["clearedBySteer"] is True
     assert out["resurrected"] is False
+
+
+def test_retired_epoch_memory_cache_is_evicted_and_revalidates_bounded() -> None:
+    """PR #110 browser cache + retired epoch: a cached snapshot from a retired
+    epoch must not loop through applyCached/304 forever or reset retryFailures.
+    It is evicted on sight, retries stay bounded, and a fresh epoch converges."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+w.session.cache.put(TK, { ...HIST, epoch: 'ep1' }, '"etag-ep1"');
+void w.nav.open(TK);
+await settle();
+const memAfterFirst = w.session.cache.getMemory(TK)?.entry?.data?.epoch || null;
+// Simulate server still returning retired ep1 (200) on background revalidate.
+if (w.pendingHist.length > 0) {
+  w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, epoch: 'ep1' });
+}
+await settle();
+const memAfterRevalidate = w.session.cache.getMemory(TK)?.entry?.data?.epoch || null;
+for (let i = 0; i < 12; i++) {
+  const id = w.session.reconnectTimer;
+  if (id === null) break;
+  const t = w.timers.get(id);
+  if (!t) break;
+  w.timers.delete(id);
+  t.fn();
+  await settle();
+  if (w.pendingHist.length > 1 + i) {
+    w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, epoch: 'ep1' });
+  }
+  await settle();
+}
+const requestsBeforeFresh = w.pendingHist.length;
+// Bounded retries exhausted while server kept serving retired ep1; the next
+// SSE error/reconnect re-arms revalidation and converges once ep2 is served.
+w.sseSources.filter((s) => !s.closed).at(-1)?.onerror?.();
+await settle();
+const id2 = w.session.reconnectTimer;
+if (id2 !== null && w.timers.has(id2)) {
+  const t2 = w.timers.get(id2);
+  w.timers.delete(id2);
+  t2.fn();
+  await settle();
+}
+if (w.pendingHist.length > requestsBeforeFresh) {
+  w.pendingHist[w.pendingHist.length - 1].resolve({ ...HIST, epoch: 'ep2', latest_seq: 250 });
+  await settle();
+}
+process.stdout.write(JSON.stringify({
+  memAfterFirst,
+  memAfterRevalidate,
+  requestsBeforeFresh,
+  retryEnd: w.session.retryFailures,
+  feedEpoch: w.feed.historyMeta?.epoch || '',
+  hasPrompt: w.feed.turns.get('task_ingress_main')?.userInputs?.length === 1,
+}));
+"""
+    )
+    assert out["memAfterFirst"] is None
+    assert out["memAfterRevalidate"] is None
+    assert 1 <= out["requestsBeforeFresh"] <= 9
+    assert out["feedEpoch"] == "ep2"
+    assert out["hasPrompt"] is True

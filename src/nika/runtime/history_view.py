@@ -164,11 +164,17 @@ def _merged_deltas(
 
 
 class _EventCompactor:
-    def __init__(self) -> None:
+    def __init__(
+        self, *, live_task_ids: frozenset[str] = frozenset()
+    ) -> None:
         self.kept: list[OutputEvent] = []
         self.tool_steps: dict[tuple[str, int, int], OutputEvent] = {}
         self.state_steps: dict[tuple[str, int], OutputEvent] = {}
         self.deltas: dict[tuple[str, int], tuple[OutputEvent, list[str]]] = {}
+        self.live_task_ids = live_task_ids
+        self.live_deltas: dict[
+            tuple[str, int, int], tuple[OutputEvent, OutputEvent, list[str]]
+        ] = {}
 
     def add_step(self, ev: OutputEvent) -> None:
         p = ev.payload
@@ -191,10 +197,24 @@ class _EventCompactor:
 
     def add_delta(self, ev: OutputEvent) -> None:
         snum = int(ev.payload.get("step") or 0)
-        key = (ev.task_id, snum)
-        _prev, chunks = self.deltas.get(key, (ev, []))
-        chunks.append(str(ev.payload.get("delta") or ""))
-        self.deltas[key] = (ev, chunks)
+        chunk = str(ev.payload.get("delta") or "")
+        if ev.task_id in self.live_task_ids:
+            # Active turns still receive live SSE deltas: keep each
+            # (task, step, attempt) stream separate with its true first_seq
+            # and attempt so the client records an exact per-step prefix for
+            # trimming straddling merged SSE replay frames.
+            attempt = int(ev.payload.get("attempt") or 0)
+            live_key = (ev.task_id, snum, attempt)
+            first, _last, chunks = self.live_deltas.get(
+                live_key, (ev, ev, [])
+            )
+            chunks.append(chunk)
+            self.live_deltas[live_key] = (first, ev, chunks)
+            return
+        step_key = (ev.task_id, snum)
+        _prev, chunks = self.deltas.get(step_key, (ev, []))
+        chunks.append(chunk)
+        self.deltas[step_key] = (ev, chunks)
 
     def add(self, ev: OutputEvent) -> None:
         if ev.kind == "step":
@@ -211,6 +231,19 @@ class _EventCompactor:
             if state_ev is None or ev.seq > state_ev.seq:
                 out.append(ev)
         out.extend(_merged_deltas(self.deltas))
+        for first_ev, last_ev, chunks in self.live_deltas.values():
+            body = "".join(chunks)
+            if body:
+                out.append(
+                    replace(
+                        last_ev,
+                        payload={
+                            **last_ev.payload,
+                            "delta": body,
+                            "first_seq": first_ev.seq,
+                        },
+                    )
+                )
         out.extend(self.state_steps.values())
         out.sort(key=lambda e: e.seq)
         return out
@@ -220,10 +253,11 @@ def compact_history_events(
     events: Sequence[OutputEvent],
     *,
     kept_task_ids: frozenset[str] | None = None,
+    live_task_ids: frozenset[str] = frozenset(),
 ) -> list[OutputEvent]:
     """Coalesce redundant replay events while preserving rendered output."""
     final_body_tasks = _final_body_task_ids(events)
-    compactor = _EventCompactor()
+    compactor = _EventCompactor(live_task_ids=live_task_ids)
     for ev in events:
         skip = _skip_replay_event(
             ev,
@@ -276,7 +310,11 @@ def merge_windowed_events(
         )
         HISTORY_CACHE.put(tid, by_id[tid].updated_at, compacted)
         cached.extend(_event_wire_dict(e) for e in compacted)
-    live_wire = [_event_wire_dict(e) for e in compact_history_events(live)]
+    live_task_ids = frozenset(e.task_id for e in live if e.task_id)
+    live_wire = [
+        _event_wire_dict(e)
+        for e in compact_history_events(live, live_task_ids=live_task_ids)
+    ]
     merged = [*cached, *live_wire]
     merged.sort(key=lambda e: int(e["seq"]))
     return merged

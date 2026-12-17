@@ -23,6 +23,31 @@ from nextloop import API_VERSION, EVENT_SCHEMA_VERSION, HarnessError
 EXPECTED_NEXTLOOP_API = "1.3.2"
 EXPECTED_EVENT_SCHEMA = "1.1"
 
+DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+MAX_DEVICE_NAME_LEN = 64
+
+
+def normalize_requested_device(raw: Any) -> str | None:
+    """Validate an optional device selector at an entry boundary.
+
+    Returns ``None`` when omitted, ``"local"`` for empty/local aliases, or the
+    validated remote device name. Raises ``ValueError`` on any invalid input.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("device must be a string")
+    if len(raw) > MAX_DEVICE_NAME_LEN:
+        raise ValueError("device name exceeds 64 characters")
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise ValueError("device contains control characters")
+    name = raw.strip()
+    if name in ("", "local"):
+        return "local"
+    if not DEVICE_NAME_RE.fullmatch(name) or name.startswith("-"):
+        raise ValueError(f"invalid device name: {raw!r}")
+    return name
+
 QUEUE_DELETED_MARKER = "queue_deleted"
 QUEUE_STEERED_MARKER = "queue_steered"
 QUEUE_TOMBSTONE_MARKERS = frozenset(
@@ -53,6 +78,7 @@ CONSULT_FORBIDDEN_TOOLS = frozenset(
 CONSULT_GUARDED_TOOLS = frozenset(
     {"wiki", "feishu_doc", "report_task", "consult_peer"}
 )
+MAX_ASYNC_WAKE_RETRIES = 2
 ORCHESTRATION_TOOLS = (
     "message_peer",
     "report_task",
@@ -378,6 +404,7 @@ class IngressEnvelope:
     attachments: tuple[AttachmentRef, ...] = ()
     requested_specialist: str | None = None
     requested_workspace: str | None = None
+    requested_device: str | None = None
     requested_model: str | None = None
     send_mode: str = "auto"
 
@@ -400,6 +427,12 @@ class IngressEnvelope:
         if self.requested_workspace is not None:
             cleaned_ws = self.requested_workspace.strip()
             object.__setattr__(self, "requested_workspace", cleaned_ws or None)
+        if self.requested_device is not None:
+            object.__setattr__(
+                self,
+                "requested_device",
+                normalize_requested_device(self.requested_device),
+            )
         if self.requested_model is not None:
             cleaned_model = self.requested_model.strip()
             object.__setattr__(self, "requested_model", cleaned_model or None)

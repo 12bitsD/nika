@@ -125,7 +125,12 @@ export class SlashCommandRouter {
       return;
     }
     if (!this.hooks.tryBindWorkspace) {
-      this.hooks.openPalette?.('workspace', { query: arg });
+      if (this.composer?.setWorkspace) {
+        this.composer.setWorkspace(arg);
+        this.hooks.notify('ws → ' + arg);
+      } else {
+        this.hooks.openPalette?.('workspace', { query: arg });
+      }
       return;
     }
     Promise.resolve(this.hooks.tryBindWorkspace(arg))
