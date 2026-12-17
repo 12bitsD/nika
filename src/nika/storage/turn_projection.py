@@ -20,32 +20,18 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
-from nika.error_view import redact_display_text
-from nika.runtime.dispatch_view import dispatch_preview
-from nika.runtime.events import _event_wire_dict
-from nika.runtime.history_view import (
+from nika.core.dispatch_preview import dispatch_preview
+from nika.core.event_wire import _event_wire_dict
+from nika.core.event_wire import wire_to_output_event as wire_to_output_event
+from nika.core.history_compaction import (
     TaskReplayCompactor,
     is_transient_replay_event,
 )
-from nika.runtime.message_context import sender_kind
+from nika.core.sender_kind import sender_kind
+from nika.error_view import redact_display_text
 from nika.storage.ledger_records import _row_to_output, task_prompt_preview
 
 __all__ = ["is_transient_replay_event", "turn_wire_dict"]
-
-
-def wire_to_output_event(wire: Mapping[str, Any]) -> OutputEvent:
-    """Rebuild an OutputEvent from its wire dict (for checkpoint merging)."""
-    payload = wire.get("payload")
-    return OutputEvent(
-        seq=int(wire["seq"]),
-        thread_key=str(wire.get("thread_key") or ""),
-        task_id=str(wire.get("task_id") or ""),
-        session_id=str(wire.get("session_id") or ""),
-        specialist=str(wire.get("specialist") or ""),
-        kind=str(wire["kind"]),  # type: ignore[arg-type]
-        payload=dict(payload) if isinstance(payload, Mapping) else {},
-        created_at=str(wire.get("created_at") or ""),
-    )
 
 
 def _prompt_is_truncated(task: Any, limit: int) -> bool:
