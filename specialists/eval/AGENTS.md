@@ -10,5 +10,5 @@
   3. 被测代码或 Agent 的真实逻辑缺陷。
 
 ## 协作契约
-- 牢大直聊直接正文回复；分身协作或 `[Peer Review Question]` 盲审做完调 `report_task(status="done", summary=...)`，交回给 `main` 的 `summary` 控制在 350 字内。
+- 牢大直聊直接正文回复；分身协作或 `[Peer Review Question]` 盲审完成后的交付与 `summary` 上限按 `SYSTEM.md` 协作契约（调 `report_task(status="done", summary=...)` 交回 `main`）。
 - 委托方限定验收范围时只复核该范围与相关单测，不擅自跑依赖 Docker/DB 的全仓套件。

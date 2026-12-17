@@ -995,31 +995,34 @@ def _make_read_handler(
     ) -> Completed:
         raw_path = str(args["path"])
         ident = runtime.get_identity(ctx.session_id)
-        if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
-            if ":" in raw_path and not raw_path.startswith("/"):
-                return Completed(
-                    "top_talent read is limited to scratch directories",
-                    is_error=True,
+        try:
+            if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
+                if ":" in raw_path and not raw_path.startswith("/"):
+                    return Completed(
+                        "top_talent read is limited to scratch directories",
+                        is_error=True,
+                    )
+                target = resolve_read_path(raw_path, scratch_roots)
+                allowed_root = _matching_read_root(target, scratch_roots)
+            else:
+                mount = getattr(runtime, "workspace_mount", None)
+                ws_roots: Sequence[Path] = getattr(mount, "roots", ()) or tuple(
+                    r for r in read_roots if r not in scratch_roots
                 )
-            target = resolve_read_path(raw_path, scratch_roots)
-            allowed_root = _matching_read_root(target, scratch_roots)
-        else:
-            mount = getattr(runtime, "workspace_mount", None)
-            ws_roots: Sequence[Path] = getattr(mount, "roots", ()) or tuple(
-                r for r in read_roots if r not in scratch_roots
-            )
-            ws = await _session_explicit_workspace(
-                runtime, ctx.session_id, ws_roots
-            )
-            extra = (ws, *read_roots) if ws is not None else read_roots
-            target = _read_target_path(raw_path, wiki_repos, extra)
-            prefix = raw_path.split(":", 1)[0] if ":" in raw_path else ""
-            candidates: Sequence[Path] = (
-                (wiki_repos[prefix],)
-                if prefix in wiki_repos
-                else (*wiki_repos.values(), *extra)
-            )
-            allowed_root = _matching_read_root(target, candidates)
+                ws = await _session_explicit_workspace(
+                    runtime, ctx.session_id, ws_roots
+                )
+                extra = (ws, *read_roots) if ws is not None else read_roots
+                target = _read_target_path(raw_path, wiki_repos, extra)
+                prefix = raw_path.split(":", 1)[0] if ":" in raw_path else ""
+                candidates: Sequence[Path] = (
+                    (wiki_repos[prefix],)
+                    if prefix in wiki_repos
+                    else (*wiki_repos.values(), *extra)
+                )
+                allowed_root = _matching_read_root(target, candidates)
+        except PermissionError as exc:
+            return Completed(str(exc), is_error=True)
         return Completed(
             format_read_slice(
                 target,
@@ -1172,6 +1175,8 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
             write_task = asyncio.create_task(_write_and_record())
             try:
                 receipt = await asyncio.shield(write_task)
+            except PermissionError as exc:
+                return Completed(str(exc), is_error=True)
             except asyncio.CancelledError:
                 with contextlib.suppress(Exception):
                     await write_task

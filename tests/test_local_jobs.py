@@ -227,14 +227,25 @@ async def test_local_jobs_reconcile_marks_dead_pgid_and_kills_survivor(
         start_new_session=True,
     )
     try:
-        for jid, pid in (("job_dead", dead.pid), ("job_live", live.pid)):
-            await ledger._run_write(
-                lambda conn, jid=jid, pid=pid: conn.execute(  # type: ignore[misc]
-                    "INSERT INTO local_jobs (job_id, pgid, status, command, "
-                    "cwd, created_at, log_path) "
-                    "VALUES (?, ?, 'running', 'sleep', '', ?, ?)",
-                    (jid, pid, utc_now(), str(home / f"{jid}.log")),
-                )
+        from nika.proc import posix_group_start_tokens
+
+        live_tokens = posix_group_start_tokens(live.pid)
+        live_token = sorted(live_tokens)[0] if live_tokens else ""
+        for jid, pid, token in (
+            ("job_dead", dead.pid, ""),
+            ("job_live", live.pid, live_token),
+        ):
+            await ledger.insert_local_job(
+                {
+                    "job_id": jid,
+                    "pgid": pid,
+                    "status": "running",
+                    "command": "sleep",
+                    "cwd": "",
+                    "created_at": utc_now(),
+                    "log_path": str(home / f"{jid}.log"),
+                    "started_token": token,
+                }
             )
         manager = LocalJobManager(home, ledger, base_env=_job_env())
         await manager.reconcile()
@@ -289,6 +300,7 @@ async def test_reconcile_keeps_orphan_group_alive_after_leader_exits(
     home = tmp_path / "home"
     manager = LocalJobManager(home, ledger, base_env=_job_env())
     rec = await manager.start("sleep 60 &", timeout_seconds=300)
+    assert rec.started_token != "", "start() must capture group lstart token"
     pgid = rec.pgid
     try:
         proc = manager._procs[rec.job_id]

@@ -52,6 +52,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.core.markdown_sections import find_h2_indices, h2_outline
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
@@ -121,7 +122,7 @@ class _SlowProvider:
 @dataclass(frozen=True)
 class _TestHarness:
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     transport: RecordedFeishuTransport
     runtime: NikaToolRuntime
     scheduler: NikaScheduler
@@ -129,7 +130,7 @@ class _TestHarness:
 
     async def close(self) -> None:
         await self.scheduler.close()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -920,7 +921,7 @@ class _EchoProvider:
 @dataclass(frozen=True)
 class _PocketTestHarness:
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     client: httpx.AsyncClient
     tx: RecordedFeishuTransport
     adapter: PocketAdapter
@@ -929,7 +930,7 @@ class _PocketTestHarness:
     async def close(self) -> None:
         await self.sched.close()
         await self.client.aclose()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 

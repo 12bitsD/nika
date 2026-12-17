@@ -77,6 +77,7 @@ from nika.core.progress import (
     encode_waiting_approval,
     native_approval_expired_from_snapshot,
 )
+from nika.core.tool_provenance import TOOL_PROVENANCE
 from nika.core.wish_mode import (
     WISH_SPECIALIST,
     WISH_USAGE_TEXT,
@@ -178,7 +179,7 @@ SKILL_VIEW_SPEC = ToolSpec(
 
 MESSAGE_PEER_SPEC = ToolSpec(
     name="message_peer",
-    description="给专职分身发消息协作（忙时排队；wait=false 异步入队，回包后自动唤醒你收口）",
+    description="给专职分身发消息协作",
     parameters={
         "type": "object",
         "properties": {
@@ -209,8 +210,8 @@ MESSAGE_PEER_SPEC = ToolSpec(
             "wait": {
                 "type": "boolean",
                 "description": (
-                    "false（默认）异步入队立即返回 task_id，回包自动唤醒收口；"
-                    "true 同步等回包（仅极短确认使用，超时或忙时自动降级为异步）"
+                    "false（默认）异步入队立即返回 task_id；true 同步等待"
+                    "（超时或忙时自动降级为异步）"
                 ),
             },
             "cancel_task_id": {
@@ -545,6 +546,7 @@ class NikaScheduler:
             self._release_prefix(sid)
 
     def _release_prefix(self, session_id: str) -> None:
+        TOOL_PROVENANCE.evict(session_id)
         CONTEXT_METERS.evict(session_id)
         self._prefixes.release(session_id)
         self._deps.runtime.release_session_state(session_id)
@@ -2124,6 +2126,9 @@ class NikaScheduler:
             initial_input = await self._drain_initial_prompt(task)
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"
+            TOOL_PROVENANCE.set_bootstrap(
+                task.session_id, loop_cfg.bootstrap_messages
+            )
             from nika.core.compaction_v2 import wrap_provider_for_compaction_v2
             from nika.runtime.compact_ops import make_alive_task_filter
 

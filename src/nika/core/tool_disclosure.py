@@ -32,11 +32,14 @@ from nika.tool_compact import compact_parameters, short_description
 from .tool_actions import (
     ActionSchema,
     action_key,
+    action_schema_issues,
     is_zero_arg_tool,
+    missing_required_issue_message,
     missing_required_message,
     missing_required_names,
     optional_hint,
     render_schema,
+    tool_error,
     validate_types,
 )
 
@@ -190,19 +193,31 @@ class DisclosureToolRuntime:
         self, call: ToolCall
     ) -> tuple[ValidatedCall | None, list[ValidationIssue]]:
         full = self._full[call.name]
+        actions = self._actions.get(call.name)
         checked, issues = validate_calls([call], {call.name: full})
-        if not checked or issues:
+        if not checked:
+            return None, list(issues)
+        if actions is not None:
+            found = action_schema_issues(full, actions, checked[0].arguments)
+            if found:
+                return None, [
+                    ValidationIssue(call.call_id, call.name, msg)
+                    for msg in found
+                ]
+            return checked[0], []
+        if issues:
             return None, list(issues)
         missing = missing_required_names(
-            full, self._actions.get(call.name), checked[0].arguments
+            full, None, checked[0].arguments
         )
         if missing:
             names = ", ".join(missing)
-            return None, [
-                ValidationIssue(
-                    call.call_id, call.name, f"Missing required: {names}"
-                )
-            ]
+            msg = tool_error(
+                "MISSING_REQUIRED",
+                f"Missing required: {names}",
+                hint="请补充必填字段后重试",
+            )
+            return None, [ValidationIssue(call.call_id, call.name, msg)]
         type_issues = self._type_issue(call, checked[0].arguments)
         if type_issues:
             return None, type_issues
@@ -231,7 +246,11 @@ class DisclosureToolRuntime:
         actions = self._actions.get(spec.name)
         if _should_disclose(spec, actions, args, refer, pinned=pinned):
             return Completed(render_schema(spec, actions, refer))
-        missing_msg = missing_required_message(spec, actions, args)
+        missing_msg = (
+            missing_required_issue_message(spec, actions, args)
+            if pinned
+            else missing_required_message(spec, actions, args)
+        )
         if missing_msg:
             return Completed(missing_msg, is_error=pinned)
         type_error = validate_types(spec, actions, args)

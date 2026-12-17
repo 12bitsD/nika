@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 from nextloop import (
     CandidateRequest,
+    EventStore,
     EventType,
     FinishReason,
     LoopConfig,
@@ -37,6 +38,7 @@ from nika.contracts import (
     SpecialistId,
     TaskStatus,
 )
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import ALL_DECLARED_TOOLS
 from nika.eval.fixtures import (
@@ -148,15 +150,17 @@ class AckModelProvider:
 class LedgerStore:
     path: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
+    raw_store: SQLiteEventStore | None = None
 
     async def close(self) -> None:
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
 def build_ledger_store(path: Path) -> LedgerStore:
-    return LedgerStore(path, NikaLedger(path), SQLiteEventStore(str(path)))
+    raw = SQLiteEventStore(str(path))
+    return LedgerStore(path, NikaLedger(path), ProvenanceEventStore(raw), raw)
 
 
 def make_minimal_packs(
@@ -208,7 +212,7 @@ class SchedulerStack:
         return self.storage.ledger
 
     @property
-    def store(self) -> SQLiteEventStore:
+    def store(self) -> ProvenanceEventStore:
         return self.storage.store
 
 
@@ -242,7 +246,7 @@ async def scheduler_stack(
 def register_integration_tools(
     tmp_path: Path,
     runtime: NikaToolRuntime,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     *,
     client: httpx.AsyncClient | None = None,
@@ -308,7 +312,7 @@ def load_integration_packs(
 class IntegrationStack:
     db_path: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     tx: RecordedFeishuTransport
     pocket_srv: LocalPocketContractServer
     pocket_adapter: PocketAdapter
@@ -520,7 +524,7 @@ def chat_message_payload(role: str, content: str) -> dict[str, Any]:
 
 
 async def record_session_turn(
-    store: SQLiteEventStore,
+    store: EventStore,
     session_id: str,
     turn: int,
     events: Sequence[tuple[EventType, int, Mapping[str, Any]]],

@@ -30,6 +30,7 @@ from nika.core.history_boundary import (
     select_session_prefix,
 )
 from nika.storage.db import NikaLedger
+from nika.storage.db_migrations import THREAD_EPOCH_ROTATE_EXPR
 from nika.workspace.plan_mode import invalidate_plan_cache
 from nika.workspace.watch_guard import invalidate_watch_cache
 
@@ -423,6 +424,16 @@ def _delete_removed_tasks(
             f"DELETE FROM tasks WHERE thread_key = ? AND task_id IN ({marks})",
             (thread_key, *ids),
         )
+        if _has_table(conn, "turn_projections"):
+            conn.execute(
+                f"DELETE FROM turn_projections WHERE task_id IN ({marks})",
+                ids,
+            )
+    if _has_table(conn, "turn_projections"):
+        conn.execute(
+            "DELETE FROM turn_projections WHERE thread_key = ? AND last_seq > ?",
+            (thread_key, cut.q_cut),
+        )
     conn.execute(
         "DELETE FROM output_events WHERE thread_key = ? AND seq > ? "
         "AND kind != 'title_updated'",
@@ -505,6 +516,7 @@ def _commit_rewind(
                     "last_specialist = COALESCE(?, last_specialist), "
                     "last_output_seq = COALESCE((SELECT MAX(seq) "
                     "FROM output_events WHERE thread_key = ?), 0), "
+                    f"epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
                     "updated_at = ? WHERE thread_key = ?",
                     (
                         cut.last_task_id,
