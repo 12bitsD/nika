@@ -359,24 +359,34 @@ async def test_huge_output_many_tools_and_event_loop_heartbeat(
         )
     await storage.store.append("s_huge", epoch, seq + 1, events)
 
-    stalls: list[float] = []
-    stop = asyncio.Event()
+    async def _measure_max_stall_ms() -> float:
+        stalls: list[float] = []
+        stop = asyncio.Event()
 
-    async def _heartbeat() -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
-            await asyncio.sleep(0.005)
-            now = time.perf_counter()
-            stalls.append((now - last) * 1000)
-            last = now
+        async def _heartbeat() -> None:
+            last = time.perf_counter()
+            while not stop.is_set():
+                await asyncio.sleep(0.005)
+                now = time.perf_counter()
+                stalls.append((now - last) * 1000)
+                last = now
 
-    hb = asyncio.create_task(_heartbeat())
-    try:
-        await bridge._emit_settled_tools(1)
-    finally:
-        stop.set()
-        await hb
-    assert stalls and max(stalls) < 100.0, max(stalls)
+        # Re-arm the emitted-step watermark so every round re-projects.
+        bridge._last_emitted_tool_step = 0
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            await bridge._emit_settled_tools(1)
+        finally:
+            stop.set()
+            await hb
+        return max(stalls) if stalls else 0.0
+
+    # A loaded CI runner parks one heartbeat gap (229ms observed); a real
+    # regression (projecting the 9900-line diff on the event loop) stalls in
+    # every round. Take best-of-3 so one hiccup cannot fail the run while a
+    # systematic stall still blows past the 100ms bound (local best ~= 5-30ms).
+    stall_runs = [await _measure_max_stall_ms() for _ in range(3)]
+    assert stall_runs and min(stall_runs) < 100.0, stall_runs
     emitted = await storage.ledger.list_output_events("web:huge")
     step_ev = next(
         e for e in emitted if e.kind == "step" and e.payload.get("tools")
@@ -459,9 +469,14 @@ def test_edit_write_batch_attach_metadata_and_large_file_guard(
     assert (meta["added_lines"], meta["removed_lines"]) == (3, 2)
 
     big_text = "x = 1\n" * 50_000
-    t0 = time.perf_counter()
-    guarded = _edit_metadata(target, big_text, big_text + "y = 2\n")
-    assert (time.perf_counter() - t0) < 0.1
+    # Pure metadata guard path, ~7us locally: best-of-3 keeps the 100ms bound
+    # (a full 50k-line diff would take ~1s) while ignoring a single CI pause.
+    timings: list[float] = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        guarded = _edit_metadata(target, big_text, big_text + "y = 2\n")
+        timings.append(time.perf_counter() - t0)
+    assert min(timings) < 0.1, timings
     assert guarded["stats_truncated"] is True
     assert guarded["diff"] == "" and guarded["diff_truncated"] is True
 
@@ -778,17 +793,24 @@ async def test_edit_diff_9900_lines_stalls_event_loop_under_100ms(
     big_after = "".join(
         f"def fn_{i % 7}_{i}: return {(i + 3) % 11}\n" for i in range(9900)
     )
-    target.write_text(big_before, encoding="utf-8")
-    res_big, stall_big = await _measure_stall(
-        runtime.invoke_direct(
-            "write", {"path": str(target), "content": big_after}
+    # Best-of-3: a loaded runner parks one big heartbeat gap (CI measured 229ms
+    # on a single run) while a real regression diffs 9900 lines on the event
+    # loop in *every* round. Local best-of-3 ~= 2-3ms, so the 100ms bound still
+    # rejects any ~50x-or-worse regression.
+    stall_runs: list[float] = []
+    for _ in range(3):
+        target.write_text(big_before, encoding="utf-8")
+        res_big, stall_big = await _measure_stall(
+            runtime.invoke_direct(
+                "write", {"path": str(target), "content": big_after}
+            )
         )
-    )
+        stall_runs.append(stall_big)
     assert res_big.is_error is False
     meta_big = res_big.structured["edit"]
     assert meta_big["stats_truncated"] is True
     assert meta_big["diff"] == "" and meta_big["diff_truncated"] is True
-    assert stall_big < 100.0, stall_big
+    assert min(stall_runs) < 100.0, stall_runs
 
     # 1,999-line worst-case diff just under the cap must also stay <100ms.
     mid_before = "".join(
@@ -797,17 +819,20 @@ async def test_edit_diff_9900_lines_stalls_event_loop_under_100ms(
     mid_after = "".join(
         f"def fn_{i % 7}_{i}: return {(i + 5) % 11}\n" for i in range(1999)
     )
-    target.write_text(mid_before, encoding="utf-8")
-    res_mid, stall_mid = await _measure_stall(
-        runtime.invoke_direct(
-            "write", {"path": str(target), "content": mid_after}
+    mid_runs: list[float] = []
+    for _ in range(3):
+        target.write_text(mid_before, encoding="utf-8")
+        res_mid, stall_mid = await _measure_stall(
+            runtime.invoke_direct(
+                "write", {"path": str(target), "content": mid_after}
+            )
         )
-    )
+        mid_runs.append(stall_mid)
     assert res_mid.is_error is False
     meta_mid = res_mid.structured["edit"]
     assert meta_mid["stats_truncated"] is False
     assert meta_mid["diff_truncated"] is True
-    assert stall_mid < 100.0, stall_mid
+    assert min(mid_runs) < 100.0, mid_runs
 
 
 def test_redaction_false_positive_corpus_preserves_code_and_json() -> None:

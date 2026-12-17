@@ -1226,27 +1226,38 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
 
             spied_hca.read_projected_window_sync = _spy_win
             loop_tid = threading.get_ident()
-            tick_max = 0.0
-            running = True
 
-            async def _ticker() -> None:
-                nonlocal tick_max
-                loop = asyncio.get_running_loop()
-                prev = loop.time()
-                while running:
-                    await asyncio.sleep(0.001)
-                    now = loop.time()
-                    tick_max = max(tick_max, now - prev)
-                    prev = now
+            async def _tick_max_for_request() -> float:
+                tick_max = 0.0
+                running = True
 
-            task = asyncio.create_task(_ticker())
-            r = await client.get("/api/threads/web:snap/history?turn_limit=40")
-            running = False
-            await task
-            assert r.status_code == 200
+                async def _ticker() -> None:
+                    nonlocal tick_max
+                    loop = asyncio.get_running_loop()
+                    prev = loop.time()
+                    while running:
+                        await asyncio.sleep(0.001)
+                        now = loop.time()
+                        tick_max = max(tick_max, now - prev)
+                        prev = now
+
+                task = asyncio.create_task(_ticker())
+                r = await client.get(
+                    "/api/threads/web:snap/history?turn_limit=40"
+                )
+                running = False
+                await task
+                assert r.status_code == 200
+                return tick_max
+
+            # The read must happen off the loop (checked by `loop_tid` below);
+            # best-of-3 on the tick gap so one CI pause (256ms observed) cannot
+            # fail the run while a synchronous projection (>=50ms every round)
+            # still does. Local best-of-3 ~= 8-10ms.
+            tick_runs = [await _tick_max_for_request() for _ in range(3)]
             assert loop_tid not in threads_seen
             assert threads_seen
-            assert tick_max < 0.05
+            assert min(tick_runs) < 0.05, tick_runs
             spied_hca.read_projected_window_sync = orig_win
         finally:
             await client.aclose()
