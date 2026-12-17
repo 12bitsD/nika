@@ -1,11 +1,8 @@
+import { createTransportState, stepTransport } from './connection_state.js';
 import { HistoryCache, withEarlier } from './history_cache.js';
 import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
-const RECONNECT_MS = 1500;
-const MAX_SSE_RECONNECT_MS = 15000;
-const MAX_RETRY_MS = 30000;
-const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
 const SSE_CONNECT_TIMEOUT_MS = 15000;
 
@@ -34,9 +31,17 @@ export class ThreadSession {
     this.source = null;
     this.reconnectTimer = null;
     this.connectTimer = null;
-    this.retryFailures = 0;
-    this.sseRetryFailures = 0;
+    this.transport = createTransportState();
     this._loadingCtx = null;
+  }
+
+  _stepTransport(ctx, event) {
+    const { state, effect } = stepTransport(this.transport, event);
+    this.transport = state;
+    if (effect.connState != null) {
+      ctx?.handlers.onConnState?.(effect.connState);
+    }
+    return effect;
   }
 
   _clearConnectTimer() {
@@ -82,6 +87,7 @@ export class ThreadSession {
       this.source = null;
       previous.close();
     }
+    this._stepTransport(null, { type: 'close' });
   }
 
   clearCache() {
@@ -94,8 +100,7 @@ export class ThreadSession {
     this.threadKey = threadKey;
     this.lastSeq = 0;
     this.epoch = '';
-    this.retryFailures = 0;
-    this.sseRetryFailures = 0;
+    this._stepTransport(null, { type: 'open' });
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -129,42 +134,37 @@ export class ThreadSession {
     // Keep the initial loading indicator steady across the first few retries;
     // after that, unblock the feed and keep retrying with capped backoff so
     // the session self-heals once the server recovers.
-    this.retryFailures += 1;
-    const exhaustedInitial = (
-      this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES
-    );
-    if (exhaustedInitial) {
+    const effect = this._stepTransport(ctx, {
+      type: 'history_error',
+      hasSeq: this.lastSeq > 0,
+    });
+    if (effect.exhaustedInitial) {
       this._endLoading(ctx);
-      ctx.handlers.onConnState('offline');
-      if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
+      if (effect.firstExhausted) {
         ctx.handlers.onError(message + '（将持续自动重连）');
       }
-    } else {
-      ctx.handlers.onConnState('retry…');
-      if (!isRetry) {
-        ctx.handlers.onError(message);
-      }
+    } else if (!isRetry) {
+      ctx.handlers.onError(message);
     }
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    const backoff = Math.min(this.retryFailures - 1, 5);
-    const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.isCurrent(ctx)) {
         return;
       }
-      if (this.lastSeq > 0) {
+      const hasSeq = this.lastSeq > 0;
+      this._stepTransport(ctx, { type: 'retry_fire', hasSeq });
+      if (hasSeq) {
         this._endLoading(ctx);
-        ctx.handlers.onConnState('connecting…');
         this.connect(ctx);
         return;
       }
-      // Internal history retry: reuse ctx so retryFailures and backoff keep
-      // advancing instead of being reset by open()/begin().
+      // Internal history retry: reuse ctx so transport historyFailures and
+      // backoff keep advancing instead of being reset by open()/begin().
       void this.openHistory(ctx, true);
-    }, delay);
+    }, effect.retry.delayMs);
   }
 
   open(threadKey, handlers) {
@@ -210,7 +210,7 @@ export class ThreadSession {
   }
 
   applyCached(ctx, entry) {
-    this.retryFailures = 0;
+    this._stepTransport(ctx, { type: 'history_ok' });
     this.noteHistory(entry.data);
     ctx.handlers.onHistory(withEarlier(entry), { fromCache: true });
     if (!this.isCurrent(ctx)) {
@@ -325,11 +325,10 @@ export class ThreadSession {
       this.source = null;
       previous.close();
     }
-    ctx.handlers.onConnState?.('');
+    this._stepTransport(ctx, { type: 'missing' });
   }
 
   async openHistory(ctx, isRetry) {
-    ctx.handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     const mem = this.cache?.getMemory?.(ctx.threadKey) || null;
     if (mem) {
@@ -392,7 +391,7 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      this.retryFailures = 0;
+      this._stepTransport(ctx, { type: 'history_ok' });
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
@@ -492,16 +491,14 @@ export class ThreadSession {
       }
       source.close();
       this.source = null;
-      ctx.handlers.onConnState('retry…');
-      this.scheduleReconnect(ctx);
+      const effect = this._stepTransport(ctx, { type: 'sse_timeout' });
+      this.scheduleReconnect(ctx, effect.retry.delayMs);
     }, SSE_CONNECT_TIMEOUT_MS);
     this.connectTimer?.unref?.();
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
         this._clearConnectTimer();
-        this.retryFailures = 0;
-        this.sseRetryFailures = 0;
-        ctx.handlers.onConnState('live');
+        this._stepTransport(ctx, { type: 'sse_open' });
       }
     };
     source.onmessage = (event) => {
@@ -520,29 +517,25 @@ export class ThreadSession {
       const wasCurrent = source === this.source;
       this._clearConnectTimer();
       source.close();
-      if (wasCurrent) {
-        this.source = null;
-        ctx.handlers.onConnState('retry…');
-      }
       if (!wasCurrent || !this.isCurrent(ctx)) {
         return;
       }
-      this.scheduleReconnect(ctx);
+      this.source = null;
+      const effect = this._stepTransport(ctx, { type: 'sse_error' });
+      this.scheduleReconnect(ctx, effect.retry.delayMs);
     };
   }
 
-  scheduleReconnect(ctx) {
+  scheduleReconnect(ctx, delayMs) {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    const backoff = Math.min(this.sseRetryFailures, 4);
-    this.sseRetryFailures += 1;
-    const delay = Math.min(MAX_SSE_RECONNECT_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.isCurrent(ctx) && !this.source) {
+        this._stepTransport(ctx, { type: 'retry_fire', hasSeq: true });
         this.connect(ctx);
       }
-    }, delay);
+    }, delayMs);
   }
 }

@@ -162,6 +162,103 @@ export function stepConnection(state, event, opts = {}) {
   }
 }
 
+export const MAX_HISTORY_RETRIES = 5;
+const RETRY_BASE_MS = 1500;
+const MAX_HISTORY_RETRY_MS = 30000;
+const MAX_SSE_RECONNECT_MS = 15000;
+
+// Session transport lifecycle (history load vs SSE liveness) shared by
+// ThreadSession and BFS proofs. Opening/loading a thread's history is NOT a
+// server disconnect: only transport failures (or cold boot) leave `live`.
+export function createTransportState() {
+  return { phase: 'idle', historyFailures: 0, sseFailures: 0 };
+}
+
+export function stepTransport(state, event, opts = {}) {
+  const none = { connState: null, retry: null, exhaustedInitial: false, firstExhausted: false };
+  switch (event?.type) {
+    case 'open':
+      return {
+        state: { phase: 'history', historyFailures: 0, sseFailures: 0 },
+        effect: {
+          ...none,
+          connState: opts.legacyConnectingOnOpen ? 'connecting…' : null,
+        },
+      };
+    case 'history_ok':
+      return {
+        state: {
+          phase: state.phase === 'live' ? 'live' : 'connecting',
+          historyFailures: 0,
+          sseFailures: 0,
+        },
+        effect: none,
+      };
+    case 'retry_fire':
+      return {
+        state: { ...state, phase: event.hasSeq ? 'connecting' : 'history' },
+        effect: none,
+      };
+    case 'history_error': {
+      const historyFailures = Math.min(state.historyFailures + 1, MAX_HISTORY_RETRIES + 2);
+      const exhaustedInitial = !event.hasSeq && historyFailures > MAX_HISTORY_RETRIES;
+      const exp = Math.min(historyFailures - 1, 5);
+      return {
+        state: { ...state, phase: 'retry', historyFailures },
+        effect: {
+          connState: opts.muteErrors
+            ? null
+            : (exhaustedInitial ? 'offline' : 'retry…'),
+          retry: opts.noRetry
+            ? null
+            : {
+                kind: event.hasSeq ? 'sse' : 'history',
+                delayMs: Math.min(MAX_HISTORY_RETRY_MS, RETRY_BASE_MS * 2 ** exp),
+              },
+          exhaustedInitial,
+          firstExhausted: exhaustedInitial && historyFailures === MAX_HISTORY_RETRIES + 1,
+        },
+      };
+    }
+    case 'sse_open':
+      return {
+        state: { phase: 'live', historyFailures: 0, sseFailures: 0 },
+        effect: { ...none, connState: 'live' },
+      };
+    case 'sse_error':
+    case 'sse_timeout': {
+      const sseFailures = Math.min(state.sseFailures + 1, 5);
+      const exp = Math.min(sseFailures - 1, 4);
+      return {
+        state: { ...state, phase: 'retry', sseFailures },
+        effect: {
+          ...none,
+          connState: opts.muteErrors ? null : 'retry…',
+          retry: opts.noRetry
+            ? null
+            : {
+                kind: 'sse',
+                delayMs: Math.min(MAX_SSE_RECONNECT_MS, RETRY_BASE_MS * 2 ** exp),
+              },
+        },
+      };
+    }
+    case 'missing':
+      // HTTP 404/410 proves the server is reachable; only the thread is gone.
+      return {
+        state: { phase: 'idle', historyFailures: 0, sseFailures: 0 },
+        effect: { ...none, connState: opts.legacyBlankOnMissing ? '' : 'live' },
+      };
+    case 'close':
+      return {
+        state: { phase: 'idle', historyFailures: 0, sseFailures: 0 },
+        effect: none,
+      };
+    default:
+      return { state, effect: none };
+  }
+}
+
 export function describeConnectionUi(state, { viewportWidth = 1440, opts = {} } = {}) {
   const isMobile = Number(viewportWidth) <= 768;
   const longOffline = state.status !== 'live' && state.durationBucket === 'long';
