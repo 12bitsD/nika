@@ -496,6 +496,24 @@ async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
             assert midnight_by_day[seed_day_ny]["input_tokens"] == 777
             assert midnight_by_day[seed_day_utc]["input_tokens"] == 0
 
+            # Pin the UTC 04:30 winter gap: America/New_York (UTC-5) is still
+            # on the previous local day while the requested fixed offset -240
+            # (UTC-4) has already crossed midnight. Summary must follow the
+            # explicit tz_offset_min, never the host zone's DST rules.
+            winter_gap_utc = datetime(2026, 12, 16, 4, 30, tzinfo=UTC)
+            winter_summary = await ledger._read_fast(
+                lambda conn: http_dashboard._build_summary_payload(
+                    conn,
+                    now_utc=winter_gap_utc,
+                    tz_offset_min=-240,
+                    daily_warn_usd=0.0,
+                )
+            )
+            assert winter_summary["today"]["date"] == "2026-12-16"
+            winter_days = [d["day"] for d in winter_summary["usage_daily"]]
+            assert winter_days[-1] == "2026-12-16"
+            assert winter_days[0] == "2026-12-03"
+
             tasks = (
                 await client.get(
                     "/api/dashboard/usage/tasks",

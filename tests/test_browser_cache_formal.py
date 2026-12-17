@@ -15,6 +15,7 @@ import os
 import signal
 import socket
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -690,7 +691,7 @@ session.close();
 process.stdout.write(JSON.stringify({{ afterRevalidate, afterSse }}));
 """
     )
-    return out
+    return dict(out)
 
 
 def test_formal_running_multistep_revalidate_then_merged_sse_no_duplicate() -> (
@@ -698,7 +699,7 @@ def test_formal_running_multistep_revalidate_then_merged_sse_no_duplicate() -> (
 ):
     from nika.contracts import OutputEvent
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key="web:a",
@@ -731,7 +732,7 @@ def test_formal_running_retry_attempt_revalidate_then_merged_sse_no_duplicate() 
 ):
     from nika.contracts import OutputEvent
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key="web:a",
