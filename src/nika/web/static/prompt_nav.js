@@ -251,7 +251,9 @@ export class PromptNavigator {
       // Index peer-originated cards by the card's own source even if the user
       // has steered that task (which adds userInputs to the same turn).
       const card = view.dispatchCard;
-      if (card?.root && entrySourceRole(view, null) === 'peer') {
+      // A rendered DispatchCard is always a peer-originated dispatch, even if
+      // a later folded [Decision ...] child changed the view's source metadata.
+      if (card?.root) {
         const text =
           String(card.state?.goal || '').trim() || String(view.promptText || '');
         peer.push({

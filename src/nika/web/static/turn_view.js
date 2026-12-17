@@ -256,10 +256,15 @@ export class TurnView {
     }
     const next = resolveTurnSource(meta);
     if (next.kind || next.sender) {
+      // Folding a user's [Decision ...] resume child into a peer dispatch turn
+      // must not reclassify the parent dispatch as user-originated.
+      const keepPeerRole =
+        (this.source?.role === 'peer' || Boolean(this.dispatchCard))
+        && next.role === 'user';
       this.source = {
         kind: next.kind || this.source.kind,
         sender: next.sender || this.source.sender,
-        role: next.role,
+        role: keepPeerRole ? 'peer' : next.role,
         senderSpecialist: next.senderSpecialist || this.source.senderSpecialist,
       };
     } else if (next.senderSpecialist && !this.source.senderSpecialist) {
@@ -563,7 +568,14 @@ export class TurnView {
         : '';
     let candidates;
     let crossStepWholeTurn = false;
-    if (Number(firstSeq) > 0) {
+    let wholeTurnCandidates = [];
+    if (Number(firstSeq) > 0 && chunk.includes('\n\n')) {
+      // Multi-step merged block (e.g. uninterrupted terminal turn compacted
+      // across steps that each restart attempt=1): allow whole-turn prefix
+      // matches when the chunk genuinely spans beyond the rendered prefix.
+      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];
+      wholeTurnCandidates = [raw, full];
+    } else if (Number(firstSeq) > 0) {
       candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];
     } else if (sameStep) {
       const singleStepRaw = raw.includes('\n\n') ? '' : raw;
@@ -585,6 +597,12 @@ export class TurnView {
         chunk.startsWith(rendered)
         && (!crossStepWholeTurn || chunk.length > rendered.length)
       ) {
+        if (step > 0) this._lastStep = step;
+        return chunk.slice(rendered.length);
+      }
+    }
+    for (const rendered of wholeTurnCandidates) {
+      if (rendered && chunk.startsWith(rendered) && chunk.length > rendered.length) {
         if (step > 0) this._lastStep = step;
         return chunk.slice(rendered.length);
       }

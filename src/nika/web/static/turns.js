@@ -47,6 +47,27 @@ import {
 
 const ACTIVE_STATUSES = OPEN_TASK_STATUS_SET;
 const DECISION_PROMPT_RE = /^\[Decision from [\s\S]*\]$/;
+
+// Events that remain meaningful (additive user input, attachments, provenance,
+// approvals, or terminal idempotency) even after a turn view has settled.
+function isTerminalReplayEventAllowed(ev) {
+  const kind = ev?.kind || '';
+  if (
+    kind === 'final'
+    || kind === 'error'
+    || kind === 'need_decision'
+    || kind === 'attachment'
+    || kind === 'provenance'
+    || terminalEventStatus(ev)
+  ) {
+    return true;
+  }
+  if (kind === 'state_sync') {
+    const state = ev?.payload?.state || '';
+    return state === 'steered' || state === 'switched';
+  }
+  return false;
+}
 // Sync pseudo-state 'stopped' stays local, outside TaskStatus sets.
 const TERMINAL = new Set([...TERMINAL_TASK_STATUS_SET, 'stopped']);
 const PHASE_RANK = Object.freeze({
@@ -1189,7 +1210,16 @@ export class FeedView {
 
   isBeforeSnapshotWindow(view, snapCreated, snapFirstSeq) {
     if (view.createdAt && snapCreated) {
-      return view.createdAt < snapCreated;
+      if (view.createdAt < snapCreated) {
+        return true;
+      }
+      // created_at has second precision: break same-second ties by first_seq.
+      return Boolean(
+        view.createdAt === snapCreated
+        && Number.isFinite(view.firstSeq)
+        && Number.isFinite(snapFirstSeq)
+        && view.firstSeq < snapFirstSeq
+      );
     }
     if (!view.createdAt && Number.isFinite(view.firstSeq)) {
       return view.firstSeq < snapFirstSeq;
@@ -1554,7 +1584,7 @@ export class FeedView {
         ) {
           continue;
         }
-        if (view?.terminal && !isTerm && ev.kind !== 'need_decision') {
+        if (view?.terminal && !isTerminalReplayEventAllowed(ev)) {
           continue;
         }
         // onDelta aligns compacted snapshot deltas against the rendered text
@@ -2418,15 +2448,7 @@ export class FeedView {
           );
         if (explicitRestart) {
           this.reopenTurnForRun(id);
-        } else if (
-          ev.kind !== 'final'
-          && ev.kind !== 'error'
-          && ev.kind !== 'need_decision'
-          && !terminalEventStatus(ev)
-          && !(ev.kind === 'state_sync' && (syncState === 'steered' || syncState === 'switched'))
-          && ev.kind !== 'attachment'
-          && ev.kind !== 'provenance'
-        ) {
+        } else if (!isTerminalReplayEventAllowed(ev)) {
           this.placeTurn(existing, ev.seq);
           return;
         }

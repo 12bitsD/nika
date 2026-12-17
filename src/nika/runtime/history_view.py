@@ -161,12 +161,10 @@ def _merged_task_deltas(
 def _merged_deltas(
     deltas: dict[tuple[str, int, int], tuple[OutputEvent, list[str]]],
 ) -> list[OutputEvent]:
-    by_attempt: dict[tuple[str, int], list[tuple[OutputEvent, list[str]]]] = {}
-    for (tid, _step, attempt), entry in deltas.items():
-        by_attempt.setdefault((tid, attempt), []).append(entry)
-    merged = [
-        _merged_task_deltas(entries) for entries in by_attempt.values()
-    ]
+    # Keep each (task, step, attempt) stream as its own event: model steps
+    # restart attempt at 1, so grouping across steps by attempt would reorder
+    # interleaved retries (step1/att1 + step2/att1 jumping ahead of step1/att2).
+    merged = [_merged_task_deltas([entry]) for entry in deltas.values()]
     return [ev for ev in merged if ev.payload["delta"]]
 
 

@@ -3355,3 +3355,225 @@ process.stdout.write(JSON.stringify({ peerTexts, peerHidden, listBtns, flashedCl
     assert out["peerTexts"] == ["Review this diff carefully"]
     assert out["listBtns"] == 1
     assert "is-prompt-anchor-target" in out["flashedCls"]
+
+
+def test_interrupted_multistep_single_attempt_compaction_aligns_full_text() -> None:
+    """R7-1a: step 1 'First.' (attempt=1), step 2 'Sec' (attempt=1, counter resets
+    per model step), missed 'ond.', turn interrupted. Compacted multi-step delta
+    carrying first_seq must align against the full rendered text."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, TaskStatus
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, tid, sid = "web:r7_multi", "t_r7_multi", "s_r7_multi"
+
+    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key=tk, task_id=tid, session_id=sid,
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    raw = [
+        _ev(20, "task_started", {"prompt": "q", "kind": "ingress", "status": "running"}),
+        _ev(22, "text_delta", {"step": 1, "attempt": 1, "delta": "First."}),
+        _ev(24, "text_delta", {"step": 2, "attempt": 1, "delta": "Sec"}),
+        _ev(25, "text_delta", {"step": 2, "attempt": 1, "delta": "ond."}),
+    ]
+    task = SimpleNamespace(
+        task_id=tid, status=TaskStatus.INTERRUPTED, updated_at="2026-12-16T16:41:00Z"
+    )
+    HISTORY_CACHE.clear()
+    wire = merge_windowed_events([task], raw)
+    deltas = [e for e in wire if e["kind"] == "text_delta"]
+    live_wire = [
+        {
+            "seq": e.seq, "thread_key": tk, "task_id": tid, "session_id": sid,
+            "specialist": "main", "kind": e.kind, "payload": dict(e.payload),
+        }
+        for e in raw[:3]
+    ]
+    out = _run_node(
+        _HARNESS
+        + f"""
+const w = makeWorld();
+for (const ev of {json.dumps(live_wire)}) w.feed.applyEvent(ev);
+w.feed.applyHistory([{{
+  task_id: {json.dumps(tid)}, session_id: {json.dumps(sid)}, specialist: 'main', kind: 'ingress',
+  status: 'interrupted', prompt: 'q', first_seq: 20, last_seq: 25,
+}}], {json.dumps(deltas)}, {{ historicalOnly: true, backfillOpen: true }});
+const v = w.feed.turns.get({json.dumps(tid)});
+process.stdout.write(JSON.stringify({{ text: v.composeText(), deltas: {json.dumps(deltas)} }}));
+"""
+    )
+    assert out["text"] == "First.\n\nSecond."
+
+
+def test_interleaved_step_attempts_compact_in_monotonic_seq_order() -> None:
+    """R7-1b: step 1 attempt 1 (seq 11) -> retry -> step 1 attempt 2 (seq 13) ->
+    step 2 attempt 1 (seq 15). Compaction must not merge seq 11 & 15 ahead of 13."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, TaskStatus
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, tid, sid = "web:r7_order", "t_r7_order", "s_r7_order"
+
+    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key=tk, task_id=tid, session_id=sid,
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    raw = [
+        _ev(10, "task_started", {"prompt": "q", "kind": "ingress", "status": "running"}),
+        _ev(11, "text_delta", {"step": 1, "attempt": 1, "delta": "Let me check"}),
+        _ev(12, "step", {"step": 1, "status": "retry", "attempt": 2}),
+        _ev(13, "text_delta", {"step": 1, "attempt": 2, "delta": "42"}),
+        _ev(15, "text_delta", {"step": 2, "attempt": 1, "delta": " is the answer"}),
+    ]
+    task = SimpleNamespace(
+        task_id=tid, status=TaskStatus.INTERRUPTED, updated_at="2026-12-16T16:41:00Z"
+    )
+    HISTORY_CACHE.clear()
+    wire = merge_windowed_events([task], raw)
+    deltas = [e for e in wire if e["kind"] == "text_delta"]
+    out = _run_node(
+        _HARNESS
+        + f"""
+const w = makeWorld();
+w.feed.applyHistory([{{
+  task_id: {json.dumps(tid)}, session_id: {json.dumps(sid)}, specialist: 'main', kind: 'ingress',
+  status: 'interrupted', prompt: 'q', first_seq: 10, last_seq: 15,
+}}], {json.dumps(deltas)}, {{}});
+const v = w.feed.turns.get({json.dumps(tid)});
+process.stdout.write(JSON.stringify({{ text: v.composeText() }}));
+"""
+    )
+    assert [d["seq"] for d in deltas] == sorted(d["seq"] for d in deltas)
+    assert out["text"] == "Let me check42\n\n is the answer"
+
+
+def test_reconcile_history_applies_late_steer_and_attachment_on_terminal_turn() -> None:
+    """R7-2: reconcileHistory must allow the same late terminal-turn events
+    (steered / attachment / provenance) that applyEvent allows."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const u = w.feed.ensureTurn('T_R7', 'main', 'sess_main_1');
+w.feed.applyEvent({
+  seq: 215, thread_key: TK, kind: 'final', task_id: 'T_R7',
+  session_id: 'sess_main_1', specialist: 'main', payload: { text: 'done' },
+});
+w.feed.reconcileHistory({
+  latest_seq: 221,
+  turns: [{ task_id: 'T_R7', session_id: 'sess_main_1', specialist: 'main', kind: 'ingress', status: 'done', prompt: 'q', first_seq: 210, last_seq: 221 }],
+  events: [
+    { seq: 220, thread_key: TK, kind: 'state_sync', task_id: 'T_R7', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: 'late note' } },
+    { seq: 221, thread_key: TK, kind: 'attachment', task_id: 'T_R7', session_id: 'sess_main_1', specialist: 'main', payload: { url: 'https://example.com/a.png', filename: 'a.png' } },
+  ],
+  has_more_turns: false,
+}, {});
+process.stdout.write(JSON.stringify({
+  steers: u.userInputs.filter((i) => i.isSteer && i.text === 'late note').length,
+  attachments: u.root.querySelectorAll('.att-out').length,
+}));
+"""
+    )
+    assert out["steers"] == 1
+    assert out["attachments"] == 1
+
+
+def test_dispatch_card_stays_in_peer_nav_after_decision_child_folds() -> None:
+    """R7-3: folding [Decision from web: ...] T2 into dispatch T1 must not
+    overwrite T1's peer source role or drop T1 from PromptNavigator peer list."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const t1 = {
+  task_id: 'D1', session_id: 'S_coder', specialist: 'coder', kind: 'dispatch',
+  status: 'need_decision', prompt: 'implement feature X', sender: 'agent', sender_specialist: 'main',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 25, last_seq: 30,
+  dispatch: { goal: 'implement feature X', mode: 'async' },
+};
+const t2 = {
+  task_id: 'D2', session_id: 'S_coder', specialist: 'coder', kind: 'ingress',
+  status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'D1',
+  created_at: '2026-12-16T16:41:00Z', first_seq: 35, last_seq: 36,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 36, turns: [t1, t2],
+  agents: [{ ...HIST.agents[0], session_id: 'S_coder', task_id: 'D1', status: 'running', specialist: 'coder' }],
+  events: [],
+});
+await p0;
+await settle();
+w.promptNav.sync(w.feed);
+const view = w.feed.turns.get('D1');
+const peerTextsCold = w.promptNav.peerItems.map((it) => it.input.text);
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 36, turns: [t1, t2],
+  agents: [{ ...HIST.agents[0], session_id: 'S_coder', task_id: 'D1', status: 'running', specialist: 'coder' }],
+  events: [],
+});
+await p1;
+await settle();
+w.promptNav.sync(w.feed);
+process.stdout.write(JSON.stringify({
+  folded: w.feed.turns.get('D2') === view,
+  hasCard: Boolean(view.dispatchCard),
+  sourceRole: view.source?.role,
+  peerTextsCold,
+  peerTextsWarm: w.promptNav.peerItems.map((it) => it.input.text),
+}));
+"""
+    )
+    assert out["folded"] is True
+    assert out["hasCard"] is True
+    assert out["peerTextsCold"] == ["implement feature X"]
+    assert out["peerTextsWarm"] == ["implement feature X"]
+
+
+def test_same_second_older_paginated_turn_not_pruned_by_tail_refresh() -> None:
+    """R7-4: U1 (seq 10) and U2 (seq 20) share created_at to the second. A tail
+    snapshot starting at U2 must treat U1 (firstSeq 10 < 20) as older and keep it."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const mk = (id, fs, ls, ca, prompt) => ({
+  task_id: id, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt, sender: 'user', sender_specialist: '',
+  created_at: ca, updated_at: ca, completed_at: ca, first_seq: fs, last_seq: ls,
+});
+const u1 = mk('U1', 10, 15, '2026-12-16T16:40:00Z', 'first same-second');
+const u2 = mk('U2', 20, 25, '2026-12-16T16:40:00Z', 'second same-second');
+const u3 = mk('U3', 30, 35, '2026-12-16T16:40:01Z', 'third next-second');
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 25, turns: [u1, u2], has_more_turns: false, events: [],
+});
+await p0;
+await settle();
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 35, turns: [u2, u3], has_more_turns: false, events: [],
+});
+await p1;
+await settle();
+w.promptNav.sync(w.feed);
+process.stdout.write(JSON.stringify({
+  keptU1: w.feed.turns.has('U1'),
+  navTexts: w.promptNav.items.map((it) => it.input.text),
+}));
+"""
+    )
+    assert out["keptU1"] is True
+    assert "first same-second" in out["navTexts"]
