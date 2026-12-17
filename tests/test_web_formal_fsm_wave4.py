@@ -760,3 +760,76 @@ def test_n5_round22_agent_bar_keeps_waiting_when_new_dispatch_queued_live() -> N
     )
     assert out["st"] == "waiting"
     assert "待拍板" in out["label"]
+
+
+def test_n5_board_popover_state_machine_bfs() -> None:
+    """BFS over capsule/popover/settled-toggle events vs a reference model:
+    - popover starts closed; settled section starts collapsed
+    - streaming/board refreshes never reset user's open/expanded toggles
+    - switching perspective or resetting the session closes the popover
+    - clicking any task row closes the popover before locating the card."""
+    out = run_web_module(
+        f"import {{ DispatchBoard }} from '{STATIC_URI}dispatch_board.js';\n"
+        + _BFS_HELPER
+        + """
+const SEED = [
+  { task_id: 't_run', specialist: 'coder', status: 'running', title: 'run' },
+  { task_id: 't_done', specialist: 'eval', status: 'done', title: 'done' },
+];
+const EVENTS = [
+  { label: 'toggle_pop', run: (b) => b.head.onclick() },
+  { label: 'toggle_settled', run: (b) => b.settledToggleEl.onclick() },
+  { label: 'refresh', run: (b) => b.applyTasks(SEED) },
+  { label: 'switch_eval', run: (b) => b.setAgent('eval') },
+  { label: 'switch_main', run: (b) => b.setAgent('main') },
+  { label: 'reset', run: (b) => b.reset() },
+  { label: 'locate_active', run: (b) => b.rows.get('t_run')?.root.onclick() },
+];
+function replay(labels) {
+  const b = new DispatchBoard(fakeDoc, {});
+  b.applyTasks(SEED);
+  for (const l of labels) EVENTS.find((e) => e.label === l).run(b);
+  return b;
+}
+function stepModel(m, label) {
+  const hasTasks = label === 'reset' ? false : true;
+  let open = m.open;
+  let settled = m.settled;
+  if (label === 'toggle_pop') open = !open;
+  else if (label === 'toggle_settled') { if (m.hasTasks) settled = !settled; }
+  else if (label === 'switch_eval') { if (m.agent !== 'eval') { open = false; settled = false; } }
+  else if (label === 'switch_main') { if (m.agent !== 'main') { open = false; settled = false; } }
+  else if (label === 'reset') { open = false; settled = false; }
+  else if (label === 'locate_active') { if (m.agent !== 'eval' && m.hasTasks) open = false; }
+  return {
+    open, settled, hasTasks,
+    agent: label === 'switch_eval' ? 'eval' : label === 'switch_main' ? 'main' : label === 'reset' ? '' : m.agent,
+  };
+}
+const res = bfsExplore({
+  init: { trace: [], open: false, settled: false, hasTasks: true, agent: '' },
+  events: () => EVENTS,
+  step: (s, ev) => {
+    const trace = [...s.trace, ev.label];
+    const b = replay(trace);
+    const m = stepModel(s, ev.label);
+    let bad = '';
+    if (b.open !== m.open) bad = 'P1_OPEN_MISMATCH';
+    const panelHidden = b.popoverEl.classList.contains('hidden');
+    if (!bad && panelHidden === m.open) bad = 'P2_PANEL_VISIBILITY';
+    if (!bad && b.head.getAttribute('aria-expanded') !== String(m.open)) bad = 'P3_ARIA_EXPANDED';
+    if (!bad && b.settledExpanded !== m.settled) bad = 'P4_SETTLED_MISMATCH';
+    if (!bad && b.settledListEl.classList.contains('hidden') === m.settled) bad = 'P5_SETTLED_VISIBILITY';
+    if (!bad && !m.hasTasks && !b.root.classList.contains('hidden')) bad = 'P6_EMPTY_BOARD_VISIBLE';
+    b.dispose();
+    return bad ? { ...m, trace, __bad: bad } : { ...m, trace };
+  },
+  keyOf: (s) => JSON.stringify([s.open, s.settled, s.hasTasks, s.agent]),
+  check: (s) => s.__bad || '',
+});
+process.stdout.write(JSON.stringify(res));
+"""
+    )
+    assert out["violation"] is None, out["violation"]
+    assert out["truncated"] is False
+    assert out["states"] >= 8

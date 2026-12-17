@@ -164,6 +164,7 @@ class NikaApp {
       api: (url, opt) => this.api(url, opt),
       currentThread: () => this.nav.curThread,
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
+      loadEarlier: (beforeId) => this.nav?.loadEarlier(beforeId),
       onFileChip: (file) => {
         void copyText(this.doc, file);
       },
@@ -1451,6 +1452,8 @@ class NikaApp {
       this.promptNav.closeOverlay();
     } else if (this.findBar?.isOpen()) {
       this.findBar.close();
+    } else if (this.feed?.board?.open) {
+      this.feed.board.closePopover({ restoreFocus: true });
     } else {
       const stopConfirm = byId(this.doc, 'stopConfirmBar');
       if (stopConfirm && !stopConfirm.classList.contains('hidden')) {

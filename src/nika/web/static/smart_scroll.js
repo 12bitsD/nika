@@ -280,7 +280,11 @@ export class SmartScrollController {
     if (!this._resizeObs) {
       return;
     }
-    const next = new Set(Array.from(this.feedEl.children || []));
+    const next = new Set(
+      Array.from(this.feedEl.children || []).filter(
+        (child) => !child.classList?.contains?.('dispatch-board'),
+      ),
+    );
     for (const el of this._observedChildren) {
       if (!next.has(el)) {
         this._resizeObs.unobserve?.(el);
@@ -378,8 +382,8 @@ export class SmartScrollController {
       ch !== this._lastClientHeight || sh !== this._lastScrollHeight;
     this._lastClientHeight = ch;
     this._lastScrollHeight = sh;
-    // Observed children (.feed-inner, .dispatch-board) fire here when async
-    // highlight, images, fonts, batched turns, or board rows change height.
+    // Observed .feed-inner fires here when async highlight, images, fonts,
+    // or batched turns change height (the board popover lives outside #feed).
     if (
       (changed || this.distanceFromBottom() > 2) &&
       shouldFollow(this.state)
