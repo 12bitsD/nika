@@ -392,6 +392,7 @@ export class ThreadSession {
           baseSeq,
           appliedFloor: this.sseSeq,
           sseFloorAtStart,
+          snapshotEvents: snap.events,
         });
       }
       if (this._reconnectAfterSync) {

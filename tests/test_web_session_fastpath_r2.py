@@ -158,3 +158,57 @@ def test_fr2_3_sse_error_during_inflight_sync_defers_reconnect_until_new_epoch()
     assert out["connectedDuringSync"] == 0
     assert "thread_epoch=2%3Anew" in out["sseUrls"][-1]
     assert "after_seq=5" in out["sseUrls"][-1]
+
+
+def test_decision_resume_sync_replace_preserves_prior_turn_body_and_steps() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const t1Turn = { task_id: 't1', session_id: 's1', kind: 'ingress', specialist: 'main', status: 'blocked', prompt: 'plan?', first_seq: 1, last_seq: 10 };\n"
+        "const t2Turn = { task_id: 't2', session_id: 's1', kind: 'ingress', specialist: 'main', status: 'done', prompt: '[Decision from web: 已批准]', first_seq: 11, last_seq: 20 };\n"
+        "const t1Events = [\n"
+        "  { seq: 1, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'task_started', payload: { kind: 'ingress', prompt: 'plan?', status: 'running' } },\n"
+        "  { seq: 3, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'step', payload: { step: 1, channel: 'tool_call', name: 'bash', args_summary: '`ls`' } },\n"
+        "  { seq: 5, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'text_delta', payload: { delta: 'T1-reasoning-body' } },\n"
+        "  { seq: 10, task_id: 't1', session_id: 's1', specialist: 'main', kind: 'need_decision', payload: { summary: 'approve?' } },\n"
+        "];\n"
+        "const t2Events = [\n"
+        "  { seq: 11, task_id: 't2', session_id: 's1', specialist: 'main', kind: 'task_started', payload: { kind: 'ingress', prompt: '[Decision from web: 已批准]', status: 'running' } },\n"
+        "  { seq: 15, task_id: 't2', session_id: 's1', specialist: 'main', kind: 'text_delta', payload: { delta: 'T2-resumed-answer' } },\n"
+        "  { seq: 20, task_id: 't2', session_id: 's1', specialist: 'main', kind: 'final', payload: { text: 'T2-resumed-answer' } },\n"
+        "];\n"
+        "const allEvents = [...t1Events, ...t2Events];\n"
+        "feed.applyHistory([t1Turn, t2Turn], allEvents, {});\n"
+        "const shared = feed.turns.get('t2');\n"
+        "const isAliased = shared === feed.turns.get('t1');\n"
+        "let resets = 0;\n"
+        "const origReset = shared.resetForReplay.bind(shared);\n"
+        "shared.resetForReplay = () => { resets++; return origReset(); };\n"
+        "// Case A: only T2 is in replace_events (T1 unchanged since since_task_rev).\n"
+        "feed.applySyncDelta({\n"
+        "  latest_seq: 20, turns: [t2Turn], events: [],\n"
+        "  replace_events: { t2: t2Events },\n"
+        "}, { baseSeq: 12, appliedFloor: 12, snapshotEvents: allEvents });\n"
+        "const afterA = {\n"
+        "  resets,\n"
+        "  text: shared.composeText(),\n"
+        "  steps: shared.steps.byNum.size,\n"
+        "};\n"
+        "// Case B: both T1 and T2 are in replace_events (must not reset twice).\n"
+        "feed.applySyncDelta({\n"
+        "  latest_seq: 20, turns: [t1Turn, t2Turn], events: [],\n"
+        "  replace_events: { t1: t1Events, t2: t2Events },\n"
+        "}, { baseSeq: 0, appliedFloor: 0, snapshotEvents: allEvents });\n"
+        "const afterB = {\n"
+        "  resets,\n"
+        "  text: shared.composeText(),\n"
+        "  steps: shared.steps.byNum.size,\n"
+        "};\n"
+        "process.stdout.write(JSON.stringify({ isAliased, afterA, afterB }));"
+    )
+    assert out["isAliased"] is True
+    for case in ("afterA", "afterB"):
+        assert out[case]["resets"] == (1 if case == "afterA" else 2), out[case]
+        assert "T1-reasoning-body" in out[case]["text"], out[case]
+        assert "T2-resumed-answer" in out[case]["text"], out[case]
+        assert out[case]["steps"] >= 1, out[case]

@@ -1415,7 +1415,7 @@ export class FeedView {
     return out;
   }
 
-  applySyncDelta(data, { baseSeq = 0, appliedFloor = 0, sseFloorAtStart = 0 } = {}) {
+  applySyncDelta(data, { baseSeq = 0, appliedFloor = 0, sseFloorAtStart = 0, snapshotEvents = null } = {}) {
     const replace = data?.replace_events && typeof data.replace_events === 'object'
       ? data.replace_events
       : {};
@@ -1480,27 +1480,72 @@ export class FeedView {
       onRunning: nil,
     };
     try {
+      // Group replaced task_ids by their resolved TurnView. Decision-resume
+      // chains ([Decision from ...]) alias T1 and T2 to one shared TurnView;
+      // resetting per task_id would wipe the prior turn's body and steps.
+      const viewGroups = new Map();
       for (const tid of replacedIds) {
         const view = this.turns.get(tid);
         if (!view) continue;
-        const vLive = liveSeq.get(tid) || 0;
+        let group = viewGroups.get(view);
+        if (!group) {
+          group = new Set();
+          viewGroups.set(view, group);
+        }
+        group.add(tid);
+      }
+      for (const [view, groupTids] of viewGroups) {
+        const aliasSet = new Set(groupTids);
+        let primaryTid = [...groupTids][0];
+        let vLive = liveSeq.get(primaryTid) || 0;
+        for (const [tid, v] of this.turns) {
+          if (v === view) {
+            aliasSet.add(tid);
+            if ((liveSeq.get(tid) || 0) > vLive) {
+              vLive = liveSeq.get(tid) || 0;
+              primaryTid = tid;
+            }
+          }
+        }
         const hasNewerLive = vLive > latestSeq;
         let tail = [];
         let savedProg = null;
         let savedActive = false;
         if (hasNewerLive) {
           tail = (this._liveTail || []).filter(
-            (ev) => ev.task_id === tid && Number(ev.seq) > latestSeq,
+            (ev) => aliasSet.has(ev.task_id) && Number(ev.seq) > latestSeq,
           );
           if (!tail.length) {
             // Never discard live DOM we cannot replay; snapshot prefix still updates.
             continue;
           }
-          savedProg = this.taskProgress.get(tid) ? { ...this.taskProgress.get(tid) } : null;
-          savedActive = this.activeTasks.has(tid);
+          savedProg = this.taskProgress.get(primaryTid)
+            ? { ...this.taskProgress.get(primaryTid) }
+            : null;
+          savedActive = [...aliasSet].some((tid) => this.activeTasks.has(tid));
+        }
+        let replayList;
+        if (aliasSet.size === 1) {
+          replayList = replace[primaryTid] || replace[[...groupTids][0]] || [];
+        } else {
+          const bySeq = new Map();
+          if (Array.isArray(snapshotEvents)) {
+            for (const ev of snapshotEvents) {
+              if (!ev || !aliasSet.has(String(ev.task_id || ''))) continue;
+              const s = Number(ev.seq) || 0;
+              if (s > 0 && s <= latestSeq) bySeq.set(s, ev);
+            }
+          }
+          for (const tid of aliasSet) {
+            for (const ev of replace[tid] || []) {
+              const s = Number(ev?.seq) || 0;
+              if (s > 0 && s <= latestSeq) bySeq.set(s, ev);
+            }
+          }
+          replayList = [...bySeq.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
         }
         view.resetForReplay?.();
-        for (const ev of replace[tid] || []) {
+        for (const ev of replayList) {
           this.applyEvent(ev);
         }
         view.lastSeq = Math.max(Number(view.lastSeq) || 0, latestSeq);
@@ -1513,15 +1558,15 @@ export class FeedView {
           );
           if (tailContinuesRun) {
             view.reopenForRun?.();
-            this.reopenTurnForRun(tid);
+            this.reopenTurnForRun(primaryTid);
           }
           for (const ev of tail) {
             this.applyEvent(ev);
           }
           if (!view.terminal) {
-            if (savedActive) this.activeTasks.add(tid);
+            if (savedActive) this.activeTasks.add(primaryTid);
             if (savedProg && (savedProg.phase === 'streaming' || WAITING_PHASES.has(savedProg.phase))) {
-              this.taskProgress.set(tid, savedProg);
+              this.taskProgress.set(primaryTid, savedProg);
             }
           }
         }
