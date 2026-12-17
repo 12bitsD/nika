@@ -439,10 +439,22 @@ export class ThreadListModel {
     }
     const tk = row.thread_key;
     const prev = this.byKey.get(tk);
-    this.byKey.set(tk, prev ? Object.assign(prev, row) : { ...row });
-    const title = row.custom_title || row.title;
-    if (title) {
-      this.localTitles[tk] = truncateTitle(title);
+    const payloadTitle = String(row.title || '');
+    // /history 顺带回传的 thread 元数据不含标题语义：compact 响应在没有自动
+    // 标题时会用 thread_key 兜底，空值同理。这种载荷不能盖掉列表里已经算
+    // 好的自动标题或用户自定义标题，否则点开会话就把行名打回 web:<ts>。
+    const informative = Boolean(row.custom_title)
+      || Boolean(payloadTitle && payloadTitle !== tk);
+    const prevTitle = prev ? prev.title || '' : '';
+    const prevCustom = prev ? prev.custom_title || '' : '';
+    const next = prev ? Object.assign(prev, row) : { ...row };
+    if (!informative) {
+      next.title = prevTitle;
+      next.custom_title = prevCustom;
+    }
+    this.byKey.set(tk, next);
+    if (informative) {
+      this.localTitles[tk] = truncateTitle(row.custom_title || payloadTitle);
     }
   }
 
@@ -454,10 +466,15 @@ export class ThreadListModel {
       if (cleaned) {
         row.title = cleaned;
       }
-    } else if (cleaned) {
-      this.localTitles[threadKey] = cleaned;
-      writeJson(STORAGE_KEYS.titles, this.localTitles);
     }
+    // localTitles 只是「行缺席时」的兜底副本：清空自定义名时一起删掉，否则
+    // 行不在本页列表里时 titleFor 仍会回落到这个陈旧名字。
+    if (cleaned) {
+      this.localTitles[threadKey] = cleaned;
+    } else {
+      delete this.localTitles[threadKey];
+    }
+    writeJson(STORAGE_KEYS.titles, this.localTitles);
   }
 
   filtered(query) {

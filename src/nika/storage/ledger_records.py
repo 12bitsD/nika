@@ -22,6 +22,8 @@ from nika.contracts import (
     TaskStatus,
     parse_specialist,
 )
+from nika.error_view import redact_display_text
+from nika.redaction import redact_secrets
 
 SCHEMA_VERSION = 22
 STOP_REASON_USER = "user_stop"
@@ -259,6 +261,21 @@ def auto_title_from_prompt(prompt: str) -> str:
             continue
         return truncate_thread_title(cleaned)
     return ""
+
+
+def redacted_auto_title(prompt: str) -> str:
+    """Canonical display title derived from a thread's first prompt.
+
+    Every surface that shows a session title (`/api/threads`, `/history`,
+    `/history/sync`, `PUT /title`, panels) must go through this one helper:
+    the two redactors mask different shapes (`redact_secrets` catches URI
+    credentials and provider key prefixes, `redact_display_text` catches
+    cookie/authorization/env KV pairs), so calling one from each side made
+    list and history titles drift apart on secret-like prompts.
+    """
+    return auto_title_from_prompt(
+        redact_display_text(redact_secrets(prompt))
+    )
 
 
 def display_thread_title(thread: ThreadRecord, auto_title: str = "") -> str:

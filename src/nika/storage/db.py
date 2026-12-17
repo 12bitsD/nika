@@ -156,10 +156,10 @@ from .ledger_records import (
     _row_to_watch,
     _validated_approval_scope,
     _watch_to_schedule,
-    auto_title_from_prompt,
     display_thread_title,
     normalize_custom_title,
     normalize_group_name,
+    redacted_auto_title,
 )
 from .search_index import (
     SEARCH_SCHEMA_SQL,
@@ -6052,22 +6052,33 @@ class NikaLedger:
         for row in rows:
             tk = str(row["thread_key"])
             if tk not in titles:
-                titles[tk] = auto_title_from_prompt(str(row["prompt"]))
+                titles[tk] = redacted_auto_title(str(row["prompt"]))
         return titles
 
     async def set_thread_title(self, thread_key: str, title: str) -> bool:
-        """Persist a user-defined title (<=20 chars; empty clears override)."""
+        """Persist a user-defined title (<=20 chars; empty clears override).
+
+        Upserts: a web session created from a group's "new chat" entry exists
+        only as an optimistic client row until its first message lands, and
+        renaming it must not be lost to a missing thread row.
+        """
         cleaned = normalize_custom_title(title)
-        return await self._run_write(
-            lambda conn: (
-                conn.execute(
-                    "UPDATE threads SET custom_title = ?, updated_at = ? "
-                    "WHERE thread_key = ?",
-                    (cleaned, utc_now(), thread_key),
-                ).rowcount
-                > 0
+        key = str(thread_key).strip()
+        if not key:
+            raise ValueError("invalid_thread_key")
+
+        def _set(conn: sqlite3.Connection) -> bool:
+            conn.execute(
+                "INSERT INTO threads(thread_key, source, custom_title, "
+                "updated_at) VALUES (?, 'web', ?, ?) "
+                "ON CONFLICT(thread_key) DO UPDATE SET "
+                "custom_title = excluded.custom_title, "
+                "updated_at = excluded.updated_at",
+                (key, cleaned, utc_now()),
             )
-        )
+            return True
+
+        return await self._run_write(_set)
 
     async def mark_thread_read(self, thread_key: str, seq: int) -> int:
         """Monotonically advance last_read_seq clamped to last_output_seq."""
@@ -6209,7 +6220,7 @@ class NikaLedger:
             out: list[ThreadTitleMatch] = []
             for row in rows:
                 th = _row_to_thread(row)
-                auto = auto_title_from_prompt(str(row["first_prompt"] or ""))
+                auto = redacted_auto_title(str(row["first_prompt"] or ""))
                 out.append(
                     ThreadTitleMatch(
                         thread=th,

@@ -432,6 +432,498 @@ _MEASURE_MOBILE_JS = r"""
 """
 
 
+T_TITLED = "web:sidebar_titled"
+TITLED_PROMPT = "帮我下载下艾可云的VPN，现在网络很卡"
+TITLE_GROUP = "标题回归分组"
+RENAMED_TITLE = "我命名的会话"
+
+# A thread that already has a first prompt but no custom title (exactly the
+# reported shape) plus an empty group used to create an optimistic session.
+_TITLE_SERVER_SCRIPT = r"""
+import asyncio
+import hashlib
+import json
+import socket
+import sys
+from pathlib import Path
+
+import uvicorn
+from nika.contracts import (
+    IngestOutcome,
+    IngressEnvelope,
+    IngressSource,
+    ReplyKind,
+    ReplyTarget,
+)
+from nika.im.feishu import FeishuAdapter
+from nika.runtime.events import OutputEventBus
+from nika.storage.db import NikaLedger
+from nika.web.auth import SingleUserAuth
+from nika.web.http_app import HttpDaemonDeps, create_http_app
+
+
+class _IngestScheduler:
+    # Minimal scheduler: persists web ingress so the first message really lands.
+
+    def __init__(self, ledger: NikaLedger) -> None:
+        self._ledger = ledger
+
+    async def ingest_with_outcome(self, envelope: IngressEnvelope) -> IngestOutcome:
+        decision = await self._ledger.accept_ingress(envelope)
+        return IngestOutcome(decision.task.task_id)
+
+    async def stop(self, thread_key: str) -> bool:
+        del thread_key
+        return False
+
+
+async def main() -> None:
+    db_path, port_file = sys.argv[1:3]
+    cfg = json.loads(sys.argv[3])
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    ledger = NikaLedger(db_path)
+    bus = OutputEventBus(ledger)
+    salt = b"\x24" * 16
+    digest = hashlib.pbkdf2_hmac("sha256", cfg["password"].encode(), salt, 1)
+    auth = SingleUserAuth(password_hash=f"pbkdf2_sha256$1${salt.hex()}${digest.hex()}")
+    deps = HttpDaemonDeps(
+        feishu_adapter=FeishuAdapter(scheduler=None, allowlist=frozenset()),
+        event_bus=bus, auth=auth, ledger=ledger,
+        scheduler=_IngestScheduler(ledger),  # type: ignore[arg-type]
+    )
+    tk = cfg["t_titled"]
+    await ledger.ensure_thread(thread_key=tk, source="web")
+    dec = await ledger.accept_ingress(
+        IngressEnvelope(
+            event_id=f"{tk}:root", source=IngressSource.WEB, thread_key=tk,
+            prompt=cfg["prompt"], reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    root = dec.task
+    await bus.emit(
+        thread_key=tk, task_id=root.task_id, session_id=root.session_id,
+        specialist="main", kind="task_started",
+        payload={"prompt": cfg["prompt"], "kind": "ingress", "status": "running"},
+    )
+    await ledger.mark_task_running(root.task_id)
+    await bus.emit(
+        thread_key=tk, task_id=root.task_id, session_id=root.session_id,
+        specialist="main", kind="final",
+        payload={"text": "好的，我看下网络情况", "alert_reason": "done"},
+    )
+    await ledger.settle_delivered(root.task_id, f"fm_{tk}", "ok")
+    await ledger.create_thread_group(cfg["group"])
+
+    app = create_http_app(deps)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    Path(port_file).write_text(str(port), encoding="utf-8")
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    try:
+        await server.serve(sockets=[sock])
+    finally:
+        await ledger.close()
+
+
+asyncio.run(main())
+"""
+
+_RECORDER_JS = r"""
+(() => {
+  window.__nikaFetch = [];
+  const orig = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : (input && input.url) || '';
+    const method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+    const res = await orig(input, init);
+    const watched = url.includes('/history')
+      || url.includes('/messages')
+      || (method !== 'GET' && url.includes('/title'));
+    if (watched) {
+      let body = null;
+      try { body = await res.clone().json(); } catch (err) { body = null; }
+      window.__nikaFetch.push({
+        url, method, status: res.status,
+        thread: body && body.thread ? body.thread : null,
+        body,
+      });
+    }
+    return res;
+  };
+  return true;
+})()
+"""
+
+
+def _row_title_js(tk: str) -> str:
+    return (
+        "(() => { const row = document.querySelector("
+        f"'#threadList [data-thread-key=\"{tk}\"]'); "
+        "return row ? (row.querySelector('.th-title')?.textContent || '') : ''; })()"
+    )
+
+
+async def _collect_titles(
+    base: str, browser_ws: str, chrome: subprocess.Popen[str], cfg: dict[str, Any]
+) -> dict[str, Any]:
+    cookie = await asyncio.to_thread(_login_cookie, base)
+    http_base = browser_ws.split("/devtools/", 1)[0].replace("ws://", "http://")
+
+    async def _page() -> dict[str, Any] | None:
+        if chrome.poll() is not None:
+            raise RuntimeError(f"Chromium exited early (rc={chrome.returncode})")
+        try:
+            async with httpx.AsyncClient(trust_env=False, timeout=5.0) as hc:
+                targets = (await hc.get(f"{http_base}/json/list")).json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        found = next((t for t in targets if t.get("type") == "page"), None)
+        return dict(found) if isinstance(found, dict) else None
+
+    page = cast(
+        dict[str, Any],
+        await wait_until(_page, timeout_sec=30.0, desc="chromium page"),
+    )
+    async with websockets.connect(
+        page["webSocketDebuggerUrl"], max_size=32 * 1024 * 1024
+    ) as ws:
+        cdp = _Cdp(ws)
+        await cdp.call("Page.enable")
+        await cdp.call("Runtime.enable")
+        await cdp.call("Network.enable")
+        await cdp.call(
+            "Network.setCookie",
+            {
+                "name": "nika_session",
+                "value": cookie.split("=", 1)[1],
+                "url": base,
+                "httpOnly": True,
+            },
+        )
+        await cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+        )
+        await cdp.call(
+            "Emulation.setEmulatedMedia",
+            {
+                "features": [
+                    {"name": "hover", "value": "hover"},
+                    {"name": "pointer", "value": "fine"},
+                    {"name": "any-hover", "value": "hover"},
+                    {"name": "any-pointer", "value": "fine"},
+                ]
+            },
+        )
+        out: dict[str, Any] = {}
+
+        # ---- Case A: opening a titled-by-first-prompt session keeps its title ----
+        prev_origin = await cdp.eval("performance.timeOrigin")
+        await cdp.call("Page.navigate", {"url": base})
+        await _wait_new_document(cdp, prev_origin)
+        await cdp.eval(_RECORDER_JS)
+        await _wait_expr(
+            cdp,
+            f"Boolean(document.querySelector('#threadList [data-thread-key=\"{T_TITLED}\"]'))",
+        )
+        await _settle_frames(cdp)
+        out["a_before"] = await cdp.eval(_row_title_js(T_TITLED))
+        await cdp.eval(
+            "document.querySelector("
+            f"'#threadList [data-thread-key=\"{T_TITLED}\"]').click(); true"
+        )
+        await _wait_expr(
+            cdp,
+            "window.__nikaFetch.some((e) => e.url.includes('/history')"
+            " && !e.url.includes('agents_only')"
+            f" && decodeURIComponent(e.url).includes('{T_TITLED}'))",
+        )
+        await _settle_frames(cdp)
+        out["a_after"] = await cdp.eval(
+            "(() => {"
+            "  const row = document.querySelector("
+            f"    '#threadList [data-thread-key=\"{T_TITLED}\"]');"
+            "  const hit = window.__nikaFetch.filter((e) => e.url.includes('/history')"
+            "    && !e.url.includes('agents_only')"
+            f"    && decodeURIComponent(e.url).includes('{T_TITLED}')).pop();"
+            "  return {"
+            "    sidebar: row ? (row.querySelector('.th-title')?.textContent || '') : '',"
+            "    titlebar: document.getElementById('threadTitleBtn').textContent,"
+            "    payloadTitle: hit?.thread?.title || '',"
+            "    payloadCustom: hit?.thread?.custom_title || '',"
+            "    historyStatus: hit?.status || 0,"
+            "  };"
+            "})()"
+        )
+
+        # ---- Case B: rename an optimistic in-group session before it is persisted ----
+        await cdp.eval(
+            "(() => {"
+            "  const head = [...document.querySelectorAll('#threadList .th-group-head')]"
+            f"    .find((h) => (h.textContent || '').includes('{TITLE_GROUP}'));"
+            "  if (!head) return '';"
+            "  head.querySelector('.th-group-new').click();"
+            "  return 'clicked';"
+            "})()"
+        )
+        new_tk = await _wait_expr(
+            cdp,
+            "(() => {"
+            "  const rows = [...document.querySelectorAll('#threadList .thread-item')];"
+            f"  const opt = rows.find((r) => r.dataset.threadKey !== '{T_TITLED}'"
+            "    && (r.querySelector('.th-title')?.textContent || '').includes('web/'));"
+            "  return opt ? opt.dataset.threadKey : '';"
+            "})()",
+        )
+        out["new_tk"] = new_tk
+        out["b_optimistic"] = await cdp.eval(_row_title_js(new_tk))
+        await cdp.eval(
+            "(async () => {"
+            "  const row = document.querySelector("
+            f"    '#threadList [data-thread-key=\"{new_tk}\"');"
+            "  row.querySelector('.th-rename-btn').click();"
+            "  const input = row.querySelector('.th-rename-input');"
+            f"  input.value = '{RENAMED_TITLE}';"
+            "  input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));"
+            "  return true;"
+            "})()"
+        )
+        await _wait_expr(
+            cdp,
+            "window.__nikaFetch.some((e) => e.method === 'PUT'"
+            f" && decodeURIComponent(e.url).includes('{new_tk}'))",
+        )
+        await _settle_frames(cdp)
+        out["b_renamed"] = await cdp.eval(
+            "(() => ({"
+            "  sidebar: " + _row_title_js(new_tk) + ","
+            "  titlebar: document.getElementById('threadTitleBtn').textContent,"
+            "  put: (window.__nikaFetch.filter((e) => e.method === 'PUT')"
+            "    .pop() || {}).status || 0,"
+            "}))()"
+        )
+
+        # First message lands on the same key: composer send, same wire call as a user.
+        await cdp.eval(
+            "(() => {"
+            "  const input = document.getElementById('msgInput');"
+            "  input.value = '首条消息内容';"
+            "  input.dispatchEvent(new Event('input', { bubbles: true }));"
+            "  document.getElementById('sendBtn').click();"
+            "  return true;"
+            "})()"
+        )
+        await cdp.eval(
+            "(async () => {"
+            "  for (let i = 0; i < 60; i += 1) {"
+            "    if (window.__nikaFetch.some((e) => e.url.includes('/messages'))) return true;"
+            "    await new Promise((r) => setTimeout(r, 100));"
+            "  }"
+            "  return false;"
+            "})()"
+        )
+        sent_status = await cdp.eval(
+            "(window.__nikaFetch.filter((e) => e.url.includes('/messages')).pop() || {})"
+            ".status || 0"
+        )
+        if not (200 <= int(sent_status or 0) < 300):
+            sent_status = await cdp.eval(
+                "(async () => {"
+                f"  const r = await fetch('/api/threads/' + encodeURIComponent('{new_tk}')"
+                "    + '/messages', {"
+                "      method: 'POST',"
+                "      headers: { 'Content-Type': 'application/json' },"
+                "      body: JSON.stringify({"
+                "        text: '首条消息内容', specialist: 'main', workspace: null,"
+                "        device: 'local', attachment_ids: [], send_mode: 'queue',"
+                "      }),"
+                "    });"
+                "  return r.status;"
+                "})()"
+            )
+        out["sentStatus"] = sent_status
+        await _settle_frames(cdp)
+        out["b_after_send"] = await cdp.eval(
+            "(() => ({"
+            "  sidebar: " + _row_title_js(new_tk) + ","
+            "  titlebar: document.getElementById('threadTitleBtn').textContent,"
+            "}))()"
+        )
+
+        # Full reload: the name must come back from the database, not from memory.
+        prev_origin = await cdp.eval("performance.timeOrigin")
+        await cdp.call("Page.reload")
+        await _wait_new_document(cdp, prev_origin)
+        await cdp.eval(_RECORDER_JS)
+        await _wait_expr(
+            cdp,
+            "Boolean(document.querySelector("
+            f"  '#threadList [data-thread-key=\"{new_tk}\"]'))",
+        )
+        await _settle_frames(cdp)
+        out["b_after_reload"] = await cdp.eval(_row_title_js(new_tk))
+        out["b_api_row"] = await cdp.eval(
+            "(async () => {"
+            "  const r = await fetch('/api/threads');"
+            "  const data = await r.json();"
+            f"  const row = (data.threads || []).find((t) => t.thread_key === '{new_tk}');"
+            "  return row ? { title: row.title, custom_title: row.custom_title,"
+            "    group_id: row.group_id } : null;"
+            "})()"
+        )
+        # Re-open the session after the reload and take a fresh (cache-busted)
+        # /history sample so both the payload and the chrome are covered.
+        await cdp.eval(
+            "document.querySelector("
+            f"  '#threadList [data-thread-key=\"{new_tk}\"]').click(); true"
+        )
+        await _wait_expr(
+            cdp,
+            f"document.getElementById('threadTitleBtn').textContent === '{RENAMED_TITLE}'"
+            f" && (document.querySelector('#threadList [data-thread-key=\"{new_tk}\"]')"
+            "   ?.querySelector('.th-title')?.textContent || '').includes('"
+            + RENAMED_TITLE + "')",
+        )
+        out["b_opened"] = await cdp.eval(
+            "(async () => {"
+            f"  const url = '/api/threads/' + encodeURIComponent('{new_tk}')"
+            "    + '/history?nocache=' + Date.now();"
+            "  const r = await fetch(url);"
+            "  const data = await r.json();"
+            "  return {"
+            "    status: r.status,"
+            "    titlebar: document.getElementById('threadTitleBtn').textContent,"
+            "    sidebar: " + _row_title_js(new_tk) + ","
+            "    payloadTitle: data?.thread?.title || '',"
+            "    payloadCustom: data?.thread?.custom_title || '',"
+            "  };"
+            "})()"
+        )
+        return out
+
+
+@pytest.mark.skipif(not BROWSER, reason="headless Chromium/Chrome unavailable")
+def test_sidebar_title_survives_open_and_optimistic_rename(tmp_path: Path) -> None:
+    port_file = tmp_path / "port.txt"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = REPO_SRC
+    env["NIKA_HOME"] = str(tmp_path / "nika_home")
+    cfg = {
+        "password": PASSWORD,
+        "t_titled": T_TITLED,
+        "prompt": TITLED_PROMPT,
+        "group": TITLE_GROUP,
+    }
+    log_path = tmp_path / "title-server.log"
+    with log_path.open("w", encoding="utf-8") as log_file:
+        server = subprocess.Popen(
+            [
+                sys.executable, "-c", _TITLE_SERVER_SCRIPT,
+                str(tmp_path / "titles.sqlite"), str(port_file), json.dumps(cfg),
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=log_file,
+            text=True,
+            start_new_session=True,
+        )
+    chrome: subprocess.Popen[str] | None = None
+    try:
+        def _port_ready() -> int | None:
+            if server.poll() is not None:
+                raise RuntimeError(
+                    f"title server exited (rc={server.returncode}): "
+                    + log_path.read_text(encoding="utf-8")[-2000:]
+                )
+            return int(port_file.read_text(encoding="utf-8")) if port_file.exists() else None
+
+        port = asyncio.run(wait_until(_port_ready, timeout_sec=20.0, desc="http port"))
+        chrome, ws_url = spawn_chromium(
+            tmp_path / "chrome-profile",
+            window_size="1440,900",
+            extra_args=(
+                "--blink-settings=primaryHoverType=2,availableHoverTypes=2,"
+                "primaryPointerType=4,availablePointerTypes=4",
+            ),
+        )
+        out = asyncio.run(_collect_titles(f"http://127.0.0.1:{port}/", ws_url, chrome, cfg))
+    finally:
+        if chrome is not None and chrome.poll() is None:
+            os.killpg(chrome.pid, signal.SIGKILL)
+            chrome.wait()
+        if server.poll() is None:
+            os.killpg(server.pid, signal.SIGKILL)
+        server.wait()
+
+    # Case A: compact /history carries the first-prompt title, so clicking a row
+    # must not rewrite it to `web/<ts>`.
+    a_after = out["a_after"]
+    assert TITLED_PROMPT in out["a_before"], out["a_before"]
+    assert out["a_before"].startswith("○ "), out["a_before"]
+    assert a_after["historyStatus"] in (200, 304), a_after
+    assert TITLED_PROMPT in a_after["payloadTitle"], a_after
+    assert a_after["payloadTitle"] != T_TITLED, a_after
+    assert TITLED_PROMPT in a_after["sidebar"], a_after
+    assert T_TITLED not in a_after["sidebar"], a_after
+    assert "web/" not in a_after["sidebar"], a_after
+    assert a_after["titlebar"].startswith(TITLED_PROMPT), a_after
+
+    # Case B: renaming the optimistic row must persist and survive reload + open.
+    new_tk = str(out["new_tk"])
+    assert new_tk.startswith("web:"), out
+    assert out["b_optimistic"].startswith("○ web/"), out["b_optimistic"]
+    assert out["b_renamed"]["put"] == 200, out["b_renamed"]
+    assert RENAMED_TITLE in out["b_renamed"]["sidebar"], out["b_renamed"]
+    assert out["b_renamed"]["titlebar"] == RENAMED_TITLE, out["b_renamed"]
+    assert 200 <= int(out["sentStatus"]) < 300, out["sentStatus"]
+    assert RENAMED_TITLE in out["b_after_send"]["sidebar"], out["b_after_send"]
+    assert out["b_after_send"]["titlebar"] == RENAMED_TITLE, out["b_after_send"]
+    assert RENAMED_TITLE in out["b_after_reload"], out["b_after_reload"]
+    assert out["b_api_row"] is not None, out
+    assert out["b_api_row"]["custom_title"] == RENAMED_TITLE, out["b_api_row"]
+    assert out["b_api_row"]["title"] == RENAMED_TITLE, out["b_api_row"]
+    assert out["b_opened"]["payloadCustom"] == RENAMED_TITLE, out["b_opened"]
+    assert out["b_opened"]["payloadTitle"] == RENAMED_TITLE, out["b_opened"]
+    assert out["b_opened"]["titlebar"] == RENAMED_TITLE, out["b_opened"]
+    assert RENAMED_TITLE in out["b_opened"]["sidebar"], out["b_opened"]
+
+
+def test_history_thread_merge_keeps_local_title_when_payload_is_uninformative() -> None:
+    out = run_web_module(
+        f"import {{ ThreadListModel }} from '{_STATIC}sidebar.js';\n"
+        "const tk = 'web:1797506660258';\n"
+        "const seed = (row) => {\n"
+        "  const m = new ThreadListModel();\n"
+        "  m.setThreads([{ thread_key: tk, source: 'web', workspace: '',\n"
+        "    updated_at: '', archived_at: null, ...row }]);\n"
+        "  return m;\n"
+        "};\n"
+        "const r = {};\n"
+        "let m = seed({ title: '自动标题', custom_title: '' });\n"
+        "m.applyHistoryThread({ thread_key: tk, title: tk, custom_title: '' });\n"
+        "r.keyFallback = [m.titleFor(tk), m.byKey.get(tk).title, m.localTitles[tk] || ''];\n"
+        "m = seed({ title: '自动标题', custom_title: '' });\n"
+        "m.applyHistoryThread({ thread_key: tk, title: '', custom_title: '' });\n"
+        "r.emptyPayload = m.titleFor(tk);\n"
+        "m = seed({ title: '旧标题', custom_title: '' });\n"
+        "m.applyHistoryThread({ thread_key: tk, title: '新自动标题', custom_title: '' });\n"
+        "r.informative = [m.titleFor(tk), m.localTitles[tk] || ''];\n"
+        "m = seed({ title: '自定义', custom_title: '自定义' });\n"
+        "m.applyHistoryThread({ thread_key: tk, title: '自动标题', custom_title: '' });\n"
+        "r.clearedCustom = [m.titleFor(tk), m.byKey.get(tk).custom_title];\n"
+        "m = new ThreadListModel();\n"
+        "m.applyHistoryThread({ thread_key: tk, title: tk, custom_title: '' });\n"
+        "r.unknown = [m.titleFor(tk), m.localTitles[tk] || ''];\n"
+        "process.stdout.write(JSON.stringify(r));"
+    )
+    assert out["keyFallback"] == ["自动标题", "自动标题", ""]
+    assert out["emptyPayload"] == "自动标题"
+    assert out["informative"] == ["新自动标题", "新自动标题"]
+    assert out["clearedCustom"] == ["自动标题", ""]
+    assert out["unknown"] == ["web/1797506660258", ""]
+
+
 def _login_cookie(base: str) -> str:
     req = urllib.request.Request(
         f"{base}auth/login",
