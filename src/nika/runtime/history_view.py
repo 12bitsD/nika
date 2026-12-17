@@ -145,13 +145,14 @@ def _merged_task_deltas(
     chunks: list[str],
 ) -> OutputEvent:
     body = "".join(chunks)
-    attempt = int(last_ev.payload.get("attempt") or 0)
+    # Preserve non-delta payload fields (ttft_ms / turn_ttft_ms / attempt) from
+    # both the first chunk (where ttft lands) and the last chunk.
     payload: dict[str, Any] = {
+        **first_ev.payload,
+        **last_ev.payload,
         "step": int(last_ev.payload.get("step") or 0),
         "delta": body,
     }
-    if attempt:
-        payload["attempt"] = attempt
     payload["first_seq"] = first_ev.seq
     return replace(last_ev, payload=payload)
 

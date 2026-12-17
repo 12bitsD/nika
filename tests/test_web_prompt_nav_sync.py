@@ -3973,3 +3973,72 @@ process.stdout.write(JSON.stringify({{ text: v.composeText() }}));
 """
     )
     assert out["text"] == "First.\n\nOK\n\nNext"
+
+
+def test_merged_task_deltas_preserves_ttft_and_extra_payload_fields() -> None:
+    """R9-extra: compacting deltas must keep non-delta payload fields such as
+    ttft_ms / turn_ttft_ms instead of rebuilding a minimal payload."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t1", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    compacted = compact_history_events([
+        _ev(10, "text_delta", {"step": 1, "delta": "Hel", "ttft_ms": 120, "turn_ttft_ms": 95}),
+        _ev(11, "text_delta", {"step": 1, "delta": "lo"}),
+    ])
+    deltas = [e for e in compacted if e.kind == "text_delta"]
+    assert len(deltas) == 1
+    assert deltas[0].payload["delta"] == "Hello"
+    assert deltas[0].payload.get("ttft_ms") == 120
+    assert deltas[0].payload.get("turn_ttft_ms") == 95
+
+
+def test_folded_resumed_view_partial_sse_overlap_dedups_via_attempt_prefix() -> None:
+    """R9-extra: in a folded approval view (T1+T2 share one view), T2's delta
+    is not at the tail of _rawText; overlap dedup must still work via the
+    (task, attempt, step) appliedDeltaByStep prefix."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'need_decision', prompt: 'first ask', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 210, last_seq: 215,
+};
+const t2 = {
+  task_id: 'T2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'T1',
+  created_at: '2026-12-16T16:40:00Z', first_seq: 216, last_seq: 221,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 225,
+  turns: [t1, t2],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 221, thread_key: TK, kind: 'text_delta', task_id: 'T2', session_id: 'S_main', specialist: 'main', payload: { step: 1, attempt: 1, delta: 'Hello world', first_seq: 216 } },
+  ],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('T2');
+const folded = v === w.feed.turns.get('T1');
+w.feed.applyEvent({
+  seq: 226, thread_key: TK, kind: 'text_delta', task_id: 'T2',
+  session_id: 'S_main', specialist: 'main',
+  payload: { step: 1, attempt: 1, delta: ' world!', first_seq: 221 },
+});
+process.stdout.write(JSON.stringify({ folded, text: v.composeText() }));
+"""
+    )
+    assert out["folded"] is True
+    assert out["text"].endswith("Hello world!")
+    assert out["text"].count(" world!") == 1
