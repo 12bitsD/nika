@@ -5281,3 +5281,163 @@ async def test_pending_steer_step2_multiturn_keeps_turn_anchors(
     assert out[asst_pos[0] + 2].content == "sync_1b"
     assert out[asst_pos[1] + 1].content.startswith("[skipped]")
     assert out[asst_pos[2] + 1].content == "r3"
+
+
+# ---------------------------------------------------------------------------
+# 22. Round-19 review: same-turn working_context / protocol-correction user
+# messages after the turn's initial USER_MESSAGE with a queued pending steer.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "user_kind", ["working_context", "protocol_correction"]
+)
+@pytest.mark.parametrize("op_mode", ["with_op", "no_op"])
+async def test_pending_steer_with_midturn_extra_user_keeps_anchors(
+    user_kind: str, op_mode: str
+) -> None:
+    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop.events.project import make_working_context_message
+    from nextloop.events.repair import repair_events
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_r19_wc_{user_kind}_{op_mode}"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    with_op = op_mode == "with_op"
+
+    def asst_calls(
+        turn: int, step: int, ops: list[tuple[str, str]]
+    ) -> NewEvent:
+        return NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            turn,
+            step,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "call_id": cid,
+                            "name": "read",
+                            "arguments": "{}",
+                            **({"operation_id": op} if with_op else {}),
+                        }
+                        for cid, op in ops
+                    ],
+                },
+            },
+        )
+
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "ok"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            asst_calls(1, 2, [("call_0", "op_1a"), ("call_1", "op_1b")]),
+            outcome_event(
+                ToolCall(
+                    "call_1",
+                    "read",
+                    "{}",
+                    operation_id="op_1b" if with_op else None,
+                ),
+                Completed("sync_1b"),
+                turn=1,
+                step=2,
+            ),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1a",
+                    "name": "read",
+                    "arguments": "{}",
+                    "resources": [],
+                },
+            ),
+        ]
+    )
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 2, 0, payload={"input_id": "u2"}),
+            _r15_user(2, "ok"),
+            NewEvent(EventType.STEP_START, 2, 2),
+            asst_calls(2, 2, [("call_0", "op_2")]),
+        ]
+    )
+    rep = repair_events(await store.load_recovery(sid))
+    await writer.commit(list(rep.events))
+    if user_kind == "working_context":
+        wc = make_working_context_message("Remember: use uv", scope="session")
+        extra_payload: dict[str, Any] = {
+            "input_id": "wc_3",
+            "message": {"role": "user", "content": wc.content},
+            "working_context": {"action": "set", "scope": "session"},
+        }
+    else:
+        extra_payload = {
+            "input_id": "pc_3",
+            "message": {
+                "role": "user",
+                "content": "[Protocol correction] respond with tool_calls",
+            },
+        }
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 3, 0, payload={"input_id": "u3"}),
+            _r15_user(3, "continue"),
+            NewEvent(EventType.STEP_START, 3, 1),
+            asst_calls(3, 1, [("call_0", "op_3")]),
+            outcome_event(
+                ToolCall(
+                    "call_0",
+                    "read",
+                    "{}",
+                    operation_id="op_3" if with_op else None,
+                ),
+                Completed("r3"),
+                turn=3,
+                step=1,
+            ),
+            NewEvent(
+                EventType.USER_MESSAGE,
+                3,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload=extra_payload,
+            ),
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                4,
+                0,
+                surface_op=SurfaceOp.NONE,
+                payload={"input_id": "st1", "content": "ok"},
+            ),
+        ]
+    )
+    ps = ProjectionState(
+        session_id=sid, config=LoopConfig(system_prompt="sys"), tools=(), turn=3
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=3, step=2).request.messages
+    idx = reg.get(sid)
+    assert idx is not None
+    assert (
+        idx.resolve(raw, align=idx._resolve_alignment(raw, None, 3)) is not None
+    )
+    out = pair_with_provenance(sid, raw, registry=reg, turn=3)
+    assert pair_with_provenance(sid, out, registry=reg, turn=3) is out
+    _validate_all_protocols(out)
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert len(asst_pos) == 3
+    assert out[asst_pos[0] + 1].content.startswith("[UNCERTAIN_EFFECT_HANGING]")
+    assert out[asst_pos[0] + 2].content == "sync_1b"
+    assert out[asst_pos[1] + 1].content.startswith("[skipped]")
+    assert out[asst_pos[2] + 1].content == "r3"

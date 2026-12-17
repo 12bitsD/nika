@@ -786,10 +786,10 @@ class _SessionToolIndex:
 
     def _turn_inject_positions(
         self,
+        messages: Sequence[Message],
         users: list[int],
         k: int,
         turn: int,
-        head_end: int | None,
         tail: int,
     ) -> list[int]:
         ordinal = next(
@@ -798,11 +798,20 @@ class _SessionToolIndex:
         )
         if ordinal is None:
             return [tail]
-        if head_end is not None and ordinal + k < len(users):
-            return [users[ordinal + k] - k, tail]
-        if users and ordinal == len(self._user_turns) - 1:
-            return [users[-1] - k, tail]
-        return [tail]
+        # Match the committed USER_MESSAGE suffix from `turn` onward in order;
+        # extra same-turn users (working_context / protocol corrections) and
+        # trailing extra_messages naturally fall after the matched suffix.
+        suffix = [ev[2] for ev in self._user_turns[ordinal:]]
+        slots = [
+            users[u] - k
+            for u in range(len(users) - len(suffix) + 1)
+            if all(
+                (messages[users[u + d]].content or "") == want
+                for d, want in enumerate(suffix)
+            )
+        ]
+        slots.append(tail)
+        return slots
 
     def _pending_inject_positions(
         self,
@@ -825,7 +834,7 @@ class _SessionToolIndex:
         ]
         if turn is None:
             return [(users[-1] - k) if users else -1, tail]
-        return self._turn_inject_positions(users, k, turn, head_end, tail)
+        return self._turn_inject_positions(messages, users, k, turn, tail)
 
     def _event_layout(
         self,
