@@ -13,7 +13,7 @@ import pytest
 from nextloop import (
     EventType,
     NewEvent,
-    SQLiteEventStore,
+    EventStore,
     SurfaceOp,
 )
 
@@ -49,7 +49,7 @@ def _open_turns(db_path: Path, session_id: str) -> list[int]:
 
 
 async def _seed_open_tool_turn(
-    store: SQLiteEventStore, sid: str, *, input_id: str = "ev_open"
+    store: EventStore, sid: str, *, input_id: str = "ev_open"
 ) -> None:
     epoch, last_seq, _ = await store.attach_writer(sid, force=True)
     await store.append(
