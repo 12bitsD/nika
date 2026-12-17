@@ -1073,11 +1073,13 @@ class ClientThreadApi:
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = thread.updated_at if thread is not None else ""
         read_seq = thread.last_read_seq if thread is not None else 0
+        ledger = self._deps.ledger
+        epoch = ledger.get_db_epoch() if ledger is not None else ""
         workspace = (thread.workspace or "") if thread is not None else ""
         device = (thread.device or "local") if thread is not None else "local"
         thread_exists = int(thread is not None)
         etag_src = (
-            f"v4|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"v5|{epoch}|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
             f"|{turn_limit}|{before_turn}|lr:{read_seq}"
             f"|ws:{workspace}|dev:{device}|exists:{thread_exists}"
         )

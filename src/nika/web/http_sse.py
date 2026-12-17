@@ -43,6 +43,7 @@ def _same_delta_stream(prev: OutputEvent, ev: OutputEvent) -> bool:
         and prev.session_id == ev.session_id
         and prev.specialist == ev.specialist
         and prev.payload.get("step") == ev.payload.get("step")
+        and prev.payload.get("attempt") == ev.payload.get("attempt")
         and prev.payload.get("channel") == ev.payload.get("channel")
     )
 
@@ -61,7 +62,7 @@ def _merge_delta_run(run: Sequence[OutputEvent]) -> OutputEvent:
         first,
         seq=last.seq,
         created_at=last.created_at,
-        payload={**first.payload, "delta": delta},
+        payload={**first.payload, "delta": delta, "first_seq": first.seq},
     )
 
 
