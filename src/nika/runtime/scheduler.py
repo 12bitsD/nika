@@ -887,6 +887,12 @@ class NikaScheduler:
             await self._emit_focus_switch(
                 parent.thread_key, child, specialist=str(spec_id), source="dispatch"
             )
+            if self._closing:
+                return Completed(
+                    f"[queued task_id={child.task_id} | specialist={str(spec_id)} "
+                    f"| queue_position={position}]\n"
+                    "进程正在关闭，任务保持排队，重启后自动恢复。"
+                )
             self._runs.ensure_task(child)
             handed_to_runner = True
         except BaseException:
@@ -996,7 +1002,7 @@ class NikaScheduler:
     def _track_async_watcher(
         self, parent: TaskRecord, child: TaskRecord
     ) -> None:
-        if child.task_id in self._async_watchers:
+        if self._closing or child.task_id in self._async_watchers:
             return
         self._async_watchers.add(child.task_id)
         watcher = asyncio.create_task(self._watch_async_child(parent, child))
@@ -1186,6 +1192,14 @@ class NikaScheduler:
     async def _handle_message_peer_tool(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
+        if self._closing:
+            # nextloop shields tool cleanup past the turn cancellation, so this
+            # handler can resume *after* close(); queueing a child now would
+            # spawn a runner against a closed store.
+            return Completed(
+                "进程正在关闭，本次 message_peer 未派发；重启后请重发。",
+                is_error=True,
+            )
         identity = self._deps.runtime.get_identity(ctx.session_id)
         if identity is None or identity.specialist != SpecialistId.MAIN:
             raise ValueError("Only 'main' may call message_peer")
