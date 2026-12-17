@@ -187,6 +187,8 @@ def reconstruct_compaction_case(
             f"No compaction event found for session={session_id} seq={compaction_seq}"
         )
     target = targets[0]
+    if target.payload.get("trigger") == "clear":
+        raise ValueError("not_a_compaction_event")
 
     prev_epochs = _fetch_events(
         conn,
@@ -237,7 +239,7 @@ def reconstruct_compaction_case(
             for a in reversed(attempts)
             if a.payload.get("purpose") == "compaction"
         ),
-        attempts[-1] if attempts else None,
+        None,
     )
     post_users = _fetch_events(
         conn,

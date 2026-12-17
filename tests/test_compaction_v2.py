@@ -1892,3 +1892,143 @@ def test_manual_compaction_summary_embeds_open_handles_marker_for_auto_followup(
         assert tid in extract_handles_from_messages([env]).task_ids
 
     asyncio.run(_run())
+
+
+def test_dead_peer_task_pruned_and_auto_tool_error_propagated() -> None:
+    from nika.core.compaction_v2 import (
+        ActiveHandles,
+        extract_handles_from_messages,
+        prune_terminal_handles,
+    )
+
+    tid_dead = "task_dead99999999999999999999999999"
+    msgs = [
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="b1", name="bash", arguments='{"command": "x", "detach": true}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="b1",
+            name="bash",
+            content="job_id=job_live99999\nstatus=running\nUse job_ctl(action='status').",
+        ),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="k1", name="job_ctl", arguments='{"action": "kill", "job_id": "job_live99999"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="k1",
+            name="job_ctl",
+            content="[tool error] permission denied",
+        ),
+    ]
+    assert extract_handles_from_messages(msgs).job_ids == ("job_live99999",)
+    pruned = prune_terminal_handles(
+        ActiveHandles(task_ids=(tid_dead,), job_ids=()),
+        f"- {tid_dead} 已被用户停止，不再等待。",
+    )
+    assert pruned.task_ids == ()
+
+
+def _peer_dispatch_events(task_ids: Sequence[str]) -> list[Event]:
+    events: list[Event] = [_user(1, "并行推进子任务，完成后汇总。")]
+    seq = 2
+    for idx, tid in enumerate(task_ids):
+        cid = f"c_peer_{idx}"
+        events.append(
+            _assistant_tool(
+                seq, cid, "message_peer", {"specialist": "coder", "message": "go"}
+            )
+        )
+        events.append(
+            _tool_result(
+                seq + 1,
+                cid,
+                "message_peer",
+                f"[queued task_id={tid} | specialist=coder | queue_position=1]",
+            )
+        )
+        seq += 2
+    return events
+
+
+async def test_manual_retry_uses_same_alive_filtered_index_and_gate() -> None:
+    dead_tid = "task_dead12345"
+    live_tid = "task_live67890"
+    surface = _peer_dispatch_events((dead_tid, live_tid))
+    provider = _ScriptedProvider(
+        [
+            ("", FinishReason.STOP),
+            (
+                "[Constraint ledger]\n- (none)\n\n"
+                f"[Task summary]\n在途句柄 {live_tid}（等 coder 回包）。",
+                FinishReason.STOP,
+            ),
+        ]
+    )
+
+    async def _alive(tids: Sequence[str]) -> set[str]:
+        return {t for t in tids if t == live_tid}
+
+    loop_cfg = LoopConfig(system_prompt="sys", compaction_prompt="x")
+    caller = ModelCaller(provider, loop_cfg, has_steer=_never_steer, preview=None)
+    outcome = await run_compaction_v2(
+        caller,
+        surface,
+        loop_cfg,
+        session_id="sess_retry_alive",
+        alive_task_ids=_alive,
+    )
+    assert outcome.ok is True, (outcome.error, outcome.gate.issues)
+    assert outcome.retry_count == 1
+    assert dead_tid not in outcome.summary
+    assert live_tid in outcome.summary
+    from nika.core.compaction_v2 import _decode_open_handles_marker
+
+    marker = _decode_open_handles_marker(outcome.summary)
+    assert marker is not None
+    assert marker["task_ids"] == [live_tid]
+
+
+async def test_alive_filtered_index_prompt_and_gate_exclude_dead_task_ids() -> None:
+    dead_tid = "task_dead12345"
+    live_tid = "task_live67890"
+    surface = _peer_dispatch_events((dead_tid, live_tid))
+    provider = _ScriptedProvider(
+        [
+            (
+                "[Constraint ledger]\n- [C001] 不要泄露密钥\n\n"
+                f"[Task summary]\n在途句柄 {live_tid}（等 coder 回包）。",
+                FinishReason.STOP,
+            )
+        ]
+    )
+
+    async def _alive(tids: Sequence[str]) -> set[str]:
+        return {t for t in tids if t == live_tid}
+
+    loop_cfg = LoopConfig(system_prompt="sys", compaction_prompt="x")
+    caller = ModelCaller(provider, loop_cfg, has_steer=_never_steer, preview=None)
+    outcome = await run_compaction_v2(
+        caller,
+        surface,
+        loop_cfg,
+        prior_ledger="- 不要泄露密钥",
+        session_id="sess_prompt_alive",
+        alive_task_ids=_alive,
+    )
+    assert outcome.ok is True, (outcome.error, outcome.gate.issues)
+    assert outcome.index.handles.task_ids == (live_tid,)
+    assert outcome.index.numbered_prior_ledger == "- [C001] 不要泄露密钥"
+    injected = outcome.request.messages[-1].content
+    assert dead_tid not in injected
+    assert live_tid in injected
+    gate = validate_compaction_output(
+        outcome.raw_output, finish_reason="stop", index=outcome.index
+    )
+    assert gate.ok is True
+    assert gate.missing_handles == ()

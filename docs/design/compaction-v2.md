@@ -63,7 +63,8 @@ E ──► [N0 索引与展开] ──► X_c ──► [N1 LLM 生成] ──�
   - $g_3$：在途句柄覆盖率 $\frac{|\{h \in H_{\text{open}} : h \in S\}|}{|H_{\text{open}}|} = 1$；
   - $g_4$：上轮 `[Cxxx]` 条目在 $L$ 中被保留或显式 `REVOKED` 的覆盖率达标。
 - **N4：定向重试（至多 1 次）**
-  - 将 $G$ 的缺失项（如具体 `task_id`、截断原因）反馈给模型，重试预算按剩余窗口钳制 `min(32768, max(4096, W - pre - 1024))`。
+  - 将 $G$ 的缺失项（如具体 `task_id`、截断原因）反馈给模型。
+  - 重试预算按路径区分：**自动路径**由 `CompactionV2Provider._window_budget`（`compaction_v2.py:1557-1561`）计算 `min(ceiling, max(4096, W - pre - 1024))`（首轮 `ceiling=16384`，重试 `ceiling=32768`）；**手动路径** `run_compaction_v2` 重试固定传 `COMPACTION_V2_RETRY_MAX_TOKENS = 32768`（`compaction_v2.py:1262`），若超出上下文窗口则由下层模型路由 `src/nika/models/models.py` 的 `_output_budget_params`（`2254-2258`）与 `_invoke`（`2423-2440`）按 `min(cap, bucketed)` / `min(cap, max(2048, raw_remaining))` 钳制。
   - 重试后仍不过门：**绝不提交半截摘要**。手动 `/compact` 返回 `gate_failed` 且零写入；自动压缩返回空 `content`，由 `nextloop.valid_compaction` 安全跳过，保留原始历史。
 - **N5：原子提交与显式空台账哨兵**
   - 显式空台账统一以哨兵 `"- (none)"` 写入 `payload["ledger"]`。由于 `nextloop.latest_ledger` 只认非空字符串，该哨兵既表示「无活跃约束」，又阻断向更早 epoch 回溯复活旧约束（I4 得以保证）。
