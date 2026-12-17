@@ -5560,6 +5560,31 @@ async def test_consecutive_identical_users_pending_steer_latest_turn(
     assert owner["SYNC_T3"] == "A_T3"
 
 
+def _op_asst(turn: int, step: int, ops: list[tuple[str, str]]) -> NewEvent:
+    return NewEvent(
+        EventType.ASSISTANT_MESSAGE,
+        turn,
+        step,
+        surface_op=SurfaceOp.APPEND,
+        payload={
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "call_id": cid,
+                        "name": "read",
+                        "arguments": "{}",
+                        "operation_id": op,
+                    }
+                    for cid, op in ops
+                ],
+            },
+        },
+    )
+
+
 @pytest.mark.parametrize("probe", ["early_slot", "inbox"])
 async def test_pending_steer_historical_pair_and_inbox_probes(
     probe: str,
@@ -5573,36 +5598,12 @@ async def test_pending_steer_historical_pair_and_inbox_probes(
     ep, sq, _ = await store.attach_writer(sid, force=True)
     writer = _R16Writer(store, sid, ep, sq + 1)
 
-    def asst(turn: int, step: int, ops: list[tuple[str, str]]) -> NewEvent:
-        return NewEvent(
-            EventType.ASSISTANT_MESSAGE,
-            turn,
-            step,
-            surface_op=SurfaceOp.APPEND,
-            payload={
-                "finish_reason": "tool_calls",
-                "message": {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "call_id": cid,
-                            "name": "read",
-                            "arguments": "{}",
-                            "operation_id": op,
-                        }
-                        for cid, op in ops
-                    ],
-                },
-            },
-        )
-
     await writer.commit(
         [
             NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
             _r15_user(1, "ok" if probe == "inbox" else "q1"),
             NewEvent(EventType.STEP_START, 1, 2),
-            asst(1, 2, [("call_0", "op_1a"), ("call_1", "op_1b")]),
+            _op_asst(1, 2, [("call_0", "op_1a"), ("call_1", "op_1b")]),
             outcome_event(
                 ToolCall("call_1", "read", "{}", operation_id="op_1b"),
                 Completed("sync_1b"),
@@ -5644,7 +5645,7 @@ async def test_pending_steer_historical_pair_and_inbox_probes(
             NewEvent(EventType.TURN_START, 2, 0, payload={"input_id": "u2"}),
             _r15_user(2, "ok"),
             NewEvent(EventType.STEP_START, 2, 2),
-            asst(2, 2, [("call_0", "op_2")]),
+            _op_asst(2, 2, [("call_0", "op_2")]),
         ]
     )
     rep = repair_events(await store.load_recovery(sid))
@@ -5683,7 +5684,7 @@ async def test_pending_steer_historical_pair_and_inbox_probes(
             ),
             _r15_user(cur_turn, "ok" if probe == "early_slot" else "continue"),
             NewEvent(EventType.STEP_START, cur_turn, 1),
-            asst(cur_turn, 1, [("call_0", "op_cur")]),
+            _op_asst(cur_turn, 1, [("call_0", "op_cur")]),
             outcome_event(
                 ToolCall("call_0", "read", "{}", operation_id="op_cur"),
                 Completed("r_cur"),
@@ -5692,7 +5693,7 @@ async def test_pending_steer_historical_pair_and_inbox_probes(
             ),
             NewEvent(
                 EventType.INPUT_ACCEPTED,
-                cur_turn + 1,
+                cur_turn if probe == "inbox" else cur_turn + 1,
                 0,
                 surface_op=SurfaceOp.NONE,
                 payload={"input_id": "st1", "content": "ok"},
@@ -5829,7 +5830,7 @@ async def test_trailing_inbox_or_compaction_prompt_keeps_turn_anchors(
             sync_tool(3, 1, "call_0", "op_3", "r3"),
             NewEvent(
                 EventType.INPUT_ACCEPTED,
-                4,
+                3 if tail_kind != "compaction_req" else 4,
                 0,
                 surface_op=SurfaceOp.NONE,
                 payload={"input_id": "st1", "content": "ok"},
@@ -5868,3 +5869,193 @@ async def test_trailing_inbox_or_compaction_prompt_keeps_turn_anchors(
     assert "sync_1b" in first_tools
     assert out[asst_pos[1] + 1].content.startswith("[skipped]")
     assert out[asst_pos[2] + 1].content == "r3"
+
+
+# ---------------------------------------------------------------------------
+# 25. Round-22 review: unregistered conversational bootstrap must not inflate
+# the trailing inbox-copy bound when actor.inbox is empty.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["plain", "approval_resume"])
+async def test_unregistered_bootstrap_never_strips_trailing_real_user(
+    mode: str,
+) -> None:
+    from nextloop.events.codec import with_origin
+    from nextloop.events.outcome import (
+        Completed,
+        Skipped,
+        UncertainSettled,
+        outcome_event,
+    )
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_r22_boot_excess_{mode}"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    boot = (
+        Message(role="user", content="demo1"),
+        Message(role="assistant", content="demo-a1"),
+        Message(role="user", content="demo2"),
+        Message(role="assistant", content="demo-a2"),
+    )
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "q1"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            _op_asst(1, 2, [("call_0", "op_1a"), ("call_1", "op_1b")]),
+            outcome_event(
+                ToolCall("call_1", "read", "{}", operation_id="op_1b"),
+                Completed("sync_1b"),
+                turn=1,
+                step=2,
+            ),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1a",
+                    "name": "read",
+                    "arguments": "{}",
+                    "resources": [],
+                },
+            ),
+        ]
+    )
+    cur_turn = 3
+    skip_turn = 2
+    if mode == "approval_resume":
+        cur_turn = 5
+        skip_turn = 3
+        await writer.commit(
+            [
+                NewEvent(
+                    EventType.TURN_START, 2, 0, payload={"input_id": "u2"}
+                ),
+                _r15_user(2, "approve?"),
+                NewEvent(EventType.STEP_START, 2, 2),
+                _op_asst(2, 2, [("call_0", "op_2g")]),
+                NewEvent(
+                    EventType.TOOL_BATCH_REJECTED,
+                    2,
+                    2,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"issues": [], "executed": False},
+                ),
+            ]
+        )
+        appr = outcome_event(
+            ToolCall("call_0", "read", "{}", operation_id="op_2g"),
+            Completed("approved_2g"),
+            turn=3,
+            step=1,
+        )
+        await writer.commit(
+            [
+                NewEvent(EventType.TURN_START, 3, 0, payload={}),
+                with_origin(appr, 2, 2, "approval"),
+                NewEvent(EventType.STEP_START, 3, 2),
+                _op_asst(3, 2, [("call_0", "op_3")]),
+            ]
+        )
+        await writer.commit(
+            [
+                outcome_event(
+                    ToolCall("call_0", "read", "{}", operation_id="op_1a"),
+                    UncertainSettled("settled_1a", ()),
+                    turn=1,
+                    step=2,
+                ),
+                outcome_event(
+                    ToolCall("call_0", "read", "{}", operation_id="op_3"),
+                    Skipped("Interrupted before Runtime dispatch"),
+                    turn=3,
+                    step=2,
+                ),
+                NewEvent(
+                    EventType.TURN_START, 4, 0, payload={"input_id": "u4"}
+                ),
+                _r15_user(4, "ok"),
+                NewEvent(EventType.STEP_START, 4, 1),
+                _op_asst(4, 1, [("call_0", "op_4")]),
+                outcome_event(
+                    ToolCall("call_0", "read", "{}", operation_id="op_4"),
+                    Completed("r4"),
+                    turn=4,
+                    step=1,
+                ),
+                NewEvent(
+                    EventType.TURN_START, 5, 0, payload={"input_id": "u5"}
+                ),
+                _r15_user(5, "ok"),
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    6,
+                    0,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"input_id": "st1", "content": "ok"},
+                ),
+            ]
+        )
+    else:
+        from nextloop.events.repair import repair_events
+
+        await writer.commit(
+            [
+                NewEvent(
+                    EventType.TURN_START, 2, 0, payload={"input_id": "u2"}
+                ),
+                _r15_user(2, "ok"),
+                NewEvent(EventType.STEP_START, 2, 2),
+                _op_asst(2, 2, [("call_0", "op_2")]),
+            ]
+        )
+        rep = repair_events(await store.load_recovery(sid))
+        await writer.commit(list(rep.events))
+        await writer.commit(
+            [
+                NewEvent(
+                    EventType.TURN_START, 3, 0, payload={"input_id": "u3"}
+                ),
+                _r15_user(3, "ok"),
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    4,
+                    0,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"input_id": "st1", "content": "ok"},
+                ),
+            ]
+        )
+    ps = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=cur_turn,
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=cur_turn, step=1).request.messages
+    idx = reg.get(sid)
+    assert idx is not None
+    assert (
+        idx.resolve(raw, align=idx._resolve_alignment(raw, None, cur_turn))
+        is not None
+    )
+    out = pair_with_provenance(sid, raw, registry=reg, turn=cur_turn)
+    assert pair_with_provenance(sid, out, registry=reg, turn=cur_turn) is out
+    _validate_all_protocols(out)
+    for i, m in enumerate(out):
+        ops = [c.operation_id for c in m.tool_calls]
+        if ops == ["op_1a", "op_1b"]:
+            first_two = {out[i + 1].content or "", out[i + 2].content or ""}
+            assert "sync_1b" in first_two
+            assert any(
+                "settled_1a" in t or "UNCERTAIN_EFFECT_HANGING" in t
+                for t in first_two
+            )
+        elif ops == [f"op_{skip_turn}"]:
+            assert out[i + 1].content.startswith("[skipped]")

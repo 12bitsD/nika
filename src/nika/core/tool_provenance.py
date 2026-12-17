@@ -285,18 +285,17 @@ def _trailing_non_event_users(
     start: int,
     last_committed: str | None,
     n_committed: int,
+    max_inbox: int = 0,
 ) -> set[int]:
     """Trailing uncommitted user indices (actor.inbox copies / prompt trailer).
 
-    Bounded by the excess of plain users over committed + pending users, so a
-    trailing committed USER_MESSAGE (even identical to a steer) is never
-    stripped. Preserves original message indices.
+    Bounded independently of bootstrap user counts: at most one prompt
+    trailer and at most `max_inbox` copies of the active turn's unconsumed
+    INPUT_ACCEPTED entries (driver._project_with_inbox). Preserves original
+    message indices.
     """
+    del n_committed
     pendings = list(pending_inputs.values())
-    n_plain = sum(1 for m in messages[start:] if _is_plain_user(m))
-    excess = n_plain - n_committed - len(pendings)
-    if excess <= 0:
-        return set()
     ignored: set[int] = set()
     i = len(messages) - 1
     if i >= start and _is_prompt_trailer(
@@ -305,17 +304,16 @@ def _trailing_non_event_users(
         ignored.add(i)  # e.g. make_compaction_request's prompt trailer
         i -= 1
     p = len(pendings) - 1
+    inbox_left = min(max_inbox, len(pendings))
     while (
-        len(ignored) < excess
-        and i >= start
-        and p >= 0
-        and _is_plain_user(messages[i])
+        inbox_left > 0 and i >= start and p >= 0 and _is_plain_user(messages[i])
     ):
         if (messages[i].content or "") != pendings[p]:
             break
         ignored.add(i)
         i -= 1
         p -= 1
+        inbox_left -= 1
     return ignored
 
 
@@ -566,6 +564,7 @@ class _SessionToolIndex:
         self._rejected: dict[tuple[int, int], int] = {}
         self._user_turns: list[tuple[int, int, str]] = []
         self._pending_inputs: OrderedDict[str, str] = OrderedDict()
+        self._input_turns: dict[str, int] = {}
         self._approval_tools: list[tuple[int, str]] = []
 
     def _rebuild_attempts(self) -> None:
@@ -604,6 +603,7 @@ class _SessionToolIndex:
         }
         self._user_turns = [u for u in self._user_turns if u[0] >= cut]
         self._pending_inputs.clear()
+        self._input_turns.clear()
         self._approval_tools = [a for a in self._approval_tools if a[0] >= cut]
         # Surface snapshots list EPOCH(seq=N) before the retained tail
         # [cut, N). Lower the cursor to accept that tail on a fresh rebuild,
@@ -751,7 +751,9 @@ class _SessionToolIndex:
         ):
             self._record_result(e, msg)
         elif e.event_type == EventType.USER_MESSAGE and role == "user":
-            self._pending_inputs.pop(str(e.payload.get("input_id") or ""), None)
+            input_id = str(e.payload.get("input_id") or "")
+            self._pending_inputs.pop(input_id, None)
+            self._input_turns.pop(input_id, None)
             self._user_turns.append(
                 (e.seq, e.turn, str(msg.get("content") or ""))
             )
@@ -761,6 +763,16 @@ class _SessionToolIndex:
         if input_id:
             self._pending_inputs.pop(input_id, None)
             self._pending_inputs[input_id] = str(e.payload.get("content") or "")
+            self._input_turns[input_id] = e.turn
+
+    def _max_inbox_copies(self, turn: int | None) -> int:
+        if turn is None:
+            return 0
+        return sum(
+            1
+            for iid in self._pending_inputs
+            if self._input_turns.get(iid) == turn
+        )
 
     def feed(self, events: Sequence[Event]) -> None:
         if not events:
@@ -899,6 +911,7 @@ class _SessionToolIndex:
                 start,
                 last,
                 len(self._user_turns),
+                self._max_inbox_copies(turn),
             )
         )
         k = len(self._pending_inputs)
@@ -934,6 +947,7 @@ class _SessionToolIndex:
             head_end or 0,
             last,
             len(self._user_turns),
+            self._max_inbox_copies(turn),
         )
         inject = self._pending_inject_positions(
             messages, head_end, turn, non_event_tail
