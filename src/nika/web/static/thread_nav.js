@@ -1381,23 +1381,22 @@ export class ThreadNavigator {
         const sameEpochTurnRegression = Boolean(
           latestSeq > 0
           && latestSeq < baseSeqAtRequest
-          && (
-            [...new Set(feed?.turns?.values?.() || [])].some((v) => {
-              const id = v?.key || v?.taskId;
-              return Boolean(id)
-                && !snapshotIds.has(id)
-                && (Number(v.lastSeq) || 0) > latestSeq;
-            })
-            || (data.turns || []).some((t) => {
-              const v = t?.task_id && feed?.turns?.get(t.task_id);
-              const tSeq = Number(t?.last_seq) || 0;
-              return Boolean(v) && tSeq > (Number(v.lastSeq) || 0);
-            })
-          ),
+          && [...new Set(feed?.turns?.values?.() || [])].some((v) => {
+            const id = v?.key || v?.taskId;
+            return Boolean(id)
+              && !snapshotIds.has(id)
+              && (Number(v.lastSeq) || 0) > latestSeq;
+          }),
         );
+        const fromCache = Boolean(meta?.fromCache);
         const rewound = !retired && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
-          || (latestSeq > 0 && latestSeq < baseSeqAtRequest && (epochSwitched || sameEpochTurnRegression))
+          || (
+            !fromCache
+            && latestSeq > 0
+            && latestSeq < baseSeqAtRequest
+            && (epochSwitched || sameEpochTurnRegression)
+          )
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
           || perTurnRegressed
         );
