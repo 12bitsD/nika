@@ -134,18 +134,23 @@ class _EventCompactor:
                 ),
                 default=0,
             )
-        merged_payload = dict(p)
-        if prev is not None and prev.payload.get("tools") and not p.get("tools"):
-            merged_payload["tools"] = prev.payload["tools"]
-        # Inherit TTFT metrics only from a compatible attempt (same attempt, or
-        # one side is a legacy attempt-less frame) and only when this event
-        # carries none of its own: a step reporting ttft_ms is never overwritten.
+        # Tools and TTFT belong to the attempt that produced them: they carry
+        # over only between compatible attempts (same attempt, or one side is a
+        # legacy attempt-less frame). A step reporting ttft_ms keeps its own.
         prev_attempt = (
             int(prev.payload.get("attempt") or 0) if prev is not None else 0
         )
         same_attempt = (
             prev_attempt == attempt or prev_attempt == 0 or attempt == 0
         )
+        merged_payload = dict(p)
+        if (
+            prev is not None
+            and prev.payload.get("tools")
+            and not p.get("tools")
+            and same_attempt
+        ):
+            merged_payload["tools"] = prev.payload["tools"]
         for field in ("ttft_ms", "turn_ttft_ms"):
             if p.get(field) is not None:
                 continue

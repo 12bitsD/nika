@@ -1344,6 +1344,14 @@ export class ThreadNavigator {
         const epochSwitched = Boolean(
           data?.epoch && feedEpoch && data.epoch !== feedEpoch,
         );
+        // `/rewind` from another tab / IM rotates the thread epoch while the
+        // DB epoch stays put; once new events push the head past the previous
+        // cursor the seq comparison cannot see it, so track it here.
+        const threadEpoch = String(data?.thread_epoch || '');
+        const prevThreadEpoch = String(prevMeta.threadEpoch || '');
+        const threadEpochSwitched = Boolean(
+          threadEpoch && prevThreadEpoch && threadEpoch !== prevThreadEpoch,
+        );
         let maxTurnSeq = 0;
         for (const t of data.turns || []) {
           const ls = Number(t?.last_seq) || 0;
@@ -1416,6 +1424,7 @@ export class ThreadNavigator {
           )
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
           || perTurnRegressed
+          || threadEpochSwitched
         );
         if (rewound) {
           session.lastSeq = latestSeq;
@@ -1504,6 +1513,7 @@ export class ThreadNavigator {
             if (feed?.historyMeta) {
               feed.historyMeta.lastReadSeq = Number(data.last_read_seq) || 0;
               if (ep) feed.historyMeta.epoch = ep;
+              if (threadEpoch) feed.historyMeta.threadEpoch = threadEpoch;
               feed.historyMeta.latestSeq = Math.max(
                 Number(feed.historyMeta.latestSeq) || 0,
                 serverLatest,
@@ -1531,6 +1541,7 @@ export class ThreadNavigator {
               historicalOnly: true,
               backfillOpen: true,
               epoch: ep,
+              threadEpoch,
               latestSeq,
               baseSeq,
               ...snapshotWindowMeta,
@@ -1582,6 +1593,7 @@ export class ThreadNavigator {
             historicalOnly: true,
             backfillOpen: true,
             epoch: data.epoch || '',
+            threadEpoch,
             latestSeq,
             baseSeq,
             ...snapshotWindowMeta,
@@ -1605,6 +1617,7 @@ export class ThreadNavigator {
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
           epoch: data.epoch || '',
+          threadEpoch,
           latestSeq,
           baseSeq,
           ...snapshotWindowMeta,

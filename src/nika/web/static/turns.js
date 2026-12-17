@@ -1152,9 +1152,17 @@ export class FeedView {
     // (user paginated via loadEarlier), keep the existing pagination frontier
     // instead of re-showing "load earlier" from the tail window's has_more_turns.
     const keepPagination = !meta.prepend && this.hasEarlierThanSnapshot(turns);
-    const effectiveMeta = keepPagination
-      ? { ...meta, hasMoreTurns: Boolean(this.historyMeta?.hasMoreTurns) }
-      : meta;
+    const prevMeta = this.historyMeta || {};
+    const effectiveMeta = {
+      ...(keepPagination
+        ? { ...meta, hasMoreTurns: Boolean(prevMeta.hasMoreTurns) }
+        : meta),
+      // Earlier pages belong to the same thread epoch: keep the last known
+      // thread_epoch when a page passes no meta of its own.
+      ...(meta.threadEpoch === undefined && prevMeta.threadEpoch
+        ? { threadEpoch: prevMeta.threadEpoch }
+        : {}),
+    };
     this.historyMeta = effectiveMeta;
     const live = this.hooks;
     const nil = () => {};

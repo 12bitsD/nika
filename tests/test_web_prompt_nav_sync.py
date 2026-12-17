@@ -4633,6 +4633,39 @@ def test_retry_attempt2_ttft_not_overwritten_by_attempt1() -> None:
     assert step3[-1].payload.get("ttft_ms") is None
 
 
+def test_retry_frame_does_not_inherit_previous_attempt_tools() -> None:
+    """R23-1: the retry/attempt-start frames of attempt 2 carry no tools; they
+    must not inherit attempt 1's settled tool chips (wrong-owner data in the
+    compacted /history step for step N attempt N+1)."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t_tools", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    settled_tools = [
+        {"index": 0, "name": "bash", "status": "done", "args_summary": "ls"},
+    ]
+    evs = [
+        _ev(10, "step", {"step": 2, "attempt": 1, "status": "running"}),
+        _ev(11, "step", {"step": 2, "attempt": 1, "tools": settled_tools}),
+        _ev(12, "step", {"step": 2, "status": "retry", "attempt": 2}),
+        _ev(13, "step", {"step": 2, "attempt": 2, "status": "running"}),
+    ]
+    compacted = compact_history_events(evs)
+    step2 = [
+        e for e in compacted
+        if e.kind == "step" and int(e.payload.get("step") or 0) == 2
+    ]
+    assert step2
+    assert step2[-1].payload.get("attempt") == 2
+    assert not step2[-1].payload.get("tools")
+
+
 def test_idb_cache_plus_sse_advance_lagging_e2_snapshot_no_reset() -> None:
     """R14-1: IDB renders E1@500, SSE pushes session to 520 during net flight,
     /history returns E2@500 (>= cached 500). Baseline must be snapshotted at
@@ -5019,6 +5052,66 @@ process.stdout.write(JSON.stringify({
     )
     assert out["before"] == out["after"]
     assert out["sameView"] is True
+    assert out["domReady"] is True
+
+
+def test_external_rewind_rotating_thread_epoch_drops_stale_turns() -> None:
+    """R23-2: another tab / IM ran `/rewind`, which rotates `thread_epoch` but
+    leaves the DB epoch alone and deletes the rewound turns. T2 then streams on
+    the same page, so the snapshot head (160) is not below the request baseline
+    and the seq-based rewind check cannot fire. The rotated `thread_epoch` must
+    still reset the feed, otherwise the deleted turn (and its prompt / approval)
+    stays on screen until a hard refresh."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: '被回退的问题', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 121, last_seq: 150,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, epoch: 'ep1', thread_epoch: 'te1', latest_seq: 150,
+  activity_seq: 150, turns: [t1], events: [],
+});
+await p0;
+await settle();
+const before = w.feed.turns.has('T1');
+// External /rewind + new turn T2; this page's SSE accepted T2 at seq 160.
+const t2 = {
+  task_id: 'T2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: '回退后的新问题', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:50:00Z', first_seq: 151, last_seq: 160,
+};
+w.session.noteSeq(160);
+w.feed.applyEvent({
+  seq: 160, thread_key: TK, task_id: 'T2', session_id: 'S_main',
+  specialist: 'main', created_at: '2026-12-16T16:50:00Z',
+  kind: 'task_started',
+  payload: { kind: 'ingress', prompt: '回退后的新问题', status: 'running' },
+});
+await settle();
+const h = w.nav.sessionHandlers();
+h.onHistory({
+  ...HIST, epoch: 'ep1', thread_epoch: 'te2', latest_seq: 160, activity_seq: 160,
+  turns: [t2], events: [],
+}, { revalidate: true }, 160);
+await settle();
+process.stdout.write(JSON.stringify({
+  before,
+  hasT1: w.feed.turns.has('T1'),
+  hasT2: w.feed.turns.has('T2'),
+  prompts: w.promptNav.items.map((e) => e.input.text),
+  domReady: w.feed.domReady,
+}));
+"""
+    )
+    assert out["before"] is True
+    assert out["hasT1"] is False
+    assert out["hasT2"] is True
+    assert "被回退的问题" not in out["prompts"]
     assert out["domReady"] is True
 
 
