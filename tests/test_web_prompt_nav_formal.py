@@ -2201,8 +2201,8 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
     mut_w3 = _copy_static(tmp_path / "mut_w3")
     _replace_once(
         mut_w3 / "turns.js",
-        "          && !(ev.kind === 'state_sync' && (syncState === 'steered' || syncState === 'switched'))\n",
-        "",
+        "    return state === 'steered' || state === 'switched';",
+        "    return state === 'switched';",
     )
     # Mutant W4: in-place retry with unchanged started_at never reopens terminal.
     mut_w4 = _copy_static(tmp_path / "mut_w4")
@@ -2276,8 +2276,8 @@ def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
     mut_v2 = _copy_static(tmp_path / "mut_v2")
     _replace_once(
         mut_v2 / "turn_view.js",
-        "    if (Number(firstSeq) > 0) {\n      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];",
-        "    if (Number(firstSeq) > 0) {\n      candidates = [stepPrefix, currentStepText, raw, full];",
+        "    } else if (Number(firstSeq) > 0) {\n      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];",
+        "    } else if (Number(firstSeq) > 0) {\n      candidates = [stepPrefix, currentStepText, raw, full];",
     )
     # Mutant V3: live SSE events at historyAppliedSeq re-apply (duplicate error).
     mut_v3 = _copy_static(tmp_path / "mut_v3")
