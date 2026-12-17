@@ -4145,3 +4145,59 @@ process.stdout.write(JSON.stringify({ before, text: u.composeText() }));
     )
     assert out["before"] == "OK, looking"
     assert out["text"] == "OK, lookingdone"
+
+
+def test_revalidate_fast_path_prunes_keeps_slid_paginated_turns() -> None:
+    """R10-extra: T21..T45 loaded, earlier page T1..T20 prepended, then a tail
+    revalidation returns T41..T65 through the meta.revalidate fast path
+    (domReady && liveSeq < serverLatest). T21..T40 must not be pruned."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const mk = (n) => ({
+  task_id: 'T' + n, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'p' + n, sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:' + String(Math.floor(n / 2)).padStart(2, '0') + ':' + (n % 2 ? '30' : '00') + 'Z',
+  updated_at: '2026-12-16T16:' + String(Math.floor(n / 2)).padStart(2, '0') + ':' + (n % 2 ? '30' : '00') + 'Z',
+  first_seq: n * 10, last_seq: n * 10 + 5,
+});
+const tail1 = [];
+for (let n = 21; n <= 45; n++) tail1.push(mk(n));
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, latest_seq: 450, turns: tail1, has_more_turns: true, events: [] });
+await p0;
+await settle();
+// loadEarlier prepends T1..T20 into both feed and the cache entry.
+const origApi = w.nav.deps.api;
+w.nav.deps.api = async (url, opts) => {
+  if (!String(url).includes('before_turn=')) return origApi(url, opts);
+  return {
+    ok: true,
+    json: async () => ({
+      ...HIST, latest_seq: 450, has_more_turns: false,
+      turns: (() => { const e = []; for (let n = 1; n <= 20; n++) e.push(mk(n)); return e; })(),
+      events: [],
+    }),
+  };
+};
+await w.nav.loadEarlier('T21');
+await settle();
+const p1 = w.nav.reloadCurrent();
+const tail2 = [];
+for (let n = 41; n <= 65; n++) tail2.push(mk(n));
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 650, turns: tail2, has_more_turns: true, events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  keptT21: w.feed.turns.has('T21'),
+  keptT40: w.feed.turns.has('T40'),
+  keptT65: w.feed.turns.has('T65'),
+}));
+"""
+    )
+    assert out["keptT21"] is True
+    assert out["keptT40"] is True
+    assert out["keptT65"] is True

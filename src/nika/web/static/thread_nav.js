@@ -1361,6 +1361,7 @@ export class ThreadNavigator {
         }
         const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
         const serverLatest = latestSeq;
+        const snapshotWindowMeta = { tailTurnIds: data.tailTurnIds || null };
         const hasNewerLive = !rewound && !epChanged && !viewEpochChanged && (
           threadStore.localGen(tk) !== baseGen
           || threadStore.threadStamp(tk) > baseStamp
@@ -1466,6 +1467,7 @@ export class ThreadNavigator {
               epoch: ep,
               latestSeq,
               baseSeq,
+              ...snapshotWindowMeta,
             });
             if (feed.pendingCacheCatchUp) {
               feed.catchUpTargetSeq = Math.max(
@@ -1516,7 +1518,7 @@ export class ThreadNavigator {
             epoch: data.epoch || '',
             latestSeq,
             baseSeq,
-            tailTurnIds: data.tailTurnIds || null,
+            ...snapshotWindowMeta,
           });
           if (meta.fromCache && !wasDomReady) {
             feed.beginCacheCatchUp?.();
@@ -1539,7 +1541,7 @@ export class ThreadNavigator {
           epoch: data.epoch || '',
           latestSeq,
           baseSeq,
-          tailTurnIds: data.tailTurnIds || null,
+          ...snapshotWindowMeta,
         });
         if (meta.fromCache) {
           feed.beginCacheCatchUp?.();
