@@ -4201,3 +4201,50 @@ process.stdout.write(JSON.stringify({
     assert out["keptT21"] is True
     assert out["keptT40"] is True
     assert out["keptT65"] is True
+
+
+def test_lagging_epoch_folded_view_not_rewound() -> None:
+    """R10-1b: folded T1(15)+T2(live 30) view under lagging epoch snapshot
+    latest_seq=15 must not be treated as a per-turn rewind/reset."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'first', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 12, last_seq: 15,
+};
+const t2 = {
+  task_id: 'T2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'T1',
+  created_at: '2026-12-16T16:01:00Z', first_seq: 16, last_seq: 20,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 20, turns: [t1, t2], events: [] });
+await p0;
+await settle();
+const view = w.feed.turns.get('T1');
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+w.feed.applyEvent({
+  seq: 30, thread_key: TK, kind: 'text_delta', task_id: 'T2',
+  session_id: 'S_main', specialist: 'main', payload: { step: 1, delta: ' live' },
+});
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 15, turns: [t1], events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  folded: view === w.feed.turns.get('T1'),
+  domReady: w.feed.domReady,
+  lastSeq: view.lastSeq,
+}));
+"""
+    )
+    assert out["folded"] is True
+    assert out["domReady"] is True
+    assert out["lastSeq"] == 30

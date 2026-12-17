@@ -1350,7 +1350,20 @@ export class ThreadNavigator {
             }
           }
         }
-        const rewound = !retired && (
+        // A non-empty epoch-switch snapshot describing only already-rendered
+        // turns while a live view is ahead of its head is a lagging in-flight
+        // /history response, not a server-side DB rewind.
+        const snapshotTurns = data.turns || [];
+        const liveAheadOfSnapshot = Boolean(
+          epochSwitched
+          && latestSeq > 0
+          && snapshotTurns.length > 0
+          && snapshotTurns.every((t) => t?.task_id && feed?.turns?.has(t.task_id))
+          && [...new Set(feed.turns.values())].some(
+            (v) => (Number(v.lastSeq) || 0) > latestSeq,
+          ),
+        );
+        const rewound = !retired && !liveAheadOfSnapshot && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
           || (epochSwitched && latestSeq < knownCursor && maxTurnSeq < knownCursor)
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
