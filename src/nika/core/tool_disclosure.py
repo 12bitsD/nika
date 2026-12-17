@@ -93,6 +93,7 @@ class DisclosureToolRuntime:
         self._full: dict[str, ToolSpec] = {}
         self._pinned: frozenset[str] = frozenset()
         self._outer: dict[str, ToolSpec] = {}
+        self._sandbox: dict[str, ToolSpec] = {}
         self._catalog: tuple[ToolSpec, ...] = ()
         self._refresh_catalog()
 
@@ -101,6 +102,14 @@ class DisclosureToolRuntime:
         self._pinned = self._raw_pinned & self._full.keys()
         self._outer = {
             name: self._project(spec) for name, spec in self._full.items()
+        }
+        self._sandbox = {
+            name: (
+                self._outer[name]
+                if name in self._pinned
+                else replace(spec, parameters=_outer_parameters())
+            )
+            for name, spec in self._full.items()
         }
         self._catalog = tuple(self._outer.values())
 
@@ -116,7 +125,7 @@ class DisclosureToolRuntime:
             await close_fn()
 
     def _project(self, spec: ToolSpec) -> ToolSpec:
-        if spec.name in self._pinned:
+        if spec.name in self._pinned or spec.name in self._actions:
             return replace(
                 spec,
                 description=short_description(spec.description),
@@ -163,7 +172,7 @@ class DisclosureToolRuntime:
         seen.add(cid)
         if call.name in self._pinned:
             return self._validate_pinned(call)
-        checked, issues = validate_calls([call], self._outer)
+        checked, issues = validate_calls([call], self._sandbox)
         if issues or not checked:
             return None, list(issues)
         type_issues = self._deferred_type_issue(checked[0])
