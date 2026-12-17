@@ -998,16 +998,22 @@ class ClientThreadApi:
         tk: str,
         params: tuple[int, int | None, str, bool, int, bool],
         task_rev: int = 0,
+        db_epoch: str = "",
     ) -> dict[str, str]:
         turn_limit, before_ordinal, before_turn, compact, after, panels = params
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = f"{thread.updated_at if thread is not None else ''}|rev:{task_rev}"
         read_seq = thread.last_read_seq if thread is not None else 0
         thread_epoch = (thread.epoch if thread is not None else "") or ""
+        exec_mode = (
+            str(getattr(thread, "execution_mode", "") or "normal")
+            if thread is not None
+            else "normal"
+        )
         etag_src = (
-            f"v5|{tk}|{thread_epoch}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"v6|{tk}|{thread_epoch}|{latest_seq}|{stamp}|{after}|{int(compact)}"
             f"|{turn_limit}|{before_ordinal}|{before_turn}|{int(panels)}"
-            f"|lr:{read_seq}"
+            f"|lr:{read_seq}|em:{exec_mode}|db:{db_epoch}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
         return {"ETag": etag, "Cache-Control": "private, no-cache"}
@@ -1435,8 +1441,15 @@ class ClientThreadApi:
                 or since_seq <= 0
                 or since_seq > latest_seq
             )
-            if mismatch:
+            def _reset_snap() -> dict[str, Any]:
                 win = read_projected_window_sync(conn, tk, turn_limit=turn_limit)
+                older_turns, older_evs = read_older_open_tasks_sync(
+                    conn,
+                    tk,
+                    win.window_start_ordinal,
+                    {str(t["task_id"]) for t in win.turns},
+                    win.pending,
+                )
                 return {
                     "reset": True,
                     "thread": thread,
@@ -1444,8 +1457,13 @@ class ClientThreadApi:
                     "latest_seq": latest_seq,
                     "task_rev": task_rev,
                     "win": win,
+                    "older_turns": older_turns,
+                    "older_evs": older_evs,
                     "inc": None,
                 }
+
+            if mismatch:
+                return _reset_snap()
             if since_seq == latest_seq and since_task_rev == task_rev:
                 return {
                     "reset": False,
@@ -1460,16 +1478,7 @@ class ClientThreadApi:
                 conn, tk, since_seq=since_seq, since_task_rev=since_task_rev
             )
             if inc.over_budget:
-                win = read_projected_window_sync(conn, tk, turn_limit=turn_limit)
-                return {
-                    "reset": True,
-                    "thread": thread,
-                    "thread_epoch": server_epoch,
-                    "latest_seq": latest_seq,
-                    "task_rev": task_rev,
-                    "win": win,
-                    "inc": None,
-                }
+                return _reset_snap()
             return {
                 "reset": False,
                 "thread": thread,
@@ -1494,14 +1503,17 @@ class ClientThreadApi:
         if snap["reset"]:
             win = snap["win"]
             ledger.schedule_projection_persistence(win.pending)
+            reset_evs = [*snap["older_evs"], *win.events]
+            if snap["older_evs"]:
+                reset_evs.sort(key=lambda e: int(e["seq"]))
             return JSONResponse(
                 {
                     **common,
                     "epoch_mismatch": True,
                     "reset": True,
                     "unchanged": False,
-                    "turns": win.turns,
-                    "events": win.events,
+                    "turns": [*snap["older_turns"], *win.turns],
+                    "events": reset_evs,
                     "total_turns": win.total_turns,
                     "has_more_turns": win.has_more,
                     "oldest_ordinal": win.window_start_ordinal,
@@ -1605,13 +1617,15 @@ class ClientThreadApi:
             ledger.get_thread(tk),
             ledger._read_fast(lambda conn: read_task_rev_sync(conn, tk)),
         )
-        headers = self._history_cache_headers(
-            request, thread, tk, params, task_rev=task_rev
-        )
         inm = request.headers.get("if-none-match", "")
-        etag = headers["ETag"]
-        if inm and (inm == "*" or etag in inm):
-            return Response(status_code=304, headers=headers)
+        headers = self._history_cache_headers(
+            request, thread, tk, params, task_rev=task_rev,
+            db_epoch=ledger.get_db_epoch(),
+        )
+        if not include_panels and not (compact and not after):
+            etag = headers["ETag"]
+            if inm and (inm == "*" or etag in inm):
+                return Response(status_code=304, headers=headers)
 
         if compact and not after:
 
@@ -1620,6 +1634,18 @@ class ClientThreadApi:
                     "SELECT * FROM threads WHERE thread_key = ?", (tk,)
                 ).fetchone()
                 snap_thread = _row_to_thread(row) if row is not None else None
+                task_rev_snap = read_task_rev_sync(conn, tk)
+                snap_headers = self._history_cache_headers(
+                    request, snap_thread, tk, params, task_rev=task_rev_snap,
+                    db_epoch=ledger.get_db_epoch(),
+                )
+                snap_etag = snap_headers["ETag"]
+                if (
+                    not include_panels
+                    and inm
+                    and (inm == "*" or snap_etag in inm)
+                ):
+                    return {"not_modified": True, "headers": snap_headers}
                 latest_seq = self._thread_watermark_sync(conn, tk)
                 win = read_projected_window_sync(
                     conn,
@@ -1644,9 +1670,11 @@ class ClientThreadApi:
                     else None
                 )
                 return {
+                    "not_modified": False,
+                    "headers": snap_headers,
                     "activity_seq": activity_seq,
                     "latest_seq": latest_seq,
-                    "task_rev": read_task_rev_sync(conn, tk),
+                    "task_rev": task_rev_snap,
                     "thread": snap_thread,
                     "win": win,
                     "older_turns": older_turns,
@@ -1655,6 +1683,9 @@ class ClientThreadApi:
                 }
 
             _, bundle = await ledger.read_snapshot_locked(_read_projected)
+            headers = bundle["headers"]
+            if bundle["not_modified"]:
+                return Response(status_code=304, headers=headers)
             win = bundle["win"]
             ledger.schedule_projection_persistence(win.pending)
             snap_thread = bundle["thread"] or thread

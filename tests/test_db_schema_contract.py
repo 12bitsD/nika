@@ -16,9 +16,11 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # init_or_migrate, keeping user_version=18). Refreshed for PR #116 (v19 adds
 # dreaming_runs, task_approvals, attachments_meta, and usage_stats lineage).
 # Refreshed for v20 (turn_projections, threads.epoch, partial indexes).
+# Refreshed for v21 (tasks.rev / watermarks / delete log migration for draft v20,
+# and view-columns-only WHEN guard on tasks_rev_au).
 # Intentional schema changes must regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "173ef5a952a1bd5a47bfcd0c92963f0d42631734a85f57869f33bd3488265c29"
+    "94807d1c7f609d1d7f502d8391f230d88de0d06740ebc2db502740c0cddaf166"
 )
 
 
@@ -147,7 +149,7 @@ async def test_v19_to_v20_migration_backfills_epoch_and_projects_table(
     migrated = NikaLedger(db_file)
     try:
         ver, canon = _schema_dump(migrated)
-        assert ver == 20
+        assert ver == SCHEMA_VERSION
         fresh = NikaLedger(tmp_path / "fresh20.db")
         _, fresh_canon = _schema_dump(fresh)
         assert {
