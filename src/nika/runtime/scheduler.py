@@ -46,8 +46,8 @@ from nextloop import (
 from nextloop.adapters.capabilities import read_last_seq
 from nextloop.execute.result_read import with_result_reads
 
-from nika.contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from nika.contracts import (
+    MAX_ASYNC_WAKE_RETRIES,
     QUEUE_DELETED_MARKER,
     QUEUE_STEERED_MARKER,
     RESERVED_SLASH_NAMES,
@@ -69,6 +69,7 @@ from nika.contracts import (
     parse_specialist,
     verify_nextloop_version,
 )
+from nika.contracts import ORCHESTRATION_TOOLS as ORCHESTRATION_TOOLS
 from nika.core.context_meter import CONTEXT_METERS
 from nika.core.progress import (
     PreviewProgressBridge,
@@ -92,6 +93,7 @@ from nika.im.feishu import (
     CardState,
     IdempotentCardTransport,
     LiveStatusCardSession,
+    supports_remote_dedup,
 )
 from nika.im.pocket import PocketCallbackNotice
 from nika.memory.memory_prefix import (
@@ -99,6 +101,7 @@ from nika.memory.memory_prefix import (
     SoftAwareness,
     format_soft_awareness,
 )
+from nika.outbox_policy import classify_outbox_failure
 from nika.skills.packs import SpecialistPack, is_hidden_specialist
 from nika.skills.skill_admin import safe_skill_view
 from nika.storage.ledger_records import (
@@ -213,6 +216,13 @@ MESSAGE_PEER_SPEC = ToolSpec(
             "cancel_task_id": {
                 "type": "string",
                 "description": "作废本卡某个仍在排队未执行的旧任务 task_id（可选）",
+            },
+            "clear_context": {
+                "type": "boolean",
+                "description": (
+                    "派单前原地清空该分身历史上下文（仅目标分身空闲时生效；"
+                    "若分身忙或清空失败则直接报错、不派发任务，适合抛开旧历史做独立 Review）"
+                ),
             },
         },
         "required": ["specialist"],
@@ -374,6 +384,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         else ()
     )
     raw_wait = args.get("wait", False)
+    raw_clear = args.get("clear_context", False)
     return PeerMessageRequest(
         specialist=parse_specialist(str(args["specialist"]).strip()),
         message=str(args.get("message") or ""),
@@ -382,6 +393,7 @@ def _parse_peer_message_request(args: Mapping[str, Any]) -> PeerMessageRequest:
         acceptance=str(args.get("acceptance") or ""),
         wait=raw_wait if isinstance(raw_wait, bool) else False,
         cancel_task_id=str(args.get("cancel_task_id") or ""),
+        clear_context=raw_clear if isinstance(raw_clear, bool) else False,
     )
 
 
@@ -423,11 +435,13 @@ class NikaScheduler:
             provider_resolver=self._resolve_btw_provider,
         )
         self.watch_runner: Any | None = None
+        self._closing = False
         self._runs = RunQueue(
             deps.ledger,
             self._loop,
             self._run_task,
             journal=deps.runtime.write_journal,
+            on_task_failed=self._schedule_wake_retry_or_report,
         )
         self._bridges: dict[
             str, PreviewProgressBridge | UnifiedPreviewBridge
@@ -443,13 +457,13 @@ class NikaScheduler:
         self._completed_prefix_sessions: deque[str] = deque()
         self._control_locks: dict[str, asyncio.Lock] = {}
         self._active_dispatches: dict[str, set[str]] = {}
-        self._card_scene_skills: dict[tuple[str, str], tuple[str, ...]] = {}
-        self._task_scene_plans: dict[str, Any] = {}
         self._async_watchers: set[str] = set()
         self._search_index_task: asyncio.Task[None] | None = None
         self._outbox_retry_task: asyncio.Task[None] | None = None
         self._outbox_drain_lock = asyncio.Lock()
         self._outbox_retry_initial_delay: float = 5.0
+        self._wake_retry_task: asyncio.Task[None] | None = None
+        self._wake_retry_initial_delay: float = 1.0
         if self._deps.on_outbox_retry is None:
             self._deps.on_outbox_retry = self._kick_outbox_retry
         self._register_orchestration_tools()
@@ -475,6 +489,33 @@ class NikaScheduler:
         if existing is not None and not existing.done():
             return
         self._outbox_retry_task = asyncio.create_task(self._outbox_retry_loop())
+
+    def _kick_wake_retry(self) -> None:
+        """Start the singleton in-process async-wake backoff rescanner."""
+        if self._closing:
+            return
+        existing = self._wake_retry_task
+        if existing is not None and not existing.done():
+            return
+        self._wake_retry_task = asyncio.create_task(self._wake_retry_loop())
+
+    async def _wake_retry_loop(self) -> None:
+        """Backoff-rescan unwoken async replies without a daemon restart."""
+        delay = self._wake_retry_initial_delay
+        has_pending = True
+        while has_pending:
+            await asyncio.sleep(delay)
+            try:
+                await self._recover_unwoken_async_replies()
+                rows = await self._deps.ledger.list_unwoken_detached_children(
+                    limit=1
+                )
+                has_pending = bool(rows)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Async wake retry tick failed: %s", exc)
+            delay = min(max(delay * 2, 0.05), 30.0)
 
     async def _outbox_retry_loop(self) -> None:
         """Backoff-drain deferred outbound rows until empty, then exit."""
@@ -580,6 +621,7 @@ class NikaScheduler:
             self._deps.ledger,
             self._deps.store,
             specialists=peers,
+            scheduler=self,
         )
 
     async def _run_consult_child(self, child: TaskRecord) -> str | None:
@@ -762,6 +804,7 @@ class NikaScheduler:
         req: PeerMessageRequest,
         *,
         call_key: str,
+        precreated_child: TaskRecord | None = None,
     ) -> Completed:
         spec_id = req.specialist
         active_queue = await self._deps.ledger.list_specialist_queue(
@@ -785,46 +828,61 @@ class NikaScheduler:
             elif gate.open_detached_sibling:
                 detach_reason = "detached_sibling"
         detached_upfront = bool(detach_reason)
-        child = await self._deps.ledger.create_card_agent_task(
-            ChildTaskSpec(
-                parent_task_id=parent.task_id,
-                origin_event_id=parent.origin_event_id or parent.task_id,
-                origin_call_id=call_key,
-                thread_key=parent.thread_key,
-                kind=TaskKind.DISPATCH,
-                specialist=spec_id,
-                depth=0,
-                prompt=req.render_prompt(),
-                reply_target=None,
-                async_wait=not req.wait or detached_upfront,
+        if precreated_child is not None:
+            child = precreated_child
+            if detached_upfront and not child.async_wait:
+                await self._deps.ledger.promote_dispatch_async(child.task_id)
+        else:
+            child = await self._deps.ledger.create_card_agent_task(
+                ChildTaskSpec(
+                    parent_task_id=parent.task_id,
+                    origin_event_id=parent.origin_event_id or parent.task_id,
+                    origin_call_id=call_key,
+                    thread_key=parent.thread_key,
+                    kind=TaskKind.DISPATCH,
+                    specialist=spec_id,
+                    depth=0,
+                    prompt=req.render_prompt(),
+                    reply_target=None,
+                    async_wait=not req.wait or detached_upfront,
+                )
             )
-        )
-        if req.scene_skills:
-            self._card_scene_skills[(parent.thread_key, str(spec_id))] = (
-                req.scene_skills
+        handed_to_runner = False
+        try:
+            rendered = req.render_prompt()
+            mode = "async" if (not req.wait or detached_upfront) else "sync"
+            await self._emit_task_started(
+                child,
+                dispatch=dispatch_preview(
+                    req,
+                    mode=mode,
+                    truncated=len(rendered) > 800,
+                ),
+                dispatch_full=dispatch_brief_from_request(req, mode=mode),
             )
-        rendered = req.render_prompt()
-        mode = "async" if (not req.wait or detached_upfront) else "sync"
-        await self._emit_task_started(
-            child,
-            dispatch=dispatch_preview(
-                req,
-                mode=mode,
-                truncated=len(rendered) > 800,
-            ),
-            dispatch_full=dispatch_brief_from_request(req, mode=mode),
-        )
-        position = await self._emit_queued_if_waiting(child, source="dispatch")
-        await self._emit_dispatch_boards_for_specialist(
-            str(spec_id), extra_thread=parent.thread_key
-        )
-        self._active_dispatches.setdefault(parent.thread_key, set()).add(
-            str(spec_id)
-        )
-        await self._emit_focus_switch(
-            parent.thread_key, child, specialist=str(spec_id), source="dispatch"
-        )
-        self._runs.ensure_task(child)
+            position = await self._emit_queued_if_waiting(child, source="dispatch")
+            await self._emit_dispatch_boards_for_specialist(
+                str(spec_id), extra_thread=parent.thread_key
+            )
+            self._active_dispatches.setdefault(parent.thread_key, set()).add(
+                str(spec_id)
+            )
+            await self._emit_focus_switch(
+                parent.thread_key, child, specialist=str(spec_id), source="dispatch"
+            )
+            self._runs.ensure_task(child)
+            handed_to_runner = True
+        except BaseException:
+            if not handed_to_runner:
+                # precreated_child was committed during clear_resident_session;
+                # never leave it stranded QUEUED if main is cancelled/errors out
+                # before RunQueue takes ownership.
+                await asyncio.shield(
+                    self._deps.ledger.cancel_dispatch_tree(
+                        child.task_id, thread_key=parent.thread_key
+                    )
+                )
+            raise
         if not req.wait:
             self._track_async_watcher(parent, child)
             return Completed(
@@ -1127,17 +1185,76 @@ class NikaScheduler:
         parent = await self._deps.ledger.get_task(identity.task_id)
         if parent is None:
             raise LookupError("Parent task not found")
-        req = await self._inherit_peer_scene_skills(parent, req)
         cancel_note = await self._cancel_peer_task(
             parent.thread_key, req.cancel_task_id
         )
-        if not req.message:
-            return Completed(cancel_note.strip())
+        clear_note = ""
         call_key = ctx.operation_id or f"message_{ctx.turn}_{ctx.step}"
+        precreated_child: TaskRecord | None = None
+        if req.clear_context:
+            from .clear_ops import clear_resident_session
+
+            if req.message and ctx.operation_id:
+                existing = await self._deps.ledger.get_child_by_call_id(
+                    parent.task_id, ctx.operation_id
+                )
+                if existing is not None:
+                    return Completed(
+                        f"{cancel_note}"
+                        f"[reused task_id={existing.task_id} | specialist={req.specialist} "
+                        f"| status={existing.status.value}]\n"
+                        "该工具调用已派发过子任务，复用原任务、未重复清空上下文。"
+                    )
+            if req.cancel_task_id:
+                await self._runs.wait_exit(req.cancel_task_id, timeout_s=5.0)
+            async with clear_resident_session(
+                self,
+                thread_key=parent.thread_key,
+                specialist=str(req.specialist),
+                allow_empty=True,
+            ) as cleared:
+                if not cleared.get("ok"):
+                    code = str(cleared.get("code") or "clear_failed")
+                    err = str(cleared.get("error") or "清空上下文失败")
+                    return Completed(
+                        f"{cancel_note}"
+                        f"[clear_context failed | specialist={req.specialist} "
+                        f"| code={code}] {err}\n未清空上下文，未派发新任务。"
+                    )
+                if cleared.get("already_empty"):
+                    clear_note = (
+                        f"[clear_context: {req.specialist} already empty]\n"
+                    )
+                else:
+                    before = int(cleared.get("before_tokens") or 0) / 1000
+                    after = int(cleared.get("after_tokens") or 0) / 1000
+                    clear_note = (
+                        f"[cleared {req.specialist} context: "
+                        f"{before:.1f}k -> {after:.1f}k tokens]\n"
+                    )
+                if req.message:
+                    # Enqueue while still holding the session maintenance lock
+                    # so no competing message slips between clear and dispatch.
+                    precreated_child = await self._deps.ledger.create_card_agent_task(
+                        ChildTaskSpec(
+                            parent_task_id=parent.task_id,
+                            origin_event_id=parent.origin_event_id or parent.task_id,
+                            origin_call_id=call_key,
+                            thread_key=parent.thread_key,
+                            kind=TaskKind.DISPATCH,
+                            specialist=req.specialist,
+                            depth=0,
+                            prompt=req.render_prompt(),
+                            reply_target=None,
+                            async_wait=not req.wait,
+                        )
+                    )
+        if not req.message:
+            return Completed(f"{cancel_note}{clear_note}".strip())
         result = await self._execute_peer_message_child(
-            parent, req, call_key=call_key
+            parent, req, call_key=call_key, precreated_child=precreated_child
         )
-        return Completed(f"{cancel_note}{result.content}")
+        return Completed(f"{clear_note}{cancel_note}{result.content}")
 
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Resolve the active (or freshly rotated) DM topic for one chat."""
@@ -1375,7 +1492,7 @@ class NikaScheduler:
             replace(pack.loop_config, system_prompt=frozen_sys),
             self._provider_for(task),
         )
-        registry = self._skill_registry_for_task(task, pack)
+        registry = pack.skill_registry
         if registry is not None:
             skill_reg = ToolRegistry()
             skill_reg.register(
@@ -1426,132 +1543,6 @@ class NikaScheduler:
             pack.skill_registry.list(),
             entry_max_chars=entry,
             budget_chars=budget,
-        )
-
-    async def _inherit_peer_scene_skills(
-        self, parent: TaskRecord, req: Any
-    ) -> Any:
-        from nika.skills.scene_routing import select_dispatch_skills
-
-        cfg = self._routing_cfg()
-        if (
-            cfg is None
-            or not getattr(cfg, "inherit_on_dispatch", True)
-            or not req.message
-        ):
-            return req
-        thread = await self._deps.ledger.get_thread(parent.thread_key)
-        plan = self._task_scene_plans.get(
-            parent.task_id
-        ) or self._plan_turn_skills(parent, thread)
-        if plan is None:
-            return req
-        inherited = select_dispatch_skills(
-            plan,
-            target_role=str(req.specialist),
-            all_skills=self._all_skill_docs(),
-        )
-        return replace(req, scene_skills=inherited)
-
-    def _skill_registry_for_task(
-        self, task: TaskRecord, pack: SpecialistPack
-    ) -> Any | None:
-        from nextloop import SkillRegistry
-
-        if self._routing_cfg() is None:
-            return pack.skill_registry
-        role = str(task.specialist)
-        inherited = self._card_scene_skills.get((task.thread_key, role), ())
-        admin = self._deps.skill_admin
-        if not inherited or admin is None:
-            return pack.skill_registry
-        extra_paths = admin.skill_paths(inherited, role=role)
-        if not extra_paths:
-            return pack.skill_registry
-        own = pack.skill_registry
-        own_paths = [str(s.path) for s in own.list()] if own is not None else []
-        own_names = {s.name for s in own.list()} if own is not None else set()
-        role_tools = frozenset(pack.tools) | {"skill_view", "read_tool_result"}
-        valid_extra = _filter_inheritable_skill_paths(
-            extra_paths, role_tools, role, own_names
-        )
-        if not valid_extra:
-            return pack.skill_registry
-        return SkillRegistry(
-            [*own_paths, *valid_extra],
-            available_tools=tuple(sorted(role_tools)),
-        )
-
-    def _routing_cfg(self) -> Any | None:
-        cfg = getattr(self._deps, "skill_routing", None)
-        enabled = cfg is not None and getattr(cfg, "enabled", False)
-        return cfg if enabled else None
-
-    def _all_skill_docs(self) -> tuple[Any, ...]:
-        from nika.skills.scene_routing import SkillDoc
-
-        admin = self._deps.skill_admin
-        if admin is not None and callable(getattr(admin, "skill_docs", None)):
-            return tuple(admin.skill_docs())
-        docs: list[SkillDoc] = []
-        for pack in self._deps.packs.values():
-            if pack.skill_registry is None:
-                continue
-            role = str(pack.specialist)
-            for spec in pack.skill_registry.list():
-                docs.append(
-                    SkillDoc(
-                        name=spec.name,
-                        description=spec.description,
-                        core=True,
-                        roles=(role,),
-                        origin="builtin",
-                    )
-                )
-        return tuple(docs)
-
-    def _plan_turn_skills(
-        self, task: TaskRecord, thread: Any, inherited: tuple[str, ...] = ()
-    ) -> Any | None:
-        from nika.skills.scene_routing import SceneRequest, route_scene_skills
-
-        cfg = self._routing_cfg()
-        if cfg is None:
-            return None
-        ws = (thread.workspace or "") if thread is not None else ""
-        title = (thread.custom_title or "") if thread is not None else ""
-        req = SceneRequest(
-            role=str(task.specialist),
-            prompt=task.prompt,
-            workspace=ws,
-            thread_title=title,
-            inherited_skills=inherited,
-            max_stable=int(cfg.max_stable_skills),
-            max_recommendations=int(cfg.max_recommendations),
-        )
-        return route_scene_skills(self._all_skill_docs(), req)
-
-    def _turn_skills_prefix(
-        self, task: TaskRecord, pack: SpecialistPack, thread: Any
-    ) -> str:
-        from nika.skills.scene_routing import (
-            format_dynamic_skills_block,
-            format_stable_skills_block,
-        )
-
-        if self._routing_cfg() is None:
-            return self._skills_prompt_block(pack)
-        inherited = self._card_scene_skills.get(
-            (task.thread_key, str(task.specialist)), ()
-        )
-        plan = self._plan_turn_skills(task, thread, inherited)
-        if plan is None:
-            return self._skills_prompt_block(pack)
-        if len(self._task_scene_plans) >= 256:
-            self._task_scene_plans.pop(next(iter(self._task_scene_plans)))
-        self._task_scene_plans[task.task_id] = plan
-        return format_stable_skills_block(plan) + format_dynamic_skills_block(
-            plan
         )
 
     async def _drain_initial_prompt(self, task: TaskRecord) -> str:
@@ -1914,13 +1905,10 @@ class NikaScheduler:
         )
 
     @staticmethod
-    async def _await_compact_idle(session_id: str) -> None:
-        from .compact_ops import compact_lock_for
+    async def _await_maintenance_idle(session_id: str) -> None:
+        from .compact_ops import wait_maintenance_idle
 
-        lock = compact_lock_for(session_id)
-        if lock is not None and lock.locked():
-            async with lock:
-                pass
+        await wait_maintenance_idle(session_id)
 
     async def _deliver_wish_usage(
         self,
@@ -2109,7 +2097,7 @@ class NikaScheduler:
                         loop_cfg, tools
                     ),
                 )
-            skills_block = self._turn_skills_prefix(task, pack, thread)
+            skills_block = self._skills_prompt_block(pack)
             wt_header = ""
             wt_manager = getattr(self._deps, "worktrees", None)
             if (
@@ -2201,7 +2189,7 @@ class NikaScheduler:
         """Run nextloop turn, mark FAILED on unhandled crash, and always clean up."""
         self._live_prefix_sessions.add(ctx.session_id)
         try:
-            await self._await_compact_idle(ctx.session_id)
+            await self._await_maintenance_idle(ctx.session_id)
             if await self._stopped_before_loop(task_id):
                 return self._pre_loop_cancelled(ctx.session_id)
             start_fn = getattr(ctx.tools, "start", None)
@@ -2256,7 +2244,11 @@ class NikaScheduler:
             raise
         except Exception as exc:
             logger.exception("Turn for task %s crashed", task_id)
-            await self._deps.ledger.set_task_status(task_id, TaskStatus.FAILED)
+            changed = await self._deps.ledger.set_task_status(
+                task_id, TaskStatus.FAILED
+            )
+            if not changed:
+                await self._deps.ledger.mark_wake_turn_failed(task_id)
             await self._notify_task_failure(
                 task_id, f"{type(exc).__name__}: {exc}", bridge
             )
@@ -2324,6 +2316,51 @@ class NikaScheduler:
         if card_bridge is not None and card_bridge.can_finalize():
             await card_bridge.card.finalize("⏹ 已停止执行")
 
+    async def _emit_wake_retry_exhausted(self, task_id: str) -> None:
+        latest = await self._deps.ledger.get_task(task_id)
+        if (
+            latest is None
+            or latest.wake_retries != MAX_ASYNC_WAKE_RETRIES + 1
+            or not str(latest.origin_call_id or "").startswith("peer_reply_")
+            or self._deps.event_bus is None
+        ):
+            return
+        try:
+            await self._deps.event_bus.emit(
+                thread_key=latest.thread_key,
+                task_id=latest.task_id,
+                session_id=latest.session_id,
+                specialist=str(latest.specialist),
+                kind="error",
+                payload={
+                    "text": (
+                        "异步回包唤醒自动重试已达上限（"
+                        f"{MAX_ASYNC_WAKE_RETRIES} 次），已停止重排。"
+                    ),
+                    "reason": "async_wake_retry_exhausted",
+                    "wake_retries": latest.wake_retries,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to emit wake retry exhaustion for %s: %s", task_id, exc
+            )
+
+    async def _schedule_wake_retry_or_report(self, task_id: str) -> None:
+        if self._closing:
+            return
+        latest = await self._deps.ledger.get_task(task_id)
+        if (
+            latest is None
+            or latest.stop_reason
+            or not str(latest.origin_call_id or "").startswith("peer_reply_")
+        ):
+            return
+        if latest.wake_retries > MAX_ASYNC_WAKE_RETRIES:
+            await self._emit_wake_retry_exhausted(task_id)
+            return
+        self._kick_wake_retry()
+
     async def _handle_terminal_failure(
         self,
         task_id: str,
@@ -2337,6 +2374,7 @@ class NikaScheduler:
             await self._notify_task_failure(
                 task_id, error or f"Turn {status.value}", bridge
             )
+            await self._schedule_wake_retry_or_report(task_id)
         else:
             await self._settle_cancelled_card(bridge)
 
@@ -2349,7 +2387,14 @@ class NikaScheduler:
         error: str = "",
     ) -> TaskRecord | None:
         latest = await self._deps.ledger.get_task(task_id)
-        if latest is None or latest.status != TaskStatus.RUNNING:
+        if latest is None:
+            return None
+        if status == TurnStatus.FAILED and latest.status != TaskStatus.RUNNING:
+            marked = await self._deps.ledger.mark_wake_turn_failed(task_id)
+            if marked is not None and marked.status == TaskStatus.FAILED:
+                await self._schedule_wake_retry_or_report(task_id)
+            return marked
+        if latest.status != TaskStatus.RUNNING:
             return latest
         next_status = {
             TurnStatus.APPROVAL_PENDING: TaskStatus.NEED_DECISION,
@@ -2397,6 +2442,8 @@ class NikaScheduler:
             if bridge is not None:
                 await bridge.flush()
             self._evict_owned_card(task.thread_key, task.task_id)
+            if str(task.origin_call_id or "").startswith("peer_reply_"):
+                await self._schedule_wake_retry_or_report(task.task_id)
 
     async def _redeliver_running_task(
         self,
@@ -2409,7 +2456,7 @@ class NikaScheduler:
             return "failed"
         owner = TaskDeliveryOwner(task, self._deps, bridge, offline=not online)
         try:
-            await self._await_compact_idle(task.session_id)
+            await self._await_maintenance_idle(task.session_id)
             outcome = await self._loop.recover(
                 task.session_id,
                 self._deps.store,
@@ -2498,7 +2545,7 @@ class NikaScheduler:
         bridge = self._with_event_bridge(task, card_bridge)
         try:
             if pending:
-                await self._await_compact_idle(task.session_id)
+                await self._await_maintenance_idle(task.session_id)
                 outcome = await self._loop.recover(
                     task.session_id,
                     self._deps.store,
@@ -2661,6 +2708,33 @@ class NikaScheduler:
             )
         return ""
 
+    async def _record_outbox_drain_failure(
+        self, row: OutboxRecord, exc: Exception, claim: str
+    ) -> None:
+        failure = classify_outbox_failure(
+            exc,
+            attempts=row.attempts + 1,
+            remote_dedup=supports_remote_dedup(
+                self._deps.feishu_transport, row.reply_target
+            ),
+        )
+        await self._deps.ledger.mark_outbox_attempt_failed(
+            row.outbox_id,
+            failure.detail,
+            claim=claim,
+            terminal=failure.terminal,
+        )
+        if failure.terminal:
+            logger.error(
+                "Outbox row %s reached terminal failed state: %s",
+                row.outbox_id,
+                failure.detail,
+            )
+        else:
+            logger.warning(
+                "Outbox drain deferred %s: %s", row.outbox_id, failure.detail
+            )
+
     async def _drain_pending_outbox(self) -> int:
         """Flush pending outbound intents from crashes or send errors."""
         async with self._outbox_drain_lock:
@@ -2705,12 +2779,7 @@ class NikaScheduler:
                 try:
                     ext_id = await self._send_outbox_row(row, task)
                 except Exception as exc:  # noqa: BLE001
-                    await self._deps.ledger.mark_outbox_attempt_failed(
-                        row.outbox_id, str(exc), claim=claim
-                    )
-                    logger.warning(
-                        "Outbox drain deferred %s: %s", row.outbox_id, exc
-                    )
+                    await self._record_outbox_drain_failure(row, exc, claim)
                     continue
                 except BaseException:
                     await asyncio.shield(
@@ -3046,6 +3115,8 @@ class NikaScheduler:
         if resume_queued:
             await self._recover_unwoken_async_replies()
             await self._drain_pending_outbox()
+            if await self._deps.ledger.list_pending_outbox(limit=1):
+                self._kick_outbox_retry()
         await self._recover_wish_followups()
         redelivered = outcomes.count("redelivered")
         failed = outcomes.count("failed")
@@ -3278,6 +3349,54 @@ class NikaScheduler:
                 detail={"text": "当前没有正在执行的任务"},
             )
         return {"ok": stopped, "action": "stop"}
+
+    async def _control_stop_task(self, action: ControlAction) -> dict[str, Any]:
+        task_id = action.target.strip()
+        if not task_id:
+            return {"ok": False, "action": "stop_task", "error": "missing_task_id"}
+        prior, tree = await self._deps.ledger.cancel_task_tree(
+            task_id, thread_key=action.thread_key, stop_reason=STOP_REASON_USER
+        )
+        if prior is None:
+            return {
+                "ok": False,
+                "action": "stop_task",
+                "error": "task_not_found",
+                "task_id": task_id,
+            }
+
+        async def _cancel_one(task: Any) -> None:
+            if task.granted_approval_scope:
+                self._deps.runtime.revoke_task_grant(
+                    task.session_id, task.granted_approval_scope
+                )
+            await self._runs.cancel_task(
+                task.task_id, session_id=task.session_id
+            )
+
+        try:
+            await asyncio.gather(
+                *(_cancel_one(task) for task in tree),
+                return_exceptions=True,
+            )
+        finally:
+            self._runs.wake_all()
+            await self._emit_state_sync(
+                thread_key=action.thread_key,
+                task=prior,
+                state=StateSyncState.STOPPED,
+                source=action.source,
+            )
+        for spec in {str(t.specialist) for t in tree}:
+            await self._emit_dispatch_boards_for_specialist(
+                spec, extra_thread=action.thread_key
+            )
+        return {
+            "ok": True,
+            "action": "stop_task",
+            "task_id": task_id,
+            "cancelled": len(tree),
+        }
 
     async def _control_archive(self, action: ControlAction) -> dict[str, Any]:
         thread = await self._deps.ledger.get_thread(action.thread_key)
@@ -3825,6 +3944,37 @@ class NikaScheduler:
         )
         return res
 
+    async def _control_clear(self, action: ControlAction) -> dict[str, Any]:
+        from nika.core.progress import specialist_label
+
+        from .clear_ops import clear_for_session
+
+        res = await clear_for_session(
+            self, thread_key=action.thread_key, specialist=action.target
+        )
+        role = str(res.get("specialist") or "main")
+        detail: dict[str, Any] = {"specialist": role}
+        if res.get("ok"):
+            before = int(res.get("before_tokens") or 0) / 1000
+            after = int(res.get("after_tokens") or 0) / 1000
+            detail["text"] = (
+                f"🧹 已清空 {specialist_label(role)} 上下文"
+                f"（{before:.1f}k → {after:.1f}k tokens）"
+            )
+            ctx = res.get("context")
+            if isinstance(ctx, dict):
+                detail["context"] = ctx
+        else:
+            detail["text"] = str(res.get("error") or "清空上下文失败")
+        await self._emit_state_sync(
+            thread_key=action.thread_key,
+            task=None,
+            state=StateSyncState.NOTICE,
+            source=action.source,
+            detail=detail,
+        )
+        return res
+
     async def _control_resume(self, action: ControlAction) -> dict[str, Any]:
         tid = await self.resume_interrupted(action.thread_key, note=action.text)
         if tid is None:
@@ -4011,9 +4161,14 @@ class NikaScheduler:
         spec = str(queued.specialist)
         session_busy = await self._session_busy(action.thread_key, spec)
         position = await self._queue_position(queued)
-        self._runs.ensure_task(queued)
-        self._runs.wake_all()
         waiting = session_busy or position > 1
+        # Waking an idle session while `queued` sits behind earlier rows
+        # would make RunQueue start the head row as a side effect of
+        # steering #2. Only start the runner when this row is at the head,
+        # or when the session is already busy (runner drains FIFO after).
+        if session_busy or position <= 1:
+            self._runs.ensure_task(queued)
+            self._runs.wake_all()
         await self._emit_queue_updated(
             action,
             spec,
@@ -4170,9 +4325,12 @@ class NikaScheduler:
                 return {**receipt, "duplicate": True}
         if action.action == ControlActionKind.COMPACT:
             res = await self._control_compact(action)
+        elif action.action == ControlActionKind.CLEAR:
+            res = await self._control_clear(action)
         else:
             handlers = {
                 ControlActionKind.STOP: self._control_stop,
+                ControlActionKind.STOP_TASK: self._control_stop_task,
                 ControlActionKind.ARCHIVE: self._control_archive,
                 ControlActionKind.UNARCHIVE: self._control_unarchive,
                 ControlActionKind.STEER: self._control_steer,
@@ -4269,6 +4427,10 @@ class NikaScheduler:
                 self._outbox_retry_task, return_exceptions=True
             )
             self._outbox_retry_task = None
+        if self._wake_retry_task is not None:
+            self._wake_retry_task.cancel()
+            await asyncio.gather(self._wake_retry_task, return_exceptions=True)
+            self._wake_retry_task = None
         await self._btw_runner.close()
         await self._runs.close()
         old_wish = self._wish_provider
@@ -4286,46 +4448,6 @@ class NikaScheduler:
         )
         for session_id in sessions:
             self._release_prefix(session_id)
-
-
-def _filter_inheritable_skill_paths(
-    paths: Sequence[str],
-    role_tools: frozenset[str],
-    role: str,
-    own_names: set[str],
-) -> list[str]:
-    """Keep inherited Markdown skills that will not break the child's registry."""
-    from pathlib import Path
-
-    from nextloop import SkillError, SkillRegistry
-
-    out: list[str] = []
-    seen = set(own_names)
-    for raw in paths:
-        try:
-            spec = SkillRegistry._read_spec(Path(raw))
-        except SkillError as exc:
-            logger.warning(
-                "Skipping malformed inherited skill %s for %s: %s",
-                raw,
-                role,
-                exc,
-            )
-            continue
-        if spec.name in seen:
-            continue
-        missing = sorted(set(spec.requires_tools) - role_tools)
-        if missing:
-            logger.info(
-                "Skipping inherited skill %s for %s: requires unavailable tools %s",
-                spec.name,
-                role,
-                ", ".join(missing),
-            )
-            continue
-        seen.add(spec.name)
-        out.append(raw)
-    return out
 
 
 def _strict_int(value: object, fallback: int) -> int:

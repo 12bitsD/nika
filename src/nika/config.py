@@ -8,6 +8,9 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import os
+import re
+import tempfile
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -143,6 +146,7 @@ class ProviderEntry:
     api_key_env: str
     timeout_seconds: float = 90.0
     parameters: Mapping[str, Any] = field(default_factory=dict)
+    auth: str = ""
 
 
 @dataclass(frozen=True)
@@ -156,6 +160,7 @@ class ModelEntry:
     output_cost_per_1m: float = 0.0
     context_window: int = DEFAULT_CONTEXT_WINDOW
     max_output_tokens: int | None = None
+    cached_input_cost_per_1m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -197,16 +202,6 @@ class SkillsConfig:
 
     catalog_budget_chars: int = 16000
     catalog_entry_chars: int = 160
-
-
-@dataclass(frozen=True)
-class SkillRoutingConfig:
-    """Opt-in scene/workspace Skill routing and lightweight recommendations."""
-
-    enabled: bool = False
-    max_stable_skills: int = 10
-    max_recommendations: int = 3
-    inherit_on_dispatch: bool = True
 
 
 @dataclass(frozen=True)
@@ -253,9 +248,6 @@ class NikaConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     dreaming: DreamingConfig = field(default_factory=DreamingConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
-    skill_routing: SkillRoutingConfig = field(
-        default_factory=SkillRoutingConfig
-    )
     wikis: Mapping[str, WikiRepoConfig] = field(default_factory=dict)
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     specialists: Mapping[str, SpecialistRouteConfig] = field(
@@ -321,6 +313,52 @@ def load_secrets_env(secrets_path: Path) -> dict[str, str]:
         if clean_key:
             loaded[clean_key] = clean_val
     return loaded
+
+
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def upsert_secret_env(secrets_path: Path, key: str, value: str) -> None:
+    """Atomically set one KEY=VALUE in secrets.env (0600), keeping other lines."""
+    clean_key = key.strip()
+    clean_val = value.strip()
+    if not _ENV_KEY_RE.fullmatch(clean_key):
+        raise ValueError(f"Invalid environment variable name: {key!r}")
+    if not clean_val or "\n" in clean_val or "\r" in clean_val:
+        raise ValueError("Secret value must be a non-empty single line")
+    target = secrets_path.expanduser()
+    if target.is_symlink():
+        raise PermissionError(f"Refusing symlink secrets target: {target}")
+    existing = target.read_text(encoding="utf-8") if target.is_file() else ""
+    prefix = f"{clean_key}="
+    export_prefix = f"export {clean_key}="
+    replaced = False
+    out_lines: list[str] = []
+    for line in existing.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith(prefix) or stripped.startswith(export_prefix):
+            if not replaced:
+                out_lines.append(f"{clean_key}={clean_val}")
+                replaced = True
+            continue
+        out_lines.append(line)
+    if not replaced:
+        out_lines.append(f"{clean_key}={clean_val}")
+    content = "\n".join(out_lines).strip("\n") + "\n"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".secrets-", suffix=".tmp", dir=target.parent
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _s(raw: Mapping[str, Any], key: str, default: str = "") -> str:
@@ -390,10 +428,17 @@ def _parse_providers(raw: Mapping[str, Any]) -> dict[str, ProviderEntry]:
                 cfg.get("timeout_seconds", d.timeout_seconds)
             ),
             parameters=_provider_parameters(cfg),
+            auth=_s(cfg, "auth", d.auth),
         )
         for name, cfg in raw.items()
         if isinstance(cfg, Mapping)
     }
+
+
+def _optional_cost_per_1m(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    return max(0.0, float(raw))
 
 
 def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
@@ -410,6 +455,9 @@ def _parse_models(raw: Mapping[str, Any]) -> dict[str, ModelEntry]:
             ),
             output_cost_per_1m=float(
                 cfg.get("output_cost_per_1m", d.output_cost_per_1m)
+            ),
+            cached_input_cost_per_1m=_optional_cost_per_1m(
+                cfg.get("cached_input_cost_per_1m")
             ),
             context_window=int(
                 cfg.get(
@@ -559,22 +607,6 @@ def _parse_skills(raw: Mapping[str, Any]) -> SkillsConfig:
     )
 
 
-def _parse_skill_routing(raw: Mapping[str, Any]) -> SkillRoutingConfig:
-    d = SkillRoutingConfig()
-    return SkillRoutingConfig(
-        enabled=bool(raw.get("enabled", d.enabled)),
-        max_stable_skills=max(
-            1, int(raw.get("max_stable_skills", d.max_stable_skills))
-        ),
-        max_recommendations=max(
-            0, int(raw.get("max_recommendations", d.max_recommendations))
-        ),
-        inherit_on_dispatch=bool(
-            raw.get("inherit_on_dispatch", d.inherit_on_dispatch)
-        ),
-    )
-
-
 def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
     d = DreamingConfig()
     return DreamingConfig(
@@ -613,6 +645,55 @@ def _reject_removed_sandbox_config(raw: Mapping[str, Any]) -> None:
             )
 
 
+_PRICING_KEYS = (
+    "input_cost_per_1m",
+    "output_cost_per_1m",
+    "cached_input_cost_per_1m",
+)
+
+
+def _read_catalog_pricing_overrides(
+    catalog_path: Path,
+) -> dict[str, Mapping[str, Any]]:
+    if catalog_path.is_symlink() or not catalog_path.is_file():
+        return {}
+    try:
+        data = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    models = data.get("models")
+    if not isinstance(models, Mapping):
+        return {}
+    return {
+        str(alias): cfg
+        for alias, cfg in models.items()
+        if isinstance(cfg, Mapping)
+    }
+
+
+def _restore_unspecified_pricing(
+    raw: dict[str, Any],
+    base_models: Mapping[str, Any],
+    catalog_models: Mapping[str, Mapping[str, Any]],
+) -> None:
+    models = raw.get("models")
+    if not isinstance(models, dict):
+        return
+    for alias, target in models.items():
+        if not isinstance(target, dict):
+            continue
+        explicit = catalog_models.get(str(alias), {})
+        base = base_models.get(str(alias))
+        base_map = base if isinstance(base, Mapping) else {}
+        for key in _PRICING_KEYS:
+            if key in explicit and explicit[key] is not None:
+                target[key] = explicit[key]
+            elif key in base_map and base_map[key] is not None:
+                target[key] = base_map[key]
+            elif key == "cached_input_cost_per_1m":
+                target.pop(key, None)
+
+
 def load_nika_config(path: Path | None = None) -> NikaConfig:
     """Load ~/.nika/config.toml or return safe defaults when absent."""
     target = (path or home_layout().config_path).expanduser()
@@ -620,12 +701,16 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     if target.is_file():
         with target.open("rb") as fp:
             raw = tomllib.load(fp)
+    from nika.im_settings import ImSettingsStore
     from nika.model_catalog import ModelCatalogStore
 
-    ModelCatalogStore(target.parent / "model_catalog.toml").apply_to_raw(
+    base_models = dict(_section(raw, "models"))
+    catalog_path = target.parent / "model_catalog.toml"
+    catalog_pricing = _read_catalog_pricing_overrides(catalog_path)
+    ModelCatalogStore(catalog_path).apply_to_raw(
         raw, base_default=DEFAULT_MODEL_ALIAS
     )
-    from nika.im_settings import ImSettingsStore
+    _restore_unspecified_pricing(raw, base_models, catalog_pricing)
 
     ImSettingsStore(target.parent / "im_settings.toml").apply_to_raw(raw)
     _reject_removed_sandbox_config(raw)
@@ -659,7 +744,6 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
         skills=_parse_skills(_section(raw, "skills")),
-        skill_routing=_parse_skill_routing(_section(raw, "skill_routing")),
         wikis=_parse_wikis(_section(raw, "wiki")),
         workspace=_parse_workspace(
             _section(raw, "workspace"), runtime.home_dir

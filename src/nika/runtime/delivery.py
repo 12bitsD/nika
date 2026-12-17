@@ -56,6 +56,7 @@ from nika.im.feishu import (
     FeishuTransport,
     IdempotentCardTransport,
     OutboundMediaTransport,
+    supports_remote_dedup,
 )
 from nika.im.outbound import (
     collect_outbound_files,
@@ -64,6 +65,7 @@ from nika.im.outbound import (
     rewrite_local_links,
 )
 from nika.im.pocket import PocketCallbackNotice
+from nika.outbox_policy import classify_outbox_failure
 from nika.skills.packs import SpecialistPack
 from nika.storage.db import NikaLedger
 from nika.storage.ledger_records import (
@@ -106,7 +108,6 @@ class SchedulerDeps:
     workspace_roots: Sequence[Path] = ()
     worktrees: Any | None = None
     task_memory: Any | None = None
-    skill_routing: Any | None = None
     skills_config: Any | None = None
 
 
@@ -149,9 +150,13 @@ def _decision_validation_error(
         active is not None
         and active.pending_approval_scope == ApprovalScope.PLAN_APPROVAL.value
     )
-    allowed_decisions = ("approve", "reject", "revise") if is_plan_scope else (
-        "approve",
-        "reject",
+    allowed_decisions = (
+        ("approve", "reject", "revise")
+        if is_plan_scope
+        else (
+            "approve",
+            "reject",
+        )
     )
     if decision not in allowed_decisions:
         return {
@@ -436,7 +441,10 @@ class TaskDeliveryOwner:
 
     async def _with_worktree_receipt(self, task: TaskRecord, text: str) -> str:
         wt_manager = getattr(self._deps, "worktrees", None)
-        if wt_manager is None or str(task.specialist) != SpecialistId.CODER.value:
+        if (
+            wt_manager is None
+            or str(task.specialist) != SpecialistId.CODER.value
+        ):
             return text
         try:
             receipt = await wt_manager.receipt_for_session(task.session_id)
@@ -565,10 +573,8 @@ class TaskDeliveryOwner:
             raise LookupError(f"Task missing on delivery: {self._task.task_id}")
         if latest.final_message_id == message.final_message_id:
             return
-        settled_owner = (
-            await self._deps.ledger.find_task_by_final_message(
-                latest.session_id, message.final_message_id
-            )
+        settled_owner = await self._deps.ledger.find_task_by_final_message(
+            latest.session_id, message.final_message_id
         )
         if (
             settled_owner is not None
@@ -589,9 +595,7 @@ class TaskDeliveryOwner:
         waiting_approval_json = ""
         live_approval: ApprovalBrief | None = None
         if latest.report_status == ReportStatus.NEED_DECISION:
-            live_approval = await build_approval_brief(
-                latest, self._deps.store
-            )
+            live_approval = await build_approval_brief(latest, self._deps.store)
             waiting_approval_json = (
                 latest.waiting_approval_json
                 or encode_waiting_approval(
@@ -640,6 +644,18 @@ class TaskDeliveryOwner:
         """Emit and send recovered native approval without settling."""
         self._outbox_kind = "need_decision"
         self._final_message_id = f"approval:{self._task.task_id}"
+        redeliver_seq = (
+            await self._deps.ledger.retire_failed_outbox_for_redelivery(
+                self._task.task_id, kind="need_decision"
+            )
+        )
+        if redeliver_seq:
+            # Previous approval card hit terminal failed (e.g. transient outage
+            # across retries); mint a fresh monotonic intent key so recovery
+            # re-enqueues even after multiple consecutive delivery outages.
+            self._final_message_id = (
+                f"approval:{self._task.task_id}:redeliver:{redeliver_seq}"
+            )
         text = f"{brief.render_markdown()}\n\n请选择批准或拒绝后继续。"
         if self._deps.event_bus is not None and not (
             await self._deps.ledger.has_output_event(
@@ -743,14 +759,10 @@ class TaskDeliveryOwner:
     ) -> tuple[str, str]:
         lines = body.splitlines()
         receipts = [
-            ln.strip()
-            for ln in lines
-            if ln.startswith(("📝 Wiki:", "📄 Doc:"))
+            ln.strip() for ln in lines if ln.startswith(("📝 Wiki:", "📄 Doc:"))
         ]
         kept = [
-            ln
-            for ln in lines
-            if not ln.startswith(("📝 Wiki:", "📄 Doc:"))
+            ln for ln in lines if not ln.startswith(("📝 Wiki:", "📄 Doc:"))
         ]
         telemetry = ""
         if not failure_or_pending(task):
@@ -813,7 +825,7 @@ class TaskDeliveryOwner:
             text=text,
             alert_reason=alert_reason,
         )
-        if rec.status == "superseded":
+        if rec.status in ("superseded", "failed"):
             return rec.external_id
         if rec.status in ("sent", "acked"):
             if (
@@ -850,8 +862,18 @@ class TaskDeliveryOwner:
         try:
             ext_id = await send_fn(rec.idempotency_key)
         except Exception as exc:
+            failure = classify_outbox_failure(
+                exc,
+                attempts=rec.attempts + 1,
+                remote_dedup=supports_remote_dedup(
+                    self._deps.feishu_transport, target
+                ),
+            )
             await self._deps.ledger.mark_outbox_attempt_failed(
-                rec.outbox_id, str(exc), claim=claim
+                rec.outbox_id,
+                failure.detail,
+                claim=claim,
+                terminal=failure.terminal,
             )
             if self._deps.on_outbox_retry is not None:
                 self._deps.on_outbox_retry()
@@ -866,11 +888,7 @@ class TaskDeliveryOwner:
         await self._deps.ledger.mark_outbox_sent(
             rec.outbox_id, external_id=ext_id or "", claim=claim
         )
-        if (
-            chunk_index == 0
-            and ext_id
-            and target.kind == ReplyKind.FEISHU_CARD
-        ):
+        if chunk_index == 0 and ext_id and target.kind == ReplyKind.FEISHU_CARD:
             await self._deps.ledger.set_live_card_id(task.task_id, ext_id)
         return ext_id
 
@@ -971,9 +989,8 @@ class TaskDeliveryOwner:
         )
         dest = _reply_dest(target)
         for idx, extra in enumerate(chunks[1:], 1):
-            async def _send_extra(
-                key: str, chunk: str = extra
-            ) -> str:
+
+            async def _send_extra(key: str, chunk: str = extra) -> str:
                 return await self._send_card_dest(
                     dest,
                     chunk,
@@ -1145,6 +1162,7 @@ class TaskDeliveryOwner:
                     task.task_id,
                 )
                 return
+
             async def _send_pocket(_key: str) -> str:
                 assert self._deps.pocket_callback_sender is not None
                 await self._deps.pocket_callback_sender(

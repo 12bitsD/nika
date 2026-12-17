@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     alert_reason        TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL DEFAULT 'pending' CHECK (
                         status IN (
-                            'pending', 'sent', 'acked', 'superseded'
+                            'pending', 'sent', 'acked', 'superseded', 'failed'
                         )),
     claimed_at          TEXT NOT NULL DEFAULT '',
     attempts            INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +204,7 @@ _TASKS_TABLE_BODY = """(
     stop_reason     TEXT NOT NULL DEFAULT '',
     granted_approval_scope TEXT NOT NULL DEFAULT '',
     waiting_approval_json TEXT NOT NULL DEFAULT '',
+    wake_retries   INTEGER NOT NULL DEFAULT 0,
     workspace       TEXT NOT NULL DEFAULT '',
     device          TEXT NOT NULL DEFAULT 'local'
 )"""
@@ -640,29 +641,190 @@ def migrate_v17(
     )
 
 
+_V19_OBSERVABILITY_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS dreaming_runs (
+    run_id          TEXT PRIMARY KEY,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    model_id        TEXT NOT NULL DEFAULT '',
+    specialist      TEXT NOT NULL DEFAULT 'dreaming',
+    input_tokens    INTEGER NOT NULL DEFAULT 0,
+    output_tokens   INTEGER NOT NULL DEFAULT 0,
+    cached_tokens   INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd    REAL NOT NULL DEFAULT 0.0,
+    latency_ms      REAL NOT NULL DEFAULT 0.0,
+    threads_scanned INTEGER NOT NULL DEFAULT 0,
+    added_count     INTEGER NOT NULL DEFAULT 0,
+    updated_count   INTEGER NOT NULL DEFAULT 0,
+    superseded_count INTEGER NOT NULL DEFAULT 0,
+    archived_count  INTEGER NOT NULL DEFAULT 0,
+    gate0_skipped   INTEGER NOT NULL DEFAULT 0,
+    rejected_json   TEXT NOT NULL DEFAULT '[]',
+    conflict_count  INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'running',
+    error           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS dreaming_runs_started_idx
+    ON dreaming_runs(started_at DESC);
+
+CREATE TABLE IF NOT EXISTS task_approvals (
+    approval_id     TEXT PRIMARY KEY,
+    task_id         TEXT NOT NULL,
+    thread_key      TEXT NOT NULL,
+    action          TEXT NOT NULL CHECK (
+                    action IN (
+                        'requested', 'granted', 'rejected', 'cancelled'
+                    )),
+    actor           TEXT NOT NULL DEFAULT '',
+    scope           TEXT NOT NULL DEFAULT '',
+    summary         TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_approvals_task_idx
+    ON task_approvals(task_id, created_at);
+CREATE INDEX IF NOT EXISTS task_approvals_thread_idx
+    ON task_approvals(thread_key, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS attachments_meta (
+    attachment_id   TEXT PRIMARY KEY,
+    session_id      TEXT NOT NULL DEFAULT '',
+    thread_key      TEXT NOT NULL DEFAULT '',
+    kind            TEXT NOT NULL DEFAULT '',
+    filename        TEXT NOT NULL DEFAULT '',
+    mime_type       TEXT NOT NULL DEFAULT '',
+    size_bytes      INTEGER NOT NULL DEFAULT 0,
+    created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_meta_session_idx
+    ON attachments_meta(session_id, created_at)
+    WHERE session_id != '';
+CREATE INDEX IF NOT EXISTS attachments_meta_thread_idx
+    ON attachments_meta(thread_key, created_at)
+    WHERE thread_key != '';
+"""
+
+_V19_USAGE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("day_local", "TEXT NOT NULL DEFAULT ''"),
+    ("thread_key", "TEXT NOT NULL DEFAULT ''"),
+    ("task_id", "TEXT NOT NULL DEFAULT ''"),
+    ("session_id", "TEXT NOT NULL DEFAULT ''"),
+    ("purpose", "TEXT NOT NULL DEFAULT 'inference'"),
+    ("status", "TEXT NOT NULL DEFAULT 'success'"),
+    ("error_kind", "TEXT NOT NULL DEFAULT ''"),
+    ("ttft_ms", "REAL NOT NULL DEFAULT 0"),
+    ("latency_ms", "REAL NOT NULL DEFAULT 0"),
+)
+
+
 def migrate_v18(
     conn: sqlite3.Connection,
 ) -> None:
     conn.execute("DROP INDEX IF EXISTS tasks_running_specialist_idx")
 
 
-def migrate_v20(
+def migrate_v19(
     conn: sqlite3.Connection,
 ) -> None:
-    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)")}
-    if not cols:
-        return
-    if "workspace" not in cols:
-        conn.execute("ALTER TABLE threads ADD COLUMN workspace TEXT")
-    if "device" not in cols:
+    usage_cols = {
+        str(row["name"])
+        for row in conn.execute("PRAGMA table_info(usage_stats)")
+    }
+    if usage_cols:
+        for col_name, col_ddl in _V19_USAGE_COLUMNS:
+            if col_name not in usage_cols:
+                conn.execute(
+                    "ALTER TABLE usage_stats ADD COLUMN "
+                    f"{col_name} {col_ddl}"
+                )
         conn.execute(
-            "ALTER TABLE threads ADD COLUMN device "
-            "TEXT NOT NULL DEFAULT 'local'"
+            "UPDATE usage_stats SET day_local = COALESCE("
+            "date(substr(created_at, 1, 19) || 'Z', '+8 hours'), day_utc"
+            ") WHERE day_local = ''"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS usage_stats_local_cover_idx "
+            "ON usage_stats("
+            "day_local, model_id, specialist, purpose, status)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS usage_stats_task_idx "
+            "ON usage_stats(task_id) WHERE task_id != ''"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS usage_stats_thread_idx "
+            "ON usage_stats(thread_key, created_at) WHERE thread_key != ''"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS usage_stats_created_idx "
+            "ON usage_stats(created_at)"
+        )
+    conn.executescript(_V19_OBSERVABILITY_TABLES_SQL)
+
+
+def _copy_orphan_outbox_v20(conn: sqlite3.Connection) -> None:
+    """Recover rows from delivery_outbox_v19 left by an interrupted copy."""
+    cols = [
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(delivery_outbox)")
+    ]
+    col_list = ", ".join(cols)
+    conn.execute(
+        f"INSERT OR IGNORE INTO delivery_outbox ({col_list}) "
+        f"SELECT {col_list} FROM delivery_outbox_v19"
+    )
+    conn.execute("DROP TABLE delivery_outbox_v19")
+
+
+def migrate_v20(conn: sqlite3.Connection) -> None:
+    """Add tasks.wake_retries and widen delivery_outbox.status CHECK."""
+    cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")
+    }
+    if cols and "wake_retries" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN wake_retries "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'delivery_outbox'"
+    ).fetchone()
+    orphan = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'delivery_outbox_v19'"
+    ).fetchone()
+    if row is None or "'failed'" in str(row[0]):
+        if orphan is not None and row is not None:
+            _copy_orphan_outbox_v20(conn)
+        return
+    for idx in (
+        "idx_delivery_outbox_status",
+        "idx_delivery_outbox_task",
+        "idx_delivery_outbox_gc",
+    ):
+        conn.execute(f"DROP INDEX IF EXISTS {idx}")
+    conn.execute(
+        "ALTER TABLE delivery_outbox RENAME TO delivery_outbox_v19"
+    )
+    for stmt in _OUTBOX_TABLE_SQL.split(";"):
+        if stmt.strip():
+            conn.execute(stmt)
+    _copy_orphan_outbox_v20(conn)
 
 
 def migrate_v21(conn: sqlite3.Connection) -> None:
-    """Persist per-task (workspace, device) route snapshots on tasks."""
+    """Persist per-task routes and ensure threads.device exists."""
+    th_cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)")
+    }
+    if th_cols:
+        if "workspace" not in th_cols:
+            conn.execute("ALTER TABLE threads ADD COLUMN workspace TEXT")
+        if "device" not in th_cols:
+            conn.execute(
+                "ALTER TABLE threads ADD COLUMN device "
+                "TEXT NOT NULL DEFAULT 'local'"
+            )
     cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
     if not cols:
         return
@@ -681,6 +843,8 @@ def migrate_v21(conn: sqlite3.Connection) -> None:
         "device = COALESCE((SELECT t.device FROM threads t "
         "WHERE t.thread_key = tasks.thread_key), 'local')"
     )
+
+
 
 
 def _dedupe_peer_reply_wakes(
@@ -752,6 +916,8 @@ def _run_legacy_migrations(conn: sqlite3.Connection, version: int) -> None:
         migrate_v17(conn)
     if version < 18:
         migrate_v18(conn)
+    if version < 19:
+        migrate_v19(conn)
 
 
 def init_or_migrate(
@@ -811,9 +977,21 @@ def init_or_migrate(
         migrate_v17(conn)
     if version < 18:
         migrate_v18(conn)
-    if version < 20:
-        migrate_v20(conn)
-    if version < 21:
-        migrate_v21(conn)
-    if version < schema_version:
-        conn.execute(f"PRAGMA user_version = {schema_version}")
+    if version < 19:
+        migrate_v19(conn)
+    owns_tx = not conn.in_transaction
+    if owns_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        if version < 20:
+            migrate_v20(conn)
+        if version < 21:
+            migrate_v21(conn)
+        if version < schema_version:
+            conn.execute(f"PRAGMA user_version = {schema_version}")
+        if owns_tx:
+            conn.execute("COMMIT")
+    except BaseException:
+        if owns_tx and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise

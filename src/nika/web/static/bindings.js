@@ -58,10 +58,6 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
       return;
     }
     if (e.metaKey || e.ctrlKey) {
-      const bar = doc.getElementById(IDS.decisionBar);
-      if (bar && !bar.classList.contains('hidden')) {
-        return;
-      }
       e.preventDefault();
       submitComposer(composer, handlers, composer.oppositeSendMode());
       return;
@@ -101,6 +97,22 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
   doc.getElementById(IDS.stopBtn).onclick = handlers.stopCurrent;
   doc.getElementById('approveBtn').onclick = () => handlers.decide('approve');
   doc.getElementById('rejectBtn').onclick = () => handlers.decide('reject');
+  const prevDecision = doc.getElementById('decisionPrevBtn');
+  if (prevDecision) {
+    prevDecision.onclick = () => handlers.cycleDecision?.(-1);
+  }
+  const nextDecision = doc.getElementById('decisionNextBtn');
+  if (nextDecision) {
+    nextDecision.onclick = () => handlers.cycleDecision?.(1);
+  }
+  const stopOk = doc.getElementById('stopConfirmOk');
+  if (stopOk) {
+    stopOk.onclick = () => handlers.confirmStopAll?.();
+  }
+  const stopCancel = doc.getElementById('stopConfirmCancel');
+  if (stopCancel) {
+    stopCancel.onclick = () => handlers.cancelStopAll?.();
+  }
 }
 
 export function bindNavEvents(doc, actions) {

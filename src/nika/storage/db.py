@@ -3,7 +3,7 @@
 Spec / Ownership:
 - Owns atomic ingress dedupe, per-thread active_task_id exclusivity, child
   task idempotency (consult_peer unique index), atomic handoff creation,
-  schema migrations (user_version=18), output_events, search_docs/FTS5,
+  schema migrations (user_version=19), output_events, search_docs/FTS5,
   schedules, and usage_stats.
 - Never mutates nextloop-owned internal tables (session_events/session_writers).
 """
@@ -13,12 +13,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import queue
 import re
 import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -29,6 +30,9 @@ from uuid import uuid4
 
 from nextloop import new_id, utc_now
 
+from nika.contracts import (
+    MAX_ASYNC_WAKE_RETRIES as MAX_ASYNC_WAKE_RETRIES,
+)
 from nika.contracts import (
     QUEUE_TOMBSTONE_MARKERS,
     TASK_EXECUTABLE_STATUSES,
@@ -62,6 +66,8 @@ from nika.core.wish_mode import (
     wish_requests_fix,
 )
 from nika.core.write_journal import JournalEntry
+from nika.outbox_policy import MAX_OUTBOX_ATTEMPTS
+from nika.redaction import redact_secrets
 from nika.timing import observe
 
 from . import db_migrations, watch_store
@@ -167,6 +173,58 @@ _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
 
 
+def _record_wake_failure_locked(
+    conn: sqlite3.Connection,
+    task: TaskRecord,
+    status: TaskStatus,
+    reason: str,
+    now: str,
+) -> None:
+    """Share one persistent retry budget across FAILED and INTERRUPTED wakes.
+
+    User-stopped wakes never consume budget and never get revived. Exhausted
+    wakes settle as terminal FAILED with an observable summary and keep the
+    child marked delivered so neither live nor startup recovery requeues them.
+    """
+    if (
+        status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+        or reason
+        or not str(task.origin_call_id or "").startswith("peer_reply_")
+    ):
+        return
+    retries = task.wake_retries + 1
+    if retries <= MAX_ASYNC_WAKE_RETRIES:
+        conn.execute(
+            "UPDATE tasks SET wake_retries = ? WHERE task_id = ?",
+            (retries, task.task_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET reply_delivered_at = NULL "
+            "WHERE task_id = ? AND async_wait = 1",
+            (task.parent_task_id,),
+        )
+        return
+    note = (
+        f"async wake retry exhausted after {retries} failed/interrupted "
+        f"attempts (max_retries={MAX_ASYNC_WAKE_RETRIES})"
+    )
+    conn.execute(
+        "UPDATE tasks SET status = 'failed', wake_retries = ?, summary = ? "
+        "WHERE task_id = ?",
+        (retries, note, task.task_id),
+    )
+    conn.execute(
+        "UPDATE tasks SET reply_delivered_at = COALESCE(reply_delivered_at, ?) "
+        "WHERE task_id = ? AND async_wait = 1",
+        (now, task.parent_task_id),
+    )
+    logger.warning(
+        "Async reply wake %s exhausted %d retries",
+        task.task_id,
+        MAX_ASYNC_WAKE_RETRIES,
+    )
+
+
 def _task_status_in(statuses: frozenset[TaskStatus]) -> str:
     """Render a deterministic SQL IN-list from an authoritative set."""
     return ", ".join(f"'{s.value}'" for s in TaskStatus if s in statuses)
@@ -206,7 +264,6 @@ _LOCAL_JOBS_TABLE_BODY = (
     "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
     "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '')"
 )
-
 
 SCHEMA_SQL = f"""
 {_THREAD_GROUPS_TABLE_SQL}
@@ -382,7 +439,16 @@ CREATE TABLE IF NOT EXISTS usage_stats (
     cached_tokens INTEGER NOT NULL DEFAULT 0,
     est_cost_usd  REAL NOT NULL DEFAULT 0.0,
     created_at    TEXT NOT NULL,
-    watch_id      TEXT
+    watch_id      TEXT,
+    day_local     TEXT NOT NULL DEFAULT '',
+    thread_key    TEXT NOT NULL DEFAULT '',
+    task_id       TEXT NOT NULL DEFAULT '',
+    session_id    TEXT NOT NULL DEFAULT '',
+    purpose       TEXT NOT NULL DEFAULT 'inference',
+    status        TEXT NOT NULL DEFAULT 'success',
+    error_kind    TEXT NOT NULL DEFAULT '',
+    ttft_ms       REAL NOT NULL DEFAULT 0,
+    latency_ms    REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS usage_stats_day_idx
     ON usage_stats(day_utc, specialist);
@@ -779,6 +845,9 @@ def _undreamed_session_refs(
     return tuple(out if limit is None else out[:limit])
 
 
+_READ_POOL_SIZE = 4
+
+
 class NikaLedger:
     """Thread-safe SQLite WAL ledger backing NikaScheduler and CLI tools."""
 
@@ -794,9 +863,16 @@ class NikaLedger:
         self._executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="nika-ledger"
         )
-        self._read_conn: sqlite3.Connection | None = None
-        self._snapshot_conn: sqlite3.Connection | None = None
-        self._snapshot_lock = threading.Lock()
+        self._read_executor = ThreadPoolExecutor(
+            max_workers=_READ_POOL_SIZE, thread_name_prefix="nika-ledger-read"
+        )
+        self._read_conns: list[sqlite3.Connection] = []
+        self._read_pool: queue.Queue[sqlite3.Connection] = queue.Queue()
+        self._read_local = threading.local()
+        self._pending_reads: set[Future[Any]] = set()
+        self._pending_reads_lock = threading.Lock()
+        self._read_closed = False
+        self._daily_cost_cache: dict[str, float] = {}
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
             with suppress(OSError):
@@ -812,19 +888,26 @@ class NikaLedger:
                 self._conn.execute("PRAGMA busy_timeout=5000")
                 self._init_or_migrate_locked()
                 self._secure_db_files()
-                self._read_conn = self._open_fast_reader()
-                self._snapshot_conn = (
-                    self._open_fast_reader()
-                    if self._read_conn is not None
-                    else None
-                )
+                first_reader = self._open_fast_reader()
+                if first_reader is not None:
+                    self._read_conns.append(first_reader)
+                    for _ in range(_READ_POOL_SIZE - 1):
+                        extra = self._open_fast_reader()
+                        if extra is None:
+                            break
+                        self._read_conns.append(extra)
+                    for reader in self._read_conns:
+                        self._read_pool.put(reader)
         except BaseException:
+            for reader in self._read_conns:
+                reader.close()
             self._conn.close()
             self._executor.shutdown(wait=False)
+            self._read_executor.shutdown(wait=False)
             raise
 
     def _open_fast_reader(self) -> sqlite3.Connection | None:
-        """Open a query_only WAL snapshot reader for in-loop bounded reads."""
+        """Open a query_only WAL reader and warm its WAL/shm descriptors."""
         if str(self.path) == ":memory:":
             return None
         mode = self._conn.execute("PRAGMA journal_mode").fetchone()
@@ -834,8 +917,15 @@ class NikaLedger:
             str(self.path), check_same_thread=False, isolation_level=None
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA query_only=ON")
-        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA busy_timeout=250")
+            # SQLite opens -wal lazily on first read; touch the schema now so
+            # steady-state fd usage is established at init, not under load.
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     def _secure_db_files(self) -> None:
@@ -874,9 +964,17 @@ class NikaLedger:
             and self._close_task is not asyncio.current_task()
         )
 
-    async def _submit(self, fn: Callable[[], _T]) -> _T:
-        """Run on the single ledger thread without wrap_future/context churn."""
-        if self._is_closed_for_caller():
+    async def _submit_to(
+        self,
+        executor: ThreadPoolExecutor,
+        fn: Callable[[], _T],
+        *,
+        track_read: bool = False,
+    ) -> _T:
+        """Run on a ledger worker thread and propagate caller cancellation."""
+        if self._is_closed_for_caller() or (
+            track_read and self._read_closed
+        ):
             raise RuntimeError("NikaLedger is closed")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[_T] = loop.create_future()
@@ -898,8 +996,44 @@ class NikaLedger:
             else:
                 loop.call_soon_threadsafe(_deliver, (True, res))
 
-        self._executor.submit(_work)
+        cfut = executor.submit(_work)
+        if track_read:
+            with self._pending_reads_lock:
+                closed = self._read_closed
+                if not closed:
+                    self._pending_reads.add(cfut)
+            if closed:
+                fut.cancel()
+                cfut.cancel()
+                raise RuntimeError("NikaLedger is closed")
+
+            def _untrack(done: Future[Any]) -> None:
+                with self._pending_reads_lock:
+                    self._pending_reads.discard(done)
+
+            cfut.add_done_callback(_untrack)
+
+        def _cancel_queued(done: asyncio.Future[_T]) -> None:
+            if done.cancelled():
+                cfut.cancel()
+
+        def _propagate_exec_cancel() -> None:
+            if not fut.done():
+                fut.cancel()
+
+        def _on_exec_done(done: Future[Any]) -> None:
+            # A PENDING Future cancelled before _work starts never calls
+            # _deliver; wake the awaiting coroutine instead of hanging it.
+            if done.cancelled():
+                loop.call_soon_threadsafe(_propagate_exec_cancel)
+
+        cfut.add_done_callback(_on_exec_done)
+        fut.add_done_callback(_cancel_queued)
         return await fut
+
+    async def _submit(self, fn: Callable[[], _T]) -> _T:
+        """Run on the single ledger writer thread."""
+        return await self._submit_to(self._executor, fn)
 
     async def _locked(self, fn: Callable[[], _T]) -> _T:
         def _call() -> _T:
@@ -913,14 +1047,71 @@ class NikaLedger:
         msg = str(exc).lower()
         return "locked" in msg or "busy" in msg
 
-    async def _read_fast(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
-        """Serve bounded reads on the in-loop WAL snapshot when available."""
+
+    async def read_usage_offloop(
+        self, fn: Callable[[sqlite3.Connection], _T]
+    ) -> _T:
+        """Run read-only usage SQL on a dedicated WAL reader off the event loop."""
+        if str(self.path) == ":memory:":
+            return await self._read_fast(fn)
+
+        def _run() -> _T:
+            conn = sqlite3.connect(
+                str(self.path), timeout=2.0, check_same_thread=False
+            )
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("PRAGMA busy_timeout = 2000")
+                return fn(conn)
+            finally:
+                conn.close()
+
+        return await asyncio.to_thread(_run)
+
+    @staticmethod
+    def usage_cache_fingerprint_locked(
+        conn: sqlite3.Connection,
+    ) -> tuple[int, str]:
+        """Fingerprint usage_stats rows and thread workspace assignments."""
+        row = conn.execute(
+            "SELECT (SELECT COALESCE(MAX(id), 0) FROM usage_stats) AS uid, "
+            "(SELECT COALESCE(GROUP_CONCAT("
+            "thread_key || '=' || workspace, '|'), '') FROM ("
+            "SELECT thread_key, COALESCE(workspace, '') AS workspace "
+            "FROM threads WHERE workspace IS NOT NULL AND workspace != '' "
+            "ORDER BY thread_key)) AS ws"
+        ).fetchone()
+        return int(row["uid"]), str(row["ws"])
+
+    async def usage_cache_fingerprint(self) -> tuple[int, str]:
+        """Cheap fingerprint covering only usage rows and thread workspaces."""
+        return await self._read_fast(self.usage_cache_fingerprint_locked)
+
+    def _worker_reader(self) -> sqlite3.Connection:
+        """Claim one pooled WAL reader per read-worker thread (thread-local)."""
+        conn: sqlite3.Connection | None = getattr(
+            self._read_local, "conn", None
+        )
+        if conn is None:
+            conn = self._read_pool.get_nowait()
+            self._read_local.conn = conn
+        return conn
+
+    async def _read_fast(
+        self, fn: Callable[[sqlite3.Connection], _T]
+    ) -> _T:
+        """Serve reads on a pooled WAL reader thread, never on the event loop."""
         with observe("ledger.read"):
-            if self._is_closed_for_caller():
+            if self._is_closed_for_caller() or self._read_closed:
                 raise RuntimeError("NikaLedger is closed")
-            if self._read_conn is not None:
+            if self._read_conns:
                 try:
-                    return fn(self._read_conn)
+                    return await self._submit_to(
+                        self._read_executor,
+                        lambda: fn(self._worker_reader()),
+                        track_read=True,
+                    )
                 except sqlite3.OperationalError as exc:
                     if not self._is_busy_error(exc):
                         raise
@@ -965,30 +1156,6 @@ class NikaLedger:
     ) -> tuple[int, _T]:
         """Run fn(conn, activity_seq) on one pinned WAL read snapshot."""
         return await self._read_fast(lambda conn: self._pin_snapshot(conn, fn))
-
-    async def read_snapshot_locked(
-        self,
-        fn: Callable[[sqlite3.Connection, int], _T],
-    ) -> tuple[int, _T]:
-        """Pin a WAL snapshot off-loop without blocking the writer lock."""
-        with observe("ledger.read"):
-            if self._is_closed_for_caller():
-                raise RuntimeError("NikaLedger is closed")
-            if self._snapshot_conn is not None:
-                conn = self._snapshot_conn
-
-                def _run() -> tuple[int, _T]:
-                    with self._snapshot_lock:
-                        return self._pin_snapshot(conn, fn)
-
-                try:
-                    return await asyncio.to_thread(_run)
-                except sqlite3.OperationalError as exc:
-                    if not self._is_busy_error(exc):
-                        raise
-            return await self._locked(
-                lambda: self._pin_snapshot(self._conn, fn)
-            )
 
     def _resolve_task_route_locked(
         self,
@@ -1442,8 +1609,8 @@ class NikaLedger:
     async def _query_tasks(
         self, sql: str, params: Sequence[Any] = ()
     ) -> tuple[TaskRecord, ...]:
-        return await self._locked(
-            lambda: self._read_tasks_sync(self._conn, sql, params)
+        return await self._read_fast(
+            lambda conn: self._read_tasks_sync(conn, sql, params)
         )
 
     async def close(self) -> None:
@@ -1464,18 +1631,22 @@ class NikaLedger:
         try:
             await self._locked(_close)
         finally:
-            if self._read_conn is not None:
-                self._read_conn.close()
-                self._read_conn = None
-            if self._snapshot_conn is not None:
-                snap_conn = self._snapshot_conn
-                self._snapshot_conn = None
-
-                def _close_snap() -> None:
-                    with self._snapshot_lock:
-                        snap_conn.close()
-
-                await asyncio.to_thread(_close_snap)
+            # Snapshot and clear under the lock, then cancel outside it:
+            # Future.cancel() synchronously runs _untrack, which re-acquires
+            # _pending_reads_lock and mutates the set.
+            with self._pending_reads_lock:
+                self._read_closed = True
+                pending_reads = tuple(self._pending_reads)
+                self._pending_reads.clear()
+            for cfut in pending_reads:
+                cfut.cancel()
+            read_conns = self._read_conns
+            self._read_conns = []
+            for reader in read_conns:
+                reader.interrupt()
+            await asyncio.to_thread(self._read_executor.shutdown, wait=True)
+            for reader in read_conns:
+                reader.close()
             await asyncio.to_thread(self._executor.shutdown, wait=True)
 
     async def has_ingress_event(self, event_id: str) -> bool:
@@ -1775,6 +1946,23 @@ class NikaLedger:
                     False,
                 )
             now = utc_now()
+            audit_action = "rejected" if decision == "reject" else "granted"
+            conn.execute(
+                "INSERT OR IGNORE INTO task_approvals("
+                "approval_id, task_id, thread_key, action, actor, "
+                "scope, summary, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"appr_{uuid4().hex[:16]}",
+                    approval_task_id,
+                    thread_key,
+                    audit_action,
+                    source,
+                    granted_scope or str(row["pending_approval_scope"] or ""),
+                    str(row["summary"] or row["prompt"] or "")[:240],
+                    now,
+                ),
+            )
             if decision == "reject":
                 conn.execute(
                     "UPDATE tasks SET status = 'failed', "
@@ -1893,7 +2081,15 @@ class NikaLedger:
                     (thread_key,),
                 ).fetchone()
                 return _row_to_task(inflight) if inflight is not None else None
-            event_id = f"resume:{row['task_id']}"
+            origin_call_id = str(row["origin_call_id"] or "")
+            parent_task_id = str(row["parent_task_id"] or "")
+            is_wake = origin_call_id.startswith("peer_reply_") and bool(
+                parent_task_id
+            )
+            attempt_suffix = (
+                f":{int(row['wake_retries'] or 0)}" if is_wake else ""
+            )
+            event_id = f"resume:{row['task_id']}{attempt_suffix}"
             seen = conn.execute(
                 "SELECT task_id FROM ingress_events WHERE event_id = ?",
                 (event_id,),
@@ -1901,6 +2097,12 @@ class NikaLedger:
             if seen is not None and str(seen["task_id"]):
                 return self._get_task_locked(str(seen["task_id"]))
             now = utc_now()
+            src = normalize_source(source)
+            if is_wake:
+                return self._resume_wake_locked(conn, row, event_id, src, now)
+            prompt = f"[从中断任务 {row['task_id']} 续跑] {row['prompt']}"
+            if note.strip():
+                prompt += f"\n[续跑补充] {note.strip()}"
             conn.execute(
                 "UPDATE tasks SET status = 'failed', "
                 "waiting_approval_json = '', updated_at = ? "
@@ -1912,13 +2114,9 @@ class NikaLedger:
                 "WHERE active_task_id = ?",
                 (now, row["task_id"]),
             )
-            prompt = f"[从中断任务 {row['task_id']} 续跑] {row['prompt']}"
-            if note.strip():
-                prompt += f"\n[续跑补充] {note.strip()}"
             target = _decode_target(row["reply_target_json"]) or ReplyTarget(
                 ReplyKind.WEB_ONLY
             )
-            src = normalize_source(source)
             envelope = IngressEnvelope(
                 event_id, src, thread_key, prompt, target
             )
@@ -1932,6 +2130,73 @@ class NikaLedger:
             )
 
         return await self._run_write(_resume)
+
+    def _resume_wake_locked(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        event_id: str,
+        src: str,
+        now: str,
+    ) -> TaskRecord | None:
+        """Resume an interrupted peer_reply_ wake without double-counting or
+        bypassing its persistent retry budget (set_task_status already
+        charged wake_retries when the wake became INTERRUPTED). The original
+        prompt is kept verbatim because RunQueue reuses origin_call_id as
+        nextloop input_id, which forbids changing accepted input content."""
+        task_id = str(row["task_id"])
+        thread_key = str(row["thread_key"])
+        specialist = str(row["specialist"])
+        prompt = str(row["prompt"])
+        retries = int(row["wake_retries"] or 0)
+        if retries > MAX_ASYNC_WAKE_RETRIES:
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', "
+                "waiting_approval_json = '', updated_at = ? "
+                "WHERE task_id = ? AND status = 'interrupted'",
+                (now, task_id),
+            )
+            conn.execute(
+                "UPDATE tasks SET reply_delivered_at = "
+                "COALESCE(reply_delivered_at, ?), reply_claimed_at = NULL "
+                "WHERE task_id = ? AND async_wait = 1",
+                (now, str(row["parent_task_id"])),
+            )
+            conn.execute(
+                "UPDATE threads SET active_task_id = NULL, updated_at = ? "
+                "WHERE active_task_id = ?",
+                (now, task_id),
+            )
+            return None
+        conn.execute(
+            "UPDATE tasks SET status = 'queued', "
+            "waiting_approval_json = '', updated_at = ? "
+            "WHERE task_id = ? AND status = 'interrupted'",
+            (now, task_id),
+        )
+        conn.execute(
+            "UPDATE tasks SET reply_delivered_at = "
+            "COALESCE(reply_delivered_at, ?), reply_claimed_at = NULL "
+            "WHERE task_id = ? AND async_wait = 1",
+            (now, str(row["parent_task_id"])),
+        )
+        conn.execute(
+            "UPDATE threads SET active_task_id = NULL, updated_at = ? "
+            "WHERE active_task_id = ?",
+            (now, task_id),
+        )
+        target = _decode_target(row["reply_target_json"]) or ReplyTarget(
+            ReplyKind.WEB_ONLY
+        )
+        self._record_ingress_event_locked(
+            IngressEnvelope(event_id, src, thread_key, prompt, target),
+            task_id,
+            now,
+        )
+        self._bind_active_thread_locked(
+            thread_key, task_id, now, source=src, focus_specialist=specialist
+        )
+        return self._require_task_locked(task_id)
 
     async def accept_ingress(
         self, envelope: IngressEnvelope
@@ -2259,6 +2524,46 @@ class NikaLedger:
 
         return await self._run_write(_create)
 
+    def _requeue_wake_found(
+        self,
+        conn: sqlite3.Connection,
+        found: sqlite3.Row,
+        child_task_id: str | None,
+        now: str,
+    ) -> TaskRecord | None:
+        status = str(found["status"])
+        if str(found["stop_reason"] or "") or status in (
+            "running",
+            "done",
+            "need_decision",
+            "blocked",
+        ):
+            return None
+        if status == "queued":
+            conn.execute(
+                "UPDATE tasks SET reply_delivered_at = ?, "
+                "reply_claimed_at = NULL WHERE task_id = ? "
+                "AND reply_delivered_at IS NULL",
+                (now, child_task_id),
+            )
+            return None
+        if status not in ("interrupted", "failed") or (
+            int(found["wake_retries"] or 0) > MAX_ASYNC_WAKE_RETRIES
+        ):
+            return None
+        conn.execute(
+            "UPDATE tasks SET status = 'queued', "
+            "waiting_approval_json = '', updated_at = ? WHERE task_id = ?",
+            (now, str(found["task_id"])),
+        )
+        conn.execute(
+            "UPDATE tasks SET reply_delivered_at = ?, "
+            "reply_claimed_at = NULL WHERE task_id = ? "
+            "AND reply_delivered_at IS NULL",
+            (now, child_task_id),
+        )
+        return self._require_task_locked(str(found["task_id"]))
+
     async def create_async_reply_wake(
         self, spec: ChildTaskSpec
     ) -> TaskRecord | None:
@@ -2296,37 +2601,9 @@ class NikaLedger:
                 (spec.parent_task_id, spec.origin_call_id),
             ).fetchone()
             if found is not None:
-                status = str(found["status"])
-                if str(found["stop_reason"] or "") or status in (
-                    "running",
-                    "done",
-                    "need_decision",
-                    "blocked",
-                ):
-                    return None
-                if status == "queued":
-                    conn.execute(
-                        "UPDATE tasks SET reply_delivered_at = ?, "
-                        "reply_claimed_at = NULL WHERE task_id = ? "
-                        "AND reply_delivered_at IS NULL",
-                        (now, spec.parent_task_id),
-                    )
-                    return None
-                if status in ("interrupted", "failed"):
-                    conn.execute(
-                        "UPDATE tasks SET status = 'queued', "
-                        "waiting_approval_json = '', updated_at = ? "
-                        "WHERE task_id = ?",
-                        (now, str(found["task_id"])),
-                    )
-                    conn.execute(
-                        "UPDATE tasks SET reply_delivered_at = ?, "
-                        "reply_claimed_at = NULL WHERE task_id = ? "
-                        "AND reply_delivered_at IS NULL",
-                        (now, spec.parent_task_id),
-                    )
-                    return self._require_task_locked(str(found["task_id"]))
-                return None
+                return self._requeue_wake_found(
+                    conn, found, spec.parent_task_id, now
+                )
             sid = self._resident_session_id_locked(
                 conn,
                 thread_key=spec.thread_key,
@@ -2855,6 +3132,16 @@ class NikaLedger:
             _ACTIVE_SESSION_TASK_SQL, (session_id,)
         )
 
+    async def get_waiting_session_task(
+        self, session_id: str
+    ) -> TaskRecord | None:
+        """Return a need_decision task occupying session_id, if any."""
+        return await self._query_one_task(
+            "SELECT * FROM tasks WHERE session_id = ? AND kind != 'consult' "
+            "AND status = 'need_decision' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+            (session_id,),
+        )
+
     async def get_next_queued_session_task(
         self, session_id: str
     ) -> TaskRecord | None:
@@ -3036,15 +3323,37 @@ class NikaLedger:
         stop_reason: str = STOP_REASON_PARENT_CANCEL,
     ) -> tuple[TaskRecord | None, tuple[TaskRecord, ...]]:
         """Cancel a dispatch/consult task and all open descendants."""
+        return await self.cancel_task_tree(
+            task_id,
+            thread_key=thread_key,
+            stop_reason=stop_reason,
+            kinds=("dispatch", "consult"),
+        )
+
+    async def cancel_task_tree(
+        self,
+        task_id: str,
+        *,
+        thread_key: str,
+        stop_reason: str = STOP_REASON_USER,
+        kinds: tuple[str, ...] | None = None,
+    ) -> tuple[TaskRecord | None, tuple[TaskRecord, ...]]:
+        """Cancel one open task on thread_key and all its open descendants."""
+
+        kind_sql = ""
+        params: tuple[str, ...] = (task_id, thread_key)
+        if kinds is not None:
+            placeholders = ",".join("?" for _ in kinds)
+            kind_sql = f"AND kind IN ({placeholders}) "
+            params = (task_id, thread_key, *kinds)
 
         def _cancel(
             conn: sqlite3.Connection,
         ) -> tuple[TaskRecord | None, tuple[TaskRecord, ...]]:
             row = conn.execute(
                 "SELECT * FROM tasks WHERE task_id = ? AND thread_key = ? "
-                "AND kind IN ('dispatch', 'consult') AND status IN ("
-                f"{_OPEN_STATUS_IN})",
-                (task_id, thread_key),
+                f"{kind_sql}AND status IN ({_OPEN_STATUS_IN})",
+                params,
             ).fetchone()
             if row is None:
                 return None, ()
@@ -3055,10 +3364,10 @@ class NikaLedger:
                 "  UNION "
                 "  SELECT t.task_id, 0 FROM tasks t "
                 "  JOIN tree p ON t.parent_task_id = p.task_id "
-                f"  WHERE t.status IN ({_OPEN_STATUS_IN})"
+                f"  WHERE t.thread_key = ? AND t.status IN ({_OPEN_STATUS_IN})"
                 ") SELECT t.*, tree.is_root AS _is_root "
                 "FROM tasks t JOIN tree ON t.task_id = tree.task_id",
-                (task_id,),
+                (task_id, thread_key),
             ).fetchall()
             now = utc_now()
             ids = [str(r["task_id"]) for r in rows]
@@ -3113,12 +3422,23 @@ class NikaLedger:
     def _read_card_agents_sync(
         self, conn: sqlite3.Connection, thread_key: str
     ) -> list[TaskRecord]:
+        # Unresolved attention states (need_decision / blocked) must never be
+        # masked by a newer queued/running dispatch on the same specialist.
         rows = conn.execute(
             "SELECT t.* FROM tasks t JOIN ("
-            "  SELECT specialist, MAX(rowid) AS max_rowid FROM tasks "
-            "  WHERE thread_key = ? AND kind != 'consult' "
-            "  GROUP BY specialist"
-            ") latest ON t.rowid = latest.max_rowid "
+            "  SELECT rid FROM ("
+            "    SELECT rowid AS rid, ROW_NUMBER() OVER ("
+            "      PARTITION BY specialist ORDER BY CASE status "
+            "        WHEN 'need_decision' THEN 0 "
+            "        WHEN 'blocked' THEN 1 "
+            "        WHEN 'running' THEN 2 "
+            "        WHEN 'queued' THEN 3 "
+            "        WHEN 'failed' THEN 4 "
+            "        WHEN 'interrupted' THEN 4 "
+            "        ELSE 5 END, rowid DESC"
+            "    ) AS rn FROM tasks WHERE thread_key = ? AND kind != 'consult'"
+            "  ) WHERE rn = 1"
+            ") picked ON t.rowid = picked.rid "
             "ORDER BY t.created_at ASC, t.rowid ASC",
             (thread_key,),
         ).fetchall()
@@ -3126,8 +3446,8 @@ class NikaLedger:
 
     async def get_card_agents(self, thread_key: str) -> list[TaskRecord]:
         """List the latest resident task per specialist on one card/thread."""
-        return await self._locked(
-            lambda: self._read_card_agents_sync(self._conn, thread_key)
+        return await self._read_fast(
+            lambda conn: self._read_card_agents_sync(conn, thread_key)
         )
 
     async def _run_write(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
@@ -3212,6 +3532,26 @@ class NikaLedger:
                         "WHERE thread_key = ?",
                         (eff_ws or None, eff_dev, tk_row),
                     )
+            if granted:
+                tk_row = conn.execute(
+                    "SELECT thread_key, substr(prompt, 1, 240) AS title "
+                    "FROM tasks WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_approvals("
+                    "approval_id, task_id, thread_key, action, actor, "
+                    "scope, summary, created_at) "
+                    "VALUES (?, ?, ?, 'granted', '', ?, ?, ?)",
+                    (
+                        f"appr_{uuid4().hex[:16]}",
+                        task_id,
+                        str(tk_row["thread_key"]) if tk_row else "",
+                        granted,
+                        str(tk_row["title"] or "") if tk_row else "",
+                        now,
+                    ),
+                )
             conn.execute(
                 "UPDATE threads SET active_task_id = ?, updated_at = ? "
                 "WHERE thread_key = ("
@@ -3304,6 +3644,46 @@ class NikaLedger:
             )
             if cur.rowcount == 0:
                 return False
+            if status == TaskStatus.NEED_DECISION:
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_approvals("
+                    "approval_id, task_id, thread_key, action, actor, "
+                    "scope, summary, created_at) "
+                    "VALUES (?, ?, ?, 'requested', '', ?, ?, ?)",
+                    (
+                        f"appr_{uuid4().hex[:16]}",
+                        task_id,
+                        task.thread_key,
+                        scope,
+                        (task.summary or task.prompt or "")[:240],
+                        now,
+                    ),
+                )
+            elif task.status == TaskStatus.NEED_DECISION and reason in (
+                STOP_REASON_REJECT,
+                STOP_REASON_USER,
+                STOP_REASON_PARENT_CANCEL,
+            ):
+                action = (
+                    "rejected"
+                    if reason == STOP_REASON_REJECT
+                    else "cancelled"
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_approvals("
+                    "approval_id, task_id, thread_key, action, actor, "
+                    "scope, summary, created_at) "
+                    "VALUES (?, ?, ?, ?, '', ?, ?, ?)",
+                    (
+                        f"appr_{uuid4().hex[:16]}",
+                        task_id,
+                        task.thread_key,
+                        action,
+                        task.pending_approval_scope,
+                        (task.summary or task.prompt or "")[:240],
+                        now,
+                    ),
+                )
             if status == TaskStatus.INTERRUPTED:
                 conn.execute(
                     "UPDATE threads SET active_task_id = NULL, "
@@ -3313,17 +3693,17 @@ class NikaLedger:
                     "WHERE active_task_id = ?",
                     (task_id, task_id, now, task_id),
                 )
-                if str(task.origin_call_id or "").startswith("peer_reply_"):
-                    conn.execute(
-                        "UPDATE tasks SET reply_delivered_at = NULL "
-                        "WHERE task_id = ? AND async_wait = 1",
-                        (task.parent_task_id,),
-                    )
+                _record_wake_failure_locked(
+                    self._conn, task, status, reason, now
+                )
             elif status in (
                 TaskStatus.DONE,
                 TaskStatus.FAILED,
                 TaskStatus.BLOCKED,
             ):
+                _record_wake_failure_locked(
+                    self._conn, task, status, reason, now
+                )
                 conn.execute(
                     "UPDATE threads SET active_task_id = NULL, "
                     "updated_at = ? WHERE active_task_id = ?",
@@ -3488,6 +3868,30 @@ class NikaLedger:
         )
         return child.task_id
 
+    async def mark_wake_turn_failed(self, task_id: str) -> TaskRecord | None:
+        """Account for a peer_reply_ wake whose turn failed even if delivery
+        already settled a final message, sharing the persistent wake budget."""
+
+        def _mark(conn: sqlite3.Connection) -> TaskRecord | None:
+            task = self._get_task_locked(task_id)
+            if (
+                task is None
+                or task.stop_reason
+                or not str(task.origin_call_id or "").startswith("peer_reply_")
+                or task.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+            ):
+                return task
+            now = utc_now()
+            conn.execute(
+                "UPDATE tasks SET status = 'failed', updated_at = ? "
+                "WHERE task_id = ?",
+                (now, task_id),
+            )
+            _record_wake_failure_locked(conn, task, TaskStatus.FAILED, "", now)
+            return self._require_task_locked(task_id)
+
+        return await self._run_write(_mark)
+
     def _settle_delivered_sync(
         self,
         task_id: str,
@@ -3533,6 +3937,13 @@ class NikaLedger:
                     task_id,
                 ),
             ).fetchone()
+            if next_status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+                _record_wake_failure_locked(
+                    conn, task, next_status, task.stop_reason, now
+                )
+                updated = conn.execute(
+                    "SELECT * FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
             if (
                 policy.promote_handoff
                 and next_status == TaskStatus.DONE
@@ -3723,28 +4134,31 @@ class NikaLedger:
         task_ids: Sequence[str] = (),
     ) -> dict[str, dict[str, Any]]:
         out: dict[str, dict[str, Any]] = {}
-        if task_ids:
-            keys = list(dict.fromkeys(k for k in task_ids if k))
-            marks = ",".join("?" for _ in keys)
+        keys = list(dict.fromkeys(k for k in task_ids if k))
+        if not keys:
+            # Resolve the thread's tasks via the small tasks table rather than
+            # scanning every output event in the thread.
+            keys = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT task_id FROM tasks WHERE thread_key = ? "
+                    "ORDER BY created_at ASC",
+                    (thread_key,),
+                ).fetchall()
+            ]
             if not keys:
                 return out
-            rows = conn.execute(
-                "SELECT task_id, payload_json FROM output_events "
-                f"WHERE thread_key = ? AND kind = 'task_started' "
-                f"AND task_id IN ({marks}) ORDER BY seq ASC",
-                (thread_key, *keys),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT task_id, payload_json FROM output_events "
-                "WHERE thread_key = ? AND kind = 'task_started' "
-                "ORDER BY seq ASC",
-                (thread_key,),
-            ).fetchall()
-        for r in rows:
-            tid = str(r["task_id"])
-            if tid not in out:
-                data = json.loads(str(r["payload_json"]))
+        # Point lookups on (thread_key, task_id, seq) avoid the ORDER BY seq
+        # planner trap that otherwise scans the whole thread's event history.
+        for tid in keys:
+            row = conn.execute(
+                "SELECT payload_json FROM output_events "
+                "WHERE thread_key = ? AND task_id = ? "
+                "AND kind = 'task_started' ORDER BY seq ASC LIMIT 1",
+                (thread_key, tid),
+            ).fetchone()
+            if row is not None:
+                data = json.loads(str(row["payload_json"]))
                 if isinstance(data, dict):
                     out[tid] = data
         return out
@@ -3765,15 +4179,17 @@ class NikaLedger:
         task_ids: Sequence[str],
         *,
         include_thread_events: bool = True,
+        kinds: Sequence[str] | None = None,
     ) -> list[OutputEvent]:
         """Read events for selected tasks via (thread_key, task_id, seq) index."""
 
-        return await self._locked(
-            lambda: self._read_events_for_tasks_sync(
-                self._conn,
+        return await self._read_fast(
+            lambda conn: self._read_events_for_tasks_sync(
+                conn,
                 thread_key,
                 task_ids,
                 include_thread_events=include_thread_events,
+                kinds=kinds,
             )
         )
 
@@ -3784,17 +4200,27 @@ class NikaLedger:
         task_ids: Sequence[str],
         *,
         include_thread_events: bool = True,
+        kinds: Sequence[str] | None = None,
     ) -> list[OutputEvent]:
         keys = list(dict.fromkeys(k for k in task_ids if k))
         if include_thread_events:
             keys.insert(0, "")
+        if not keys:
+            return []
+        kind_sql = ""
+        kind_params: tuple[str, ...] = ()
+        if kinds:
+            marks = ",".join("?" for _ in kinds)
+            kind_sql = f" AND kind IN ({marks})"
+            kind_params = tuple(kinds)
         rows: list[sqlite3.Row] = []
         for key in keys:
             rows.extend(
                 conn.execute(
                     "SELECT * FROM output_events "
-                    "WHERE thread_key = ? AND task_id = ? ORDER BY seq ASC",
-                    (thread_key, key),
+                    "WHERE thread_key = ? AND task_id = ?"
+                    f"{kind_sql} ORDER BY seq ASC",
+                    (thread_key, key, *kind_params),
                 ).fetchall()
             )
         rows.sort(key=lambda r: int(r["seq"]))
@@ -3806,48 +4232,96 @@ class NikaLedger:
         def _insert() -> float:
             now = utc_now()
             day = now[:10]
-            with self._write_tx() as conn:
-                wid = event.watch_id.strip() or None
-                conn.execute(
-                    "INSERT INTO usage_stats("
-                    "day_utc, specialist, provider_name, model_id, "
-                    "input_tokens, output_tokens, cached_tokens, "
-                    "est_cost_usd, created_at, watch_id"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        day,
-                        event.specialist,
-                        event.provider_name,
-                        event.model_id,
-                        event.input_tokens,
-                        event.output_tokens,
-                        event.cached_tokens,
-                        event.est_cost_usd,
-                        now,
-                        wid,
-                    ),
-                )
-                if wid:
+            try:
+                parsed = datetime.fromisoformat(now.replace("Z", "+00:00"))
+                day_local = (
+                    parsed.astimezone(UTC) + timedelta(hours=8)
+                ).strftime("%Y-%m-%d")
+            except ValueError:
+                day_local = day
+            wid = event.watch_id.strip() or None
+            inp = max(0, int(event.input_tokens))
+            outp = max(0, int(event.output_tokens))
+            cached = max(0, int(event.cached_tokens))
+            raw_cost = float(event.est_cost_usd)
+            cost = raw_cost if raw_cost == raw_cost else 0.0
+            purpose = str(event.purpose or "inference").strip() or "inference"
+            status = str(event.status or "success").strip() or "success"
+            error_kind = str(event.error_kind or "")
+            ttft_ms = max(0.0, float(event.ttft_ms or 0.0))
+            latency_ms = max(0.0, float(event.latency_ms or 0.0))
+            try:
+                with self._write_tx() as conn:
                     conn.execute(
-                        "UPDATE watches SET tokens_used = tokens_used + ? "
-                        "WHERE watch_id = ?",
-                        (event.input_tokens + event.output_tokens, wid),
+                        "INSERT INTO usage_stats("
+                        "day_utc, specialist, provider_name, model_id, "
+                        "input_tokens, output_tokens, cached_tokens, "
+                        "est_cost_usd, created_at, watch_id, "
+                        "day_local, thread_key, task_id, session_id, "
+                        "purpose, status, error_kind, ttft_ms, latency_ms"
+                        ") VALUES ("
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                        "?, ?, ?, ?, ?, ?, ?, ?, ?"
+                        ")",
+                        (
+                            day,
+                            event.specialist,
+                            event.provider_name,
+                            event.model_id,
+                            inp,
+                            outp,
+                            cached,
+                            cost,
+                            now,
+                            wid,
+                            day_local,
+                            str(event.thread_key or ""),
+                            str(event.task_id or ""),
+                            str(event.session_id or ""),
+                            purpose,
+                            status,
+                            error_kind,
+                            ttft_ms,
+                            latency_ms,
+                        ),
                     )
-                row = conn.execute(
-                    "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS total "
-                    "FROM usage_stats WHERE day_utc = ?",
-                    (day,),
-                ).fetchone()
-                return float(row["total"]) if row is not None else 0.0
+                    if wid and (inp or outp):
+                        conn.execute(
+                            "UPDATE watches SET tokens_used = tokens_used + ? "
+                            "WHERE watch_id = ?",
+                            (inp + outp, wid),
+                        )
+                    total = self._daily_cost_cache.get(day)
+                    if total is None:
+                        row = conn.execute(
+                            "SELECT COALESCE(SUM(est_cost_usd), 0.0) AS total "
+                            "FROM usage_stats WHERE day_utc = ?",
+                            (day,),
+                        ).fetchone()
+                        total = (
+                            float(row["total"]) if row is not None else 0.0
+                        )
+                    else:
+                        total += cost
+                    self._daily_cost_cache[day] = total
+                    if len(self._daily_cost_cache) > 8:
+                        oldest = next(iter(self._daily_cost_cache))
+                        if oldest != day:
+                            self._daily_cost_cache.pop(oldest, None)
+                    return total
+            except BaseException:
+                self._daily_cost_cache.pop(day, None)
+                raise
 
         return await self._submit(_insert)
 
     async def daily_usage_summary(self, day_utc: str) -> dict[str, Any]:
         """Return token & estimated cost totals for one UTC day."""
 
-        def _fetch() -> dict[str, Any]:
-            row = self._conn.execute(
-                "SELECT COUNT(*) AS calls, "
+        def _fetch(conn: sqlite3.Connection) -> dict[str, Any]:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(CASE WHEN status != 'error' "
+                "THEN 1 ELSE 0 END), 0) AS calls, "
                 "COALESCE(SUM(input_tokens), 0) AS inp, "
                 "COALESCE(SUM(output_tokens), 0) AS outp, "
                 "COALESCE(SUM(cached_tokens), 0) AS cached, "
@@ -3873,19 +4347,260 @@ class NikaLedger:
                 "est_cost_usd": round(float(row["usd"]), 6),
             }
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
+
+    async def record_dreaming_run(
+        self,
+        *,
+        run_id: str,
+        started_at: str | None = None,
+        model_id: str = "",
+        specialist: str = "dreaming",
+        status: str = "running",
+    ) -> str:
+        now = started_at or utc_now()
+
+        def _tx(conn: sqlite3.Connection) -> str:
+            conn.execute(
+                "INSERT OR REPLACE INTO dreaming_runs("
+                "run_id, started_at, model_id, specialist, status"
+                ") VALUES (?, ?, ?, ?, ?)",
+                (run_id, now, model_id, specialist, status),
+            )
+            return run_id
+
+        return await self._run_write(_tx)
+
+    async def finish_dreaming_run(
+        self,
+        run_id: str,
+        *,
+        status: str = "done",
+        finished_at: str | None = None,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cached_tokens: int = 0,
+        est_cost_usd: float = 0.0,
+        latency_ms: float = 0.0,
+        threads_scanned: int = 0,
+        added_count: int = 0,
+        updated_count: int = 0,
+        superseded_count: int = 0,
+        archived_count: int = 0,
+        gate0_skipped: int = 0,
+        rejected_reasons: Sequence[str] = (),
+        conflict_count: int = 0,
+        error: str = "",
+    ) -> None:
+        now = finished_at or utc_now()
+        reasons_json = json.dumps(
+            [redact_secrets(str(r))[:240] for r in rejected_reasons[:100]],
+            ensure_ascii=False,
+        )
+        clean_err = redact_secrets(str(error))[:1000]
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "UPDATE dreaming_runs SET finished_at = ?, status = ?, "
+                "input_tokens = ?, output_tokens = ?, cached_tokens = ?, "
+                "est_cost_usd = ?, latency_ms = ?, threads_scanned = ?, "
+                "added_count = ?, updated_count = ?, superseded_count = ?, "
+                "archived_count = ?, gate0_skipped = ?, rejected_json = ?, "
+                "conflict_count = ?, error = ? WHERE run_id = ?",
+                (
+                    now,
+                    status,
+                    max(0, int(input_tokens)),
+                    max(0, int(output_tokens)),
+                    max(0, int(cached_tokens)),
+                    float(est_cost_usd),
+                    max(0.0, float(latency_ms)),
+                    max(0, int(threads_scanned)),
+                    max(0, int(added_count)),
+                    max(0, int(updated_count)),
+                    max(0, int(superseded_count)),
+                    max(0, int(archived_count)),
+                    max(0, int(gate0_skipped)),
+                    reasons_json,
+                    max(0, int(conflict_count)),
+                    clean_err,
+                    run_id,
+                ),
+            )
+
+        await self._run_write(_tx)
+
+    async def list_dreaming_runs(
+        self, *, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        cap = min(200, max(1, int(limit)))
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                "SELECT * FROM dreaming_runs ORDER BY started_at DESC, "
+                "rowid DESC LIMIT ?",
+                (cap,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = dict(r)
+                try:
+                    item["rejected_reasons"] = json.loads(
+                        str(item.pop("rejected_json", "[]"))
+                    )
+                except ValueError:
+                    item["rejected_reasons"] = []
+                out.append(item)
+            return out
+
+        return await self._read_fast(_fetch)
+
+    async def record_task_approval(
+        self,
+        *,
+        approval_id: str,
+        task_id: str,
+        thread_key: str,
+        action: str,
+        actor: str = "",
+        scope: str = "",
+        summary: str = "",
+        created_at: str | None = None,
+    ) -> None:
+        if action not in ("requested", "granted", "rejected", "cancelled"):
+            raise ValueError(f"invalid approval action: {action}")
+        now = created_at or utc_now()
+        clean_summary = redact_secrets(str(summary))[:2000]
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT OR REPLACE INTO task_approvals("
+                "approval_id, task_id, thread_key, action, actor, scope, "
+                "summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    approval_id,
+                    task_id,
+                    thread_key,
+                    action,
+                    actor,
+                    scope,
+                    clean_summary,
+                    now,
+                ),
+            )
+
+        await self._run_write(_tx)
+
+    async def list_task_approvals(
+        self,
+        *,
+        task_id: str = "",
+        thread_key: str = "",
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        cap = min(200, max(1, int(limit)))
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if task_id:
+                rows = conn.execute(
+                    "SELECT * FROM task_approvals WHERE task_id = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (task_id, cap),
+                ).fetchall()
+            elif thread_key:
+                rows = conn.execute(
+                    "SELECT * FROM task_approvals WHERE thread_key = ? "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (thread_key, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM task_approvals "
+                    "ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return await self._read_fast(_fetch)
+
+    async def upsert_attachment_meta(
+        self,
+        *,
+        attachment_id: str,
+        session_id: str = "",
+        thread_key: str = "",
+        kind: str = "",
+        filename: str = "",
+        mime_type: str = "",
+        size_bytes: int = 0,
+        created_at: str | None = None,
+    ) -> None:
+        now = created_at or utc_now()
+        clean_name = redact_secrets(str(filename))[:512]
+
+        def _tx(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                "INSERT OR REPLACE INTO attachments_meta("
+                "attachment_id, session_id, thread_key, kind, filename, "
+                "mime_type, size_bytes, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    attachment_id,
+                    session_id,
+                    thread_key,
+                    kind,
+                    clean_name,
+                    mime_type,
+                    max(0, int(size_bytes)),
+                    now,
+                ),
+            )
+
+        await self._run_write(_tx)
+
+    async def list_attachments_meta(
+        self,
+        *,
+        session_id: str = "",
+        thread_key: str = "",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        cap = min(500, max(1, int(limit)))
+
+        def _fetch(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            if session_id:
+                rows = conn.execute(
+                    "SELECT * FROM attachments_meta WHERE session_id = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (session_id, cap),
+                ).fetchall()
+            elif thread_key:
+                rows = conn.execute(
+                    "SELECT * FROM attachments_meta WHERE thread_key = ? "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (thread_key, cap),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM attachments_meta "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        return await self._read_fast(_fetch)
 
     async def latest_dreamed_at(self) -> str | None:
         """Return the newest Dreaming timestamp across all threads."""
 
-        def _fetch() -> str | None:
-            row = self._conn.execute(
+        def _fetch(conn: sqlite3.Connection) -> str | None:
+            row = conn.execute(
                 "SELECT MAX(dreamed_at) AS latest FROM threads "
                 "WHERE dreamed_at IS NOT NULL"
             ).fetchone()
             return str(row["latest"]) if row and row["latest"] else None
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
 
     async def _set_thread_stamp(self, thread_key: str, column: str) -> bool:
         now = utc_now()
@@ -3905,8 +4620,8 @@ class NikaLedger:
     ) -> TaskRecord | None:
         """Return the most recently updated FAILED ingress/dispatch task."""
         excluded = tuple(QUEUE_TOMBSTONE_MARKERS)
-        row = await self._locked(
-            lambda: self._conn.execute(
+        row = await self._read_fast(
+            lambda conn: conn.execute(
                 "SELECT * FROM tasks WHERE thread_key = ? AND status = 'failed' "
                 "AND stop_reason = '' AND kind != 'consult' "
                 "AND COALESCE(summary, '') NOT IN (?, ?) "
@@ -4085,8 +4800,8 @@ class NikaLedger:
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Return the latest unarchived DM topic, or mint a fresh one after /new."""
         base = f"feishu:dm:{chat_id.strip()}"
-        row = await self._locked(
-            lambda: self._conn.execute(
+        row = await self._read_fast(
+            lambda conn: conn.execute(
                 "SELECT thread_key, archived_at FROM threads "
                 "WHERE thread_key = ? OR thread_key LIKE ? "
                 "ORDER BY updated_at DESC LIMIT 1",
@@ -4147,10 +4862,10 @@ class NikaLedger:
         self, thread_key: str
     ) -> tuple[str, ...]:
         """Return Feishu message IDs used as ingress attachment directories."""
-        return await self._locked(
-            lambda: tuple(
+        return await self._read_fast(
+            lambda conn: tuple(
                 str(row["event_id"])[len("feishu:") :]
-                for row in self._conn.execute(
+                for row in conn.execute(
                     "SELECT event_id FROM ingress_events WHERE thread_key = ? "
                     "AND event_id LIKE 'feishu:%'",
                     (thread_key,),
@@ -4191,7 +4906,7 @@ class NikaLedger:
     ) -> tuple[ThreadRecord, ...]:
         """Return settled threads not yet digested by Dreaming."""
 
-        def _fetch() -> tuple[ThreadRecord, ...]:
+        def _fetch(conn: sqlite3.Connection) -> tuple[ThreadRecord, ...]:
             sql = (
                 "SELECT * FROM threads "
                 "WHERE dreamed_at IS NULL "
@@ -4207,20 +4922,18 @@ class NikaLedger:
                 params = (limit,)
             return tuple(
                 _row_to_thread(row)
-                for row in self._conn.execute(sql, params).fetchall()
+                for row in conn.execute(sql, params).fetchall()
             )
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
 
     async def list_undreamed_sessions(
         self, *, limit: int | None = 50
     ) -> tuple[DreamingSessionRef, ...]:
         """Return settled (thread, session) units not yet digested."""
-
-        def _fetch() -> tuple[DreamingSessionRef, ...]:
-            return _undreamed_session_refs(self._conn, limit)
-
-        return await self._locked(_fetch)
+        return await self._read_fast(
+            lambda conn: _undreamed_session_refs(conn, limit)
+        )
 
     async def mark_session_dreamed(
         self, thread_key: str, session_id: str
@@ -4250,8 +4963,8 @@ class NikaLedger:
     async def session_input_owner_map(self, session_id: str) -> dict[str, bool]:
         """Map input_id (ingress event_id) -> authenticated is_owner flag."""
 
-        def _fetch() -> dict[str, bool]:
-            rows = self._conn.execute(
+        def _fetch(conn: sqlite3.Connection) -> dict[str, bool]:
+            rows = conn.execute(
                 "SELECT t.origin_event_id AS input_id, ie.is_owner AS is_owner "
                 "FROM tasks t JOIN ingress_events ie "
                 "ON ie.event_id = t.origin_event_id "
@@ -4261,13 +4974,13 @@ class NikaLedger:
             ).fetchall()
             return {str(r["input_id"]): bool(r["is_owner"]) for r in rows}
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
 
     async def task_authenticated_owner(self, task_id: str) -> bool:
         """True when task_id is an ingress from an authenticated owner."""
 
-        def _fetch() -> bool:
-            row = self._conn.execute(
+        def _fetch(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
                 "SELECT ie.is_owner FROM tasks t JOIN ingress_events ie "
                 "ON ie.event_id = t.origin_event_id "
                 "WHERE t.task_id = ? AND t.kind = 'ingress'",
@@ -4275,16 +4988,16 @@ class NikaLedger:
             ).fetchone()
             return bool(row is not None and row["is_owner"])
 
-        return await self._locked(_fetch)
+        return await self._read_fast(_fetch)
 
     async def list_purgeable_threads(
         self, *, retention_days: int = 30
     ) -> tuple[ThreadRecord, ...]:
         """Return archived+dreamed threads that are exported or past retention."""
-        return await self._locked(
-            lambda: tuple(
+        return await self._read_fast(
+            lambda conn: tuple(
                 _row_to_thread(r)
-                for r in self._conn.execute(
+                for r in conn.execute(
                     "SELECT * FROM threads "
                     "WHERE archived_at IS NOT NULL "
                     "AND dreamed_at IS NOT NULL "
@@ -4315,10 +5028,10 @@ class NikaLedger:
             f"SELECT * FROM threads WHERE {' AND '.join(clauses)} "
             "ORDER BY updated_at DESC LIMIT ?"
         )
-        return await self._locked(
-            lambda: tuple(
+        return await self._read_fast(
+            lambda conn: tuple(
                 _row_to_thread(r)
-                for r in self._conn.execute(sql, params).fetchall()
+                for r in conn.execute(sql, params).fetchall()
             )
         )
 
@@ -4736,10 +5449,11 @@ class NikaLedger:
             return {}
         placeholders = ",".join("?" for _ in keys)
 
-        def _query() -> dict[str, str]:
-            return self._read_first_prompts_sync(self._conn, keys, placeholders)
-
-        return await self._locked(_query)
+        return await self._read_fast(
+            lambda conn: self._read_first_prompts_sync(
+                conn, keys, placeholders
+            )
+        )
 
     @staticmethod
     def _read_first_prompts_sync(
@@ -4885,8 +5599,8 @@ class NikaLedger:
         like = f"%{cleaned}%"
         prefix = f"{cleaned}%"
 
-        def _search() -> list[ThreadTitleMatch]:
-            rows = self._conn.execute(
+        def _search(conn: sqlite3.Connection) -> list[ThreadTitleMatch]:
+            rows = conn.execute(
                 "SELECT th.*, ("
                 "  SELECT prompt FROM tasks t "
                 "  WHERE t.thread_key = th.thread_key AND t.kind = 'ingress' "
@@ -4924,7 +5638,7 @@ class NikaLedger:
                 )
             return out
 
-        return await self._locked(_search)
+        return await self._read_fast(_search)
 
     async def index_search_backlog(
         self,
@@ -4959,6 +5673,8 @@ class NikaLedger:
         before_doc_id: int | None = None,
         limit: int = 50,
         with_reason: bool = False,
+        include_archived: bool = True,
+        extra_filter: tuple[str, list[Any]] | None = None,
     ) -> Any:
         """Search redacted messages/tool traces without holding the write lock."""
         hits, truncated, reason = await self._read_fast(
@@ -4974,6 +5690,8 @@ class NikaLedger:
                 match_case=match_case,
                 before_doc_id=before_doc_id,
                 limit=limit,
+                include_archived=include_archived,
+                extra_filter=extra_filter,
             )
         )
         if not hits:
@@ -5178,6 +5896,47 @@ class NikaLedger:
             lambda conn: watch_store.delete_watch_safe(conn, key)
         )
 
+    async def adjust_watch_budget(
+        self,
+        watch_id: str,
+        *,
+        add_wakes: int = 0,
+        add_token_budget: int = 0,
+        reset_tokens: bool = False,
+    ) -> WatchRecord | None:
+        """Raise wake/token caps or reset usage to unblock budget holds."""
+        if add_wakes < 0 or add_token_budget < 0:
+            raise ValueError("budget increments must be non-negative")
+
+        def _tx(conn: sqlite3.Connection) -> WatchRecord | None:
+            row = conn.execute(
+                "SELECT * FROM watches WHERE watch_id = ?", (watch_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            w = _row_to_watch(row)
+            max_wakes = w.max_wakes
+            token_budget = w.token_budget
+            tokens_used = 0 if reset_tokens else w.tokens_used
+            if add_wakes > 0:
+                base = max(max_wakes, w.wake_count)
+                max_wakes = base + int(add_wakes)
+            if add_token_budget > 0:
+                base_tok = max(token_budget, tokens_used)
+                token_budget = base_tok + int(add_token_budget)
+            conn.execute(
+                "UPDATE watches SET max_wakes = ?, token_budget = ?, "
+                "tokens_used = ?, updated_at = ? WHERE watch_id = ?",
+                (max_wakes, token_budget, tokens_used, utc_now(), watch_id),
+            )
+            fresh = conn.execute(
+                "SELECT * FROM watches WHERE watch_id = ?", (watch_id,)
+            ).fetchone()
+            assert fresh is not None
+            return _row_to_watch(fresh)
+
+        return await self._run_write(_tx)
+
     async def update_watch_state(
         self,
         watch_id: str,
@@ -5191,6 +5950,7 @@ class NikaLedger:
         last_receipt: Mapping[str, Any] | None = None,
         consecutive_failures: int | None = None,
         tokens_used: int | None = None,
+        expected_lease_task_id: str | None = None,
     ) -> WatchRecord | None:
         """Transition watch state and update scheduling/receipt metadata."""
         return await self._run_write(
@@ -5206,6 +5966,7 @@ class NikaLedger:
                 last_receipt=last_receipt,
                 consecutive_failures=consecutive_failures,
                 tokens_used=tokens_used,
+                expected_lease_task_id=expected_lease_task_id,
             )
         )
 
@@ -5303,6 +6064,25 @@ class NikaLedger:
             )
         )
 
+    async def list_lifecycle_output_events(
+        self,
+        kinds: Sequence[str],
+        *,
+        after_seq: int,
+        until_seq: int,
+        limit: int = 200,
+    ) -> tuple[OutputEvent, ...]:
+        """Read only matching lifecycle rows in (after_seq, until_seq]."""
+        return await self._read_fast(
+            lambda conn: watch_store.list_lifecycle_output_events(
+                conn,
+                kinds,
+                after_seq=after_seq,
+                until_seq=until_seq,
+                limit=limit,
+            )
+        )
+
     async def update_watch_spec(
         self,
         watch_id: str,
@@ -5338,6 +6118,7 @@ class NikaLedger:
         *,
         lease_seconds: int = _WATCH_LEASE_SECONDS,
         reply_target: ReplyTarget | None = None,
+        manual: bool = False,
     ) -> TaskRecord | None:
         """Atomically claim single-flight lease and enqueue a watch turn."""
         return await self._run_write(
@@ -5349,6 +6130,7 @@ class NikaLedger:
                 lease_seconds=lease_seconds,
                 reply_target=reply_target,
                 task_writer=self,
+                manual=manual,
             )
         )
 
@@ -5470,8 +6252,8 @@ class NikaLedger:
     async def count_handoffs(self, origin_event_id: str) -> int:
         """Count prior specialist->main handoffs for one origin event."""
 
-        def _count() -> int:
-            row = self._conn.execute(
+        def _count(conn: sqlite3.Connection) -> int:
+            row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM tasks "
                 "WHERE (origin_event_id = ? OR task_id = ?) "
                 "AND report_status = 'handoff'",
@@ -5479,7 +6261,7 @@ class NikaLedger:
             ).fetchone()
             return int(row["cnt"]) if row is not None else 0
 
-        return await self._locked(_count)
+        return await self._read_fast(_count)
 
     async def mark_async_reply_delivered(self, task_id: str) -> bool:
         """Record that an async child result was steered or queued to main."""
@@ -5641,14 +6423,25 @@ class NikaLedger:
         self, task_id: str, kind: OutputEventKind
     ) -> bool:
         """Check whether an output event of kind was already emitted."""
-        row = await self._read_fast(
-            lambda conn: conn.execute(
-                "SELECT 1 FROM output_events "
-                "WHERE task_id = ? AND kind = ? LIMIT 1",
-                (task_id, kind),
+        if not task_id:
+            return False
+
+        def _read(conn: sqlite3.Connection) -> bool:
+            # Resolve thread_key via tasks' primary key first so output_events
+            # uses (thread_key, task_id, seq); never fall back to a table scan.
+            t_row = conn.execute(
+                "SELECT thread_key FROM tasks WHERE task_id = ?", (task_id,)
             ).fetchone()
-        )
-        return row is not None
+            if t_row is None:
+                return False
+            row = conn.execute(
+                "SELECT 1 FROM output_events "
+                "WHERE thread_key = ? AND task_id = ? AND kind = ? LIMIT 1",
+                (str(t_row[0]), task_id, kind),
+            ).fetchone()
+            return row is not None
+
+        return await self._read_fast(_read)
 
     async def find_task_by_final_message(
         self, session_id: str, final_message_id: str
@@ -5883,21 +6676,82 @@ class NikaLedger:
         return await self._run_write(_update)
 
     async def mark_outbox_attempt_failed(
-        self, outbox_id: str, error: str, *, claim: str = ""
+        self,
+        outbox_id: str,
+        error: str,
+        *,
+        claim: str = "",
+        terminal: bool = False,
     ) -> bool:
-        """Record a failed send attempt while keeping the row pending."""
+        """Record a failed attempt; move to terminal 'failed' when capped."""
+        permanent = error.startswith("[permanent]")
+        exhausted = error.startswith("[exhausted")
         return await self._run_write(
             lambda conn: (
                 conn.execute(
                     "UPDATE delivery_outbox SET attempts = attempts + 1, "
+                    "status = CASE WHEN ? OR ? OR ? "
+                    "OR attempts + 1 >= ? THEN 'failed' ELSE 'pending' END, "
                     "last_error = ?, claimed_at = '', updated_at = ? "
                     "WHERE outbox_id = ? AND status = 'pending' "
                     "AND (? = '' OR claimed_at = ?)",
-                    (error[:1000], utc_now(), outbox_id, claim, claim),
+                    (
+                        int(terminal),
+                        int(permanent),
+                        int(exhausted),
+                        MAX_OUTBOX_ATTEMPTS,
+                        error[:1000],
+                        utc_now(),
+                        outbox_id,
+                        claim,
+                        claim,
+                    ),
                 ).rowcount
                 == 1
             )
         )
+
+    async def retire_failed_outbox_for_redelivery(
+        self, task_id: str, *, kind: str
+    ) -> int:
+        """Retire failed rows and return a monotonic suffix for a fresh intent.
+
+        Returns 0 when no intent exists yet (first send) or when an active
+        pending/sent/acked intent already exists and no failed row was retired,
+        so callers reuse the canonical idempotency key. Otherwise returns the
+        total row count for ``(task_id, kind)``, which grows by at least one on
+        every redelivery and therefore never collides with retired keys.
+        """
+
+        def _upd(conn: sqlite3.Connection) -> int:
+            now = utc_now()
+            retired = conn.execute(
+                "UPDATE delivery_outbox SET status = 'superseded', "
+                "claimed_at = '', updated_at = ? "
+                "WHERE task_id = ? AND kind = ? AND status = 'failed'",
+                (now, task_id, kind),
+            ).rowcount
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM delivery_outbox "
+                    "WHERE task_id = ? AND kind = ?",
+                    (task_id, kind),
+                ).fetchone()[0]
+            )
+            if total == 0:
+                return 0
+            if retired == 0:
+                active = conn.execute(
+                    "SELECT 1 FROM delivery_outbox "
+                    "WHERE task_id = ? AND kind = ? "
+                    "AND status IN ('pending', 'sent', 'acked') LIMIT 1",
+                    (task_id, kind),
+                ).fetchone()
+                if active is not None:
+                    return 0
+            return total
+
+        return await self._run_write(_upd)
 
     async def ack_sent_outbox_for_task(self, task_id: str) -> int:
         """Mark sent outbox rows acked once their task is settled."""
@@ -5949,7 +6803,7 @@ class NikaLedger:
             lambda conn: conn.execute(
                 "SELECT 1 FROM delivery_outbox WHERE task_id = ? "
                 "AND (? IS NULL OR kind = ?) "
-                "AND status != 'superseded' LIMIT 1",
+                "AND status IN ('pending', 'sent', 'acked') LIMIT 1",
                 (task_id, kind, kind),
             ).fetchone()
         )

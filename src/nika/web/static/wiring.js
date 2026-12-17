@@ -41,6 +41,7 @@ export function createComposerHooks(app) {
     togglePlanMode: () => app.togglePlanMode(),
     openDashboard: () => app.dashboard?.open(),
     compactContext: () => app.compactContext(),
+    clearContext: (arg) => app.clearContext(arg),
     notify: (msg) => app.feed.appendSystem(
       msg,
       app.agentBar?.activeSessionId() || '',
@@ -102,6 +103,10 @@ function rootCommands(app) {
     compactContext: () => {
       app.palette.close();
       void app.compactContext();
+    },
+    clearContext: (arg) => {
+      app.palette.close();
+      void app.clearContext(arg);
     },
     startWish: () => {
       app.palette.close();
