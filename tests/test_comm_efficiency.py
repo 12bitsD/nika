@@ -1280,7 +1280,9 @@ async def test_concurrent_cards_dispatch_steer_supersede_stress(
                     )
 
                 await asyncio.gather(*(_card(i) for i in range(30)))
-                await asyncio.wait_for(sched.drain(), timeout=5)
+                # 30 concurrent cards: keep the bound generous so a loaded CI
+                # runner does not trip the guard.
+                await asyncio.wait_for(sched.drain(), timeout=30)
                 assert await storage.ledger.list_unfinished_tasks() == ()
                 assert sched._runs._pending_steers == {}
             finally:

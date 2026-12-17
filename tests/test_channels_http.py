@@ -529,31 +529,37 @@ async def test_cardkit2_degradation_callback_and_bidirectional_web_sync(
     sync_listener = FeishuStateSyncListener(bus=bus, transport=tx)
     sync_listener.register_card("feishu:dm:oc_bi", "card_bi_1")
     sync_listener.start()
-    auth = SingleUserAuth.from_plaintext("pw")
-    hold = asyncio.Event()
-    sched = NikaScheduler(
-        SchedulerDeps(
-            ledger=ledger,
-            store=store,
-            provider=_m1_SlowOrEchoProvider(hold=hold),
-            runtime=NikaToolRuntime(),
-            packs=_m1_all_packs(),
-            feishu_transport=tx,
-            event_bus=bus,
+    # Any raise between start() and the body below must still stop the
+    # listener, otherwise its task leaks into teardown.
+    try:
+        auth = SingleUserAuth.from_plaintext("pw")
+        hold = asyncio.Event()
+        sched = NikaScheduler(
+            SchedulerDeps(
+                ledger=ledger,
+                store=store,
+                provider=_m1_SlowOrEchoProvider(hold=hold),
+                runtime=NikaToolRuntime(),
+                packs=_m1_all_packs(),
+                feishu_transport=tx,
+                event_bus=bus,
+            )
         )
-    )
-    srv = NikaHttpServer(
-        HttpDaemonDeps(
-            feishu_adapter=FeishuAdapter(
-                scheduler=sched, allowlist=frozenset({"ou_owner"})
-            ),
-            event_bus=bus,
-            auth=auth,
-            scheduler=sched,
-            ledger=ledger,
+        srv = NikaHttpServer(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=sched, allowlist=frozenset({"ou_owner"})
+                ),
+                event_bus=bus,
+                auth=auth,
+                scheduler=sched,
+                ledger=ledger,
+            )
         )
-    )
-    port = await srv.start("127.0.0.1", 0)
+        port = await srv.start("127.0.0.1", 0)
+    except BaseException:
+        await sync_listener.stop()
+        raise
     try:
         dec = await ledger.accept_ingress(
             IngressEnvelope(
