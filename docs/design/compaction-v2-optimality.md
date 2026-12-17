@@ -103,7 +103,7 @@ $$\min_{\pi \in \mathcal{A},\ \pi \models \mathcal{I}} J(\pi) \quad \text{s.t.} 
      - `finish_reason == "length"`（`:1083-1086`）；
      - 缺 `[Task summary]`、缺 `[Constraint ledger]` 或 summary 为空（`:1087-1092`）；
      - 任一 $h \in H_{\text{open}} = \text{task\_ids} \cup \text{job\_ids}$ 未出现在 `parsed.summary` 中（`:1093-1105`）。
-   - 提交充要条件：手动路径要求 `v2_outcome.ok`（`run_compaction_v2:1308` 要求 `last_error is None and gate.ok`）且通过内核 `valid_compaction`（`compact_ops.py:561-568`）；自动路径要求 `accepted = gate.ok and retry_error is None and not cancelled`（`:1635`），否则返回 `content=""`，被内核 `valid_compaction` 拒绝（`:1667-1669`）。
+   - 提交充要条件：手动路径要求 `v2_outcome.ok`（`run_compaction_v2:1308` 要求 `last_error is None and gate.ok`）且通过内核 `valid_compaction`（`compact_ops.py:564-571`）；自动路径要求 `accepted = gate.ok and retry_error is None and not cancelled`（`:1635`），否则返回 `content=""`，被内核 `valid_compaction` 拒绝（`:1667-1669`）。
    - 因此任何被提交的结果必满足 `finish_reason != LENGTH`、双标题齐全、非空且 $H_{\text{open}}$ 全召回。模型检验器在全部 566 条提交轨迹上验证通过。
 
 2. **INV-B 成立（对 epoch 数 $k$ 归纳）**：
@@ -117,7 +117,7 @@ $$\min_{\pi \in \mathcal{A},\ \pi \models \mathcal{I}} J(\pi) \quad \text{s.t.} 
    - 检验器验证：所有 `prior_ledger` 非空且最终落盘 `- (none)` 的轨迹，其最后一次成功尝试**当且仅当**为 `EXPLICIT_NONE`。
 
 4. **INV-D 成立**：
-   - **手动路径**：`compact_ops.py:532-545` 在 `v2_outcome` 为 `None`、取消或 `not ok` 时直接返回 `_fail(...)`，位于任何写事务之前；整个生成阶段对事件存储零写入（402 条失败轨迹中手动路径 `writes == 0`）。
+   - **手动路径**：`compact_ops.py:535-548` 在 `v2_outcome` 为 `None`、取消或 `not ok` 时直接返回 `_fail(...)`，位于任何写事务之前；整个生成阶段对事件存储零写入（402 条失败轨迹中手动路径 `writes == 0`）。
    - **自动路径**：`CompactionV2Provider._dispatch` 在第 2 次重试仍不过门、重试抛异常（`:1630-1632` 捕获）或用户取消时，返回 `replace(response, content="")`（`:1669`）。空摘要使 `valid_compaction` 返回 `False`，内核不会写入未验证的 LLM 摘要。
    - **精确边界说明（诚实区分软/硬触发）**：在**软触发**下，内核 `driver.py:1015-1018` 直接沿用原投影，原上下文分毫不动；在**硬触发**且 `graceful_fallback=True` 下，由于 v2 返回空串，内核会执行其内置的 `deterministic_compaction_events`（SQLite 原始事件流在 `load_recovery` 中完整保留，但 surface 头部会被确定性截断折叠并保留旧台账）。v2 已实现的更丰富降级快照 `build_fallback_compaction_event`（`compaction_v2.py:1338`）目前尚未接入内核驱动。因此 INV-D 在自动硬触发下的严格含义是：**绝不提交未通过校验的 LLM 输出，原始恢复日志完整不丢**。
 
