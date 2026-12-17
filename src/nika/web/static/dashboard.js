@@ -35,6 +35,14 @@ const MEMORY_VIEWS = [
 const RANGE_DAYS = [1, 7, 14, 30];
 const TZ_OFFSET_MIN = 480;
 const L0_BUDGET_BYTES = 6144;
+const BUDGET_SAVE_ERRORS = {
+  400: '预算金额不合法（需为 ≥ 0 且 ≤ 100000 的数字）',
+  401: '登录状态已失效，请重新登录',
+  403: '没有权限修改每日预算',
+  413: '请求内容过大',
+  503: '配置文件暂时不可写，请稍后重试',
+};
+const BUDGET_SAVE_FALLBACK_ERROR = '保存每日预算失败，请稍后重试';
 
 const SPEC_META = {
   main: { role: '主助理 · 调度', tone: 'accent' },
@@ -244,6 +252,7 @@ export class DashboardController {
     this.data = null;
     this.summary = null;
     this.summaryEtag = '';
+    this.budgetEdit = null;
     this.watches = [];
     this.memoryView = 'library';
     this.dreaming = null;
@@ -1108,34 +1117,69 @@ export class DashboardController {
     return card;
   }
 
+  openBudgetEditor(host, restore, limit) {
+    const state = this.budgetEdit || {
+      value: limit > 0 ? String(limit) : '',
+    };
+    this.budgetEdit = state;
+    const editor = this.renderBudgetEditor(limit, () => {
+      this.budgetEdit = null;
+      restore();
+    });
+    host.replaceChildren(editor);
+    const input = editor.querySelector('.dash-budget-input');
+    if (input && typeof input.focus === 'function') {
+      input.focus();
+    }
+  }
+
   renderBudgetEditor(limit, onClose) {
+    const state = this.budgetEdit || {
+      value: limit > 0 ? String(limit) : '',
+    };
+    this.budgetEdit = state;
     const form = this.el('div', 'dash-budget-editor');
     const input = this.el('input', 'dash-budget-input');
     input.type = 'number';
     input.min = '0';
+    input.max = '100000';
     input.step = '0.5';
     input.inputMode = 'decimal';
     input.placeholder = '每日预算 (USD)';
-    input.value = limit > 0 ? String(limit) : '';
+    input.setAttribute('aria-label', '每日预算上限（美元）');
+    input.value = state.value;
+    input.oninput = () => {
+      state.value = String(input.value ?? '');
+    };
     const saveBtn = this.el('button', 'dash-budget-btn is-primary', '保存');
     saveBtn.type = 'button';
     const cancelBtn = this.el('button', 'dash-budget-btn', '取消');
     cancelBtn.type = 'button';
     const hint = this.el('span', 'dash-budget-hint muted', '');
+    let saving = false;
+    const setBusy = (busy) => {
+      saving = busy;
+      saveBtn.disabled = busy;
+      cancelBtn.disabled = busy;
+      input.disabled = busy;
+    };
     const close = () => {
       if (typeof onClose === 'function') {
         onClose();
       }
     };
     const submit = async () => {
-      const raw = String(input.value ?? '').trim();
-      const value = Number(raw);
-      if (raw === '' || !Number.isFinite(value) || value < 0) {
-        hint.textContent = '请输入 ≥ 0 的数字';
-        this.hooks.notify?.('每日预算需为 ≥ 0 的数字（美元）');
+      if (saving) {
         return;
       }
-      saveBtn.disabled = true;
+      const raw = String(input.value ?? '').trim();
+      const value = Number(raw);
+      if (raw === '' || !Number.isFinite(value) || value < 0 || value > 100000) {
+        hint.textContent = '请输入 0 ~ 100000 的数字';
+        this.hooks.notify?.('每日预算需为 0 ~ 100000 的数字（美元）');
+        return;
+      }
+      setBusy(true);
       hint.textContent = '保存中…';
       try {
         const res = await this.hooks.api('/api/dashboard/budget', {
@@ -1144,22 +1188,15 @@ export class DashboardController {
           body: JSON.stringify({ daily_warn_usd: value }),
         });
         if (!res || !res.ok) {
-          let msg = `HTTP ${res ? res.status : 'error'}`;
-          try {
-            const payload = await res.json();
-            if (payload && payload.error) {
-              msg = String(payload.error);
-            }
-          } catch (err) {
-            /* keep status text */
-          }
-          throw new Error(msg);
+          const status = res ? Number(res.status) : 0;
+          throw new Error(BUDGET_SAVE_ERRORS[status] || BUDGET_SAVE_FALLBACK_ERROR);
         }
         this.summaryEtag = '';
-        await this.refresh(true);
+        this.budgetEdit = null;
         close();
+        await this.refresh(true);
       } catch (err) {
-        saveBtn.disabled = false;
+        setBusy(false);
         hint.textContent = '';
         this.hooks.notify?.(`保存每日预算失败：${err?.message || '网络错误'}`);
       }
@@ -1252,13 +1289,12 @@ export class DashboardController {
         exceeded ? `已超支 ${Math.round(ratio * 100)}%` : `${Math.round(ratio * 100)}%`,
       );
       const editBtn = this.budgetEditButton('调整');
-      editBtn.onclick = () => {
-        const editor = this.renderBudgetEditor(limit, () => {
-          right.replaceChildren(tag, editBtn);
-        });
-        right.replaceChildren(editor);
-      };
-      right.append(tag, editBtn);
+      const restore = () => right.replaceChildren(tag, editBtn);
+      editBtn.onclick = () => this.openBudgetEditor(right, restore, limit);
+      restore();
+      if (this.budgetEdit) {
+        this.openBudgetEditor(right, restore, limit);
+      }
       head.append(
         this.el('span', '', `预算进度 ${formatUsd(cost)} / ${formatUsd(limit)}`),
         right,
@@ -1272,13 +1308,12 @@ export class DashboardController {
       const head = this.el('div', 'dash-budget-head muted');
       const right = this.el('div', 'dash-budget-head-right');
       const editBtn = this.budgetEditButton('设置每日预算');
-      editBtn.onclick = () => {
-        const editor = this.renderBudgetEditor(0, () => {
-          right.replaceChildren(editBtn);
-        });
-        right.replaceChildren(editor);
-      };
-      right.append(editBtn);
+      const restore = () => right.replaceChildren(editBtn);
+      editBtn.onclick = () => this.openBudgetEditor(right, restore, 0);
+      restore();
+      if (this.budgetEdit) {
+        this.openBudgetEditor(right, restore, 0);
+      }
       head.append(
         this.el('span', '', '未配置每日预算告警线（设为 0 即关闭告警）'),
         right,

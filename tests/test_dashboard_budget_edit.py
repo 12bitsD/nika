@@ -55,7 +55,11 @@ def _make_router(tmp_path: Path, cfg_path: Path) -> RoutingModelProvider:
 
 
 def _make_app(
-    ledger: NikaLedger, *, tmp_path: Path, router: Any = None
+    ledger: NikaLedger,
+    *,
+    tmp_path: Path,
+    router: Any = None,
+    config_path: Path | None = None,
 ) -> Any:
     return create_http_app(
         HttpDaemonDeps(
@@ -68,6 +72,7 @@ def _make_app(
             scheduler=None,
             memory_dir=tmp_path / "memory",
             model_router=router,
+            config_path=config_path,
         )
     )
 
@@ -242,6 +247,48 @@ async def test_put_budget_without_config_path_is_503(tmp_path: Path) -> None:
         await ledger.close()
 
 
+async def test_put_budget_writes_daemon_config_not_home_dir(
+    tmp_path: Path,
+) -> None:
+    """`serve --config /elsewhere.toml` writes that file, not home_dir."""
+    cfg_dir = tmp_path / "cfgdir"
+    cfg_dir.mkdir()
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    cfg_path = cfg_dir / "custom.toml"
+    cfg_path.write_text(
+        "[runtime]\n"
+        f'home_dir = "{home_dir}"\n'
+        "\n"
+        "[budget]\n"
+        "daily_warn_usd = 1.0  # daemon config\n",
+        encoding="utf-8",
+    )
+    router = _make_router(tmp_path, cfg_path)
+    assert router.home_dir == home_dir
+    ledger = NikaLedger(tmp_path / "dash.db")
+    try:
+        app = _make_app(
+            ledger, tmp_path=tmp_path, router=router, config_path=cfg_path
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await _login(client)
+            res = await client.put(
+                "/api/dashboard/budget", json={"daily_warn_usd": 7.5}
+            )
+            assert res.status_code == 200
+            assert res.json() == {"ok": True, "daily_warn_usd": 7.5}
+            text = cfg_path.read_text(encoding="utf-8")
+            assert "# daemon config" in text
+            assert tomllib.loads(text)["budget"]["daily_warn_usd"] == 7.5
+            assert not (home_dir / "config.toml").exists()
+            assert router._daily_warn_usd == 7.5
+    finally:
+        await ledger.close()
+
+
 def test_write_daily_warn_usd_appends_budget_table(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
@@ -271,6 +318,97 @@ def test_write_daily_warn_usd_keeps_file_on_invalid_toml(
     assert cfg_path.read_text(encoding="utf-8") == "[budget\n"
     with pytest.raises(ValueError):
         write_daily_warn_usd(cfg_path, float("nan"))
+
+
+def test_write_daily_warn_usd_keeps_header_and_inline_comments(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[runtime]\nhome_dir = "/tmp/x"\n\n'
+        "[budget]  # budget table comment\n"
+        "# key comment\n"
+        "daily_warn_usd = 10.0  # 超阈仅告警，不硬熔断进行中的任务\n",
+        encoding="utf-8",
+    )
+    write_daily_warn_usd(cfg_path, 6.43)
+    text = cfg_path.read_text(encoding="utf-8")
+    assert "[budget]  # budget table comment" in text
+    assert "# key comment" in text
+    assert "daily_warn_usd = 6.43  # 超阈仅告警，不硬熔断进行中的任务" in text
+    assert text.count("[budget]") == 1
+    assert tomllib.loads(text)["budget"]["daily_warn_usd"] == 6.43
+
+
+def test_write_daily_warn_usd_accepts_header_with_trailing_space(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[runtime]\nhome_dir = "/tmp/x"\n'
+        "[budget] \n"
+        "daily_warn_usd = 2\n",
+        encoding="utf-8",
+    )
+    write_daily_warn_usd(cfg_path, 8.0)
+    text = cfg_path.read_text(encoding="utf-8")
+    assert text.count("[budget]") == 1
+    assert tomllib.loads(text)["budget"]["daily_warn_usd"] == 8.0
+
+
+def test_write_daily_warn_usd_preserves_crlf(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_bytes(
+        b'[runtime]\r\nhome_dir = "/tmp/x"\r\n\r\n'
+        b"[budget]\r\ndaily_warn_usd = 1.5  # keep\r\n"
+    )
+    write_daily_warn_usd(cfg_path, 4.25)
+    raw = cfg_path.read_bytes().decode("utf-8")
+    assert "\r\n" in raw
+    assert "\n" not in raw.replace("\r\n", "")
+    assert "daily_warn_usd = 4.25  # keep" in raw
+    assert tomllib.loads(raw)["budget"]["daily_warn_usd"] == 4.25
+
+
+def test_write_daily_warn_usd_handles_budget_table_at_eof(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[runtime]\nhome_dir = "/tmp/x"\n[budget]', encoding="utf-8"
+    )
+    write_daily_warn_usd(cfg_path, 3.0)
+    text = cfg_path.read_text(encoding="utf-8")
+    assert text.count("[budget]") == 1
+    assert tomllib.loads(text)["budget"]["daily_warn_usd"] == 3.0
+
+    key_only = tmp_path / "key.toml"
+    key_only.write_text(
+        '[runtime]\nhome_dir = "/tmp/x"\n[budget]\ndaily_warn_usd = 2',
+        encoding="utf-8",
+    )
+    write_daily_warn_usd(key_only, 0.0)
+    assert tomllib.loads(key_only.read_text(encoding="utf-8"))["budget"][
+        "daily_warn_usd"
+    ] == 0.0
+
+
+def test_write_daily_warn_usd_rejects_inline_budget_definition(
+    tmp_path: Path,
+) -> None:
+    inline = tmp_path / "inline.toml"
+    src = "budget = { daily_warn_usd = 1.0 }\n"
+    inline.write_text(src, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\[budget\] table header"):
+        write_daily_warn_usd(inline, 5.0)
+    assert inline.read_text(encoding="utf-8") == src
+
+    dotted = tmp_path / "dotted.toml"
+    src2 = "budget.daily_warn_usd = 1.0\n"
+    dotted.write_text(src2, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"\[budget\] table header"):
+        write_daily_warn_usd(dotted, 5.0)
+    assert dotted.read_text(encoding="utf-8") == src2
 
 
 def test_dashboard_budget_ui_edit_flow() -> None:
@@ -323,6 +461,8 @@ def test_dashboard_budget_ui_edit_flow() -> None:
         "const input = fakeDoc.getElementById('dashboardBody')\n"
         "  .querySelectorAll('.dash-budget-input')[0];\n"
         "const prefilled = input.value;\n"
+        "const ariaLabel = input.getAttribute('aria-label');\n"
+        "const maxAttr = input.getAttribute('max');\n"
         "input.value = '6.43';\n"
         "const beforeSummary = calls.filter((c) =>\n"
         "  c.url.startsWith('/api/dashboard/summary')).length;\n"
@@ -337,7 +477,7 @@ def test_dashboard_budget_ui_edit_flow() -> None:
         "  c.url.startsWith('/api/dashboard/summary')) || null;\n"
         "clearInterval(dash.timer);\n"
         "process.stdout.write(JSON.stringify({\n"
-        "  editLabel, prefilled,\n"
+        "  editLabel, prefilled, ariaLabel, maxAttr,\n"
         "  putMethod: putCall?.method,\n"
         "  putBody: putCall?.body,\n"
         "  contentType: putCall?.headers?.['Content-Type'],\n"
@@ -351,6 +491,8 @@ def test_dashboard_budget_ui_edit_flow() -> None:
     out = run_web_module(body)
     assert out["editLabel"] == "调整"
     assert float(out["prefilled"]) == 10.0
+    assert out["ariaLabel"] == "每日预算上限（美元）"
+    assert out["maxAttr"] == "100000"
     assert out["putMethod"] == "PUT"
     assert json.loads(out["putBody"]) == {"daily_warn_usd": 6.43}
     assert out["contentType"] == "application/json"
@@ -405,3 +547,187 @@ def test_dashboard_budget_ui_offers_setup_when_disabled() -> None:
     assert out["label"] == "设置每日预算"
     assert out["hasInput"] is True
     assert "在配置中" not in out["text"]
+
+
+SUMMARY_JS = (
+    "const summary = {\n"
+    "  today: { input_tokens: 1, output_tokens: 1, est_cost_usd: 1.0,\n"
+    "    total_calls: 1, error_calls: 0 },\n"
+    "  budget: { daily_warn_usd: 10.0, ratio: 0.1, exceeded: false },\n"
+    "  action_queue: { need_decision: [], recent_failures: [], active: [],\n"
+    "    abnormal_watches: [] },\n"
+    "};\n"
+)
+
+
+def test_dashboard_budget_ui_keeps_edit_state_across_refresh() -> None:
+    """Auto refresh re-renders the card but must keep the in-progress input."""
+    from tests.support import STATIC_URI, run_web_module
+
+    body = (
+        f"import {{ DashboardController }} from '{STATIC_URI}dashboard.js';\n"
+        + SUMMARY_JS
+        + "let summaryCalls = 0;\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  onNavigateThread: () => {},\n"
+        "  api: async (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/summary')) {\n"
+        "      summaryCalls++;\n"
+        "      const payload = { ...summary, today: { ...summary.today,\n"
+        "        est_cost_usd: 1.0 + summaryCalls } };\n"
+        "      return { ok: true, status: 200,\n"
+        "        headers: { get: () => `v${summaryCalls}` },\n"
+        "        json: async () => payload };\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, json: async () => ({ watches: [] }) };\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/dreaming')) {\n"
+        "      return { ok: true, json: async () => ({ status: {}, runs: [] }) };\n"
+        "    }\n"
+        "    return { ok: true, json: async () => ({\n"
+        "      overview: {}, usage_daily: [], specialists: [] }) };\n"
+        "  },\n"
+        "});\n"
+        "dash.opened = true;\n"
+        "await dash.refresh();\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "body.querySelectorAll('.dash-budget-edit')[0].onclick();\n"
+        "const input = body.querySelectorAll('.dash-budget-input')[0];\n"
+        "const focusedOnOpen = fakeDoc.activeElement === input;\n"
+        "input.value = '7.5';\n"
+        "input.oninput();\n"
+        "await dash.refresh(true);\n"
+        "const after = fakeDoc.getElementById('dashboardBody')\n"
+        "  .querySelectorAll('.dash-budget-input');\n"
+        "const buttons = fakeDoc.getElementById('dashboardBody')\n"
+        "  .querySelectorAll('.dash-budget-edit').length;\n"
+        "clearInterval(dash.timer);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  focusedOnOpen,\n"
+        "  hasInputAfter: after.length > 0,\n"
+        "  valueAfter: after[0]?.value ?? null,\n"
+        "  focusedAfter: fakeDoc.activeElement === after[0],\n"
+        "  editButtons: buttons,\n"
+        "}));\n"
+    )
+    out = run_web_module(body)
+    assert out["focusedOnOpen"] is True
+    assert out["hasInputAfter"] is True
+    assert out["valueAfter"] == "7.5"
+    assert out["focusedAfter"] is True
+    assert out["editButtons"] == 0
+
+
+def test_dashboard_budget_ui_repeated_enter_sends_single_put() -> None:
+    from tests.support import STATIC_URI, run_web_module
+
+    body = (
+        f"import {{ DashboardController }} from '{STATIC_URI}dashboard.js';\n"
+        + SUMMARY_JS
+        + "let puts = 0;\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  onNavigateThread: () => {},\n"
+        "  api: async (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/summary')) {\n"
+        "      return { ok: true, status: 200, headers: { get: () => 'v1' },\n"
+        "        json: async () => summary };\n"
+        "    }\n"
+        "    if (url === '/api/dashboard/budget') {\n"
+        "      puts++;\n"
+        "      await new Promise((r) => setTimeout(r, 10));\n"
+        "      return { ok: true, status: 200, headers: { get: () => '' },\n"
+        "        json: async () => ({ ok: true, daily_warn_usd: 6.43 }) };\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, json: async () => ({ watches: [] }) };\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/dreaming')) {\n"
+        "      return { ok: true, json: async () => ({ status: {}, runs: [] }) };\n"
+        "    }\n"
+        "    return { ok: true, json: async () => ({\n"
+        "      overview: {}, usage_daily: [], specialists: [] }) };\n"
+        "  },\n"
+        "});\n"
+        "dash.opened = true;\n"
+        "await dash.refresh();\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "body.querySelectorAll('.dash-budget-edit')[0].onclick();\n"
+        "const input = fakeDoc.getElementById('dashboardBody')\n"
+        "  .querySelectorAll('.dash-budget-input')[0];\n"
+        "input.value = '6.43';\n"
+        "const onKey = input.listeners.keydown;\n"
+        "onKey({ key: 'Enter', preventDefault() {} });\n"
+        "const disabledDuringSave = input.disabled;\n"
+        "onKey({ key: 'Enter', preventDefault() {} });\n"
+        "await new Promise((r) => setTimeout(r, 40));\n"
+        "clearInterval(dash.timer);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  puts, disabledDuringSave,\n"
+        "  closedAfterSave: fakeDoc.getElementById('dashboardBody')\n"
+        "    .querySelectorAll('.dash-budget-input').length === 0,\n"
+        "}));\n"
+    )
+    out = run_web_module(body)
+    assert out["puts"] == 1
+    assert out["disabledDuringSave"] is True
+    assert out["closedAfterSave"] is True
+
+
+def test_dashboard_budget_ui_maps_server_error_copy() -> None:
+    from tests.support import STATIC_URI, run_web_module
+
+    body = (
+        f"import {{ DashboardController }} from '{STATIC_URI}dashboard.js';\n"
+        + SUMMARY_JS
+        + "const notes = [];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  onNavigateThread: () => {},\n"
+        "  notify: (msg) => notes.push(msg),\n"
+        "  api: async (url) => {\n"
+        "    if (url.startsWith('/api/dashboard/summary')) {\n"
+        "      return { ok: true, status: 200, headers: { get: () => 'v1' },\n"
+        "        json: async () => summary };\n"
+        "    }\n"
+        "    if (url === '/api/dashboard/budget') {\n"
+        "      return { ok: false, status: 400, headers: { get: () => '' },\n"
+        "        json: async () => ({ ok: false, error: 'RAW_SERVER_DETAIL' }) };\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, json: async () => ({ watches: [] }) };\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard/dreaming')) {\n"
+        "      return { ok: true, json: async () => ({ status: {}, runs: [] }) };\n"
+        "    }\n"
+        "    return { ok: true, json: async () => ({\n"
+        "      overview: {}, usage_daily: [], specialists: [] }) };\n"
+        "  },\n"
+        "});\n"
+        "dash.opened = true;\n"
+        "await dash.refresh();\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "body.querySelectorAll('.dash-budget-edit')[0].onclick();\n"
+        "const input = fakeDoc.getElementById('dashboardBody')\n"
+        "  .querySelectorAll('.dash-budget-input')[0];\n"
+        "input.value = '6.43';\n"
+        "const saveBtn = fakeDoc.getElementById('dashboardBody')\n"
+        "  .querySelectorAll('.dash-budget-btn')\n"
+        "  .find((b) => b.textContent === '保存');\n"
+        "await saveBtn.onclick();\n"
+        "clearInterval(dash.timer);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  notes,\n"
+        "  editorKept: fakeDoc.getElementById('dashboardBody')\n"
+        "    .querySelectorAll('.dash-budget-input').length === 1,\n"
+        "  saveEnabled: saveBtn.disabled === false,\n"
+        "}));\n"
+    )
+    out = run_web_module(body)
+    assert out["editorKept"] is True
+    assert out["saveEnabled"] is True
+    assert len(out["notes"]) == 1
+    assert "预算金额不合法" in out["notes"][0]
+    assert "RAW_SERVER_DETAIL" not in out["notes"][0]

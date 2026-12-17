@@ -119,6 +119,7 @@ class HttpDaemonDeps:
     worktree_root: Path | None = None
     scratch_root: Path | None = None
     home_dir: Path | None = None
+    config_path: Path | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
     device_link: DeviceLinkRunner | None = None
 

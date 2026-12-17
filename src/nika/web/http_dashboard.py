@@ -844,7 +844,10 @@ def _parse_daily_warn_usd(raw: Any) -> float:
 
 
 def _budget_config_path(deps: HttpDaemonDeps) -> Path | None:
-    """Writable config.toml for the live daemon (never guessed from env)."""
+    """config.toml the daemon actually loaded (never guessed from env)."""
+    explicit = deps.config_path
+    if isinstance(explicit, (str, Path)) and str(explicit).strip():
+        return Path(explicit).expanduser()
     router = _live_model_router(deps)
     home = getattr(router, "home_dir", None) if router is not None else None
     if home is None and deps.scheduler is not None:
@@ -2171,7 +2174,7 @@ class DashboardApi:
                 status_code=503,
             )
         try:
-            write_daily_warn_usd(config_path, value)
+            await asyncio.to_thread(write_daily_warn_usd, config_path, value)
         except OSError as exc:
             return JSONResponse(
                 {"ok": False, "error": f"budget_config_write_failed: {exc}"},

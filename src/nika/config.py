@@ -947,7 +947,7 @@ def _table_spans(
                     close_rel = j
                     break
             if close_rel > col and not any(
-                code[offset + k] and text[offset + k] not in "\r\n"
+                code[offset + k] and text[offset + k] not in " \t\r\n"
                 for k in range(close_rel + 1, len(line))
             ):
                 inner_start = col + (2 if is_array else 1)
@@ -966,6 +966,26 @@ def _table_spans(
         body_end = headers[idx + 1][2] if idx + 1 < len(headers) else len(text)
         spans.append((path, is_array, body_start, body_end))
     return spans
+
+
+def _split_inline_comment(line: str) -> tuple[str, str]:
+    """Split one TOML line into (code, trailing `#` comment)."""
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return line[:i], line[i:].rstrip()
+        i += 1
+    return line, ""
 
 
 def _replace_key_in_span(body: str, key: str, new_line: str) -> str | None:
@@ -994,9 +1014,18 @@ def _replace_key_in_span(body: str, key: str, new_line: str) -> str | None:
         pos += 1
     end = pos + 1 if pos < len(body) and body[pos] == "\n" else pos
     indent = m.group(1)
-    return (
-        body[: m.start()] + indent + new_line.rstrip("\n") + "\n" + body[end:]
+    # Only a comment on the closing line survives; comments inside a replaced
+    # multi-line value belong to the value being dropped.
+    tail_lines = body[m.start() : end].splitlines()
+    _code, comment = (
+        _split_inline_comment(tail_lines[-1])
+        if tail_lines
+        else (body[:0], "")
     )
+    line = new_line.rstrip("\n")
+    if comment:
+        line = f"{line}  {comment}"
+    return body[: m.start()] + indent + line + "\n" + body[end:]
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1004,10 +1033,12 @@ def _atomic_write_text(path: Path, text: str) -> None:
     mode: int | None = None
     with suppress(FileNotFoundError, NotADirectoryError):
         mode = stat.S_IMODE(path.stat().st_mode)
-    fd, temp_name = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=path.parent)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".config-", suffix=".tmp", dir=path.parent
+    )
     temp = Path(temp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
@@ -1034,6 +1065,20 @@ def _unwrap_mapping(parsed: Mapping[str, Any], table: str) -> Mapping[str, Any]:
     return section if isinstance(section, Mapping) else {}
 
 
+def _newline_style(text: str) -> str:
+    """Detect CRLF documents so the rewrite keeps the original line endings."""
+    if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+        return "\r\n"
+    return "\n"
+
+
+def _has_budget_header(text: str) -> bool:
+    return any(
+        path == ("budget",) and not is_array
+        for path, is_array, _body_start, _body_end in _table_spans(text)
+    )
+
+
 def write_daily_warn_usd(config_path: Path, value: float) -> None:
     """Persist `[budget].daily_warn_usd` in place, keeping every other line.
 
@@ -1049,11 +1094,22 @@ def write_daily_warn_usd(config_path: Path, value: float) -> None:
     target = Path(config_path).expanduser()
     if target.is_symlink():
         target = target.resolve()
-    text = target.read_text(encoding="utf-8") if target.is_file() else ""
+    text = ""
+    if target.is_file():
+        with target.open("r", encoding="utf-8", newline="") as fh:
+            text = fh.read()
     before = _parse_config_text(text)
+    if "budget" in before and not _has_budget_header(text):
+        raise ValueError(
+            "config.toml defines budget as an inline table or dotted keys; "
+            "use a [budget] table header before saving daily_warn_usd"
+        )
+
+    newline = _newline_style(text)
+    working = text.replace("\r\n", "\n") if newline == "\r\n" else text
 
     key_line = f"daily_warn_usd = {amount!r}"
-    rendered = _set_budget_key_line(text, key_line)
+    rendered = _set_budget_key_line(working, key_line)
 
     after = _parse_config_text(rendered)
     budget = _unwrap_mapping(after, "budget")
@@ -1068,6 +1124,8 @@ def write_daily_warn_usd(config_path: Path, value: float) -> None:
     }:
         raise ValueError("config.toml write altered unrelated config tables")
 
+    if newline == "\r\n":
+        rendered = rendered.replace("\n", "\r\n")
     if not target.parent.is_dir():
         raise FileNotFoundError(f"config directory missing: {target.parent}")
     _atomic_write_text(target, rendered)
@@ -1085,7 +1143,13 @@ def _set_budget_key_line(text: str, key_line: str) -> str:
             continue
         body = text[body_start:body_end]
         replaced = _replace_key_in_span(body, "daily_warn_usd", key_line)
-        new_body = replaced if replaced is not None else f"{key_line}\n{body}"
+        if replaced is not None:
+            new_body = replaced
+        elif body_start > 0 and text[body_start - 1] != "\n":
+            # `[budget]` sits at EOF without a trailing newline.
+            new_body = f"\n{key_line}\n{body}"
+        else:
+            new_body = f"{key_line}\n{body}"
         edits.append((body_start, body_end, new_body))
 
     if edits:

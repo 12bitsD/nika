@@ -937,6 +937,7 @@ async def serve_async(
                 worktree_root=cfg.runtime.home_dir / "worktrees",
                 scratch_root=cfg.workspace.scratch_root,
                 home_dir=spec.home_dir,
+                config_path=config_path,
             )
             listener.start()
             if hasattr(signal, "SIGHUP"):
