@@ -1086,8 +1086,11 @@ async def test_t32_9_real_chromium_desktop_mobile_and_offline(
             )
             await cdp.eval("document.getElementById('wsBtn').click()")
             await cdp.wait_for(
-                "[...document.querySelectorAll('#wsMenu .ws-menu-item')]"
-                ".some((n) => n.textContent.includes('alpha'))"
+                "(() => { const items = [...document.querySelectorAll("
+                "'#wsMenu .ws-menu-item')].map((n) => n.textContent.trim()); "
+                "return items.some((s) => s.includes('alpha') && s.includes('main'))"
+                " && items.some((s) => s.includes('beta') && s.includes('dev')"
+                " && s.includes('●')); })()"
             )
             menu_items = await cdp.eval(
                 "[...document.querySelectorAll('#wsMenu .ws-menu-item')]"
