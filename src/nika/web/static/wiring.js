@@ -90,6 +90,18 @@ export function createComposerHooks(app) {
     onSent: (label, steered, taskId, meta) => {
       handleSent(app, label, steered, taskId, meta);
     },
+    onRewind: ({ threadKey, text }) => {
+      app.session?.cache?.invalidate?.(threadKey);
+      void Promise.resolve(app.nav?.reloadCurrent?.()).finally(() => {
+        if (text) {
+          app.feed?.appendSystem?.(
+            text,
+            app.agentBar?.activeSessionId?.() || '',
+            'main',
+          );
+        }
+      });
+    },
   };
 }
 

@@ -1384,13 +1384,20 @@ export class ThreadNavigator {
           && [...new Set(feed?.turns?.values?.() || [])].some((v) => {
             const id = v?.key || v?.taskId;
             return Boolean(id)
+              && id !== '__sys__'
+              && !String(id).startsWith('pending:')
               && !snapshotIds.has(id)
               && (Number(v.lastSeq) || 0) > latestSeq;
           }),
         );
         const fromCache = Boolean(meta?.fromCache);
         const rewound = !retired && (
-          (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
+          (
+            sameEpoch
+            && latestSeq > 0
+            && prevHistSeq > latestSeq
+            && latestSeq < baseSeqAtRequest
+          )
           || (
             !fromCache
             && latestSeq > 0

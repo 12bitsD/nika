@@ -4920,3 +4920,160 @@ process.stdout.write(JSON.stringify({
     assert out["replaced"] is True
     assert out["lastSeq"] == 520
     assert out["hasT2"] is False
+
+
+def test_rewind_response_triggers_reload_and_is_not_a_user_line() -> None:
+    """R16-1: /rewind returns {ok, rewind:true, text}; client must not render
+    it as an optimistic user line and must invalidate cache + reload history."""
+    out = _run_node(
+        _HARNESS
+        + f"""
+import {{ ComposerController }} from '{_STATIC}composer.js';
+import {{ createComposerHooks }} from '{_STATIC}wiring.js';
+"""
+        + """
+const sent = [];
+const rewinds = [];
+const fakeThis = {
+  failedRequestIds: new Map(),
+  attachmentsFor: () => [],
+  setAttachments: () => {},
+  renderAtts: () => {},
+  hooks: {
+    currentThread: () => TK,
+    onSent: (...a) => sent.push(a),
+    onRewind: (o) => rewinds.push(o),
+    notify: () => {},
+    threadRow: () => null,
+  },
+};
+ComposerController.prototype.afterSend.call(fakeThis, {
+  threadKey: TK, isCurrent: () => true, text: '/rewind 2', atts: [],
+  data: { ok: true, rewind: true, text: '已回退 2 轮' },
+});
+// Wiring hook: invalidates cache, appends system notice, reloads current.
+const calls = [];
+const fakeApp = {
+  session: { cache: { invalidate: (tk) => calls.push(['invalidate', tk]) } },
+  nav: { reloadCurrent: () => { calls.push(['reload']); return Promise.resolve(); } },
+  feed: { appendSystem: (t, ...rest) => calls.push(['sys', t]) },
+  agentBar: { activeSessionId: () => 's1', focus: 'main' },
+  composer: { specialist: 'main' },
+};
+const hooks = createComposerHooks(fakeApp);
+hooks.onRewind({ threadKey: TK, text: '已回退 2 轮' });
+await Promise.resolve();
+process.stdout.write(JSON.stringify({ sent: sent.length, rewinds, calls }));
+"""
+    )
+    assert out["sent"] == 0
+    assert len(out["rewinds"]) == 1
+    assert out["rewinds"][0]["text"] == "已回退 2 轮"
+    assert ["invalidate", "web:test"] in out["calls"] or any(
+        c[0] == "invalidate" for c in out["calls"]
+    )
+    assert any(c[0] == "reload" for c in out["calls"])
+    assert any(c[0] == "sys" for c in out["calls"])
+
+
+def test_out_of_order_history_response_does_not_trigger_reset() -> None:
+    """R16-2: two concurrent openHistory calls must not run; a stale older
+    response arriving after a newer one must not trigger same-epoch rewind."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E0');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E0', latest_seq: 500, turns: [t1], events: [] });
+await p0;
+await settle();
+const p1 = w.nav.reloadCurrent();
+await settle();
+const before = w.pendingHist.length;
+// Second concurrent openHistory on the same ctx must be ignored in flight.
+void w.session.openHistory(w.session._ctx, true);
+await settle();
+const after = w.pendingHist.length;
+const view = w.feed.turns.get('T1');
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E0', latest_seq: 560,
+  turns: [{ ...t1, last_seq: 560 }], events: [],
+});
+await p1;
+await settle();
+// Stale response with older head/lower baseline arrives late.
+const h = w.nav.sessionHandlers();
+h.onHistory({ ...HIST, epoch: 'E0', latest_seq: 500, turns: [t1], events: [] }, { revalidate: true }, 500);
+await settle();
+process.stdout.write(JSON.stringify({
+  before, after,
+  sameView: w.feed.turns.get('T1') === view,
+  domReady: w.feed.domReady,
+}));
+"""
+    )
+    assert out["before"] == out["after"]
+    assert out["sameView"] is True
+    assert out["domReady"] is True
+
+
+def test_in_place_apply_history_preserves_reading_anchor() -> None:
+    """R16-3: in-place applyHistory with preserveScroll while reading must
+    capture/restore the scroll anchor (like reconcileHistory)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const feedEl = w.feed.feedEl;
+feedEl.clientHeight = 400;
+feedEl.scrollHeight = 2000;
+feedEl.scrollTop = 180;
+w.feed.scroller.unpin();
+let captured = 0;
+let restored = 0;
+w.feed.scroller.captureAnchor = () => { captured += 1; return { el: feedEl, top: 180 }; };
+w.feed.scroller.restoreAnchor = () => { restored += 1; };
+w.feed.applyHistory([], [], { preserveScroll: true });
+process.stdout.write(JSON.stringify({ captured, restored }));
+"""
+    )
+    assert out["captured"] == 1
+    assert out["restored"] == 1
+
+
+def test_sys_turn_does_not_mask_same_epoch_rewind_guard() -> None:
+    """R16-4: SYS_TURN (__sys__) advanced by a notice/title event must not
+    count as a dropped real turn for same-epoch rewind detection."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E0');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E0', latest_seq: 500, turns: [t1], events: [] });
+await p0;
+await settle();
+const view = w.feed.turns.get('T1');
+w.feed.applyEvent({ seq: 560, kind: 'state_sync', task_id: '', payload: { state: 'notice', text: 'tick' } });
+const h = w.nav.sessionHandlers();
+h.onHistory({ ...HIST, epoch: 'E0', latest_seq: 520, turns: [t1], events: [] }, { revalidate: true }, 540);
+await settle();
+process.stdout.write(JSON.stringify({
+  sameView: w.feed.turns.get('T1') === view,
+  domReady: w.feed.domReady,
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["domReady"] is True

@@ -1066,6 +1066,13 @@ export class ComposerController {
     }
     const fallback = text || atts.map((a) => a.filename).join(', ');
     const label = data.text || fallback;
+    if (data.rewind === true) {
+      // /rewind reply is a server receipt, not a user message: keep it out of
+      // user bubbles and force a clean history reload.
+      this.renderAtts(threadKey);
+      this.hooks.onRewind?.({ threadKey, text: data.text || label });
+      return;
+    }
     this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
       queued: Boolean(data.queued),
       sendMode,

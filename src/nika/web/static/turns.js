@@ -1143,6 +1143,12 @@ export class FeedView {
     const prevBackfillOpen = this.backfillOpen;
     const prevPreKeys = this._preHistoryKeys;
     const prevApprovalSig = this._approvalSig;
+    // In-place background refresh while reading: capture the viewport anchor
+    // before mutating/pruning DOM so the reader's scroll position stays put.
+    const preserveAnchor = Boolean(meta.preserveScroll) && !meta.prepend
+      && !this.scroller.pinned
+      ? this.scroller.captureAnchor?.()
+      : null;
     // Per-view watermark captured before replay starts (local to this replay;
     // zero persistent instance fields).
     const preSeqs = new Map();
@@ -1211,6 +1217,9 @@ export class FeedView {
       this.finishHistory(
         meta.preserveScroll, meta.dispatchTasks, historicalOnly,
       );
+      if (preserveAnchor) {
+        this.scroller.restoreAnchor?.(preserveAnchor, { settle: false });
+      }
     }
   }
 

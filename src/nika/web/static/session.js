@@ -4,6 +4,8 @@ import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
 const MAX_SSE_RECONNECT_MS = 15000;
+// Per-context guard so retries cannot dispatch concurrent /history fetches.
+const inFlightHistoryCtxs = new WeakSet();
 const MAX_RETRY_MS = 30000;
 const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
@@ -363,6 +365,18 @@ export class ThreadSession {
   }
 
   async openHistory(ctx, isRetry) {
+    if (inFlightHistoryCtxs.has(ctx)) {
+      return;
+    }
+    inFlightHistoryCtxs.add(ctx);
+    try {
+      return await this._openHistory(ctx, isRetry);
+    } finally {
+      inFlightHistoryCtxs.delete(ctx);
+    }
+  }
+
+  async _openHistory(ctx, isRetry) {
     const requestBaseSeq = Number(ctx.handlers.requestBaseSeq?.())
       || Number(this.lastSeq) || 0;
     // Snapshot the cursor right after a cache render (before the network
