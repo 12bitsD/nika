@@ -215,8 +215,8 @@ class _EventCompactor:
         if not attempt:
             # Legacy frames without attempt: bind to the latest attempt seen
             # for this (task, step) in state or tool steps.
-            seen_attempts = [
-                k[2]
+            seen_attempts: list[int] = [
+                int(k[2])
                 for k in (*self.state_steps.keys(), *self.tool_steps.keys())
                 if k[0] == ev.task_id and k[1] == snum and k[2]
             ]
