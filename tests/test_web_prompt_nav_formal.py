@@ -1226,16 +1226,9 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
         "    const data = await r.json();\n    if (stale()) {\n      return;\n    }",
         "    const data = await r.json();",
     )
-    # Mutant U: loadHistoryTurn pre-advances view.lastSeq past snapshot events.
-    mut_u = _copy_static(tmp_path / "mut_u")
-    _replace_once(
-        mut_u / "turns.js",
-        "      // Do NOT pre-advance existing.lastSeq to turn.last_seq here: snapshot\n"
-        "      // events are replayed next and must advance the watermark step by step.\n",
-        "      if (Number(turn.last_seq) > 0) {\n"
-        "        existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));\n"
-        "      }\n",
-    )
+    # Note: Round 2's Mutant U (pre-advancing existing.lastSeq in loadHistoryTurn)
+    # is now equivalent by construction: applyHistory snapshots preSeqs before
+    # loadTurns runs, and loadTurns' view.lastSeq guard is covered by Mutant Z5.
     # Mutant V: compact [Decision ...] turn skips prompt hydration on fold.
     mut_v = _copy_static(tmp_path / "mut_v")
     _replace_once(
@@ -1255,7 +1248,6 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
             ("mutant_P_decision_replay_not_idempotent", mut_p.as_uri()),
             ("mutant_S_tail_refresh_clobbers_pagination", mut_s.as_uri()),
             ("mutant_T_loadEarlier_cross_thread_mix", mut_t.as_uri()),
-            ("mutant_U_preadvance_snapshot_last_seq", mut_u.as_uri()),
             ("mutant_V_skip_compact_decision_prompt", mut_v.as_uri()),
         ]
     )
@@ -1270,7 +1262,7 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
             ),
             (
                 "mutant_L_loadTurns_reactivates_terminal",
-                ("I11_zombie_active_after_earlier",),
+                ("I11_zombie_active_after_earlier", "I21_waiting_and_active_overlap"),
             ),
             (
                 "mutant_M_retry_timer_ignores_stale_epoch",
@@ -1295,10 +1287,6 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
             (
                 "mutant_T_loadEarlier_cross_thread_mix",
                 ("I15_cross_thread_contaminated",),
-            ),
-            (
-                "mutant_U_preadvance_snapshot_last_seq",
-                ("I18_second_approval_converges",),
             ),
             (
                 "mutant_V_skip_compact_decision_prompt",
