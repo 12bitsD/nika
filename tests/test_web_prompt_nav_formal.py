@@ -2114,8 +2114,13 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
     mut_w2 = _copy_static(tmp_path / "mut_w2")
     _replace_once(
         mut_w2 / "turn_view.js",
-        "    const candidates = [stepPrefix, currentStepText, raw, full];",
-        "    const candidates = [stepPrefix, currentStepText, raw];",
+        "      const sealedFull = this._segments.length ? full : '';",
+        "      const sealedFull = '';",
+    )
+    _replace_once(
+        mut_w2 / "turn_view.js",
+        "      candidates = [raw, full];",
+        "      candidates = [raw];",
     )
     # Mutant W3: terminal views drop late steered echoes during replay.
     mut_w3 = _copy_static(tmp_path / "mut_w3")
