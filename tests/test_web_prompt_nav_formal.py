@@ -113,7 +113,7 @@ async function runVariant(label, staticDir) {
   globalThis.history = { replaceState() {} };
   globalThis.location = { hash: '#web:A' };
 
-  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, lateSteerD1 = false, retryD1 = false, headSeq = 45 } = {}) {
+  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, lateSteerD1 = false, retryD1 = false, foldD1 = false, headSeq = 45 } = {}) {
     const u = {
       task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress',
       status: finished ? 'done' : 'running', prompt: 'hi from user', sender: 'user', sender_specialist: '',
@@ -212,6 +212,12 @@ async function runVariant(label, staticDir) {
     if (!forked) turns.push(d2);
     if (full && !forked) {
       turns.push({
+        task_id: 'U0', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+        status: 'done', prompt: 'same second older', sender: 'user', sender_specialist: '',
+        created_at: '2026-12-16T16:41:38Z', updated_at: '2026-12-16T16:41:38Z',
+        completed_at: '2026-12-16T16:41:38Z', parent_task_id: '', first_seq: 20, last_seq: 24,
+      });
+      turns.push({
         task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'consult',
         status: 'done', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval',
         created_at: '2026-12-16T16:40:10Z', updated_at: '2026-12-16T16:40:12Z',
@@ -223,9 +229,27 @@ async function runVariant(label, staticDir) {
       );
       if (!finished && !retryD1) {
         events.push(
-          { seq: 545, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:30Z', payload: { step: 1, delta: 'OK' } },
-          { seq: 546, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:31Z', payload: { step: 2, delta: 'OK, next', first_seq: 546 } },
+          { seq: 545, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:30Z', payload: { step: 1, attempt: 1, delta: 'OK' } },
+          { seq: 546, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:31Z', payload: { step: 2, attempt: 1, delta: 'OK, next', first_seq: 546 } },
         );
+        if (reapproved) {
+          events.pop();
+          events.push(
+            { seq: 546, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:31Z', payload: { step: 2, attempt: 1, delta: 'OK, ne', first_seq: 546 } },
+            { seq: 547, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:32Z', payload: { step: 2, attempt: 1, delta: 'OK\n\nOK, next done', first_seq: 545 } },
+          );
+        }
+      }
+      if (foldD1 && !finished) {
+        d1.status = 'done';
+        d1.last_seq = 570;
+        turns.push({
+          task_id: 'D3', session_id: 'S_tt', specialist: 'top_talent', kind: 'ingress',
+          status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
+          sender_specialist: '', parent_task_id: 'D1',
+          created_at: '2026-12-16T16:43:30Z', updated_at: '2026-12-16T16:43:31Z',
+          first_seq: 571, last_seq: 572,
+        });
       }
       if (finished) {
         events.push(
@@ -260,7 +284,7 @@ async function runVariant(label, staticDir) {
         forked ? 560 : (finished ? 555 : 534),
         reapproved && !finished ? 540 : 0,
         resumed ? (finished ? 548 : 543) : 0,
-        retryD1 ? 570 : (lateSteerD1 ? 522 : 0),
+        retryD1 ? 570 : (foldD1 ? 572 : (lateSteerD1 ? 522 : 0)),
         headSeq,
       );
     return {
@@ -305,6 +329,11 @@ async function runVariant(label, staticDir) {
     let lateSteerD1Served = false;
     let retryD1Served = false;
     let d2ErrReplayed = false;
+    let u0Rendered = false;
+    let d1ReconciledLate = false;
+    let serverFoldD1 = false;
+    let d1FoldServed = false;
+    let d2DeltasServed = false;
     let d1LiveSeq = 0;
     let d2LiveSeq = 0;
     let u2DecidedLive = false;
@@ -348,6 +377,7 @@ async function runVariant(label, staticDir) {
         finished: serverFinished, forked: serverForked,
         reapproved: serverReapproved, resumed: serverResumed,
         lateSteerD1: serverLateSteerD1, retryD1: serverRetryD1,
+        foldD1: serverFoldD1,
         // Stuck retired-epoch server: keeps serving E0 until server_catchup.
         epoch: serverCaughtUp ? 'E1' : 'E0',
         releaseJson: null,
@@ -475,6 +505,7 @@ async function runVariant(label, staticDir) {
       };
       if (type === 'open' || type === 'switch_back' || type === 'switch_other') {
         userReading = false;
+        u0Rendered = false;
         resetViewOracle();
         const target = type === 'switch_other' ? 'web:B' : 'web:A';
         coldWindowPending = target === 'web:A';
@@ -502,6 +533,17 @@ async function runVariant(label, staticDir) {
       } else if (type === 'server_retry_d1') {
         serverRetryD1 = true;
         serverHeadSeq = Math.max(serverHeadSeq, 570);
+      } else if (type === 'server_fold_d1') {
+        serverFoldD1 = true;
+        serverHeadSeq = Math.max(serverHeadSeq, 572);
+      } else if (type === 'reconcile_late_d1') {
+        d1ReconciledLate = true;
+        const lateSeq = (Number(feed.turns.get('D1')?.lastSeq) || 520) + 1;
+        feed.reconcileHistory({
+          latest_seq: lateSeq,
+          turns: [{ task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'dispatch', status: 'done', prompt: 'task top_talent', first_seq: 30, last_seq: lateSeq }],
+          events: [{ seq: lateSeq, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'state_sync', payload: { state: 'steered', text: 'reconciled steer' } }],
+        }, {});
       } else if (type === 'sse_replay_d2_err') {
         d2ErrReplayed = true;
         feed.applyEvent({
@@ -636,6 +678,7 @@ async function runVariant(label, staticDir) {
               steered: u2Steered, headSeq: serverHeadSeq,
               lateSteerD1: f.lateSteerD1 && !f.finished,
               retryD1: f.retryD1 && !f.finished,
+              foldD1: f.foldD1 && !f.finished && !f.forked,
             });
           if (!isB && !f.full && d1SettledLive) {
             d.latest_seq = Math.max(d.latest_seq, 520);
@@ -658,6 +701,9 @@ async function runVariant(label, staticDir) {
             }
             if (f.full) {
               uInHistory = true;
+              if (!f.forked && feed.turns.has('U0')) u0Rendered = true;
+              if (f.foldD1 && !f.finished && !f.forked) d1FoldServed = true;
+              if (!f.forked && !f.finished && !f.retryD1 && feed.turns.has('D2')) d2DeltasServed = true;
               if (f.lateSteerD1 && !f.finished && feed.turns.has('D1')) lateSteerD1Served = true;
               if (f.retryD1 && !f.finished && feed.turns.has('D1')) retryD1Served = true;
               if (f.reapproved) reapproveServed = true;
@@ -876,8 +922,8 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I25_sealed_delta_aligned';
       } else if (
-        !onB && uInHistory && !serverFinished && !serverForked && !retryD1Served
-        && (Number(feed.historyMeta?.latestSeq) || 0) >= 546 && feed.turns.has('D2')
+        !onB && d2DeltasServed && !serverFinished && !serverForked && !retryD1Served
+        && (feed.turns.get('D2')?.userInputs?.length || 0) > 0
         && !(feed.turns.get('D2').composeText() || '').includes('OK\n\nOK, next')
       ) {
         violation = 'I26_cross_step_prefix_preserved';
@@ -887,10 +933,32 @@ async function runVariant(label, staticDir) {
         && !promptNav.peerItems.some((it) => String(it.input.text).includes('consult prompt'))
       ) {
         violation = 'I27_consult_peer_indexed';
+      } else if (!onB && u0Rendered && !serverForked && !feed.turns.has('U0')) {
+        violation = 'I28_same_second_page_kept';
+      } else if (
+        !onB && d1FoldServed && agentBar.focus === 'main' && feed.turns.has('D1')
+        && feed.isTurnVisible(feed.turns.get('D1'))
+        && !promptNav.peerItems.some((it) => String(it.input.text).includes('task top_talent'))
+      ) {
+        violation = 'I29_dispatch_peer_nav_kept';
+      } else if (
+        !onB && d1ReconciledLate && !serverRetryD1
+        && !d1?.userInputs?.some((i) => i.isSteer && i.text === 'reconciled steer')
+      ) {
+        violation = 'I30_reconcile_terminal_late_events';
+      } else if (
+        !onB && reapproveServed && !serverFinished && !serverForked && feed.turns.has('D2')
+        && (() => {
+          const txt = feed.turns.get('D2').composeText() || '';
+          return txt.includes('neOK') || !txt.includes('OK\n\nOK, next done');
+        })()
+      ) {
+        violation = 'I31_multistep_first_seq_aligned';
       } else if (
         !onB && quiescent && uInHistory && agentBar.focus === 'main'
         && (!vis || !inNav || cnt !== String(
-          2 + (resumeServed ? 1 : 0) + (u2?.userInputs.some((i) => i.isSteer) ? 1 : 0),
+          2 + (feed.turns.has('U0') ? 1 : 0) + (resumeServed ? 1 : 0)
+          + (u2?.userInputs.some((i) => i.isSteer) ? 1 : 0),
         ))
       ) {
         violation = 'I2_rail_inconsistent';
@@ -950,7 +1018,8 @@ async function runVariant(label, staticDir) {
         serverHeadSeq > 45 ? 1 : 0, u2Steered ? 1 : 0,
         serverLateSteerD1 ? 1 : 0, serverRetryD1 ? 1 : 0,
         lateSteerD1Served ? 1 : 0, retryD1Served ? 1 : 0,
-        d2ErrReplayed ? 1 : 0,
+        d2ErrReplayed ? 1 : 0, u0Rendered ? 1 : 0, d1ReconciledLate ? 1 : 0,
+        serverFoldD1 ? 1 : 0, d1FoldServed ? 1 : 0,
         timerKind, Math.min(session.retryFailures, 6),
         Math.min(historyRequests, 2),
       ]);
@@ -994,6 +1063,12 @@ async function runVariant(label, staticDir) {
       }
       if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
         acts.push(['sse_replay_d2_err']);
+      }
+      if (onA && d1SettledLive && !serverRetryD1 && !d1ReconciledLate) {
+        acts.push(['reconcile_late_d1']);
+      }
+      if (onA && uInHistory && !serverFinished && !serverFoldD1 && !serverForked) {
+        acts.push(['server_fold_d1']);
       }
       if (
         onA && d1SettledLive && !serverFinished && !serverLateSteerD1
@@ -2252,5 +2327,66 @@ def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
             ("mutant_V2_cross_step_prefix_strip", ("I26_cross_step_prefix_preserved",)),
             ("mutant_V3_no_history_seq_dedup", ("I20_idempotent_replay",)),
             ("mutant_V4_nav_ignores_peer_lines", ("I27_consult_peer_indexed",)),
+        ),
+    )
+
+
+def test_real_modules_bfs_round7_compaction_fold_window_mutants_killed(
+    tmp_path: Path,
+) -> None:
+    # Mutant X1: alignReplayDelta ignores whole-turn candidates on first_seq blocks.
+    mut_x1 = _copy_static(tmp_path / "mut_x1")
+    _replace_once(
+        mut_x1 / "turn_view.js",
+        "      wholeTurnCandidates = [raw, full];",
+        "      wholeTurnCandidates = [];",
+    )
+    # Mutant X2: reconcileHistory drops steered/attachments on terminal views.
+    mut_x2 = _copy_static(tmp_path / "mut_x2")
+    _replace_once(
+        mut_x2 / "turns.js",
+        "        if (view?.terminal && !isTerminalReplayEventAllowed(ev)) {",
+        "        if (view?.terminal && ev.kind !== 'final' && ev.kind !== 'need_decision') {",
+    )
+    # Mutant X3: dispatch card peer nav depends on mutable view.source.role.
+    mut_x3 = _copy_static(tmp_path / "mut_x3")
+    _replace_once(
+        mut_x3 / "prompt_nav.js",
+        "      if (card?.root) {",
+        "      if (card?.root && entrySourceRole(view, null) === 'peer') {",
+    )
+    _replace_once(
+        mut_x3 / "turn_view.js",
+        "        role: keepPeerRole ? 'peer' : next.role,",
+        "        role: next.role,",
+    )
+    # Mutant X4: snapshot window start ignores same-second first_seq tie-break.
+    mut_x4 = _copy_static(tmp_path / "mut_x4")
+    _replace_once(
+        mut_x4 / "turns.js",
+        "      if (view.createdAt < snapCreated) {\n        return true;\n      }",
+        "      return view.createdAt < snapCreated;",
+    )
+
+    results = _run_real_bfs(
+        [
+            ("production", STATIC_URI.rstrip("/")),
+            ("mutant_X1_no_first_seq_whole_turn_align", mut_x1.as_uri()),
+            ("mutant_X2_reconcile_drops_terminal_steer", mut_x2.as_uri()),
+            ("mutant_X3_dispatch_peer_nav_lost_on_fold", mut_x3.as_uri()),
+            ("mutant_X4_same_second_window_prunes", mut_x4.as_uri()),
+        ]
+    )
+    by_label = {r["label"]: r for r in results}
+    assert by_label["production"]["violatingStates"] == 0, by_label["production"][
+        "shortestCounterexample"
+    ]
+    _assert_mutants_killed(
+        by_label,
+        (
+            ("mutant_X1_no_first_seq_whole_turn_align", ("I31_multistep_first_seq_aligned",)),
+            ("mutant_X2_reconcile_drops_terminal_steer", ("I30_reconcile_terminal_late_events",)),
+            ("mutant_X3_dispatch_peer_nav_lost_on_fold", ("I29_dispatch_peer_nav_kept",)),
+            ("mutant_X4_same_second_window_prunes", ("I28_same_second_page_kept",)),
         ),
     )
