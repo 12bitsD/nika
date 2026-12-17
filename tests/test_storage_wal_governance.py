@@ -34,6 +34,13 @@ def _wal_size(db: Path) -> int:
     return wal.stat().st_size if wal.exists() else 0
 
 
+def _move_db_files(db: Path, dest: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        src = f"{db}{suffix}"
+        if os.path.exists(src):
+            os.replace(src, dest / f"nika.db{suffix}")
+
+
 def _copy_db_files(db: Path, dest: Path) -> None:
     for suffix in ("", "-wal", "-shm"):
         src = f"{db}{suffix}"
@@ -141,32 +148,29 @@ async def test_checkpoint_wal_truncates_frames_and_reports_counts(
         await ledger.close()
 
 
-async def test_periodic_checkpoint_bounds_wal_without_readers(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_sqlite_autocheckpoint_bounds_wal_without_readers(
+    tmp_path: Path,
 ) -> None:
-    calls: list[str] = []
-    real = NikaLedger._wal_checkpoint_locked
-
-    def _recording(
-        self: NikaLedger, mode: str
-    ) -> tuple[int, int, int]:
-        calls.append(mode)
-        return real(self, mode)
-
-    monkeypatch.setattr(NikaLedger, "_wal_checkpoint_locked", _recording)
-    monkeypatch.setattr(db_mod, "_WAL_CHECKPOINT_EVERY_WRITES", 8)
     db = tmp_path / "nika.db"
     ledger = NikaLedger(db)
     try:
+        pages = ledger._conn.execute(
+            "PRAGMA wal_autocheckpoint"
+        ).fetchone()
+        assert pages is not None and int(pages[0]) == db_mod.WAL_AUTOCHECKPOINT_PAGES
         _seed_thread(ledger, "web:periodic")
-        for _ in range(24):
-            await _append_events(ledger, "web:periodic", 8, payload_bytes=1024)
-        assert calls.count("PASSIVE") >= 3, calls
+        for _ in range(12):
+            await _append_events(
+                ledger, "web:periodic", 8, payload_bytes=4096
+            )
+        # The writer must not run checkpoints inside its own lock; SQLite's
+        # autocheckpoint keeps the WAL bounded on COMMIT instead.
         busy, log_frames, done_frames = await ledger.checkpoint_wal(
             mode="PASSIVE"
         )
         assert busy == 0
         assert log_frames == done_frames
+        assert log_frames <= db_mod.WAL_AUTOCHECKPOINT_PAGES * 2
     finally:
         await ledger.close()
 
@@ -325,15 +329,19 @@ async def test_prune_script_cli_dry_run_then_apply(tmp_path: Path) -> None:
     finally:
         await ledger.close()
 
-    def _run(*args: str) -> subprocess.CompletedProcess[str]:
+    def _run(
+        *args: str, env_extra: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
         env["PYTHONPATH"] = f"{_REPO_ROOT / 'src'}:{env.get('PYTHONPATH', '')}"
+        env.pop("NIKA_DB_PATH", None)
+        env.pop("NIKA_HOME", None)
+        if env_extra:
+            env.update(env_extra)
         return subprocess.run(
             [
                 sys.executable,
                 str(_REPO_ROOT / "scripts" / "prune_output_events.py"),
-                "--db",
-                str(db),
                 "--retention-days",
                 "7",
                 *args,
@@ -345,13 +353,27 @@ async def test_prune_script_cli_dry_run_then_apply(tmp_path: Path) -> None:
             check=False,
         )
 
-    dry = _run("--dry-run")
+    # Default DB resolution: NIKA_DB_PATH, else NIKA_HOME / nika.db.
+    via_env = _run("--dry-run", env_extra={"NIKA_DB_PATH": str(db)})
+    assert via_env.returncode == 0, via_env.stderr
+    assert "eligible=5" in via_env.stdout, via_env.stdout
+
+    home = tmp_path / "envhome"
+    home.mkdir()
+    await asyncio.to_thread(_move_db_files, db, home)
+    db = home / "nika.db"
+    via_home = _run("--dry-run", env_extra={"NIKA_HOME": str(home)})
+    assert via_home.returncode == 0, via_home.stderr
+    assert "eligible=5" in via_home.stdout, via_home.stdout
+
+    dry = _run("--db", str(db), "--dry-run")
     assert dry.returncode == 0, dry.stderr
     assert "eligible=5" in dry.stdout, dry.stdout
 
-    applied = _run()
+    applied = _run("--db", str(db), "--vacuum")
     assert applied.returncode == 0, applied.stderr
     assert "deleted=5" in applied.stdout, applied.stdout
+    assert "vacuum=ok" in applied.stdout, applied.stdout
 
     conn = sqlite3.connect(db)
     try:

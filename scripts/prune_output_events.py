@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,7 +20,18 @@ from pathlib import Path
 from nika.config import DEFAULT_OUTPUT_EVENTS_RETENTION_DAYS
 from nika.storage.db import NikaLedger
 
-DEFAULT_DB_PATH = Path("~/.nika/nika.storage.db")
+
+def default_db_path() -> Path:
+    """Resolve the ledger DB: NIKA_DB_PATH, then NIKA_HOME or ~/.nika."""
+    explicit = os.environ.get("NIKA_DB_PATH", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    home = Path(os.environ.get("NIKA_HOME", "~/.nika")).expanduser()
+    for name in ("nika.db", "nika.storage.db"):
+        candidate = home / name
+        if candidate.is_file():
+            return candidate
+    return home / "nika.db"
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -28,8 +41,11 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--db",
         type=Path,
-        default=DEFAULT_DB_PATH,
-        help="Path to nika.storage.db (default: ~/.nika/nika.storage.db)",
+        default=None,
+        help=(
+            "Path to the Nika ledger DB (default: $NIKA_DB_PATH, else "
+            "$NIKA_HOME or ~/.nika with nika.db / nika.storage.db)"
+        ),
     )
     parser.add_argument(
         "--retention-days",
@@ -50,11 +66,28 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--batch-size", type=int, default=5_000)
     parser.add_argument("--max-batches", type=int, default=200)
+    parser.add_argument(
+        "--vacuum",
+        action="store_true",
+        help=(
+            "Run VACUUM after pruning to shrink the main DB file (needs "
+            "roughly 2x free disk space and blocks writers; not part of "
+            "hourly maintenance)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
+def _vacuum(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        conn.execute("VACUUM")
+    finally:
+        conn.close()
+
+
 async def _run(args: argparse.Namespace) -> int:
-    db_path = args.db.expanduser()
+    db_path = (args.db or default_db_path()).expanduser()
     if not db_path.is_file():
         print(f"error: database not found: {db_path}", file=sys.stderr)
         return 1
@@ -76,10 +109,19 @@ async def _run(args: argparse.Namespace) -> int:
         )
     finally:
         await ledger.close()
+    vacuum_note = ""
+    if args.vacuum and not report.dry_run:
+        print(
+            "vacuum: rewriting the database file (needs 2x disk space)",
+            file=sys.stderr,
+        )
+        await asyncio.to_thread(_vacuum, db_path)
+        vacuum_note = " vacuum=ok"
     if report.dry_run:
         print(
             f"dry-run: eligible={report.deleted} "
-            f"threads={len(report.threads)} cutoff={report.cutoff}"
+            f"threads={len(report.threads)} cutoff={report.cutoff} "
+            f"db={db_path}"
         )
     else:
         archive_note = (
@@ -88,7 +130,8 @@ async def _run(args: argparse.Namespace) -> int:
         print(
             f"deleted={report.deleted} archived={report.archived} "
             f"threads={len(report.threads)} truncated={report.truncated} "
-            f"cutoff={report.cutoff}{archive_note}"
+            f"cutoff={report.cutoff} db={db_path}"
+            f"{archive_note}{vacuum_note}"
         )
     return 0
 

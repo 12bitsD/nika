@@ -945,8 +945,9 @@ def _undreamed_session_refs(
 
 
 _READ_POOL_SIZE = 4
-# PASSIVE checkpoint cadence on the writer (write transactions between runs).
-_WAL_CHECKPOINT_EVERY_WRITES = 256
+# SQLite checkpoints the WAL itself every this many pages after COMMIT; we
+# only add an explicit TRUNCATE in idle housekeeping for large WAL files.
+WAL_AUTOCHECKPOINT_PAGES = 256
 # Hourly housekeeping only pays for a blocking TRUNCATE above this size.
 WAL_TRUNCATE_THRESHOLD_BYTES = 64 * 1024 * 1024
 _TERMINAL_TASK_STATUSES = ("done", "failed", "interrupted", "blocked")
@@ -990,7 +991,6 @@ class NikaLedger:
         self._read_closed = False
         self._daily_cost_cache: dict[str, float] = {}
         self._dirty_terminal_tasks: set[tuple[str, str]] = set()
-        self._writes_since_checkpoint = 0
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
             with suppress(OSError):
@@ -1008,7 +1008,7 @@ class NikaLedger:
                 # replayable from the WAL on next open.
                 self._conn.execute("PRAGMA synchronous=NORMAL")
                 self._conn.execute(
-                    f"PRAGMA wal_autocheckpoint={_WAL_CHECKPOINT_EVERY_WRITES}"
+                    f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}"
                 )
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._conn.execute("PRAGMA busy_timeout=5000")
@@ -1087,16 +1087,6 @@ class NikaLedger:
         return await self._locked(
             lambda: self._wal_checkpoint_locked(normalized)
         )
-
-    def _maybe_checkpoint_locked(self) -> None:
-        self._writes_since_checkpoint += 1
-        if self._writes_since_checkpoint < _WAL_CHECKPOINT_EVERY_WRITES:
-            return
-        self._writes_since_checkpoint = 0
-        try:
-            self._wal_checkpoint_locked("PASSIVE")
-        except sqlite3.Error as exc:  # never fail a committed write
-            logger.warning("WAL checkpoint after commit failed: %s", exc)
 
     def _secure_db_files(self) -> None:
         if str(self.path) == ":memory:":
@@ -1218,7 +1208,6 @@ class NikaLedger:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
-            self._maybe_checkpoint_locked()
             self._secure_db_files_after_commit()
 
     def _is_closed_for_caller(self) -> bool:
