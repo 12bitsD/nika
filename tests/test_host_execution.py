@@ -1880,7 +1880,9 @@ def test_workspace_grep_skips_files_over_two_mib(tmp_path: Path) -> None:
     oversized = tmp_path / "oversized.txt"
     oversized.write_bytes(b"x" * (2 * 1024 * 1024) + b"needle")
     result = workspace_module._run_grep_sync(tmp_path, "needle")
-    assert result.content == "No matches for pattern: needle"
+    assert result.content.startswith("No matches for pattern: needle")
+    assert "oversized.txt" in result.content
+    assert "skipped_large_files" in result.content
 
 
 def test_workspace_grep_stops_reading_after_sixty_hits(
@@ -1895,14 +1897,16 @@ def test_workspace_grep_stops_reading_after_sixty_hits(
 
     def _spy_grep(
         file_path: Path, rx: re.Pattern[str], *args: Any
-    ) -> list[str]:
+    ) -> list[Any]:
         scanned.append(file_path.name)
         return original(file_path, rx, *args)
 
     monkeypatch.setattr(workspace_module, "_grep_single_file", _spy_grep)
-    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    result = workspace_module._run_grep_sync(tmp_path, "needle", limit=60)
     assert scanned == ["a.txt"]
-    assert len(result.content.splitlines()) == 60
+    hit_lines = [ln for ln in result.content.splitlines() if ":L" in ln]
+    assert len(hit_lines) == 60
+    assert "next_offset=60" in result.content
 
 
 async def test_workspace_bash_avoids_unbounded_communicate(
@@ -1926,7 +1930,10 @@ async def test_workspace_bash_avoids_unbounded_communicate(
     )
     assert isinstance(result, Completed)
     assert not result.is_error
-    assert len(result.content) == 64000
+    assert "truncated" not in result.content
+    assert "x" * 70000 in result.content
+    assert "e" * 70000 in result.content
+    assert len(result.content) > 140_000
 
 
 async def test_workspace_bash_kills_process_group_on_outer_cancellation(
@@ -2126,7 +2133,7 @@ def test_workspace_grep_skips_file_read_errors(
 
     def _skip_bad_read(
         file_path: Path, rx: re.Pattern[str], *args: Any
-    ) -> list[str]:
+    ) -> list[Any]:
         if file_path == bad:
             raise OSError("simulated unreadable file")
         return original(file_path, rx, *args)

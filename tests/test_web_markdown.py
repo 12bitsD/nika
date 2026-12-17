@@ -501,3 +501,318 @@ def test_settled_code_block_refreshes_after_language_load() -> None:
     assert out["pendingBefore"] is True
     assert out["pendingAfter"] is False
     assert out["hlAfter"] is True
+
+
+def test_chat_math_renders_boss_sentence_and_all_four_delimiters() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ hydrateMathElements }} from '{_STATIC}math_render.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const boss = '- **理论最快**：首屏速度可以做到和历史总量 $N$ 基本无关（$\\\\Theta(\\\\log N + V)$，$V$ 是眼睛看到的那一屏内容）';\n"
+        "const md = [\n"
+        "  boss,\n"
+        "  '',\n"
+        "  '行内 $E=mc^2$ 与 \\\\(a_i + b_j\\\\) 对比。',\n"
+        "  '',\n"
+        "  '$$\\\\int_0^1 x^2 \\\\,dx = \\\\frac{1}{3}$$',\n"
+        "  '',\n"
+        "  '$$\\na = 1\\n\\nb = 2\\n$$',\n"
+        "  '',\n"
+        "  '\\\\[\\n\\\\sum_{k=1}^n k = \\\\frac{n(n+1)}{2}\\n\\\\]',\n"
+        "].join('\\n');\n"
+        "const html = renderMarkdown(md);\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const spanMatches = [...html.matchAll(/<span data-md-math=\"(inline|block)\">([\\s\\S]*?)<\\/span>/g)];\n"
+        "for (const m of spanMatches) {\n"
+        "  const el = fakeDoc.createElement('span');\n"
+        "  el.setAttribute('data-md-math', m[1]);\n"
+        "  el.textContent = m[2].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');\n"
+        "  host.appendChild(el);\n"
+        "}\n"
+        "const hydrated = hydrateMathElements(host, { katex, doc: fakeDoc });\n"
+        "const modes = [];\n"
+        "const walk = (e) => {\n"
+        "  if (String(e.className || '').includes('md-math')) {\n"
+        "    modes.push({ cls: e.className, hasKatex: (e.innerHTML || '').includes('class=\"katex'), display: (e.innerHTML || '').includes('katex-display') });\n"
+        "  }\n"
+        "  (e.children || []).forEach(walk);\n"
+        "};\n"
+        "walk(host);\n"
+        "process.stdout.write(JSON.stringify({ html, hydrated, spans: spanMatches.length, modes }));"
+    )
+    assert out["spans"] == 8, out["html"]
+    assert out["hydrated"] is True
+    assert '<span data-md-math="inline">$N$</span>' in out["html"]
+    assert "$\\Theta" in out["html"]
+    assert out["modes"][0]["hasKatex"] is True
+    assert out["modes"][0]["display"] is False
+    block_modes = [m for m in out["modes"] if m["display"]]
+    assert len(block_modes) == 3, out["modes"]
+    assert all(m["cls"] == "md-math md-math-display" for m in block_modes)
+
+
+def test_chat_math_ignores_currency_code_and_escaped_dollars() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const md = [\n"
+        "  '价格 $100 和 $200，单件 $5，或 $foo 和 $bar 都不算公式。',\n"
+        "  '',\n"
+        "  '行内代码 `$x$` 与 `` `$$y$$` `` 保持原样，转义 \\\\$100 和 \\\\$x\\\\$ 也是字面量。',\n"
+        "  '',\n"
+        "  '```bash',\n"
+        "  'echo $HOME $USER',\n"
+        "  '$$',\n"
+        "  'not math',\n"
+        "  '$$',\n"
+        "  '```',\n"
+        "  '',\n"
+        "  '    indented $code$ block',\n"
+        "].join('\\n');\n"
+        "const html = renderMarkdown(md);\n"
+        "process.stdout.write(JSON.stringify({ html, mathCount: (html.match(/data-md-math=/g) || []).length }));"
+    )
+    assert out["mathCount"] == 0, out["html"]
+    for literal in ("$100", "$200", "$5", "$foo", "$bar", "$HOME"):
+        assert literal in out["html"], (literal, out["html"])
+    assert "<code>$x$</code>" in out["html"]
+    assert "<code>`$$y$$`</code>" in out["html"]
+    assert "indented $code$ block" in out["html"]
+
+
+def test_chat_math_blocks_xss_and_degrades_syntax_errors() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ hydrateMathElements }} from '{_STATIC}math_render.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const md = [\n"
+        "  '$\\\\href{javascript:alert(1)}{click}$',\n"
+        "  '',\n"
+        "  '$\\\\htmlClass{evil}{x}$',\n"
+        "  '',\n"
+        "  '$\\\\includegraphics{https://evil.example/x.png}$',\n"
+        "  '',\n"
+        "  '$\\\\url{javascript:alert(1)}$',\n"
+        "  '',\n"
+        "  '$<img src=x onerror=alert(1)>$',\n"
+        "  '',\n"
+        "  '坏公式 $\\\\frac{1}{$ 结束。',\n"
+        "].join('\\n');\n"
+        "const html = renderMarkdown(md);\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "for (const m of html.matchAll(/<span data-md-math=\"(inline|block)\">([\\s\\S]*?)<\\/span>/g)) {\n"
+        "  const el = fakeDoc.createElement('span');\n"
+        "  el.setAttribute('data-md-math', m[1]);\n"
+        "  el.textContent = m[2].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');\n"
+        "  host.appendChild(el);\n"
+        "}\n"
+        "hydrateMathElements(host, { katex, doc: fakeDoc });\n"
+        "const outHtml = host.innerHTML;\n"
+        "const outText = host.textContent;\n"
+        "const errors = [];\n"
+        "const walk = (e) => { if (e.className === 'md-math-error') errors.push(e.textContent); (e.children || []).forEach(walk); };\n"
+        "walk(host);\n"
+        "process.stdout.write(JSON.stringify({ html, outHtml, outText, errors }));"
+    )
+    for bad in (
+        "<a ", 'href="javascript:', "href='javascript:", "xlink:href",
+        "<img", "<script", 'class="evil"', "<img src=x onerror=alert(1)>",
+    ):
+        assert bad not in out["outHtml"], (bad, out["outHtml"])
+    assert len(out["errors"]) == 1, out
+    assert "公式语法错误" in out["errors"][0]
+    assert "$\\frac{1}{$" in out["errors"][0]
+
+
+def test_chat_math_lazy_loads_once_and_hydrates_stream_view() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ isKatexLoaded, loadKatex }} from '{_STATIC}math_render.js';\n"
+        "const loadedInitially = isKatexLoaded();\n"
+        "const plainHtml = renderMarkdown('价格 $100 和 $200，普通文本 `code`。');\n"
+        "const loadedAfterPlain = isKatexLoaded();\n"
+        "const host = new FakeEl('div');\n"
+        "const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "view.update('首屏与 $N$', true);\n"
+        "const p1 = loadKatex();\n"
+        "const p2 = loadKatex();\n"
+        "const samePromise = p1 === p2;\n"
+        "await p1;\n"
+        "const loadedAfterMath = isKatexLoaded();\n"
+        "view.finish('首屏与 $N$ 无关。');\n"
+        "const finalHtml = host.children.map((c) => c.innerHTML).join('');\n"
+        "view.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  loadedInitially, loadedAfterPlain, loadedAfterMath, samePromise, plainHtml, finalHtml,\n"
+        "}));"
+    )
+    assert out["loadedInitially"] is False
+    assert out["loadedAfterPlain"] is False
+    assert out["samePromise"] is True
+    assert out["loadedAfterMath"] is True
+    assert "data-md-math" not in out["plainHtml"]
+    assert '<span data-md-math="inline">$N$</span>' in out["finalHtml"]
+
+
+def test_chat_math_streaming_unclosed_delimiters_and_frontier_safety() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const full = [\n"
+        "  '前文段落 $a+b$ 结束。',\n"
+        "  '',\n"
+        "  '$$',\n"
+        "  'x = 1',\n"
+        "  '',\n"
+        "  'y = 2',\n"
+        "  '$$',\n"
+        "  '',\n"
+        "  '中间 \\\\(c+d\\\\) 与未闭合 $e+f 后续文字仍在',\n"
+        "  '下一行 $g+h$ 闭合。',\n"
+        "].join('\\n');\n"
+        "const host = new FakeEl('div');\n"
+        "const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "let sawUnclosedSwallow = false;\n"
+        "let errors = 0;\n"
+        "for (let i = 1; i <= full.length; i += 5) {\n"
+        "  const prefix = full.slice(0, i);\n"
+        "  try {\n"
+        "    view.update(prefix, true);\n"
+        "  } catch { errors++; }\n"
+        "  const htmlNow = host.children.map((c) => c.innerHTML).join('');\n"
+        "  if (htmlNow.includes('md-math-error')) sawUnclosedSwallow = true;\n"
+        "  if (prefix.endsWith('x = 1\\n\\ny') && host.children.length > 1) sawUnclosedSwallow = true;\n"
+        "}\n"
+        "view.finish(full);\n"
+        "const got = host.children.map((c) => c.innerHTML).join('');\n"
+        "const want = renderMarkdown(full);\n"
+        "view.dispose();\n"
+        "process.stdout.write(JSON.stringify({ got, want, errors, sawUnclosedSwallow }));"
+    )
+    assert out["errors"] == 0
+    assert out["sawUnclosedSwallow"] is False
+    assert out["got"] == out["want"]
+    assert 'data-md-math="block"' in out["got"]
+    assert "未闭合 $e+f 后续文字仍在" in out["got"]
+    assert '<span data-md-math="inline">$g+h$</span>' in out["got"]
+
+
+def test_chat_math_does_not_cross_code_links_or_blank_paragraphs() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const cases = {\n"
+        "  codeSpan: '$x is `a$b` and $y$',\n"
+        "  linkUrl: '$x see [a](https://e.com/$y) and $z$',\n"
+        "  strayBlock: '$$x\\n\\n正文段落保持原样。\\n\\n另一段 $$y = 1$$ 结束。',\n"
+        "  realMultiline: '$$\\na = 1\\n\\nb = 2\\n$$',\n"
+        "  trailingSpaces: '$$E=mc^2$$   \\n下行文字',\n"
+        "};\n"
+        "const out = {};\n"
+        "for (const [k, v] of Object.entries(cases)) out[k] = renderMarkdown(v);\n"
+        "process.stdout.write(JSON.stringify(out));"
+    )
+    assert "<code>a$b</code>" in out["codeSpan"], out["codeSpan"]
+    assert '<span data-md-math="inline">$y$</span>' in out["codeSpan"]
+    assert 'href="https://e.com/$y"' in out["linkUrl"], out["linkUrl"]
+    assert ">a</a>" in out["linkUrl"]
+    assert "正文段落保持原样。" in out["strayBlock"]
+    assert out["strayBlock"].count('data-md-math="block"') == 1, (
+        out["strayBlock"]
+    )
+    assert out["strayBlock"].startswith("<p>$$x</p>"), out["strayBlock"]
+    assert out["realMultiline"].startswith('<span data-md-math="block">')
+    assert out["trailingSpaces"].startswith('<span data-md-math="block">'), (
+        out["trailingSpaces"]
+    )
+
+
+def test_chat_math_clamps_oversized_tex_rules() -> None:
+    out = _run_node(
+        f"import {{ hydrateMathElements }} from '{_STATIC}math_render.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const el = fakeDoc.createElement('span');\n"
+        "el.setAttribute('data-md-math', 'inline');\n"
+        "el.textContent = '$\\\\rule[-500em]{1000em}{1000em}$';\n"
+        "host.appendChild(el);\n"
+        "hydrateMathElements(host, { katex, doc: fakeDoc });\n"
+        "const visual = host.children[0].innerHTML.replace(/<annotation[\\s\\S]*?<\\/annotation>/g, '');\n"
+        "process.stdout.write(JSON.stringify({ visual }));"
+    )
+    assert "1000em" not in out["visual"]
+    assert "border-right-width:10em" in out["visual"]
+
+
+def test_hydrate_math_elements_self_completes_after_lazy_load() -> None:
+    out = _run_node(
+        f"import {{ hydrateMathElements, isKatexLoaded }} from '{_STATIC}math_render.js';\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const el = fakeDoc.createElement('span');\n"
+        "el.setAttribute('data-md-math', 'inline');\n"
+        "el.textContent = '$N$';\n"
+        "host.appendChild(el);\n"
+        "const before = isKatexLoaded();\n"
+        "hydrateMathElements(host, { doc: fakeDoc });\n"
+        "for (let i = 0; i < 50 && host.children[0].className !== 'md-math'; i++) {\n"
+        "  await Promise.resolve();\n"
+        "}\n"
+        "await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({ before, cls: host.children[0].className, html: host.children[0].innerHTML }));"
+    )
+    assert out["before"] is False
+    assert out["cls"] == "md-math"
+    assert 'class="katex"' in out["html"]
+
+
+def test_chat_math_allows_leading_digits_but_keeps_currency_literal() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const mathCases = ['$1+1=2$', '$2^n$', '$0.5$', '$2$ 倍与 $N$ 个'];\n"
+        "const currencyCases = [\n"
+        "  '$5 and $10', '$5, $10', '$5 $10', '单件 $100',\n"
+        "  '价格 $100 和 $200', '价格 $100和$200',\n"
+        "];\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  math: mathCases.map((s) => renderMarkdown(s)),\n"
+        "  currency: currencyCases.map((s) => renderMarkdown(s)),\n"
+        "}));"
+    )
+    for html in out["math"]:
+        assert 'data-md-math="inline"' in html, html
+    assert 'data-md-math="inline">$2^n$</span>' in out["math"][1]
+    assert 'data-md-math="inline">$0.5$</span>' in out["math"][2]
+    for html in out["currency"]:
+        assert "data-md-math" not in html, html
+
+
+def test_chat_math_frontier_container_and_codespan_consistency() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const cases = {\n"
+        "  multilineCode: '`code\\n$$\\nstill code`\\n\\npara two $a$\\n\\npara three',\n"
+        "  backtickInMath: '$$\\n\\\\text{`$$`}\\n\\n后续段落 $x$\\n\\n结尾',\n"
+        "  quoteMath: '> $$\\n> a = 1\\n>\\n> b = 2\\n> $$\\n\\n后文 $z$',\n"
+        "  listMath: '- $$\\n  a = 1\\n\\n  b = 2\\n  $$\\n\\n后文 $z$',\n"
+        "  orderedListMath: '1.  $$\\n    a = 1\\n\\n    b = 2\\n    $$\\n\\n后文',\n"
+        "};\n"
+        "const res = {};\n"
+        "for (const [k, full] of Object.entries(cases)) {\n"
+        "  const host = new FakeEl('div');\n"
+        "  const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "  for (let p = 0; p < full.length; p += 3) view.update(full.slice(0, p + 3), true);\n"
+        "  view.finish(full);\n"
+        "  const got = host.children.map((c) => c.innerHTML).join('');\n"
+        "  const want = renderMarkdown(full);\n"
+        "  const settledBeforeEnd = view.stream.settledEntries.length;\n"
+        "  res[k] = { equal: got === want, got, want, settledBeforeEnd };\n"
+        "  view.dispose();\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify(res));"
+    )
+    for key, item in out.items():
+        assert item["equal"] is True, (key, item)
+    for key in ("quoteMath", "listMath", "orderedListMath"):
+        assert out[key]["got"].count('data-md-math="block"') == 1, out[key]
+    assert out["multilineCode"]["settledBeforeEnd"] >= 1, out["multilineCode"]
+    assert out["backtickInMath"]["settledBeforeEnd"] >= 1, out["backtickInMath"]

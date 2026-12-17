@@ -172,7 +172,7 @@ export function renderUsageTrendChart(daysData) {
     const hx = n > 1 ? Math.max(pad.left, cx - w / 2) : pad.left;
     const hw = n > 1 ? Math.min(w, W - pad.right - hx) : pw;
     return (
-      `<rect class="dash-hit" data-idx="${i}" data-day="${escHtml(r?.day || '')}" ` +
+      `<rect class="dash-hit" data-focus-key="chart-hit:${escHtml(r?.day || String(i))}" data-idx="${i}" data-day="${escHtml(r?.day || '')}" ` +
       `data-in="${num(r?.input_tokens)}" data-out="${num(r?.output_tokens)}" ` +
       `data-cached="${num(r?.cached_tokens)}" data-cost="${num(r?.est_cost_usd)}" ` +
       `data-x="${fmt(cx)}" data-y="${fmt(pts[i][1])}" ` +

@@ -1,3 +1,4 @@
+import { getCommandSpec } from './palette_items.js';
 import { RESERVED_SLASH_NAMES, SKILL_NAME_RE } from './slash_skills.js';
 import { AGENTS, THEMES } from './store.js';
 
@@ -51,17 +52,13 @@ export class SlashCommandRouter {
     if (name.toLowerCase() === '/rewind') {
       return false;
     }
-    const handlers = {
-      '/plan': () => this.hooks.togglePlanMode?.(),
-      '/dashboard': () => this.hooks.openDashboard?.(),
-      '/theme': () => this.theme(arg),
-      '/agent': () => this.agent(arg),
-      '/ws': () => this.workspace(arg),
-      '/model': () => this.model(arg),
-      '/compact': () => this.hooks.compactContext?.(),
-    };
-    if (handlers[name]) {
-      handlers[name]();
+    const spec = getCommandSpec(name);
+    if (spec?.argHandler) {
+      this[spec.argHandler](arg);
+      return 'handled';
+    }
+    if (spec?.directHook) {
+      this.hooks[spec.action]?.();
       return 'handled';
     }
     const found = this.hooks.slashCommands().find((c) => {
@@ -106,6 +103,10 @@ export class SlashCommandRouter {
     this.hooks.openPalette('agent');
   }
 
+  clear(arg) {
+    this.hooks.clearContext?.(arg || '');
+  }
+
   model(arg) {
     if (arg && this.hooks.switchModel) {
       this.hooks.switchModel(arg);
@@ -124,7 +125,12 @@ export class SlashCommandRouter {
       return;
     }
     if (!this.hooks.tryBindWorkspace) {
-      this.hooks.openPalette?.('workspace', { query: arg });
+      if (this.composer?.setWorkspace) {
+        this.composer.setWorkspace(arg);
+        this.hooks.notify('ws → ' + arg);
+      } else {
+        this.hooks.openPalette?.('workspace', { query: arg });
+      }
       return;
     }
     Promise.resolve(this.hooks.tryBindWorkspace(arg))

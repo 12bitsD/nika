@@ -16,6 +16,7 @@ import {
   stackedBreakdown,
 } from './dashboard_charts.js';
 import { ImSettingsController } from './im_settings.js';
+import { hydrateMathElements } from './math_render.js';
 import { createDomPurifySanitizer } from './sanitize.js';
 import { createMarkdownRenderer } from './markdown.js';
 
@@ -306,6 +307,14 @@ export class DashboardController {
     this.mdRenderer = createMarkdownRenderer({
       sanitize: (html) => sanitizeMemoryHtml(html),
     });
+    this.controlPending = new Set();
+    this.watchErrors = new Map();
+    this.tabBtnsByBox = new WeakMap();
+    this.chromeWired = new WeakSet();
+    this.lastDataSig = '';
+    this.lastRenderedView = '';
+    this.trendChartEl = null;
+    this.trendChartSig = '';
   }
 
   el(tag, cls, text) {
@@ -359,6 +368,7 @@ export class DashboardController {
       return;
     }
     this.opened = false;
+    this._cancelFilterInput();
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
@@ -403,6 +413,9 @@ export class DashboardController {
       return;
     }
     if (ev.key === 'Escape') {
+      if (ev.isComposing || ev.keyCode === 229) {
+        return;
+      }
       ev.preventDefault();
       ev.stopPropagation();
       this.close();
@@ -415,9 +428,9 @@ export class DashboardController {
     if (!sheet) {
       return;
     }
-    const focusables = sheet
-      .querySelectorAll('button, [href], input, select, [tabindex]')
-      .filter((n) => !n.disabled && n.tabIndex !== -1);
+    const focusables = Array.from(
+      sheet.querySelectorAll('button, [href], input, select, [tabindex]'),
+    ).filter((n) => !n.disabled && n.tabIndex !== -1);
     if (!focusables.length) {
       return;
     }
@@ -529,7 +542,8 @@ export class DashboardController {
           if (seq !== this.refreshSeq || (ctrl && this.abortCtrl !== ctrl)) {
             return;
           }
-          if (changed) {
+          if (changed || this.lastError) {
+            this.lastError = '';
             if (Array.isArray(this.summary?.watches)) {
               this._applyWatchPayload({ watches: this.summary.watches }, reqSeq);
             }
@@ -537,6 +551,8 @@ export class DashboardController {
               this.data = { ...this.data, usage_daily: this.summary.usage_daily };
             }
             this.renderBody({ quiet: true });
+          } else {
+            this.refreshRelativeTimes();
           }
           return;
         }
@@ -562,13 +578,17 @@ export class DashboardController {
         const vKey = this.viewKey();
         const body = this.bodyEl();
         const skipRender =
+          !this.lastError &&
           dataSig === this._lastWatchesSig &&
           vKey === this._lastViewKey &&
           Boolean(body?.children?.length);
+        this.lastError = '';
         this._lastWatchesSig = dataSig;
         this._lastViewKey = vKey;
         if (!skipRender) {
           this.renderBody({ quiet: true });
+        } else {
+          this.refreshRelativeTimes();
         }
         return;
       }
@@ -609,8 +629,20 @@ export class DashboardController {
         };
       }
       this.lastError = '';
-      this.renderChrome();
-      this.renderBody({ quiet: false });
+      const dataSig = JSON.stringify([dash, this.watches, this.imStatus || null]);
+      const body = this.bodyEl();
+      const skipRender =
+        quiet &&
+        dataSig === this.lastDataSig &&
+        this.lastRenderedView === this.viewKey() &&
+        Boolean(body?.children?.length);
+      this.lastDataSig = dataSig;
+      if (!skipRender) {
+        this.renderChrome();
+        this.renderBody({ quiet });
+      } else {
+        this.refreshRelativeTimes();
+      }
       this._lastWatchesSig = JSON.stringify([this.watches, this.imStatus || null]);
       this._lastViewKey = this.viewKey();
       void sumChanged;
@@ -629,11 +661,58 @@ export class DashboardController {
       if (err?.name === 'AbortError' || seq !== this.refreshSeq || quiet) {
         return;
       }
+      this.lastError = String(err?.message || err);
       const body = this.bodyEl();
       if (body) {
+        this.lastDataSig = '';
+        this.lastRenderedView = '';
         body.replaceChildren(
           this.el('div', 'dash-empty', '看板数据加载失败，请稍后点击刷新重试。'),
         );
+      }
+    }
+  }
+
+  viewKey() {
+    const f = this.automationFilters || {};
+    return [
+      this.isMobileView() ? 'm' : 'd',
+      this.tab,
+      this.days,
+      this.watchFilter || '',
+      f.kind || '',
+      f.status || '',
+      f.target || '',
+      f.group || '',
+      this.memorySel.kind,
+      this.memorySel.key,
+    ].join(':');
+  }
+
+  wakeLabelFor(w) {
+    return w.state === 'paused'
+      ? '已暂停，不会自动唤醒'
+      : formatNextWake(w.display_next_at || w.next_check_at);
+  }
+
+  refreshRelativeTimes() {
+    const body = this.bodyEl();
+    if (!body || (this.tab !== 'watches' && this.tab !== 'overview')) {
+      return;
+    }
+    const byId = new Map(
+      this.watches.map((w) => [String(w.watch_id || ''), w]),
+    );
+    const pool = body.querySelectorAll('[data-wake-watch]') || [];
+    for (const el of pool) {
+      const wid = el.dataset?.wakeWatch;
+      const w = wid ? byId.get(wid) : null;
+      if (!w) {
+        continue;
+      }
+      const next = (el.dataset.wakePrefix || '') + this.wakeLabelFor(w);
+      if (el.textContent !== next) {
+        el.textContent = next;
       }
     }
   }
@@ -673,26 +752,47 @@ export class DashboardController {
     for (const prefix of ['', 'm']) {
       const tabsBox = this.doc.getElementById(`${prefix}dashTabs`);
       if (tabsBox) {
-        tabsBox.replaceChildren();
-        TABS.forEach((t) => {
-          const btn = this.el('button', 'settings-tab dash-tab' + (t.id === this.tab ? ' active' : ''), t.label);
-          btn.type = 'button';
-          btn.setAttribute('role', 'tab');
-          btn.setAttribute('aria-selected', t.id === this.tab ? 'true' : 'false');
-          btn.onclick = () => this.switchTab(t.id);
-          tabsBox.appendChild(btn);
+        let btns = this.tabBtnsByBox.get(tabsBox);
+        if (!btns || btns.some((b) => b.parentNode !== tabsBox)) {
+          btns = TABS.map((t) => {
+            const btn = this.el('button', 'settings-tab dash-tab', t.label);
+            btn.type = 'button';
+            btn.dataset.tab = t.id;
+            btn.setAttribute('role', 'tab');
+            btn.onclick = () => this.switchTab(t.id);
+            return btn;
+          });
+          tabsBox.replaceChildren(...btns);
+          this.tabBtnsByBox.set(tabsBox, btns);
+        }
+        TABS.forEach((t, i) => {
+          const active = t.id === this.tab;
+          const btn = btns[i];
+          if (btn.classList.contains('active') !== active) {
+            btn.classList.toggle('active', active);
+          }
+          const selected = active ? 'true' : 'false';
+          if (btn.getAttribute('aria-selected') !== selected) {
+            btn.setAttribute('aria-selected', selected);
+          }
         });
       }
       const range = this.doc.getElementById(`${prefix}dashRange`);
       if (range) {
-        range.value = String(this.days);
-        range.onchange = () => {
-          const n = Number(range.value);
-          this.days = RANGE_DAYS.includes(n) ? n : 14;
-          this.usageData = null;
-          this.usageTasks = null;
-          void this.refresh();
-        };
+        const val = String(this.days);
+        if (range.value !== val) {
+          range.value = val;
+        }
+        if (!this.chromeWired.has(range)) {
+          this.chromeWired.add(range);
+          range.onchange = () => {
+            const n = Number(range.value);
+            this.days = RANGE_DAYS.includes(n) ? n : 14;
+            this.usageData = null;
+            this.usageTasks = null;
+            void this.refresh();
+          };
+        }
       }
       const searchBtn = this.doc.getElementById(`${prefix}dashSearchBtn`);
       if (searchBtn) {
@@ -701,7 +801,8 @@ export class DashboardController {
         };
       }
       const refreshBtn = this.doc.getElementById(`${prefix}dashRefreshBtn`);
-      if (refreshBtn) {
+      if (refreshBtn && !this.chromeWired.has(refreshBtn)) {
+        this.chromeWired.add(refreshBtn);
         refreshBtn.onclick = () => {
           this.summaryEtag = '';
           void this.refresh();
@@ -714,10 +815,17 @@ export class DashboardController {
     if (!TABS.some((t) => t.id === tab)) {
       return;
     }
+    const changed = this.tab !== tab;
     this.tab = tab;
     this.hideTooltip();
     this.renderChrome();
     this.renderBody();
+    if (changed) {
+      const body = this.bodyEl();
+      if (body) {
+        body.scrollTop = 0;
+      }
+    }
     if (tab === 'specialists' && !this.usageData) {
       void this.loadUsageData();
     }
@@ -732,16 +840,26 @@ export class DashboardController {
       return;
     }
     const focused = this.doc.activeElement;
-    const editingNotify =
-      focused &&
-      this.notifyCardEl &&
-      isWithin(focused, this.notifyCardEl) &&
-      /^(INPUT|TEXTAREA|SELECT)$/.test(String(focused.tagName || '').toUpperCase());
-    if (quiet && this.tab === 'watches' && editingNotify) {
+    const sameView = this.lastRenderedView === this.viewKey();
+    if (
+      this.tab === 'watches' &&
+      sameView &&
+      this.watchListEl &&
+      isWithin(this.watchListEl, body)
+    ) {
+      const prevScroll = body.scrollTop;
+      const listFocusKey =
+        focused && isWithin(focused, this.watchListEl)
+          ? focused.dataset?.focusKey || ''
+          : '';
       this.syncNotifySummary();
-      if (this.watchListEl) {
-        this.renderWatchList(this.watchListEl);
+      this.syncWatchesFilterChrome();
+      this.renderWatchList(this.watchListEl);
+      body.scrollTop = prevScroll;
+      if (listFocusKey) {
+        this.restoreBodyFocus(this.watchListEl, listFocusKey);
       }
+      this.refreshRelativeTimes();
       return;
     }
     if (
@@ -755,6 +873,14 @@ export class DashboardController {
     ) {
       return;
     }
+    const prevScrollTop = sameView ? body.scrollTop : 0;
+    const detailsState = sameView ? this.snapshotDetails(body) : null;
+    const bodyFocusKey =
+      focused &&
+      isWithin(focused, body) &&
+      !(this.notifyCardEl && isWithin(focused, this.notifyCardEl))
+        ? focused.dataset?.focusKey || ''
+        : '';
     let focusState = null;
     if (this.notifyCardEl && isWithin(this.notifyCardEl, body)) {
       const active = this.doc.activeElement;
@@ -776,6 +902,7 @@ export class DashboardController {
     const activeFilter = quiet && this.filterBarEl && isWithin(this.doc.activeElement, this.filterBarEl)
       ? this.doc.activeElement.dataset?.filterKey || ''
       : '';
+    this._cancelFilterInput();
     body.replaceChildren();
     if (focusState) {
       const { el, start, end } = focusState;
@@ -813,14 +940,27 @@ export class DashboardController {
         det.open = this.detailState.get(key);
       }
     }
+    if (sameView) {
+      this.restoreDetails(body, detailsState);
+      body.scrollTop = prevScrollTop;
+    }
     if (quiet) {
-      body.scrollTop = prevScroll;
+      if (!sameView) {
+        body.scrollTop = prevScroll;
+      }
       const esc = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape : (v) => String(v);
       if (activeFilter && this.filterBarEl) {
         const next = this.filterBarEl.querySelector(`[data-filter-key="${esc(activeFilter)}"]`);
         next?.focus?.();
       }
     }
+    if (bodyFocusKey) {
+      // Preserve focus across user-initiated view switches (segmented filter
+      // buttons, Memory sidebar items) as well as same-view quiet polls.
+      this.restoreBodyFocus(body, bodyFocusKey);
+    }
+    this.lastRenderedView = this.viewKey();
+    this._lastViewKey = this.lastRenderedView;
     if (this.tab === 'memory' && !this.data?.memory) {
       void this.ensureMemoryLoaded();
     }
@@ -897,6 +1037,46 @@ export class DashboardController {
         void this.ensureCompactionsLoaded({ force: true });
       }
     }
+  }
+
+  snapshotDetails(root) {
+    const state = new Map();
+    root?.querySelectorAll?.('details')?.forEach((d, i) => {
+      const forceOpen =
+        this.archiveDraftKey && d.dataset?.detailKey === `comp_${this.archiveDraftKey}`;
+      state.set(d.dataset?.dashKey || `idx:${i}`, forceOpen ? true : Boolean(d.open));
+    });
+    return state;
+  }
+
+  restoreDetails(root, state) {
+    if (!state?.size) {
+      return;
+    }
+    root?.querySelectorAll?.('details')?.forEach((d, i) => {
+      const key = d.dataset?.dashKey || `idx:${i}`;
+      if (state.has(key)) {
+        d.open = state.get(key);
+      }
+    });
+  }
+
+  restoreBodyFocus(root, focusKey) {
+    const pool = root.querySelectorAll('[data-focus-key]') || [];
+    for (const n of pool) {
+      if (n.dataset?.focusKey === focusKey && !n.disabled) {
+        n.focus?.();
+        return;
+      }
+    }
+  }
+
+  _cancelFilterInput() {
+    if (this.filterSearchTimer) {
+      clearTimeout(this.filterSearchTimer);
+      this.filterSearchTimer = null;
+    }
+    this.filterComposing = false;
   }
 
   kpiCard(label, value, sub, iconSvg) {
@@ -1173,7 +1353,36 @@ export class DashboardController {
     hero.appendChild(rightCol);
     body.appendChild(hero);
 
-    const abnormal = Array.isArray(aq.abnormal_watches) ? aq.abnormal_watches : [];
+    const ov = this.data.overview || {};
+    const upcoming = Array.isArray(ov.upcoming_wakes) ? ov.upcoming_wakes : [];
+    if (upcoming.length) {
+      const upCard = this.sectionCard('即将触发', `${upcoming.length} 项`);
+      const upList = this.el('div', 'dash-compact-list');
+      for (const w of upcoming) {
+        const row = this.el('button', 'dash-upcoming-row');
+        row.type = 'button';
+        const title = this.el('strong', 'dash-upcoming-title', w.name || w.watch_id);
+        title.title = w.name || w.watch_id;
+        const wakeEl = this.el('span', 'muted', this.wakeLabelFor(w));
+        wakeEl.dataset.wakeWatch = String(w.watch_id || '');
+        row.append(
+          this.el('span', `dash-state-badge st-${w.state}`, w.kind === 'schedule' ? '定时' : '盯盘'),
+          title,
+          wakeEl,
+        );
+        row.onclick = () => {
+          this.close();
+          this.hooks.onNavigateThread?.(w.owner_thread_key);
+        };
+        upList.appendChild(row);
+      }
+      upCard.appendChild(upList);
+      body.appendChild(upCard);
+    }
+
+    const rawAbnormal =
+      (this.summary && this.summary.abnormal_watches) || aq.abnormal_watches || [];
+    const abnormal = Array.isArray(rawAbnormal) ? rawAbnormal : [];
     const bottomRow = this.el('div', 'dash-grid-1-1');
     const watchCard = this.sectionCard(
       abnormal.length ? `异常自动化 (${abnormal.length})` : '自动化动态',
@@ -1320,6 +1529,7 @@ export class DashboardController {
 
   hideTooltip() {
     this.doc.querySelectorAll('.dash-tooltip').forEach((t) => t.classList.add('hidden'));
+    this.doc.querySelectorAll('.dash-crosshair').forEach((c) => c.setAttribute('visibility', 'hidden'));
   }
 
   buildDonutLegend(specialists) {
@@ -1364,13 +1574,15 @@ export class DashboardController {
     const kindLabel = w.kind === 'schedule' ? '定时提醒' : '盯盘';
     const targetLabel =
       watchTargetValue(w) === 'feishu_dm' ? '飞书推送' : '仅 Web';
-    const wakeText = w.state === 'paused'
-      ? '已暂停，不会自动唤醒'
-      : formatNextWake(w.next_check_at);
-    main.append(
-      titleEl,
-      this.el('div', 'dash-compact-sub', `${kindLabel} · ${targetLabel} · ${wakeText}`),
+    const wakePrefix = `${kindLabel} · ${targetLabel} · `;
+    const subEl = this.el(
+      'div',
+      'dash-compact-sub',
+      wakePrefix + this.wakeLabelFor(w),
     );
+    subEl.dataset.wakeWatch = String(w.watch_id || '');
+    subEl.dataset.wakePrefix = wakePrefix;
+    main.append(titleEl, subEl);
     row.append(st, main);
     return row;
   }
@@ -1378,6 +1590,7 @@ export class DashboardController {
   taskRow(t) {
     const row = this.el('button', 'dash-task-row');
     row.type = 'button';
+    row.dataset.focusKey = `task:${t.task_id || ''}`;
     const av = this.el('span', 'dash-task-avatar');
     av.innerHTML = renderSpecialistAvatar(t.specialist);
     const titleText = cleanTaskTitle(t.title) || t.task_id;
@@ -1648,6 +1861,7 @@ export class DashboardController {
   _buildFilterSelect(key, label, options) {
     const sel = this.el('select', 'dash-select dash-filter-select');
     sel.dataset.filterKey = key;
+    sel.dataset.focusKey = `watch-filter:${key}`;
     sel.setAttribute('aria-label', label);
     for (const [val, text] of options) {
       const opt = this.el('option', '', text);
@@ -1658,6 +1872,9 @@ export class DashboardController {
     sel.onchange = () => {
       this.automationFilters = { ...this.automationFilters, [key]: sel.value };
       this._saveAutomationFilters();
+      this.lastRenderedView = this.viewKey();
+      this._lastViewKey = this.lastRenderedView;
+      this.syncWatchesFilterChrome();
       if (this.watchListEl) {
         this.renderWatchList(this.watchListEl);
       }
@@ -1684,6 +1901,7 @@ export class DashboardController {
       }
     }
     const seg = this.el('div', 'dash-seg dash-filter-types');
+    this.filterKindBtns = {};
     [
       ['all', `全部 ${counts.all}`],
       ['schedule', `定时提醒 ${counts.schedule}`],
@@ -1691,12 +1909,14 @@ export class DashboardController {
     ].forEach(([id, label]) => {
       const btn = this.el('button', `dash-seg-btn${f.kind === id ? ' active' : ''}`, label);
       btn.type = 'button';
+      btn.dataset.focusKey = `watch-filter-kind:${id}`;
       btn.onclick = () => {
         this.watchFilter = id;
         this.automationFilters = { ...this.automationFilters, kind: id };
         this._saveAutomationFilters();
         this.renderBody({ quiet: true });
       };
+      this.filterKindBtns[id] = btn;
       seg.appendChild(btn);
     });
     bar.appendChild(seg);
@@ -1725,11 +1945,17 @@ export class DashboardController {
     search.placeholder = '搜索名称 / 周期…';
     search.setAttribute('aria-label', '搜索自动化任务');
     search.dataset.filterKey = 'q';
+    search.dataset.focusKey = 'watch-filter:q';
+    this.filterSearchEl = search;
     search.value = f.q;
     search.addEventListener('compositionstart', () => { this.filterComposing = true; });
     search.addEventListener('compositionend', () => {
       this.filterComposing = false;
+      if (!search.isConnected) {
+        return;
+      }
       this.automationFilters = { ...this.automationFilters, q: search.value };
+      this.syncWatchesFilterChrome();
       if (this.watchListEl) {
         this.renderWatchList(this.watchListEl);
       }
@@ -1740,7 +1966,12 @@ export class DashboardController {
       }
       clearTimeout(this.filterSearchTimer);
       this.filterSearchTimer = setTimeout(() => {
+        this.filterSearchTimer = null;
+        if (!search.isConnected) {
+          return;
+        }
         this.automationFilters = { ...this.automationFilters, q: search.value };
+        this.syncWatchesFilterChrome();
         if (this.watchListEl) {
           this.renderWatchList(this.watchListEl);
         }
@@ -1748,17 +1979,17 @@ export class DashboardController {
     });
     bar.appendChild(search);
     const isFiltered = f.kind !== 'all' || f.status !== 'active' || f.target !== 'all' || f.group || f.q;
-    if (isFiltered) {
-      const clear = this.el('button', 'btn sm subtle', '清空筛选');
-      clear.type = 'button';
-      clear.onclick = () => {
-        this.watchFilter = 'all';
-        this.automationFilters = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
-        this._saveAutomationFilters();
-        this.renderBody({ quiet: true });
-      };
-      bar.appendChild(clear);
-    }
+    const clear = this.el('button', `btn sm subtle${isFiltered ? '' : ' hidden'}`, '清空筛选');
+    clear.type = 'button';
+    clear.onclick = () => {
+      this._cancelFilterInput();
+      this.watchFilter = 'all';
+      this.automationFilters = { kind: 'all', status: 'active', target: 'all', group: '', q: '' };
+      this._saveAutomationFilters();
+      this.renderBody({ quiet: true });
+    };
+    this.clearFiltersBtn = clear;
+    bar.appendChild(clear);
     const createBtn = this.el('button', 'btn sm primary', '＋ 新建盯盘');
     createBtn.type = 'button';
     createBtn.onclick = () => {
@@ -1772,7 +2003,53 @@ export class DashboardController {
     body.appendChild(this.watchListEl);
   }
 
+  syncWatchesFilterChrome() {
+    const f = this.automationFilters;
+    if (this.filterKindBtns) {
+      const counts = { all: 0, schedule: 0, watch: 0 };
+      for (const w of this.watches || []) {
+        if (w.state === 'done' && effectiveWatchStatus(w) === 'done') {
+          continue;
+        }
+        counts.all += 1;
+        if (w.kind === 'schedule' || w.schedule_id) {
+          counts.schedule += 1;
+        } else {
+          counts.watch += 1;
+        }
+      }
+      for (const [id, label] of [
+        ['all', `全部 ${counts.all}`],
+        ['schedule', `定时提醒 ${counts.schedule}`],
+        ['watch', `盯盘 ${counts.watch}`],
+      ]) {
+        const btn = this.filterKindBtns[id];
+        if (!btn) {
+          continue;
+        }
+        if (btn.textContent !== label) {
+          btn.textContent = label;
+        }
+        btn.classList.toggle('active', f.kind === id);
+      }
+    }
+    if (
+      this.filterSearchEl &&
+      !this.filterComposing &&
+      !this.filterSearchTimer &&
+      this.filterSearchEl.value !== (f.q || '')
+    ) {
+      this.filterSearchEl.value = f.q || '';
+    }
+    if (this.clearFiltersBtn) {
+      const isFiltered =
+        f.kind !== 'all' || f.status !== 'active' || f.target !== 'all' || f.group || f.q;
+      this.clearFiltersBtn.classList.toggle('hidden', !isFiltered);
+    }
+  }
+
   renderWatchList(container) {
+    const detailsState = this.snapshotDetails(container);
     container.replaceChildren();
     const list = this.filteredWatches();
     if (!list.length) {
@@ -1791,15 +2068,17 @@ export class DashboardController {
     for (const w of list) {
       container.appendChild(this.watchCard(w));
     }
+    this.restoreDetails(container, detailsState);
   }
 
   watchCard(w) {
+    const wid = String(w.watch_id || '');
     const isSched = w.kind === 'schedule' || Boolean(w.schedule_id);
     const eff = effectiveWatchStatus(w);
     const isOpenLive = ['running', 'queued', 'need_decision', 'active'].includes(eff);
     const card = this.el('article', 'dash-watch-card');
     card.dataset.kind = isSched ? 'schedule' : 'watch';
-    card.dataset.watchId = w.watch_id;
+    card.dataset.watchId = wid;
     const head = this.el('div', 'dash-watch-head');
     const titleWrap = this.el('div', 'dash-watch-title-wrap');
     const st = this.el('span', `dash-state-badge st-${eff}`);
@@ -1842,6 +2121,8 @@ export class DashboardController {
       w.token_budget > 0
         ? `${formatCompactTokens(w.tokens_used || 0)} / ${formatCompactTokens(w.token_budget)}`
         : `${formatCompactTokens(w.tokens_used || 0)}（预算：不限）`;
+    const wakeEl = this.el('span', '', this.wakeLabelFor(w));
+    wakeEl.dataset.wakeWatch = wid;
     const meta = this.el('div', 'dash-watch-meta');
     if (!isSched) {
       meta.append(
@@ -1849,11 +2130,7 @@ export class DashboardController {
         this.el('span', '', `Tokens ${tokTxt}`),
       );
     }
-    meta.appendChild(
-      this.el('span', '', w.state === 'paused'
-        ? '已暂停，不会自动唤醒'
-        : formatNextWake(w.display_next_at || w.next_check_at)),
-    );
+    meta.appendChild(wakeEl);
     card.appendChild(meta);
 
     const receipt = w.last_receipt || {};
@@ -1870,8 +2147,10 @@ export class DashboardController {
 
     if (!isSched) {
       const details = this.el('details', 'dash-watch-details');
-      details.dataset.detailKey = `cursor:${w.watch_id}`;
-      details.appendChild(this.el('summary', '', '游标 · 工作项 · 长期备注'));
+      details.dataset.dashKey = `watch:${wid}`;
+      const summaryEl = this.el('summary', '', '游标 · 工作项 · 长期备注');
+      summaryEl.dataset.focusKey = `watch-summary:${wid}`;
+      details.appendChild(summaryEl);
       const pre = this.el('pre', 'dash-watch-json');
       const cursor = { ...(w.cursor || {}) };
       delete cursor._poller;
@@ -1938,8 +2217,9 @@ export class DashboardController {
       opt.value = val;
       targetSel.appendChild(opt);
     }
-    targetSel.dataset.watchId = String(w.watch_id || '');
-    targetSel.disabled = this.targetPending.has(targetSel.dataset.watchId);
+    targetSel.dataset.watchId = wid;
+    targetSel.dataset.focusKey = `watch-target:${wid}`;
+    targetSel.disabled = this.targetPending.has(wid);
     targetSel.value = watchTargetValue(w);
     const hintEl = this.el('div', 'dash-watch-target-hint muted', this.watchTargetHintText(w));
     hintEl.classList.toggle('hidden', !hintEl.textContent);
@@ -1957,6 +2237,7 @@ export class DashboardController {
         eff === 'need_decision' ? '去拍板' : '查看会话',
       );
       jump.type = 'button';
+      jump.dataset.focusKey = `watch-action:${wid}:open`;
       jump.onclick = () => {
         this.close();
         this.hooks.onNavigateThread?.(w.owner_thread_key);
@@ -1966,35 +2247,13 @@ export class DashboardController {
     const mkBtn = (label, action, cls = 'btn sm subtle', extra = {}) => {
       const b = this.el('button', cls, label);
       b.type = 'button';
-      b.onclick = async () => {
-        b.disabled = true;
-        try {
-          const r = await this.hooks.api(
-            `/api/watches/${encodeURIComponent(w.watch_id)}/control`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ action, ...extra }),
-            },
-          );
-          if (!r || !r.ok) {
-            throw new Error(`HTTP ${r?.status || '错误'}`);
-          }
-          if (action === 'add_budget') {
-            this.hooks.notify?.(`已为「${w.name || w.watch_id}」追加预算并恢复运行`);
-            await this.refresh(false);
-          } else {
-            await this.refresh(true);
-          }
-        } catch (err) {
-          this.hooks.notify?.(`操作失败：${err?.message || err}`);
-        } finally {
-          b.disabled = false;
-        }
-      };
+      b.dataset.watchId = wid;
+      b.dataset.watchAction = action;
+      b.dataset.focusKey = `watch-action:${wid}:${action}`;
+      b.disabled = this.controlPending.has(`${wid}:${action}`);
+      b.onclick = () => this.controlWatch(w, action, extra);
       return b;
     };
-    const wid = String(w.watch_id || '');
     if (!isSched && (exhausted || w.state === 'need_decision')) {
       actions.appendChild(
         mkBtn('追加预算继续', 'add_budget', 'btn sm primary', {
@@ -2016,6 +2275,7 @@ export class DashboardController {
     } else if (!isOpenLive) {
       const delBtn = this.el('button', 'btn sm subtle danger', '删除');
       delBtn.type = 'button';
+      delBtn.dataset.focusKey = `watch-action:${wid}:delete`;
       delBtn.onclick = async () => {
         const confirmFn = this.doc.defaultView?.confirm || globalThis.confirm;
         if (typeof confirmFn === 'function' && !confirmFn(`确认删除「${w.name || wid}」？历史会话仍会保留。`)) {
@@ -2041,7 +2301,93 @@ export class DashboardController {
       actions.appendChild(delBtn);
     }
     card.appendChild(actions);
+    const errText = this.watchErrors.get(wid);
+    if (errText) {
+      const errEl = this.el('div', 'dash-watch-error', errText);
+      errEl.setAttribute('role', 'alert');
+      card.appendChild(errEl);
+    }
     return card;
+  }
+
+  async controlWatch(w, action, extra = {}) {
+    const watchId = String(w?.watch_id || '');
+    const key = `${watchId}:${action}`;
+    if (!watchId || this.controlPending.has(key)) {
+      return false;
+    }
+    this.controlPending.add(key);
+    this.syncWatchControlButtons(watchId);
+    try {
+      const r = await this.hooks.api(
+        `/api/watches/${encodeURIComponent(watchId)}/control`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action, ...extra }),
+        },
+      );
+      const data =
+        r && typeof r.json === 'function'
+          ? await r.json().catch(() => ({}))
+          : {};
+      if (!r || !r.ok || data?.ok === false) {
+        throw new Error(data?.error || `HTTP ${r?.status || '网络错误'}`);
+      }
+      this.setWatchError(watchId, '');
+      if (action === 'add_budget') {
+        this.hooks.notify?.(`已为「${w.name || watchId}」追加预算并恢复运行`);
+      }
+      await this.refresh(true);
+      return true;
+    } catch (err) {
+      const msg = err?.message || String(err);
+      this.setWatchError(watchId, `操作失败：${msg}`);
+      this.hooks.notify?.(`盯盘「${w?.name || watchId}」操作失败：${msg}`);
+      return false;
+    } finally {
+      this.controlPending.delete(key);
+      this.syncWatchControlButtons(watchId);
+    }
+  }
+
+  syncWatchControlButtons(watchId) {
+    const btns = this.watchListEl?.querySelectorAll?.('button') || [];
+    for (const b of btns) {
+      if (b.dataset?.watchId === watchId && b.dataset?.watchAction) {
+        b.disabled = this.controlPending.has(
+          `${watchId}:${b.dataset.watchAction}`,
+        );
+      }
+    }
+  }
+
+  setWatchError(watchId, message) {
+    if (message) {
+      this.watchErrors.set(watchId, message);
+    } else {
+      this.watchErrors.delete(watchId);
+    }
+    if (this.tab !== 'watches' || !this.watchListEl) {
+      return;
+    }
+    const cards = this.watchListEl.querySelectorAll('.dash-watch-card') || [];
+    for (const card of cards) {
+      if (card.dataset?.watchId !== watchId) {
+        continue;
+      }
+      let errEl = card.querySelector('.dash-watch-error');
+      if (!message) {
+        errEl?.remove();
+        continue;
+      }
+      if (!errEl) {
+        errEl = this.el('div', 'dash-watch-error');
+        errEl.setAttribute('role', 'alert');
+        card.appendChild(errEl);
+      }
+      errEl.textContent = message;
+    }
   }
 
   usageParams(extra = {}) {
@@ -3545,6 +3891,7 @@ export class DashboardController {
         `技能提案 (${proposals.length})`,
       );
       sBtn.type = 'button';
+      sBtn.dataset.focusKey = 'mem:skills:skills';
       sBtn.onclick = () => {
         this.memorySel = { kind: 'skills', key: 'skills' };
         this.renderBody();
@@ -3556,6 +3903,7 @@ export class DashboardController {
         this.memorySel.kind === item.kind && this.memorySel.key === item.key;
       const btn = this.el('button', 'dash-mem-item' + (active ? ' active' : ''));
       btn.type = 'button';
+      btn.dataset.focusKey = `mem:${item.kind}:${item.key}`;
       const titleEl = this.el('div', 'dash-mem-item-title', item.title);
       titleEl.title = item.title;
       btn.appendChild(titleEl);
@@ -3574,6 +3922,7 @@ export class DashboardController {
         `最近 ${commits.length} 次提交`,
       );
       cBtn.type = 'button';
+      cBtn.dataset.focusKey = 'mem:commits:';
       cBtn.onclick = () => {
         this.memorySel = { kind: 'commits', key: '' };
         this.renderBody();
@@ -3618,6 +3967,7 @@ export class DashboardController {
         const article = this.el('article', 'dash-mem-markdown md-body');
         const text = cur.content || '_（暂无内容）_';
         article.innerHTML = this.mdRenderer(text);
+        hydrateMathElements(article, { doc: this.doc });
         article.querySelectorAll('a').forEach((a) => {
           const href = String(a.getAttribute('href') || '');
           if (href.startsWith('#')) {

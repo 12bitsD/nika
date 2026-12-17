@@ -617,7 +617,7 @@ class CompactionDashboardApi:
             ordered = sorted(
                 index.values(),
                 key=lambda item: str(item.get("archived_at") or ""),
-            )[-200:]
+            )
             bundle: dict[str, dict[str, Any]] = {}
             jsonl_path = cases_dir / "cases.jsonl"
             try:

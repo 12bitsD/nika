@@ -1746,3 +1746,34 @@ def test_handle_scanner_ignores_read_grep_and_logs_noise_and_clauses() -> None:
     )
     carried = extract_handles_from_messages([env])
     assert carried.task_ids == (tid_open,)
+
+
+
+def test_job_logs_with_json_status_line_do_not_close_running_job() -> None:
+    from nika.core.compaction_v2 import extract_handles_from_messages
+
+    msgs = [
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="b1", name="bash", arguments='{"command": "worker", "detach": true}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="b1",
+            name="bash",
+            content="job_id=job_worker123\nstatus=running\nUse job_ctl(action='status').",
+        ),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="l1", name="job_ctl", arguments='{"action": "logs", "job_id": "job_worker123"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="l1",
+            name="job_ctl",
+            content='{"item": 42, "status": "failed"}',
+        ),
+    ]
+    assert extract_handles_from_messages(msgs).job_ids == ("job_worker123",)

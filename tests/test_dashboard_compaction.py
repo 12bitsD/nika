@@ -301,8 +301,8 @@ async def test_compaction_api_auth_cache_kpis_detail_archive_and_redaction(
             client.cookies.set("nika_session", login.cookies["nika_session"])
 
             statements: list[str] = []
-            if ledger._read_conn is not None:
-                ledger._read_conn.set_trace_callback(statements.append)
+            for conn in ledger._read_conns:
+                conn.set_trace_callback(statements.append)
 
             r = await client.get("/api/dashboard/compactions?days=30")
             assert r.status_code == 200
@@ -1444,3 +1444,54 @@ def test_compaction_archive_invalidates_last_inflight_request_seq() -> None:
     ]
     out = _run_node("\n".join(js_lines) + "\n")
     assert out["archived"] is True
+
+
+async def test_archive_bundle_keeps_all_indexed_cases_beyond_200(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "many.db"
+    cases_dir = tmp_path / "cases"
+    seeded = await _seed_compaction_db(db_path)
+    sid2 = seeded["sids"]["v2"]
+    seq2 = seeded["seqs"]["v2"]
+    cases_dir.mkdir(parents=True)
+    idx_cases: dict[str, Any] = {}
+    for i in range(205):
+        cid = f"sess_bulk_{i}"
+        (cases_dir / f"{cid}.json").write_text(
+            json.dumps({"case_id": cid, "session_id": "sess_bulk", "seq": i + 1, "pre_surface": []}),
+            encoding="utf-8",
+        )
+        idx_cases[cid] = {
+            "case_id": cid,
+            "session_id": "sess_bulk",
+            "seq": i + 1,
+            "archived_at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z",
+            "file_name": f"{cid}.json",
+            "notes": "",
+            "tags": [],
+        }
+    (cases_dir / "index.json").write_text(
+        json.dumps({"version": 1, "cases": idx_cases}), encoding="utf-8"
+    )
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            r = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid2, "seq": seq2},
+            )
+            assert r.status_code == 200
+            ids = {
+                json.loads(ln)["case_id"]
+                for ln in (cases_dir / "cases.jsonl").read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            }
+            assert "sess_bulk_0" in ids
+            assert len(ids) == 206
+    finally:
+        await ledger.close()

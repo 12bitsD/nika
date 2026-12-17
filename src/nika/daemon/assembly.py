@@ -564,6 +564,7 @@ def _build_serve_http(
             workspace_roots=tuple(workspace_roots),
             worktree_root=worktree_root,
             scratch_root=scratch_root,
+            device_link=getattr(sched._deps.runtime, "device_link", None),
             home_dir=home_dir,
         )
     )
@@ -679,7 +680,10 @@ def _register_configured_wiki_tools(
     *,
     skill_admin: SkillAdmin | None = None,
 ) -> None:
-    if cfg.wikis:
+    has_kb_source = bool(
+        cfg.wikis or cfg.runtime.memory_dir.is_dir() or skill_admin is not None
+    )
+    if has_kb_source:
         register_wiki_tool(
             runtime,
             WikiMount(
@@ -751,9 +755,13 @@ def _configured_device_link_runner(
         resolved = str(explicit.resolve())
     else:
         resolved = shutil.which(dl_cfg.binary)
-    if not resolved:
-        return None
-    return DeviceLinkRunner(replace(dl_cfg, binary=resolved), env=env)
+    # Keep a runner even when `dl` is missing so threads bound to remote
+    # devices fail closed instead of short-circuiting to local execution.
+    return DeviceLinkRunner(
+        replace(dl_cfg, binary=resolved or str(explicit)),
+        env=env,
+        binary_available=resolved is not None,
+    )
 
 
 def _assemble_serve_tool_runtime(
@@ -793,6 +801,7 @@ def _assemble_serve_tool_runtime(
         base_env=env,
     )
     dl_runner = _configured_device_link_runner(cfg, env)
+    runtime.device_link = dl_runner
     worktrees_root = cfg.runtime.home_dir / "worktrees"
     scratch_roots = (cfg.workspace.scratch_root, worktrees_root)
     jobs = local_jobs or LocalJobManager(
@@ -809,6 +818,7 @@ def _assemble_serve_tool_runtime(
         base_env=env,
         device_link=dl_runner,
         local_jobs=jobs,
+        ledger=ledger,
     )
     register_shard_merge_tool(runtime, mount)
     wt_manager = WorktreeManager(
@@ -946,7 +956,10 @@ def _tool_backend_hint(tool: str) -> str:
     if tool in {"write", "edit", "grep", "bash"}:
         return "configure workspace.roots"
     if tool == "wiki":
-        return "configure at least one [wiki.<name>] repository"
+        return (
+            "searches Memory/Skill out of the box; configure "
+            "[wiki.<name>] to also search/write Git Wiki"
+        )
     if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
         return "configure at least one [wiki.<name>] repository"
     if tool == "feishu_doc":

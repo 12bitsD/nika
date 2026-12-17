@@ -359,15 +359,30 @@ def _parse_single_pack(
     if not isinstance(raw_hidden, bool):
         raise HarnessError(f"{toml_path}: hidden must be a boolean")
     agents_prompt = agents_path.read_text(encoding="utf-8").strip()
+    role_sp = _role_system_prompt(system_prompt, tools)
     return SpecialistPack(
         specialist=specialist,
         tools=tools,
         skills=tuple(str(s) for s in raw.get("skills", [])),
         loop_config=_build_loop_config(
-            raw, f"{system_prompt}\n\n{agents_prompt}", compaction_prompt
+            raw, f"{role_sp}\n\n{agents_prompt}", compaction_prompt
         ),
         hidden=raw_hidden,
     )
+
+
+_KB_SEARCH_GUIDANCE = (
+    "- **先跨源检索再精读**：需要查证过往约定、用户偏好、项目事实、配置/排障记录"
+    '或不确定该用哪个技能时，先用 `wiki(action="search", scope="all", query=...)` '
+    "跨 Wiki/Memory/Skill 检索（字面行号保底 + 中文/语义匹配），再按返回的 `路径:行号` "
+    "用 `read` 或 `skill_view` 精读，避免盲目用 `bash grep` 猜词。"
+)
+
+
+def _role_system_prompt(system_prompt: str, tools: frozenset[str]) -> str:
+    if "wiki" in tools and 'wiki(action="search"' not in system_prompt:
+        return f"{system_prompt}\n{_KB_SEARCH_GUIDANCE}"
+    return system_prompt
 
 
 def _build_pack_skills(
