@@ -1298,3 +1298,33 @@ def test_compaction_archive_draft_forces_details_open_and_restores_controls_on_e
         "process.stdout.write(JSON.stringify({ rowOpen, inputDisabled: input.disabled, btnDisabled: okBtn.disabled }));"
     )
     assert out == {"rowOpen": True, "inputDisabled": False, "btnDisabled": False}
+
+
+
+def test_compaction_archive_success_with_malformed_refresh_json_not_misreported() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async (url) => {\n"
+        "    if (url.includes('/archive')) {\n"
+        "      return { ok: true, status: 200, json: async () => ({ ok: true, case: { case_id: 'sess_a_7' } }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => { throw new Error('bad json'); } };\n"
+        "  },\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "const rec = { session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false };\n"
+        "dash.compactions = { kpi: {}, daily: [], specialists: [], recent: [rec] };\n"
+        "dash.compactionsLoadedDays = dash.days;\n"
+        "dash.archiveDraftKey = 'sess_a_7';\n"
+        "const form = dash.el('div', 'dash-comp-archive-form');\n"
+        "const input = dash.el('input', 'input dash-comp-note-input');\n"
+        "form.appendChild(input);\n"
+        "const status = { textContent: '' };\n"
+        "await dash.submitCompactionArchive(rec, input, status, () => { rec.archived = true; });\n"
+        "process.stdout.write(JSON.stringify({ archived: rec.archived, err: dash.archiveError || '', draftKey: dash.archiveDraftKey }));"
+    )
+    assert out == {"archived": True, "err": "", "draftKey": ""}

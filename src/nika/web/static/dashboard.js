@@ -807,7 +807,9 @@ export class DashboardController {
     }
     for (const det of body.querySelectorAll('details[data-detail-key]') || []) {
       const key = det.dataset?.detailKey;
-      if (key && this.detailState.has(key)) {
+      if (this.archiveDraftKey && key === `comp_${this.archiveDraftKey}`) {
+        det.open = true;
+      } else if (key && this.detailState.has(key)) {
         det.open = this.detailState.get(key);
       }
     }
@@ -3237,20 +3239,24 @@ export class DashboardController {
       if (!data || !data.ok) {
         throw new Error('archive failed');
       }
-      this.archiveDraftKey = '';
       const requestedDays = this.days;
       const [compRes, casesRes] = await Promise.all([
         this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`).catch(() => null),
         this.hooks.api('/api/dashboard/compactions/cases').catch(() => null),
       ]);
       if (compRes && compRes.ok && requestedDays === this.days) {
-        this.compactions = await compRes.json();
-        this.compactionsLoadedDays = requestedDays;
+        const fresh = await compRes.json().catch(() => null);
+        if (fresh) {
+          this.compactions = fresh;
+          this.compactionsLoadedDays = requestedDays;
+        }
       }
       if (casesRes && casesRes.ok && requestedDays === this.days) {
-        const cp = await casesRes.json();
-        this.compactionCases = cp.cases || [];
-        this.compactionCli = cp.cli_command || '';
+        const cp = await casesRes.json().catch(() => null);
+        if (cp) {
+          this.compactionCases = cp.cases || [];
+          this.compactionCli = cp.cli_command || '';
+        }
       }
       this.archiveDraftKey = '';
       this.archiveDraftText = '';
@@ -3318,21 +3324,18 @@ export class DashboardController {
         casesCard?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
         return;
       }
-      const nextKey = this.archiveDraftKey === key ? '' : key;
-      this.archiveDraftKey = nextKey;
-      this.archiveDraftText = '';
-      this.archiveError = '';
-      if (this.archiveDraftKey) {
-        this.detailState.set(`comp_${key}`, true);
-        const owner = ev.currentTarget?.closest?.('details');
-        if (owner) {
-          owner.open = true;
-        }
+      if (this.archiveDraftKey !== key) {
+        this.archiveDraftKey = key;
+        this.archiveDraftText = '';
+        this.archiveError = '';
+      }
+      this.detailState.set(`comp_${key}`, true);
+      const owner = ev.currentTarget?.closest?.('details');
+      if (owner) {
+        owner.open = true;
       }
       this.renderBody({ quiet: true });
-      if (this.archiveDraftKey) {
-        this.bodyEl()?.querySelector('.dash-comp-note-input')?.focus?.();
-      }
+      this.bodyEl()?.querySelector('.dash-comp-note-input')?.focus?.();
     };
     summary.append(av, main, delta, archiveBtn);
     det.appendChild(summary);
