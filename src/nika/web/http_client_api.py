@@ -2860,6 +2860,17 @@ class ClientThreadApi:
                 {"error": "event_bus_not_configured"}, status_code=503
             )
         tk = str(request.path_params["thread_key"])
+        req_thread_epoch = str(
+            request.query_params.get("thread_epoch", "")
+        ).strip()
+        if req_thread_epoch and deps.ledger is not None:
+            thread = await deps.ledger.get_thread(tk)
+            cur_epoch = str(thread.epoch or "") if thread is not None else ""
+            if cur_epoch and cur_epoch != req_thread_epoch:
+                return JSONResponse(
+                    {"epoch_mismatch": True, "thread_epoch": cur_epoch},
+                    status_code=409,
+                )
         after = _parse_after_seq(request)
         raw_lim = request.query_params.get("limit", "")
         lim = _parse_ascii_uint(raw_lim) or 0
