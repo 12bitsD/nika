@@ -1892,3 +1892,43 @@ def test_manual_compaction_summary_embeds_open_handles_marker_for_auto_followup(
         assert tid in extract_handles_from_messages([env]).task_ids
 
     asyncio.run(_run())
+
+
+def test_dead_peer_task_pruned_and_auto_tool_error_propagated() -> None:
+    from nika.core.compaction_v2 import (
+        ActiveHandles,
+        extract_handles_from_messages,
+        prune_terminal_handles,
+    )
+
+    tid_dead = "task_dead99999999999999999999999999"
+    msgs = [
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="b1", name="bash", arguments='{"command": "x", "detach": true}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="b1",
+            name="bash",
+            content="job_id=job_live99999\nstatus=running\nUse job_ctl(action='status').",
+        ),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="k1", name="job_ctl", arguments='{"action": "kill", "job_id": "job_live99999"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="k1",
+            name="job_ctl",
+            content="[tool error] permission denied",
+        ),
+    ]
+    assert extract_handles_from_messages(msgs).job_ids == ("job_live99999",)
+    pruned = prune_terminal_handles(
+        ActiveHandles(task_ids=(tid_dead,), job_ids=()),
+        f"- {tid_dead} 已被用户停止，不再等待。",
+    )
+    assert pruned.task_ids == ()

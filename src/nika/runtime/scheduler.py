@@ -2125,9 +2125,12 @@ class NikaScheduler:
             if wt_header:
                 initial_input = f"{wt_header}{initial_input}"
             from nika.core.compaction_v2 import wrap_provider_for_compaction_v2
+            from nika.runtime.compact_ops import make_alive_task_filter
 
             turn_provider = wrap_provider_for_compaction_v2(
-                provider, context_window=loop_cfg.context_window
+                provider,
+                context_window=loop_cfg.context_window,
+                alive_task_ids=make_alive_task_filter(self._deps.ledger),
             )
             ctx = TurnContext(
                 session_id=task.session_id,

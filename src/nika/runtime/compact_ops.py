@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -46,6 +46,7 @@ from nextloop.events.project import (
 from nextloop.events.repair import repair_events
 from nextloop.execute.model import ModelCaller
 
+from nika.contracts import TaskStatus
 from nika.core.compaction_v2 import (
     COMPACTION_V2_PROFILE,
     CompactionRunResult,
@@ -64,7 +65,7 @@ from nika.core.context_meter import (
 )
 
 if TYPE_CHECKING:
-    from nika.contracts import ControlAction
+    from nika.contracts import ControlAction, TaskStatus
 
     from .scheduler import NikaScheduler
 
@@ -337,6 +338,27 @@ async def _call_compact_with_cancel(
         cancel_task.cancel()
 
 
+
+def make_alive_task_filter(
+    ledger: Any,
+) -> Callable[[Sequence[str]], Awaitable[set[str]]]:
+    """Drop peer task_ids whose TaskRecord is already terminal (done/failed/interrupted)."""
+    terminal = {TaskStatus.DONE, TaskStatus.FAILED, TaskStatus.INTERRUPTED}
+
+    async def _alive(tids: Sequence[str]) -> set[str]:
+        out: set[str] = set()
+        for tid in tids:
+            try:
+                rec = await ledger.get_task(tid) if ledger is not None else None
+            except Exception:  # noqa: BLE001
+                out.add(tid)
+                continue
+            if rec is None or rec.status not in terminal:
+                out.add(tid)
+        return out
+
+    return _alive
+
 async def _call_v2_with_cancel(
     provider: Any,
     surface: Sequence[Event],
@@ -346,6 +368,7 @@ async def _call_v2_with_cancel(
     sid: str,
     turn: int,
     prior_ledger: str | None,
+    ledger: Any = None,
 ) -> CompactionRunResult | None:
     caller = ModelCaller(
         provider, loop_cfg, has_steer=_never_steer, preview=None
@@ -359,6 +382,7 @@ async def _call_v2_with_cancel(
             turn=turn,
             prior_ledger=prior_ledger,
             cancel=cancel_ev,
+            alive_task_ids=make_alive_task_filter(ledger),
         )
     )
     cancel_task = asyncio.create_task(cancel_ev.wait())
@@ -487,6 +511,7 @@ async def _execute_compact(
                 sid=sid,
                 turn=turn,
                 prior_ledger=prior_ledger,
+                ledger=scheduler._deps.ledger,
             )
         else:
             result = await _call_compact_with_cancel(

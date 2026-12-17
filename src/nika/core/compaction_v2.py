@@ -18,7 +18,7 @@ import os
 import re
 import time
 from collections import deque
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -59,6 +59,56 @@ AUTO_COMPACTION_TELEMETRY: deque[dict[str, Any]] = deque(maxlen=64)
 _OPEN_HANDLES_MARKER_RE = re.compile(
     r"<!--\s*open_handles:\s*(\{[^\n]*\})\s*-->"
 )
+
+
+
+AliveTaskFilter = Callable[[Sequence[str]], Awaitable[set[str]]]
+
+_SUMMARY_HANDLE_TERMINAL_RE = re.compile(
+    r"(?<!未)停止|(?<!未)取消|已失败|(?<!未)中断|已回包|回包完成|已结束|已终止|已退出|(?<!未)关闭"
+    r"|stopped|cancelled|failed|interrupted|exited|killed|closed",
+    re.I,
+)
+
+
+def prune_terminal_handles(handles: ActiveHandles, summary: str) -> ActiveHandles:
+    """Do not carry handles into the next epoch once the summary marks them terminal."""
+    if not summary:
+        return handles
+
+    def _alive(hid: str) -> bool:
+        for m in re.finditer(re.escape(hid), summary):
+            c_lo = m.start()
+            while c_lo > 0 and not _CLAUSE_BOUNDARY_RE.match(summary[c_lo - 1]):
+                c_lo -= 1
+            c_hi = m.end()
+            while c_hi < len(summary) and not _CLAUSE_BOUNDARY_RE.match(summary[c_hi]):
+                c_hi += 1
+            clause = summary[c_lo:c_hi]
+            if _SUMMARY_HANDLE_TERMINAL_RE.search(clause) and not _HANDLE_OPEN_OVERRIDE_RE.search(clause):
+                return False
+        return True
+
+    return replace(
+        handles,
+        task_ids=tuple(t for t in handles.task_ids if _alive(t)),
+        job_ids=tuple(j for j in handles.job_ids if _alive(j)),
+    )
+
+
+async def _filter_alive_handles(
+    index: CompactionIndex, alive_task_ids: AliveTaskFilter | None
+) -> CompactionIndex:
+    if alive_task_ids is None or not index.handles.task_ids:
+        return index
+    try:
+        alive = await alive_task_ids(index.handles.task_ids)
+    except Exception:  # noqa: BLE001 - ledger lookup must never break compaction
+        return index
+    kept = tuple(t for t in index.handles.task_ids if t in alive)
+    if kept == index.handles.task_ids:
+        return index
+    return replace(index, handles=replace(index.handles, task_ids=kept))
 
 
 def encode_open_handles_marker(handles: ActiveHandles) -> str:
@@ -677,11 +727,13 @@ def extract_handles_from_messages(messages: Sequence[Message]) -> ActiveHandles:
                     call.call_id, call.name, _parse_json_args(call.arguments)
                 )
         elif msg.role == "tool":
+            text = _content_text(msg.content)
             scanner.scan_tool_result(
                 msg.tool_call_id or "",
                 msg.name or "",
-                _content_text(msg.content),
+                text,
                 seq,
+                is_error=text.lstrip().lower().startswith("[tool error]"),
             )
         elif msg.role == "user":
             scanner.scan_user_text(_content_text(msg.content))
@@ -866,9 +918,10 @@ def build_unfolded_compaction_request(
     current_workdir: str | None = None,
     extra_instruction: str = "",
     max_tokens: int = COMPACTION_V2_MAX_TOKENS,
+    precomputed_index: CompactionIndex | None = None,
 ) -> tuple[CandidateRequest, CompactionIndex]:
     """Build a tool-free compaction request over unfolded tool outputs."""
-    index = build_compaction_index(
+    index = precomputed_index or build_compaction_index(
         events, prior_ledger, current_workdir=current_workdir
     )
     comp_cfg = replace(
@@ -1149,10 +1202,15 @@ async def run_compaction_v2(
     current_workdir: str | None = None,
     system_prompt: str | None = None,
     cancel: asyncio.Event | None = None,
+    alive_task_ids: AliveTaskFilter | None = None,
 ) -> CompactionRunResult:
     """Run N0 (unfolded index + request) -> LLM -> G (gate) -> 1 targeted retry."""
     started = time.monotonic()
     cancel_ev = cancel if cancel is not None else asyncio.Event()
+    index = await _filter_alive_handles(
+        build_compaction_index(surface, prior_ledger, current_workdir=current_workdir),
+        alive_task_ids,
+    )
     request, index = build_unfolded_compaction_request(
         surface,
         loop_cfg,
@@ -1161,6 +1219,7 @@ async def run_compaction_v2(
         prior_ledger=prior_ledger,
         system_prompt=system_prompt,
         current_workdir=current_workdir,
+        precomputed_index=index,
     )
     pre_tokens = request_token_estimate(request)
     prev_seq = _previous_compaction_seq(surface)
@@ -1236,7 +1295,9 @@ async def run_compaction_v2(
     summary = gate.parsed.summary if ok else ""
     if ok:
         normalized = normalize_compaction_output(
-            raw_output, prior_ledger=prior_ledger, handles=index.handles
+            raw_output,
+            prior_ledger=prior_ledger,
+            handles=prune_terminal_handles(index.handles, gate.parsed.summary),
         )
         _, _, summary = normalized.partition("\n\n[Task summary]\n")
     return CompactionRunResult(
@@ -1345,7 +1406,10 @@ def is_v2_compaction_request(request: CandidateRequest) -> bool:
 
 
 def wrap_provider_for_compaction_v2(
-    provider: ModelProvider, *, context_window: int = 0
+    provider: ModelProvider,
+    *,
+    context_window: int = 0,
+    alive_task_ids: AliveTaskFilter | None = None,
 ) -> ModelProvider:
     """Wrap `provider` only when `NIKA_COMPACTION_PROFILE=v2` is active."""
     if resolve_compaction_profile() != COMPACTION_V2_PROFILE:
@@ -1353,18 +1417,29 @@ def wrap_provider_for_compaction_v2(
     if isinstance(provider, CompactionV2Provider):
         if context_window and provider._context_window != context_window:
             return CompactionV2Provider(
-                provider._inner, context_window=context_window
+                provider._inner,
+                context_window=context_window,
+                alive_task_ids=alive_task_ids or provider._alive_task_ids,
             )
         return provider
-    return CompactionV2Provider(provider, context_window=context_window)
+    return CompactionV2Provider(
+        provider, context_window=context_window, alive_task_ids=alive_task_ids
+    )
 
 
 class CompactionV2Provider(ModelProvider):
     """Provider wrapper bringing auto-compaction onto the v2 index + gate path."""
 
-    def __init__(self, inner: ModelProvider, *, context_window: int = 0) -> None:
+    def __init__(
+        self,
+        inner: ModelProvider,
+        *,
+        context_window: int = 0,
+        alive_task_ids: AliveTaskFilter | None = None,
+    ) -> None:
         self._inner = inner
         self._context_window = context_window
+        self._alive_task_ids = alive_task_ids
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -1374,7 +1449,11 @@ class CompactionV2Provider(ModelProvider):
         if not callable(fn):
             raise AttributeError("underlying provider does not support with_model")
         cloned: ModelProvider = fn(alias)
-        return CompactionV2Provider(cloned, context_window=self._context_window)
+        return CompactionV2Provider(
+            cloned,
+            context_window=self._context_window,
+            alive_task_ids=self._alive_task_ids,
+        )
 
     def with_parameters(
         self, extra_parameters: Mapping[str, Any]
@@ -1385,7 +1464,11 @@ class CompactionV2Provider(ModelProvider):
                 "underlying provider does not support with_parameters"
             )
         cloned: ModelProvider = fn(extra_parameters)
-        return CompactionV2Provider(cloned, context_window=self._context_window)
+        return CompactionV2Provider(
+            cloned,
+            context_window=self._context_window,
+            alive_task_ids=self._alive_task_ids,
+        )
 
     async def complete(
         self,
@@ -1483,7 +1566,10 @@ class CompactionV2Provider(ModelProvider):
             and request.messages[0].role == "system"
             else request.messages[:-1]
         )
-        index = build_compaction_index_from_messages(history_msgs, prior_ledger)
+        index = await _filter_alive_handles(
+            build_compaction_index_from_messages(history_msgs, prior_ledger),
+            self._alive_task_ids,
+        )
         retry_count = 0
         outgoing = self._build_auto_request(request, index)
         pre_tokens = request_token_estimate(outgoing)
@@ -1553,7 +1639,9 @@ class CompactionV2Provider(ModelProvider):
 
         if accepted:
             normalized = normalize_compaction_output(
-                response.content, prior_ledger=prior_ledger, handles=index.handles
+                response.content,
+                prior_ledger=prior_ledger,
+                handles=prune_terminal_handles(index.handles, gate.parsed.summary),
             )
             return replace(response, content=normalized)
         # Reject half-written/truncated output: empty content makes
