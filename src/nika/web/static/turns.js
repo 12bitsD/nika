@@ -999,34 +999,26 @@ export class FeedView {
       : { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
     try {
       this.loadTurns(turns);
-      for (const ev of events || []) {
+      // Replay snapshot events strictly in seq order so monotonic watermarks
+      // advance through intermediate transitions (e.g. decided -> need_decision).
+      const sortedEvents = [...(events || [])].sort(
+        (a, b) => (Number(a?.seq) || 0) - (Number(b?.seq) || 0),
+      );
+      for (const ev of sortedEvents) {
         this.applyEvent(ev);
       }
       if (historicalOnly) {
+        // Group folded/resumed task rows by their shared TurnView so a done
+        // parent never settles a view whose resumed child is still running.
+        const byView = new Map();
         for (const turn of turns || []) {
           const view = this.turns.get(turn?.task_id);
-          if (view?.isHistorical) {
-            if (
-              !view.terminal
-              && this._preHistoryKeys?.has(turn?.task_id)
-              && TERMINAL.has(turn?.status)
-            ) {
-              this.settleTurn(
-                view,
-                { label: turn.status, terminal: true },
-                turn.completed_at || turn.updated_at || '',
-              );
-              this.advancePhase(turn.task_id, 'terminal', {
-                specialist: turn.specialist,
-              });
-              this.activeTasks.delete(turn.task_id);
-              this.waitingTasks.delete(turn.task_id);
-              this.activeSig = '';
-            }
-            view.markSettled();
-          } else if (view) {
-            this.reconcileOpenSnapshotTurn(view, turn);
-          }
+          if (!view) continue;
+          if (!byView.has(view)) byView.set(view, []);
+          byView.get(view).push(turn);
+        }
+        for (const [view, viewTurns] of byView) {
+          this.reconcileSnapshotView(view, viewTurns);
         }
         if (this.backfillOpen && !meta.prepend) {
           this.pruneGhostTurns(turns || [], meta);
@@ -1073,10 +1065,10 @@ export class FeedView {
     if (!view) {
       return false;
     }
-    if (view.decidedAt) {
+    if (view.sessionId && this.awaitingResume.get(view.sessionId) === view) {
       return true;
     }
-    if (view.sessionId && this.awaitingResume.get(view.sessionId) === view) {
+    if (view.decidedAt && key === view.key) {
       return true;
     }
     for (const oldId of this.pendingResumeIds.values()) {
@@ -1085,6 +1077,41 @@ export class FeedView {
       }
     }
     return false;
+  }
+
+  reconcileSnapshotView(view, viewTurns) {
+    let maxSnapSeq = Number(view.lastSeq) || 0;
+    for (const t of viewTurns) {
+      const ls = Number(t?.last_seq) || 0;
+      if (ls > maxSnapSeq) maxSnapSeq = ls;
+    }
+    const openTurn = viewTurns.find((t) => ACTIVE_STATUSES.has(t?.status));
+    if (view.isHistorical) {
+      if (!view.terminal && !openTurn && viewTurns.every((t) => TERMINAL.has(t?.status))) {
+        const last = viewTurns[viewTurns.length - 1];
+        this.settleTurn(
+          view,
+          { label: last.status, terminal: true },
+          last.completed_at || last.updated_at || '',
+        );
+        for (const t of viewTurns) {
+          this.advancePhase(t.task_id, 'terminal', { specialist: t.specialist });
+          this.activeTasks.delete(t.task_id);
+          this.waitingTasks.delete(t.task_id);
+        }
+        this.activeSig = '';
+      }
+      view.markSettled();
+    } else {
+      this.reconcileOpenSnapshotTurn(
+        view,
+        openTurn || viewTurns[viewTurns.length - 1],
+        viewTurns,
+      );
+    }
+    if (maxSnapSeq > (view.lastSeq || 0)) {
+      view.lastSeq = maxSnapSeq;
+    }
   }
 
   snapshotWindowStart(turns) {
@@ -1129,27 +1156,29 @@ export class FeedView {
     return false;
   }
 
-  reconcileOpenSnapshotTurn(view, turn) {
-    // Full-window refresh aligns open pre-existing turns to the authoritative
-    // snapshot lifecycle without resetting DOM; terminal rows complete a turn
-    // even after a local decide, while non-terminal rows never regress a turn
-    // that already settled, locally decided/resumed, or saw newer SSE.
+  reconcileOpenSnapshotTurn(view, turn, viewTurns = [turn]) {
+    // Full-window refresh aligns open pre-existing turns (by view identity, so
+    // folded T1->T2 resume turns converge too). Terminal alignment completes a
+    // view only when all mapped rows are terminal; non-terminal rows never
+    // regress a turn that already settled, locally decided, or saw newer SSE.
     if (
       !this.backfillOpen
-      || !this._preHistoryKeys?.has(turn.task_id)
-      || view.key !== turn.task_id
+      || !viewTurns.some((t) => this._preHistoryKeys?.has(t.task_id))
       || view.terminal
     ) {
       return;
     }
-    const snapSeq = Number(turn.last_seq) || 0;
+    const snapSeq = Math.max(
+      0,
+      ...viewTurns.map((t) => Number(t.last_seq) || 0),
+    );
     if (snapSeq && view.lastSeq > snapSeq) {
       return;
     }
     if (
       !TERMINAL.has(turn.status)
       && (
-        this.hasLocalDecision(view, turn.task_id)
+        viewTurns.some((t) => this.hasLocalDecision(view, t.task_id))
         || (ACTIVE_STATUSES.has(turn.status) && this.isStaleSnapshotTurn(turn))
       )
     ) {
@@ -1157,7 +1186,9 @@ export class FeedView {
     }
     this.hydrateTurnPrompt(view, turn, { refreshDispatch: true });
     if (TERMINAL.has(turn.status)) {
-      this.clearViewApproval(view, turn.task_id);
+      for (const t of viewTurns) {
+        this.clearViewApproval(view, t.task_id);
+      }
       view.isBlocked = turn.status === 'blocked';
       const settledCard = Boolean(
         view.dispatchCard
@@ -1175,9 +1206,11 @@ export class FeedView {
           view.markSettled();
         }
       }
-      this.advancePhase(turn.task_id, 'terminal', { specialist: turn.specialist });
-      this.activeTasks.delete(turn.task_id);
-      this.waitingTasks.delete(turn.task_id);
+      for (const t of viewTurns) {
+        this.advancePhase(t.task_id, 'terminal', { specialist: t.specialist });
+        this.activeTasks.delete(t.task_id);
+        this.waitingTasks.delete(t.task_id);
+      }
       this.activeSig = '';
     } else if (turn.status === 'need_decision') {
       this.activeTasks.delete(turn.task_id);
@@ -1190,8 +1223,12 @@ export class FeedView {
   }
 
   pruneGhostTurns(turns, meta) {
-    // Never prune from a retired-epoch snapshot (it is an older prefix).
-    if (meta.epoch && threadStore.epoch && meta.epoch !== threadStore.epoch) {
+    // Never prune from an empty snapshot (fail-open when new turns raced in)
+    // or from a retired-epoch snapshot (it is an older prefix).
+    if (
+      !turns.length
+      || (meta.epoch && threadStore.epoch && meta.epoch !== threadStore.epoch)
+    ) {
       return;
     }
     const snapIds = new Set();
@@ -1609,15 +1646,30 @@ export class FeedView {
     }
   }
 
-  findPriorSessionTurn(sessionId) {
-    const seen = new Set(this.turns.values());
-    let last = null;
-    for (const view of seen) {
-      if (sessionId && view.sessionId === sessionId) {
-        last = view;
+  findPriorSessionTurn(sessionId, excludeTaskId = '') {
+    // Pick the most recent turn in this session by seq watermark (Map insertion
+    // order is scrambled whenever loadEarlier prepends older pages).
+    let best = null;
+    for (const view of new Set(this.turns.values())) {
+      if (
+        !sessionId
+        || view.sessionId !== sessionId
+        || view.key === SYS_TURN
+        || view.key === excludeTaskId
+      ) {
+        continue;
+      }
+      const vSeq = Number(view.lastSeq) || 0;
+      const bSeq = Number(best?.lastSeq) || 0;
+      if (
+        !best
+        || vSeq > bSeq
+        || (vSeq === bSeq && (view.firstSeq || 0) > (best.firstSeq || 0))
+      ) {
+        best = view;
       }
     }
-    return last;
+    return best;
   }
 
   dispatchHooks() {
@@ -1676,18 +1728,35 @@ export class FeedView {
         }
         this.board?.upsertFromCard(view.dispatchCard);
       }
-    } else if (prompt && !view.promptRendered) {
-      // onDecision resets promptRendered/_provMemoKey so the resumed decision
-      // task can add its own input line on this TurnView; do not re-insert the
-      // original prompt when backfilling the same task that already rendered it.
-      if (
-        !this.hasHydratedPrompt(view)
-        || (meta.task_id && meta.task_id !== view.key)
-      ) {
-        this.renderPromptInput(view, meta);
+    } else if (prompt) {
+      // Idempotent per source task_id (not promptRendered/_provMemoKey, which
+      // onDecision resets so a resumed decision task can add its own line).
+      const taskId = String(meta.task_id || view.key || '');
+      if (!this.hasRenderedTaskPrompt(view, taskId)) {
+        this.renderPromptInput(view, { ...meta, task_id: taskId });
         this.filterDirty = true;
       }
     }
+  }
+
+  hasRenderedTaskPrompt(view, taskId) {
+    const key = String(taskId || view.key || '');
+    if (!key) {
+      return false;
+    }
+    if (
+      view.userInputs.some(
+        (input) =>
+          !input.isSteer
+          && (input.taskId === key || (!input.taskId && key === view.key)),
+      )
+    ) {
+      return true;
+    }
+    const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];
+    return peerLines.some(
+      (el) => el.dataset?.taskId === key || (!el.dataset?.taskId && key === view.key),
+    );
   }
 
   hasHydratedPrompt(view) {
@@ -1724,9 +1793,8 @@ export class FeedView {
       if (Number(turn.first_seq) > 0) {
         existing.firstSeq = Math.min(existing.firstSeq, Number(turn.first_seq));
       }
-      if (Number(turn.last_seq) > 0) {
-        existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
-      }
+      // Do NOT pre-advance existing.lastSeq to turn.last_seq here: snapshot
+      // events are replayed next and must advance the watermark step by step.
       this.ensureTurn(turn.task_id, turn.specialist, turn.session_id, turn);
       existing.setSourceMeta(turn);
       this.hydrateTurnPrompt(existing, turn);
@@ -1774,11 +1842,18 @@ export class FeedView {
       return existing;
     }
     if (DECISION_PROMPT_RE.test(prompt)) {
-      const prior = this.findPriorSessionTurn(turn.session_id);
+      const prior = this.findPriorSessionTurn(turn.session_id, turn.task_id);
       if (prior) {
         this.turns.set(turn.task_id, prior);
         prior.promptRendered = false;
         prior._provMemoKey = '';
+        prior.setSourceMeta(turn);
+        if (!prior.createdAt) {
+          prior.createdAt = turn.created_at || '';
+        }
+        // Hydrate the decision input line even when /history omits task_started
+        // (e.g. compact window); taskId-based dedup prevents later duplicates.
+        this.hydrateTurnPrompt(prior, turn);
         return prior;
       }
     }
@@ -1837,6 +1912,7 @@ export class FeedView {
     if (!prompt) {
       return;
     }
+    const taskId = meta.task_id || view.key || '';
     const source = resolveTurnSource(meta);
     const memoKey = [prompt, source.sender, source.kind, meta.origin_call_id || ''].join('\u0000');
     if (view._provMemoKey === memoKey) {
@@ -1858,7 +1934,7 @@ export class FeedView {
     });
     if (prov.lane === FEED_LANE.RECEIPT) {
       view.promptText = prov.summary;
-      if (view.addPeerReceipt(prov, { source })) {
+      if (view.addPeerReceipt(prov, { source, taskId })) {
         view._provMemoKey = memoKey;
       }
       return;
@@ -1867,7 +1943,7 @@ export class FeedView {
     view.promptText = displayText;
     if (prov.lane === FEED_LANE.PEER) {
       const origin = this.originForKind(meta.kind, meta) || `来自 ${prov.senderSpecialist || 'main'}`;
-      if (view.addPeerLine(displayText, { origin, source })) {
+      if (view.addPeerLine(displayText, { origin, source, taskId })) {
         view._provMemoKey = memoKey;
       }
       return;
@@ -1875,6 +1951,7 @@ export class FeedView {
     if (view.addUserLine(displayText, {
       origin: this.originForKind(meta.kind, meta),
       source,
+      taskId,
     })) {
       view._provMemoKey = memoKey;
     }
@@ -2049,7 +2126,7 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, view.spec);
     }
-    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
+    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE, taskId: id })) {
       return;
     }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
@@ -2127,8 +2204,11 @@ export class FeedView {
     ) {
       const syncState = ev.payload?.state || '';
       const evSeq = Number(ev.seq) || 0;
-      // Never regress a turn from an event older than its current watermark.
+      // Snapshot events replay in seq order without pre-advancing lastSeq:
+      // strictly newer events apply, older ones never regress the view, and an
+      // equal-seq approval already on screen is idempotent.
       const olderThanView = Boolean(evSeq && prevViewSeq && evSeq < prevViewSeq);
+      const newerThanView = Boolean(!evSeq || !prevViewSeq || evSeq > prevViewSeq);
       const decided = this.hasLocalDecision(existing, key);
       const approvalId = ev.payload?.approval_id || id || 'default';
       if (ev.kind === 'task_started') {
@@ -2138,24 +2218,31 @@ export class FeedView {
         && !existing.terminal
         && !decided
         && !olderThanView
-        && existing.approval?.id !== approvalId
+        && (newerThanView || existing.approval?.id !== approvalId)
       ) {
-        // Establish approval only when not superseded by a newer event or local
-        // decision on this turn; steered turns (multiple userInputs) qualify too.
+        // Establish approval (including a second approval after a replayed
+        // decided event cleared the first one); steered turns qualify too.
       } else if (
         this.backfillOpen
         && !existing.terminal
-        && existing.key === key
         && !olderThanView
         && (
           ev.kind === 'final'
           || ev.kind === 'error'
           || ev.kind === 'agent_report'
-          || (ev.kind === 'state_sync' && (syncState === 'blocked' || TERMINAL_SYNC_STATES.has(syncState)))
+          || (
+            ev.kind === 'state_sync'
+            && (
+              syncState === 'decided'
+              || syncState === 'resumed'
+              || syncState === 'blocked'
+              || TERMINAL_SYNC_STATES.has(syncState)
+            )
+          )
         )
       ) {
-        // Full-window refresh converges an open turn's lifecycle from snapshot
-        // events when its terminal/approval SSE frames were missed.
+        // Full-window refresh converges open (including folded/resumed) turns
+        // through missed decided/terminal transitions in seq order.
       } else if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
         // Thread-level specialist switch has no per-turn state to regress.
       } else if (id) {
@@ -2917,9 +3004,20 @@ export class FeedView {
   applyLifecycleSync(p, id, specialist, evCreatedAt = '', ev = null) {
     const view = this.turns.get(id);
     if (this.historicalOnly) {
+      if (!view || view.terminal) {
+        return;
+      }
+      if (p.state === 'decided' || p.state === 'resumed') {
+        // Replay only clears the prior approval; do not set local decide latches
+        // (decidedAt/awaitingResume), so a newer need_decision later in the same
+        // snapshot can still establish the next approval.
+        this.clearViewApproval(view, id);
+        this.waitingTasks.delete(id);
+        return;
+      }
       const canSettle =
-        view?.isHistorical
-        || (this.backfillOpen && view && !view.terminal && !this.hasLocalDecision(view, id));
+        view.isHistorical
+        || (this.backfillOpen && !this.hasLocalDecision(view, id));
       if (canSettle && (p.state === 'blocked' || TERMINAL_SYNC_STATES.has(p.state))) {
         this.clearViewApproval(view, id);
         this.settleTurn(view, { label: p.state, terminal: true }, evCreatedAt);

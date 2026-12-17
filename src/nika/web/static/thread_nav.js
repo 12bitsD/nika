@@ -414,6 +414,20 @@ export class ThreadNavigator {
       if (merged.dropped) {
         return;
       }
+      // Low-frequency fallback: if retired-epoch revalidation exhausted its
+      // backoff budget while SSE stayed live (e.g. slow rolling restart), open
+      // one fresh bounded window on the existing activity-poll cadence.
+      const { session, feed } = this.deps;
+      if (
+        session
+        && feed?.domReady
+        && session.reconnectTimer === null
+        && session.retryFailures > 5
+        && session.isHistoryStale?.()
+      ) {
+        session.retryFailures = 0;
+        session.revalidateHistory();
+      }
       let changed = merged.changed.size > 0;
       if (merged.epochChanged) {
         void this.refresh();
@@ -1226,6 +1240,10 @@ export class ThreadNavigator {
     const baseSeq = threadStore.threadSeq(tk);
     const baseStamp = threadStore.threadStamp(tk);
     const startStamp = threadStore.stamp;
+    // session.open() -> begin() resets lastSeq to 0; capture the pre-open
+    // cursor/epoch here so onHistory can detect a server-side log reset.
+    const prevSessionSeq = session?.lastSeq || 0;
+    const prevFeedEpoch = feed?.historyMeta?.epoch || '';
     return {
       isHistoryStale: () => Boolean(
         feed.historyMeta?.epoch
@@ -1241,14 +1259,31 @@ export class ThreadNavigator {
             this.syncTitlebar();
           }
         }
+        const retired = Boolean(
+          data?.epoch && threadStore.retiredEpochs.has(data.epoch),
+        );
         const epChanged = Boolean(
           data?.epoch
           && threadStore.epoch
           && data.epoch !== threadStore.epoch
-          && !threadStore.retiredEpochs.has(data.epoch),
+          && !retired
         );
+        const latestSeq = Number(data.latest_seq) || 0;
+        const epochSwitched = Boolean(
+          data?.epoch && prevFeedEpoch && data.epoch !== prevFeedEpoch,
+        );
+        // Server event log reset/rewind (fresh DB with a new epoch and lower
+        // cursor, or same-DB rollback below the pre-request cursor): reset the
+        // SSE cursor and do a clean full reload instead of in-place backfill.
+        const rewound = !retired && (
+          (epochSwitched && latestSeq < prevSessionSeq)
+          || (baseSeq > 0 && latestSeq < baseSeq)
+        );
+        if (rewound) {
+          session.lastSeq = latestSeq;
+        }
         const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
-        const hasNewerLive = !epChanged && (
+        const hasNewerLive = !rewound && !epChanged && (
           threadStore.localGen(tk) !== baseGen
           || threadStore.threadStamp(tk) > baseStamp
           || threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq)
@@ -1283,7 +1318,7 @@ export class ThreadNavigator {
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
-        if (hasNewerLive || feed.domReady) {
+        if (!rewound && (hasNewerLive || feed.domReady)) {
           // Background refresh/revalidation (domReady=true) or live SSE arrived
           // while /history was in flight: backfill in place without resetting
           // domReady, scroller READING/PINNED mode, or PromptNavigator DOM refs.
@@ -1310,7 +1345,8 @@ export class ThreadNavigator {
             historicalOnly: true,
             backfillOpen: true,
             epoch: data.epoch || '',
-            latestSeq: Number(data.latest_seq) || 0,
+            latestSeq,
+            baseSeq,
           });
           return;
         }
@@ -1327,7 +1363,8 @@ export class ThreadNavigator {
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
           epoch: data.epoch || '',
-          latestSeq: Number(data.latest_seq) || 0,
+          latestSeq,
+          baseSeq,
         });
       },
       onEvent: (ev) => {

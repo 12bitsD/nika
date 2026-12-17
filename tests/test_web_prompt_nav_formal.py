@@ -318,9 +318,17 @@ async function runVariant(label, staticDir) {
         paginationReachedStart = false;
       };
       const sendLive = (seq, ev) => {
-        const es = esList.filter((e) => !e.closed).at(-1);
-        if (!es || !es.onmessage || seq <= session.lastSeq) return false;
-        es.onmessage({ data: JSON.stringify(ev) });
+        if (session.source) {
+          const es = esList.filter((e) => !e.closed).at(-1);
+          if (!es || !es.onmessage || seq <= session.lastSeq) return false;
+          es.onmessage({ data: JSON.stringify(ev) });
+          return true;
+        }
+        // In-flight reload (session.open closed thread SSE until /history):
+        // live event arrives on the concurrent stream and bumps view watermark.
+        const tk = ev.thread_key || 'web:A';
+        threadStore.applySseEvent(tk, ev);
+        feed.applyEvent(ev);
         return true;
       };
       if (type === 'open' || type === 'switch_back' || type === 'switch_other') {
@@ -422,13 +430,13 @@ async function runVariant(label, staticDir) {
           payload: { step: 1, status: 'running' },
         });
       } else if (type === 'live_final_d1') {
-        if (sendLive(551, {
-          seq: 551, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
+        if (sendLive(520, {
+          seq: 520, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
           specialist: 'top_talent', kind: 'final', created_at: '2026-12-16T16:43:00Z',
           payload: { text: 'd1 live final' },
         })) {
           d1SettledLive = true;
-          d1LiveSeq = 551;
+          d1LiveSeq = 520;
         }
       } else if (type === 'live_d2') {
         if (sendLive(561, {
@@ -455,11 +463,14 @@ async function runVariant(label, staticDir) {
           const d = isB
             ? { ...threadData(true), turns: [{ ...threadData(true).turns[0], task_id: 'B_U', prompt: 'b question', first_seq: 5, last_seq: 10 }], events: [], latest_seq: 10, has_more_turns: false }
             : threadData(f.full, { finished: f.finished, forked: f.forked });
+          if (!isB && !f.full && d1SettledLive) {
+            d.latest_seq = Math.max(d.latest_seq, 520);
+          }
           d.epoch = f.epoch || clientEpoch;
           f.resolve({ ok: true, status: 200, json: async () => d });
           for (let k = 0; k < 3; k++) await Promise.resolve();
           if (!isB) {
-            if (!f.full && !wasDomReady && !feed.turns.has('U')) {
+            if (!f.full && !feed.turns.has('U')) {
               uInHistory = false;
               u2ApprovalExpected = false;
               uTerminalServed = false;
@@ -700,12 +711,19 @@ async function runVariant(label, staticDir) {
           acts.push(['live_decision']);
           if (!uInHistory) acts.push(['live_steer_u2']);
         }
-        if (!u2ClearedServed && !u2DecidedLive && feed.turns.get('U2')?.approval?.id === 'AP2') {
-          acts.push(['decide_u2']);
-        }
+      }
+      if (
+        onA && esLive && pendH && !u2ClearedServed && !u2DecidedLive
+        && feed.turns.get('U2')?.approval?.id === 'AP2'
+      ) {
+        acts.push(['decide_u2']);
+      }
+      if (onA && esLive && !pendH) {
         if (!uInHistory) acts.push(['live_u2']);
         if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
-        if (serverForked && !d2LiveSeq) acts.push(['live_d2']);
+      }
+      if (onA && esLive && pendH && serverForked && !d2LiveSeq) {
+        acts.push(['live_d2']);
       }
       if (
         onA && esLive && pendingByKind('earlier') < 0
@@ -896,20 +914,20 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     mut_g = _copy_static(tmp_path / "mut_g")
     _replace_once(
         mut_g / "thread_nav.js",
-        "        if (hasNewerLive || feed.domReady) {",
-        "        if (!hasNewerLive && feed.domReady) {\n"
+        "        if (!rewound && (hasNewerLive || feed.domReady)) {",
+        "        if (!rewound && !hasNewerLive && feed.domReady) {\n"
         "          feed.reset();\n"
         "          feed.applyHistory(data.turns || [], data.events || [], { preserveScroll: true });\n"
         "          return;\n"
         "        }\n"
         "        if (hasNewerLive) {",
     )
-    # Mutant H: prompt hydration ignores rendered inputs and trusts promptRendered.
+    # Mutant H: prompt hydration ignores source task_id and trusts promptRendered.
     mut_h = _copy_static(tmp_path / "mut_h")
     _replace_once(
         mut_h / "turns.js",
-        "        !this.hasHydratedPrompt(view)\n",
-        "        true\n",
+        "      if (!this.hasRenderedTaskPrompt(view, taskId)) {",
+        "      if (!view.promptRendered) {",
     )
     # Mutant I: applyEvent drops need_decision on pre-existing provisional shells.
     mut_i = _copy_static(tmp_path / "mut_i")

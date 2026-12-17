@@ -945,7 +945,8 @@ const p = w.nav.reloadCurrent();
 threadStore.bumpLocal(TK);
 w.pendingHist[w.pendingHist.length - 1].resolve({
   ...HIST,
-  turns: [{ ...HIST.turns[0], status: 'need_decision' }],
+  latest_seq: 500,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 500 }],
   events: [],
 });
 await p;
@@ -1495,8 +1496,11 @@ await p0;
 await settle();
 const send = (ev) => w.sseSources.filter((s) => !s.closed).at(-1).onmessage({ data: JSON.stringify(ev) });
 send({ seq: 502, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'AP2', text: '继续？' } });
-send({ seq: 503, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'decided', decision: 'approve' } });
+// Snapshot at seq 502 starts loading; user approves (503) while it is in flight.
 const p1 = w.nav.reloadCurrent();
+const decidedEv = { seq: 503, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'decided', decision: 'approve' } };
+threadStore.applySseEvent(TK, decidedEv);
+w.feed.applyEvent(decidedEv);
 w.pendingHist[1].resolve({
   ...HIST,
   latest_seq: 502,
@@ -1926,3 +1930,387 @@ process.stdout.write(JSON.stringify({
     assert out["approvalResurrected"] is False
     assert out["seqApTtStable"] is True
     assert out["loadMoreHidden"] is True
+
+
+def test_second_approval_same_task_converges_from_missed_decided_and_decision() -> (
+    None
+):
+    """R3-1a: T1 raises approval #1 (seq 100). While offline, another tab
+    approves (decided@115) and the agent raises approval #2 (need_decision@130,
+    same approval_id). Background /history must replay 115 then 130 in order,
+    ending on approval #2's text (not stuck on approval #1)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 90 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({
+    seq: 250, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main',
+    session_id: 'sess_main_1', specialist: 'main',
+    payload: { approval_id: 'task_ingress_main', text: '第一次审批：允许吗？' },
+  }),
+});
+const textBefore = w.feed.turns.get('task_ingress_main').approval?.text;
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 280,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 280 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 265, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'decided', decision: 'approve' } },
+    { seq: 280, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'task_ingress_main', text: '第二次审批：确认发布？' } },
+  ],
+});
+await p1;
+await settle();
+const ap = w.feed.turns.get('task_ingress_main').approval;
+process.stdout.write(JSON.stringify({
+  textBefore,
+  textAfter: ap ? ap.text : null,
+  feedApprovalId: w.feed.approvalId,
+}));
+"""
+    )
+    assert out["textBefore"] == "第一次审批：允许吗？"
+    assert out["textAfter"] == "第二次审批：确认发布？"
+    assert out["feedApprovalId"] == "task_ingress_main"
+
+
+def test_resumed_decision_turn_converges_without_false_terminal_from_parent() -> (
+    None
+):
+    """R3-1b: T1 was decided and resumed as T2 sharing the same TurnView
+    (view.key === 'T1'). A snapshot with T1=done and T2=running must NOT settle
+    the shared view; a later snapshot with T1=done and T2=done MUST settle it."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 180 }],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 180, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'ap_r', text: '继续？' } },
+  ],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 201, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { state: 'decided', decision: 'approve' },
+});
+w.feed.applyEvent({
+  seq: 202, thread_key: TK, kind: 'task_started', task_id: 'task_resumed_2',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { status: 'running', kind: 'ingress', parent_task_id: 'task_ingress_main', origin_event_id: 'decide:ap_r', prompt: '[Decision from web: approve]' },
+});
+const sameView = w.feed.turns.get('task_resumed_2') === w.feed.turns.get('task_ingress_main');
+// Snapshot 1: parent done, resumed child still running.
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 220,
+  turns: [
+    { ...HIST.turns[0], status: 'done', last_seq: 205, completed_at: '2026-12-16T16:44:00+00:00' },
+    { ...HIST.turns[0], task_id: 'task_resumed_2', status: 'running', parent_task_id: 'task_ingress_main', prompt: '[Decision from web: approve]', created_at: '2026-12-16T16:43:30+00:00', first_seq: 202, last_seq: 210 },
+  ],
+  agents: [{ ...HIST.agents[0], status: 'running', task_id: 'task_resumed_2' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p1;
+await settle();
+const v1 = w.feed.turns.get('task_resumed_2');
+const stillOpenWhileChildRuns = !v1.terminal;
+// Snapshot 2: both done, child final event included.
+const p2 = w.nav.reloadCurrent();
+w.pendingHist[2].resolve({
+  ...HIST,
+  latest_seq: 240,
+  turns: [
+    { ...HIST.turns[0], status: 'done', last_seq: 205, completed_at: '2026-12-16T16:44:00+00:00' },
+    { ...HIST.turns[0], task_id: 'task_resumed_2', status: 'done', parent_task_id: 'task_ingress_main', prompt: '[Decision from web: approve]', created_at: '2026-12-16T16:43:30+00:00', first_seq: 202, last_seq: 235, completed_at: '2026-12-16T16:45:00+00:00' },
+  ],
+  agents: [{ ...HIST.agents[0], status: 'done', task_id: 'task_resumed_2' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 235, thread_key: TK, kind: 'final', task_id: 'task_resumed_2', session_id: 'sess_main_1', specialist: 'main', payload: { text: '恢复任务已完成' } },
+  ],
+});
+await p2;
+await settle();
+const v2 = w.feed.turns.get('task_resumed_2');
+process.stdout.write(JSON.stringify({
+  sameView,
+  stillOpenWhileChildRuns,
+  settledAfterChildDone: v2.terminal,
+  text: v2.composeText(),
+  inputs: v2.userInputs.map((i) => i.text),
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["stillOpenWhileChildRuns"] is True
+    assert out["settledAfterChildDone"] is True
+    assert "恢复任务已完成" in out["text"]
+    assert out["inputs"] == [
+        "我想提高一下我们 compact 现在的能力",
+        "[Decision from web: approve]",
+    ]
+
+
+def test_decision_prompt_hydrates_without_task_started_and_never_duplicates() -> (
+    None
+):
+    """R3-1c: after loadEarlier scrambles Map insertion order, a compact
+    /history with [Decision from ...] but no task_started must attach to the
+    LATEST session turn, render once, and never duplicate on later refreshes."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+w.nav.deps.api = async () => ({
+  ok: true,
+  json: async () => ({
+    ...HIST,
+    turns: [{ ...HIST.turns[0], task_id: 'ancient_turn', prompt: '远古问题', created_at: '2026-12-16T10:00:00+00:00', first_seq: 2, last_seq: 5 }],
+    events: [],
+    has_more_turns: false,
+  }),
+});
+await w.nav.loadEarlier('task_ingress_main');
+const decisionTurn = {
+  ...HIST.turns[0],
+  task_id: 'task_dec_compact',
+  status: 'done',
+  parent_task_id: 'task_ingress_main',
+  prompt: '[Decision from web: 确认继续]',
+  created_at: '2026-12-16T16:43:00+00:00',
+  updated_at: '2026-12-16T16:44:00+00:00',
+  completed_at: '2026-12-16T16:44:00+00:00',
+  first_seq: 300,
+  last_seq: 310,
+};
+const snap = {
+  ...HIST,
+  latest_seq: 320,
+  turns: [HIST.turns[0], decisionTurn],
+  events: [
+    HIST.events[0],
+    { seq: 310, thread_key: TK, kind: 'final', task_id: 'task_dec_compact', session_id: 'sess_main_1', specialist: 'main', payload: { text: '决策后续已完成' } },
+  ],
+  has_more_turns: false,
+};
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve(snap);
+await p1;
+await settle();
+const p2 = w.nav.reloadCurrent();
+w.pendingHist[2].resolve(snap);
+await p2;
+await settle();
+const target = w.feed.turns.get('task_dec_compact');
+process.stdout.write(JSON.stringify({
+  attachedToLatest: target === w.feed.turns.get('task_ingress_main'),
+  notAttachedToAncient: target !== w.feed.turns.get('ancient_turn'),
+  texts: target.userInputs.map((i) => i.text),
+}));
+"""
+    )
+    assert out["attachedToLatest"] is True
+    assert out["notAttachedToAncient"] is True
+    assert out["texts"] == [
+        "我想提高一下我们 compact 现在的能力",
+        "[Decision from web: 确认继续]",
+    ]
+
+
+def test_new_epoch_with_rewound_cursor_resets_lastseq_and_full_reloads() -> None:
+    """R3-2: switching to a fresh DB (E2, latest_seq=80) while session.lastSeq=500
+    must reset session.lastSeq to 80 and do a clean full reload (no stale E1 DOM)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 400 });
+await p0;
+await settle();
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({ seq: 500, thread_key: TK, kind: 'state_sync', payload: { state: 'notice', text: 'tick' } }),
+});
+const seqBefore = w.session.lastSeq;
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  epoch: 'E2',
+  latest_seq: 80,
+  turns: [{ ...HIST.turns[0], task_id: 'fresh_db_turn', prompt: '新库的第一条消息', first_seq: 70, last_seq: 80 }],
+  events: [],
+});
+await p1;
+await settle();
+const sseUrl = w.sseSources.at(-1).url;
+process.stdout.write(JSON.stringify({
+  seqBefore,
+  seqAfter: w.session.lastSeq,
+  sseUrl,
+  hasOldTurn: w.feed.turns.has('task_disp_tt'),
+  hasFreshTurn: w.feed.turns.has('fresh_db_turn'),
+}));
+"""
+    )
+    assert out["seqBefore"] == 500
+    assert out["seqAfter"] == 80
+    assert "after_seq=80" in out["sseUrl"]
+    assert out["hasOldTurn"] is False
+    assert out["hasFreshTurn"] is True
+
+
+def test_activity_poll_restarts_exhausted_revalidation_while_sse_stays_live() -> (
+    None
+):
+    """R3-3: rolling restart >35s with SSE staying live on E2 while /history
+    keeps hitting the old E1 worker. Periodic refreshActivity() must restart a
+    bounded revalidation budget so the view converges once /history catches up."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+void w.nav.open(TK);
+let served = 0;
+const serve = async (ep) => {
+  while (served < w.pendingHist.length) {
+    w.pendingHist[served].resolve({ ...HIST, epoch: ep, latest_seq: 250 });
+    served += 1;
+    await settle();
+  }
+};
+await serve('ep1');
+for (let i = 0; i < 10 && w.session.reconnectTimer !== null; i++) {
+  const id = w.session.reconnectTimer;
+  const t = w.timers.get(id);
+  w.timers.delete(id);
+  t.fn();
+  await settle();
+  await serve('ep1');
+}
+const exhaustedRetry = w.session.retryFailures;
+const requestsBeforePoll = w.pendingHist.length;
+// SSE never errors; periodic activity poll runs and sees history still stale.
+w.nav.deps.api = async () => ({
+  ok: true,
+  json: async () => ({ epoch: 'ep2', threads: [], groups: [] }),
+});
+await w.nav.refreshActivity();
+await settle();
+const pollArmedTimer = w.session.reconnectTimer !== null;
+if (w.session.reconnectTimer !== null) {
+  const id = w.session.reconnectTimer;
+  const t = w.timers.get(id);
+  w.timers.delete(id);
+  t.fn();
+  await settle();
+}
+await serve('ep2');
+process.stdout.write(JSON.stringify({
+  exhaustedRetry,
+  requestsBeforePoll,
+  pollArmedTimer,
+  histEpoch: w.feed.historyMeta?.epoch,
+  retryEnd: w.session.retryFailures,
+}));
+"""
+    )
+    assert out["exhaustedRetry"] > 5
+    assert out["requestsBeforePoll"] == 6
+    assert out["pollArmedTimer"] is True
+    assert out["histEpoch"] == "ep2"
+    assert out["retryEnd"] == 0
+
+
+def test_empty_snapshot_never_prunes_live_turn_that_arrived_in_flight() -> None:
+    """R3-4a: an empty /history (latest_seq=0, turns=[]) in flight while SSE
+    delivers a new task_started(seq=50) must not prune that new live turn."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, latest_seq: 0, turns: [], events: [], agents: [] });
+await p0;
+await settle();
+const p1 = w.nav.reloadCurrent();
+w.feed.applyEvent({
+  seq: 50, thread_key: TK, kind: 'task_started', task_id: 'live_arrived',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { status: 'running', kind: 'ingress', prompt: '刚发的新消息', created_at: '2026-12-16T16:50:00+00:00' },
+});
+w.pendingHist[1].resolve({ ...HIST, latest_seq: 0, turns: [], events: [], agents: [] });
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({ kept: w.feed.turns.has('live_arrived') }));
+"""
+    )
+    assert out["kept"] is True
+
+
+def test_same_epoch_server_rewind_triggers_clean_full_reload_removing_ghosts() -> (
+    None
+):
+    """R3-4b: after paginating up to seq 800, the server rolls back to seq 600
+    (deleting T61..T80). Because latest_seq(600) < baseSeq(800), onHistory must
+    do a clean full reload rather than keeping seq>snapLatest ghosts."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, latest_seq: 780 });
+await p0;
+await settle();
+w.sseSources.filter((s) => !s.closed).at(-1).onmessage({
+  data: JSON.stringify({
+    seq: 800, thread_key: TK, kind: 'task_started', task_id: 'ghost_rolled_back',
+    session_id: 'sess_main_1', specialist: 'main',
+    payload: { status: 'running', kind: 'ingress', prompt: '即将被回滚的轮次', created_at: '2026-12-16T16:48:00+00:00' },
+  }),
+});
+const hadGhost = w.feed.turns.has('ghost_rolled_back');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 600,
+  turns: [HIST.turns[0]],
+  events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  hadGhost,
+  ghostAfter: w.feed.turns.has('ghost_rolled_back'),
+  keptIngress: w.feed.turns.has('task_ingress_main'),
+  seqAfter: w.session.lastSeq,
+}));
+"""
+    )
+    assert out["hadGhost"] is True
+    assert out["ghostAfter"] is False
+    assert out["keptIngress"] is True
+    assert out["seqAfter"] == 600

@@ -24,6 +24,7 @@ export class ThreadSession {
     this.reconnectTimer = null;
     this.retryFailures = 0;
     this._loadingCtx = null;
+    this._ctx = null;
   }
 
   isCurrent(ctx) {
@@ -48,6 +49,7 @@ export class ThreadSession {
     }
     this.generation += 1;
     this.threadKey = '';
+    this._ctx = null;
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -83,6 +85,12 @@ export class ThreadSession {
 
   _isHistoryStale(ctx) {
     return Boolean(ctx.handlers.isHistoryStale?.());
+  }
+
+  isHistoryStale() {
+    return Boolean(
+      this._ctx && this.isCurrent(this._ctx) && this._isHistoryStale(this._ctx),
+    );
   }
 
   _scheduleRetry(ctx, delay, forceHistory = false) {
@@ -131,6 +139,7 @@ export class ThreadSession {
     const next = makeContext(this, threadKey, handlers);
     const continuing = Boolean(this._loadingCtx);
     this._loadingCtx = next;
+    this._ctx = next;
     if (!continuing) {
       handlers.onLoadingChange?.(true);
     }
@@ -178,7 +187,7 @@ export class ThreadSession {
     }
   }
 
-  revalidateHistory(ctx) {
+  revalidateHistory(ctx = this._ctx) {
     if (!ctx || !this.isCurrent(ctx) || this.reconnectTimer !== null) {
       return;
     }

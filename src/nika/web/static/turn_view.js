@@ -927,6 +927,7 @@ export class TurnView {
       el: card,
       text: summary,
       isSteer: false,
+      taskId: String(opts.taskId || ''),
       copyBtn: null,
       source: opts.source ? { ...opts.source } : { ...this.source },
       explicitSource: Boolean(opts.source),
@@ -945,6 +946,9 @@ export class TurnView {
     const el = this.doc.createElement('div');
     el.className = 'peer-input-line';
     el.dataset.sender = String(opts.source?.senderSpecialist || opts.source?.sender || 'main');
+    if (opts.taskId) {
+      el.dataset.taskId = String(opts.taskId);
+    }
     const sign = this.doc.createElement('span');
     sign.className = 'prompt-sign prompt-sign-origin';
     sign.textContent = String(opts.origin || '来自分身');
@@ -992,6 +996,7 @@ export class TurnView {
       el,
       text: String(text || ''),
       isSteer,
+      taskId: isSteer ? '' : String(opts.taskId || ''),
       copyBtn: null,
       source: opts.source ? { ...opts.source } : { ...this.source },
       explicitSource: Boolean(opts.source),
