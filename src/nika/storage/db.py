@@ -995,7 +995,7 @@ class NikaLedger:
         spec: ChildTaskSpec,
         *,
         inherit_from_task_id: str = "",
-        snapshot_thread: bool = False,
+        snapshot_thread: bool = True,
     ) -> tuple[str, str]:
         """Resolve the persisted (workspace, device) inside the insert tx."""
         from nika.contracts import normalize_requested_device
@@ -1051,7 +1051,7 @@ class NikaLedger:
         session_id: str | None = None,
         granted_approval_scope: str = "",
         inherit_from_task_id: str = "",
-        snapshot_thread: bool = False,
+        snapshot_thread: bool = True,
     ) -> TaskRecord:
         task_id = new_id("task")
         plan_taint = 0
@@ -1928,6 +1928,7 @@ class NikaLedger:
                 now=now,
                 src=src,
                 session_id=str(row["session_id"]),
+                inherit_from_task_id=str(row["task_id"]),
             )
 
         return await self._run_write(_resume)
@@ -3182,19 +3183,20 @@ class NikaLedger:
                 is_ingress = str(grant_row["kind"]) == TaskKind.INGRESS.value
                 eff_ws, eff_dev = t_ws, t_dev
                 if not eff_dev:
-                    # Queued ingress without an explicit route: snapshot the
-                    # thread's current route at execution start.
+                    # Fill only unset route fields from the thread at start;
+                    # never overwrite an already-persisted workspace.
                     th = conn.execute(
                         "SELECT workspace, device FROM threads "
                         "WHERE thread_key = ?",
                         (tk_row,),
                     ).fetchone()
                     th_cols = set(th.keys()) if th is not None else set()
-                    eff_ws = (
-                        str(th["workspace"] or "")
-                        if th is not None and "workspace" in th_cols
-                        else ""
-                    )
+                    if not eff_ws:
+                        eff_ws = (
+                            str(th["workspace"] or "")
+                            if th is not None and "workspace" in th_cols
+                            else ""
+                        )
                     eff_dev = (
                         str(th["device"] or "local")
                         if th is not None and "device" in th_cols

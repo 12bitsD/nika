@@ -458,3 +458,171 @@ async def test_r4_superseded_decision_and_archive_clear_runtime_routes(
         release.set()
         await sched1.close()
         await st1.close()
+
+
+async def test_r4_fork_empty_workspace_anchor_does_not_tear_to_selector(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "r3.db"
+    tk = "web:r4_fork_nowork"
+
+    class _P:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return _txt("done")
+
+    st1, _rt1, sched1, _dl1, _roots = _setup_stack(tmp_path, _P())
+    try:
+        await st1.ledger.set_thread_device(tk, "local")
+        r1 = await sched1._ingest(
+            _env("e1", tk, "local anchor", device="local"),
+            grant_scope=None,
+        )
+        await asyncio.wait_for(sched1.drain(), timeout=3)
+        await st1.ledger.set_thread_workspace(tk, "beta")
+        await st1.ledger.set_thread_device(tk, "node1")
+        plan = prepare_fork(db_path, tk, anchor_task_id=r1.task_id)
+        assert not plan.workspace, plan.workspace
+        assert plan.device == "local", plan.device
+    finally:
+        await sched1.close()
+        await st1.close()
+
+
+async def test_r4_retry_preserves_device_and_running_keeps_persisted_workspace(
+    tmp_path: Path,
+) -> None:
+    tk = "web:r4_retry_dev"
+
+    class _FailThenOk:
+        def __init__(self) -> None:
+            self.n = 0
+
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            self.n += 1
+            if self.n == 1:
+                raise RuntimeError("boom")
+            return _txt("retried ok")
+
+    st1, _rt1, sched1, dl1, _roots = _setup_stack(tmp_path, _FailThenOk())
+    try:
+        await st1.ledger.set_thread_workspace(tk, "alpha")
+        await st1.ledger.set_thread_device(tk, "node1")
+        r1 = await sched1._ingest(
+            _env("e1", tk, "fail once", workspace="alpha", device="node1"),
+            grant_scope=None,
+        )
+        await asyncio.wait_for(sched1.drain(), timeout=3)
+        t1 = await st1.ledger.get_task(r1.task_id)
+        assert t1 is not None and t1.status == TaskStatus.FAILED
+
+        res = await sched1.apply_control(
+            ControlAction(
+                event_id="ctl_r4_retry",
+                thread_key=tk,
+                action=ControlActionKind.RETRY,
+                source="web",
+            )
+        )
+        assert res.get("ok") is True, res
+        retry_row = await st1.ledger.get_task(str(res["task_id"]))
+        assert retry_row is not None
+        assert (retry_row.workspace, retry_row.device) == ("alpha", "node1")
+
+        # Explicit workspace without explicit device must not be overwritten by
+        # a later live-thread workspace flip at mark_task_running.
+        q = await st1.ledger.accept_ingress(
+            _env("e_ws_only", tk, "ws only", workspace="alpha")
+        )
+        assert q.task is not None
+        await st1.ledger.set_thread_workspace(tk, "beta")
+        await st1.ledger.mark_task_running(q.task.task_id)
+        bound = await st1.ledger.get_task(q.task.task_id)
+        assert bound is not None and bound.workspace == "alpha"
+    finally:
+        await sched1.close()
+        await st1.close()
+
+
+async def test_r4_watch_wake_and_resume_interrupted_persist_route_at_insert(
+    tmp_path: Path,
+) -> None:
+    from nika.contracts import ReplyKind, ReplyTarget, TaskKind
+    from nika.storage.ledger_records import ChildTaskSpec
+
+    tk = "web:r4_bg_insert"
+
+    class _P:
+        async def complete(
+            self,
+            request: CandidateRequest,
+            *,
+            attempt: int,
+            cancel: asyncio.Event,
+        ) -> ModelResponse:
+            del request, attempt, cancel
+            return _txt("ok")
+
+    st1, _rt1, sched1, _dl1, _roots = _setup_stack(tmp_path, _P())
+    try:
+        await st1.ledger.set_thread_workspace(tk, "alpha")
+        await st1.ledger.set_thread_device(tk, "node1")
+
+        # Watch/background wake inserts a top-level task with no explicit route.
+        wake = await st1.ledger.create_card_agent_task(
+            ChildTaskSpec(
+                parent_task_id=None,
+                origin_event_id="watch:w1:wake:1",
+                origin_call_id=None,
+                thread_key=tk,
+                kind=TaskKind.INGRESS,
+                specialist="main",
+                depth=0,
+                prompt="[Watch wake]",
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        assert (wake.workspace, wake.device) == ("alpha", "node1"), (
+            wake.workspace,
+            wake.device,
+        )
+
+        # Interrupted turn resumed after selector flip keeps its route.
+        r1 = await sched1._ingest(
+            _env("e1", tk, "interrupt me", workspace="alpha", device="node1"),
+            grant_scope=None,
+        )
+        await asyncio.wait_for(sched1.drain(), timeout=3)
+        await st1.ledger.set_task_status(
+            wake.task_id, TaskStatus.FAILED, stop_reason="test"
+        )
+        await st1.ledger._run_write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET status = 'interrupted' WHERE task_id = ?",
+                (r1.task_id,),
+            )
+        )
+        await st1.ledger.set_thread_workspace(tk, "beta")
+        await st1.ledger.set_thread_device(tk, "local")
+        resumed = await st1.ledger.resume_interrupted_task(tk)
+        assert resumed is not None
+        assert (resumed.workspace, resumed.device) == ("alpha", "node1"), (
+            resumed.workspace,
+            resumed.device,
+        )
+    finally:
+        await sched1.close()
+        await st1.close()
