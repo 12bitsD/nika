@@ -84,15 +84,6 @@ def _decode_open_handles_marker(text: str) -> dict[str, list[str]] | None:
     return {"task_ids": tids, "job_ids": jids}
 
 
-def lookup_auto_compaction_telemetry(
-    session_id: str, turn: int
-) -> dict[str, Any] | None:
-    """Return in-process v2 auto-compaction telemetry for `(session_id, turn)`."""
-    for item in reversed(AUTO_COMPACTION_TELEMETRY):
-        if item.get("session_id") == session_id and item.get("turn") == turn:
-            return dict(item)
-    return None
-
 
 def resolve_compaction_profile(raw: str | None = None) -> str:
     """Normalize `NIKA_COMPACTION_PROFILE` to `improved` (v1), `v2`, or `legacy`."""
@@ -650,7 +641,13 @@ def extract_active_handles(events: Sequence[Event]) -> ActiveHandles:
                 name,
                 _event_text(event),
                 event.seq,
-                is_error=bool(event.payload.get("is_error")),
+                is_error=(
+                    bool(outcome.get("is_error"))
+                    if isinstance(
+                        (outcome := event.payload.get("outcome")), Mapping
+                    )
+                    else bool(event.payload.get("is_error"))
+                ),
             )
         elif event.event_type in (
             EventType.USER_MESSAGE,
@@ -1237,6 +1234,11 @@ async def run_compaction_v2(
     ok = last_error is None and gate.ok
     ledger = _resolve_ledger(gate.parsed, index, prior_ledger) if ok else ""
     summary = gate.parsed.summary if ok else ""
+    if ok:
+        normalized = normalize_compaction_output(
+            raw_output, prior_ledger=prior_ledger, handles=index.handles
+        )
+        _, _, summary = normalized.partition("\n\n[Task summary]\n")
     return CompactionRunResult(
         ok=ok,
         summary=summary,
@@ -1535,6 +1537,7 @@ class CompactionV2Provider(ModelProvider):
             "profile": COMPACTION_V2_PROFILE,
             "session_id": request.session_id,
             "turn": request.turn,
+            "step": request.step,
             "pre_tokens": pre_tokens,
             "usage": usage_dict(response.usage),
             "duration_ms": round((time.monotonic() - started) * 1000, 3),

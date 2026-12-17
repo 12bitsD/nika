@@ -553,7 +553,7 @@ async def test_manual_compact_v2_persists_telemetry_and_return_fields(
         comp = [e for e in history if e.event_type == EventType.COMPACTION]
         assert len(comp) == 1
         payload = comp[0].payload
-        assert payload["summary"] == "当前在 /tmp/wt 工作，目标是验证遥测。"
+        assert payload["summary"].startswith("当前在 /tmp/wt 工作，目标是验证遥测。\n\n<!-- open_handles:")
         assert payload["ledger"] == "- (none)"
         assert "source_seqs" in payload
         assert payload.get("retained_from_seq") is None
@@ -1821,3 +1821,74 @@ def test_auto_marker_and_outer_receipt_prevent_child_and_closed_phantoms() -> No
     # 3) Legacy prose fallback without marker: parentheses/comma closed mentions stay closed.
     legacy_env = Message(role="user", content=raw)
     assert tid_done not in extract_handles_from_messages([legacy_env]).task_ids
+
+
+
+def test_manual_compaction_summary_embeds_open_handles_marker_for_auto_followup() -> None:
+    from nika.core.compaction_v2 import (
+        extract_handles_from_messages,
+        run_compaction_v2,
+    )
+
+    tid = "task_manual0000000000000000000000"
+    events = [
+        NewEvent(
+            event_type=EventType.USER_MESSAGE,
+            turn=1,
+            step=1,
+            surface_op=SurfaceOp.APPEND,
+            payload={"message": {"role": "user", "content": "推进任务"}},
+        ),
+        NewEvent(
+            event_type=EventType.ASSISTANT_MESSAGE,
+            turn=1,
+            step=1,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{"call_id": "c1", "name": "message_peer", "arguments": '{"specialist":"coder","message":"go"}'}],
+                }
+            },
+        ),
+        NewEvent(
+            event_type=EventType.TOOL_RESULT,
+            turn=1,
+            step=1,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "message": {
+                    "role": "tool",
+                    "tool_call_id": "c1",
+                    "name": "message_peer",
+                    "content": f"[queued task_id={tid} | specialist=coder | queue_position=1]",
+                }
+            },
+        ),
+    ]
+
+    class _Prov(ModelProvider):
+        async def complete(self, request: CandidateRequest, *, attempt: int, cancel: asyncio.Event) -> ModelResponse:
+            return ModelResponse(
+                content=f"[Constraint ledger]\n- (none)\n\n[Task summary]\n等待 {tid} 完成改动。",
+                finish_reason=FinishReason.STOP,
+            )
+
+    async def _never_steer() -> bool:
+        return False
+
+    async def _run() -> None:
+        store = InMemoryEventStore()
+        await store.append("s_manual_marker", 0, 1, events)
+        surface = tuple(await store.load_surface("s_manual_marker"))
+        cfg = LoopConfig(system_prompt="sys", compaction_prompt="x")
+        caller = ModelCaller(_Prov(), cfg, has_steer=_never_steer)
+        res = await run_compaction_v2(
+            caller, surface, cfg, session_id="s_manual_marker", turn=2
+        )
+        assert res.ok, res.error
+        env = Message(role="user", content=f"[Constraint ledger]\n{res.ledger}\n\n[Task summary]\n{res.summary}")
+        assert tid in extract_handles_from_messages([env]).task_ids
+
+    asyncio.run(_run())
