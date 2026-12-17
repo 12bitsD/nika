@@ -798,18 +798,20 @@ class _SessionToolIndex:
         )
         if ordinal is None:
             return [tail]
-        # Match the committed USER_MESSAGE suffix from `turn` onward in order;
-        # extra same-turn users (working_context / protocol corrections) and
-        # trailing extra_messages naturally fall after the matched suffix.
+        # Match the committed USER_MESSAGE suffix from `turn` onward, scanning
+        # latest-first so consecutive identical historical users are never
+        # mistaken for the pending run before `turn`. At least `ordinal`
+        # committed users must precede the injection slot (u >= ordinal);
+        # same-turn working_context / protocol-correction users are part of
+        # `suffix`, so they cannot be matched as `turn`'s first user.
         suffix = [ev[2] for ev in self._user_turns[ordinal:]]
-        slots = [
-            users[u] - k
-            for u in range(len(users) - len(suffix) + 1)
+        slots: list[int] = []
+        for u in range(len(users) - len(suffix), ordinal - 1, -1):
             if all(
                 (messages[users[u + d]].content or "") == want
                 for d, want in enumerate(suffix)
-            )
-        ]
+            ):
+                slots.append(users[u] - k)
         slots.append(tail)
         return slots
 

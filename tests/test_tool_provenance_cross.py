@@ -5441,3 +5441,120 @@ async def test_pending_steer_with_midturn_extra_user_keeps_anchors(
     assert out[asst_pos[0] + 2].content == "sync_1b"
     assert out[asst_pos[1] + 1].content.startswith("[skipped]")
     assert out[asst_pos[2] + 1].content == "r3"
+
+
+# ---------------------------------------------------------------------------
+# 23. Round-20 review: consecutive identical user messages + pending steer.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op_mode", ["no_op", "with_op"])
+@pytest.mark.parametrize("variant", ["plain", "working_context", "tail_seed"])
+async def test_consecutive_identical_users_pending_steer_latest_turn(
+    op_mode: str, variant: str
+) -> None:
+    from nextloop.events.codec import message_to_data
+    from nextloop.events.outcome import Completed, outcome_event
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_r20_consec_{op_mode}_{variant}"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    with_op = op_mode == "with_op"
+
+    def asst(turn: int, step: int, label: str) -> NewEvent:
+        op = f"op_{turn}_{step}" if with_op else None
+        tc = ToolCall("call_0", "read", "{}", operation_id=op)
+        return NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            turn,
+            step,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "tool_calls",
+                "message": message_to_data(
+                    Message(role="assistant", content=label, tool_calls=(tc,))
+                ),
+            },
+        )
+
+    def tool(turn: int, step: int, text: str) -> NewEvent:
+        op = f"op_{turn}_{step}" if with_op else None
+        tc = ToolCall("call_0", "read", "{}", operation_id=op)
+        ev = outcome_event(tc, Completed(text), turn=turn, step=step)
+        return NewEvent(
+            EventType.TOOL_RESULT,
+            turn,
+            step,
+            surface_op=SurfaceOp.APPEND,
+            payload=ev.payload,
+        )
+
+    await writer.commit([_r15_user(1, "ok")])
+    await writer.commit([_r15_user(2, "ok"), asst(2, 1, "A_T2")])
+    t3_events: list[NewEvent] = [
+        _r15_user(3, "ok"),
+        asst(3, 1, "A_T3"),
+        tool(3, 1, "SYNC_T3"),
+    ]
+    if variant == "working_context":
+        t3_events.append(
+            NewEvent(
+                EventType.USER_MESSAGE,
+                3,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": "wc_3",
+                    "message": {"role": "user", "content": "ok"},
+                    "working_context": {"action": "set", "scope": "session"},
+                },
+            )
+        )
+    t3_events.extend(
+        [
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                4,
+                0,
+                surface_op=SurfaceOp.NONE,
+                payload={"input_id": "st1", "content": "ok"},
+            ),
+            tool(2, 1, "LATE_T2"),
+        ]
+    )
+    await writer.commit(t3_events)
+    # tail_seed omits turn= at construction so _first_user_slot stays None and
+    # ProjectionState injects the pending steer at the log tail.
+    ps = (
+        ProjectionState(
+            session_id=sid, config=LoopConfig(system_prompt="sys"), tools=()
+        )
+        if variant == "tail_seed"
+        else ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=3,
+        )
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=3, step=2).request.messages
+    idx = reg.get(sid)
+    assert idx is not None
+    assert (
+        idx.resolve(raw, align=idx._resolve_alignment(raw, None, 3)) is not None
+    )
+    out = pair_with_provenance(sid, raw, registry=reg, turn=3)
+    assert pair_with_provenance(sid, out, registry=reg, turn=3) is out
+    _validate_all_protocols(out)
+    owner: dict[str, str] = {}
+    cur = ""
+    for m in out:
+        if m.role == "assistant" and m.tool_calls:
+            cur = m.content or ""
+        elif m.role == "tool":
+            owner[m.content or ""] = cur
+    assert owner["LATE_T2"] == "A_T2"
+    assert owner["SYNC_T3"] == "A_T3"
