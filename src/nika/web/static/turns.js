@@ -2198,6 +2198,7 @@ export class FeedView {
       this.ensureTurn(turn.task_id, turn.specialist, turn.session_id, turn);
       existing.setSourceMeta(turn);
       this.hydrateTurnPrompt(existing, turn);
+      this.hydrateTurnAttachments(existing, turn.attachments);
       // Only a provisional shell (never hydrated with a prompt or dispatch
       // card) adopts the snapshot's lifecycle; an already-hydrated live turn
       // must not be regressed by an overlapping historical page.
@@ -2635,8 +2636,14 @@ export class FeedView {
     if (Array.isArray(opts?.attachments) && opts.attachments.length) {
       this.hydrateTurnAttachments(view, opts.attachments);
     }
-    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE, taskId: id })) {
+    if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
       return;
+    }
+    // Tag the rendered line with the task it was sent into (a folded child
+    // shares its parent's view, so prompt bookkeeping keys off this id).
+    const appended = view.userInputs[view.userInputs.length - 1];
+    if (appended && !appended.taskId) {
+      appended.taskId = id;
     }
     this.placeTurn(view, Number.POSITIVE_INFINITY);
     this.hooks.onUserPrompt(text);

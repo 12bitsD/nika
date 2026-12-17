@@ -475,11 +475,10 @@ export class ThreadStore {
     }
     const settledMs0 = parseMs(latch?.settledAt || settledAt);
     const evMs0 = parseMs(ev?.created_at);
-    const notBeforeSettle = !(
-      Number.isFinite(settledMs0)
-      && Number.isFinite(evMs0)
-      && evMs0 < settledMs0
-    );
+    // A restart needs its own clock at or after the settle time: an event with
+    // no timestamp (or one dated before the settle) is a stale echo.
+    const notBeforeSettle = !Number.isFinite(settledMs0)
+      || (Number.isFinite(evMs0) && evMs0 >= settledMs0);
     // A run-start needs its own clock (`started_at`) or a `task_started` event:
     // a bare state_sync 'running' after a final is a stale echo, not a restart.
     const explicitRestart =
