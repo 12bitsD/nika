@@ -1560,12 +1560,21 @@ export class ThreadNavigator {
     const prevSnap = prevTk ? session?.cache?.getMemory(prevTk) : null;
     if (prevSnap && feed.domReady) {
       const meta = feed.captureSnapshotMeta?.() || {};
-      session.cache.putMemory(prevTk, {
-        ...prevSnap,
-        scrollTop: feed.feedEl?.scrollTop || 0,
-        heightByTaskId: { ...(prevSnap.heightByTaskId || {}), ...(meta.heightByTaskId || {}) },
-        scrollAnchor: meta.scrollAnchor || prevSnap.scrollAnchor,
-      });
+      if (prevSnap.data) {
+        session.cache.put?.(prevTk, {
+          ...prevSnap.data,
+          scrollTop: feed.feedEl?.scrollTop || 0,
+          heightByTaskId: { ...(prevSnap.data.heightByTaskId || {}), ...(meta.heightByTaskId || {}) },
+          scrollAnchor: meta.scrollAnchor || prevSnap.data.scrollAnchor,
+        }, prevSnap.etag || '');
+      } else if (session.cache.putMemory) {
+        session.cache.putMemory(prevTk, {
+          ...prevSnap,
+          scrollTop: feed.feedEl?.scrollTop || 0,
+          heightByTaskId: { ...(prevSnap.heightByTaskId || {}), ...(meta.heightByTaskId || {}) },
+          scrollAnchor: meta.scrollAnchor || prevSnap.scrollAnchor,
+        });
+      }
     }
     this.renderedEpoch = '';
     this.reconcileSeq += 1;
@@ -1573,7 +1582,8 @@ export class ThreadNavigator {
       clearTimeout(this.reconcileTimer);
       this.reconcileTimer = null;
     }
-    const hasSnapshot = Boolean(session?.cache?.getMemory(tk)?.threadEpoch);
+    const memEntry = session?.cache?.getMemory(tk);
+    const hasSnapshot = Boolean(memEntry?.threadEpoch || memEntry?.data?.thread_epoch);
     if (!hasSnapshot) {
       feed.reset();
     }

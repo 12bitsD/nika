@@ -29,7 +29,7 @@ def init_git_repo(root: Path, files: Mapping[str, str]) -> str:
     """Initialize a temporary Git repo seeded with files; return short SHA."""
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["git", "init", "-q"],
+        ["git", "init", "-q", "-b", "main"],
         cwd=root,
         check=True,
         capture_output=True,

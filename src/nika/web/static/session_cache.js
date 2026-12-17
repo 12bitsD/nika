@@ -20,9 +20,9 @@ function boundWindow(snap) {
     if (tid) return keepIds.has(tid);
     return (Number(ev.seq) || 0) >= minSeq;
   }).slice(-MAX_CACHED_EVENTS);
-  const oldestOrdinal = dropped > 0
-    ? (Number(snap.oldestOrdinal) || 0) + dropped
-    : Number(snap.oldestOrdinal) || 0;
+  const baseOldest = Number(snap.oldestOrdinal ?? snap.oldest_ordinal) || 0;
+  const oldestOrdinal = baseOldest + dropped;
+  const hasMore = dropped > 0 || Boolean(snap.hasMoreTurns ?? snap.has_more_turns);
   const heightByTaskId = {};
   if (snap.heightByTaskId && typeof snap.heightByTaskId === 'object') {
     for (const [tid, h] of Object.entries(snap.heightByTaskId)) {
@@ -34,19 +34,30 @@ function boundWindow(snap) {
     turns,
     events,
     oldestOrdinal,
+    oldest_ordinal: oldestOrdinal,
     heightByTaskId,
-    hasMoreTurns: dropped > 0 || Boolean(snap.hasMoreTurns),
+    hasMoreTurns: hasMore,
+    has_more_turns: hasMore,
   };
 }
 
 export function snapshotFromHistory(threadKey, data, scrollTop = 0) {
   const events = Array.isArray(data?.events) ? data.events.slice(-MAX_CACHED_EVENTS) : [];
+  const ep = String(data?.thread_epoch || data?.threadEpoch || '');
+  const rev = Number(data?.task_rev ?? data?.taskRev) || 0;
+  const seq = Number(data?.latest_seq ?? data?.latestSeq) || 0;
+  const lr = Number(data?.last_read_seq ?? data?.lastReadSeq) || 0;
   return boundWindow({
+    ...data,
     threadKey,
-    threadEpoch: String(data?.thread_epoch || data?.threadEpoch || ''),
-    taskRev: Number(data?.task_rev ?? data?.taskRev) || 0,
-    latestSeq: Number(data?.latest_seq ?? data?.latestSeq) || 0,
-    lastReadSeq: Number(data?.last_read_seq ?? data?.lastReadSeq) || 0,
+    threadEpoch: ep,
+    thread_epoch: ep,
+    taskRev: rev,
+    task_rev: rev,
+    latestSeq: seq,
+    latest_seq: seq,
+    lastReadSeq: lr,
+    last_read_seq: lr,
     turns: Array.isArray(data?.turns) ? data.turns : [],
     events,
     oldestOrdinal: Number(data?.oldest_ordinal ?? data?.oldestOrdinal ?? data?.window_start_ordinal) || 0,
@@ -68,10 +79,13 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
   if (data?.unchanged) {
     return {
       ...prev,
-      threadEpoch: String(data?.thread_epoch || prev.threadEpoch || ''),
-      taskRev: Math.max(prev.taskRev || 0, Number(data?.task_rev) || 0),
-      latestSeq: Math.max(prev.latestSeq || 0, Number(data?.latest_seq) || 0),
-      lastReadSeq: Math.max(prev.lastReadSeq || 0, Number(data?.last_read_seq) || 0),
+      threadEpoch: String(data?.thread_epoch || prev.threadEpoch || prev.thread_epoch || ''),
+      thread_epoch: String(data?.thread_epoch || prev.thread_epoch || prev.threadEpoch || ''),
+      taskRev: Math.max(Number(prev.taskRev ?? prev.task_rev) || 0, Number(data?.task_rev) || 0),
+      task_rev: Math.max(Number(prev.task_rev ?? prev.taskRev) || 0, Number(data?.task_rev) || 0),
+      latestSeq: Math.max(Number(prev.latestSeq ?? prev.latest_seq) || 0, Number(data?.latest_seq) || 0),
+      latest_seq: Math.max(Number(prev.latest_seq ?? prev.latestSeq) || 0, Number(data?.latest_seq) || 0),
+      lastReadSeq: Math.max(Number(prev.lastReadSeq ?? prev.last_read_seq) || 0, Number(data?.last_read_seq) || 0),
       scrollTop: Number(scrollTop) || 0,
       savedAt: Date.now(),
     };
@@ -122,17 +136,25 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
     }
   }
   nextTurns.sort((a, b) => (Number(a.first_seq) || 0) - (Number(b.first_seq) || 0));
-  const nextSeq = Math.max(prev.latestSeq || 0, Number(data?.latest_seq) || 0);
+  const nextSeq = Math.max(Number(prev.latestSeq ?? prev.latest_seq) || 0, Number(data?.latest_seq) || 0);
+  const prevTotal = Number(prev.totalTurns ?? prev.total_turns) || 0;
   const addedTurns = Math.max(0, nextTurns.length - (prev.turns || []).length);
+  const total = Math.max(prevTotal, nextTurns.length, prevTotal + addedTurns);
+  const nextEp = String(data?.thread_epoch || prev.threadEpoch || prev.thread_epoch || '');
+  const nextRev = Math.max(Number(prev.taskRev ?? prev.task_rev) || 0, Number(data?.task_rev) || 0);
   return boundWindow({
     ...prev,
-    threadEpoch: String(data?.thread_epoch || prev.threadEpoch || ''),
-    taskRev: Math.max(prev.taskRev || 0, Number(data?.task_rev) || 0),
+    threadEpoch: nextEp,
+    thread_epoch: nextEp,
+    taskRev: nextRev,
+    task_rev: nextRev,
     latestSeq: nextSeq,
-    lastReadSeq: Math.max(prev.lastReadSeq || 0, Number(data?.last_read_seq) || 0),
+    latest_seq: nextSeq,
+    lastReadSeq: Math.max(Number(prev.lastReadSeq ?? prev.last_read_seq) || 0, Number(data?.last_read_seq) || 0),
     turns: nextTurns,
     events: nextEvents,
-    totalTurns: Math.max(prev.totalTurns || 0, nextTurns.length, (prev.totalTurns || 0) + addedTurns),
+    totalTurns: total,
+    total_turns: total,
     scrollTop: Number(scrollTop) || 0,
     savedAt: Date.now(),
   });
@@ -201,12 +223,16 @@ export function appendLiveEventToSnapshot(prev, ev) {
       nextTurns.sort((a, b) => (Number(a.first_seq) || 0) - (Number(b.first_seq) || 0));
     }
   }
+  const liveSeq = Math.max(Number(prev.latestSeq ?? prev.latest_seq) || 0, seq);
+  const liveTotal = Math.max(Number(prev.totalTurns ?? prev.total_turns) || 0, nextTurns.length);
   const next = {
     ...prev,
-    latestSeq: Math.max(prev.latestSeq || 0, seq),
+    latestSeq: liveSeq,
+    latest_seq: liveSeq,
     turns: nextTurns,
     events: nextEvents,
-    totalTurns: Math.max(prev.totalTurns || 0, nextTurns.length),
+    totalTurns: liveTotal,
+    total_turns: liveTotal,
   };
   // Avoid re-filtering thousands of events on every streaming delta; prune the
   // turn window only when a new turn pushes past the bound.
@@ -313,6 +339,18 @@ export class SessionSnapshotCache {
       } catch {
         resolve();
       }
+    });
+  }
+
+  prependEarlier(threadKey, pageData) {
+    const snap = this.getMemory(threadKey);
+    if (!snap) return;
+    const oldest = Number(pageData?.oldest_ordinal ?? pageData?.window_start_ordinal);
+    this.putMemory(threadKey, {
+      ...snap,
+      oldestOrdinal: Number.isFinite(oldest) ? oldest : snap.oldestOrdinal,
+      nextBeforeOrdinal: pageData?.next_before_ordinal ?? snap.nextBeforeOrdinal ?? null,
+      hasMoreTurns: Boolean(pageData?.has_more_turns),
     });
   }
 

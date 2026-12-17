@@ -1,16 +1,13 @@
+import { createTransportState, stepTransport } from './connection_state.js';
 import {
   appendLiveEventToSnapshot,
   mergeSyncIntoSnapshot,
-  sessionCache,
   snapshotFromHistory,
 } from './session_cache.js';
+import { HistoryCache, withEarlier } from './history_cache.js';
 import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
-const RECONNECT_MS = 1500;
-const MAX_SSE_RECONNECT_MS = 15000;
-const MAX_RETRY_MS = 30000;
-const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
 const SSE_CONNECT_TIMEOUT_MS = 15000;
 const SNAPSHOT_PERSIST_MS = 300;
@@ -27,41 +24,43 @@ export class ThreadSession {
   constructor({
     fetchImpl,
     eventSourceFactory,
-    cache = sessionCache,
+    cache = new HistoryCache(),
   }) {
     this.fetchImpl = fetchImpl;
     this.eventSourceFactory = eventSourceFactory;
     this.cache = cache;
     this.generation = 0;
     this.threadKey = '';
-    this.threadEpoch = '';
-    this.taskRev = 0;
     this.lastSeq = 0;
     this.sseSeq = 0;
+    this.epoch = '';
+    this.threadEpoch = '';
+    this.taskRev = 0;
     this.abortController = null;
-    this.source = null;
-    this.reconnectTimer = null;
-    this.connectTimer = null;
-    this.retryFailures = 0;
-    this.sseRetryFailures = 0;
-    this._loadingCtx = null;
     this._syncSnapshot = null;
     this._syncInFlight = false;
     this._reconnectAfterSync = false;
     this._persistTimer = null;
+    this.source = null;
+    this.reconnectTimer = null;
+    this.connectTimer = null;
+    this.transport = createTransportState();
+    this._loadingCtx = null;
+  }
+
+  _stepTransport(ctx, event) {
+    const { state, effect } = stepTransport(this.transport, event);
+    this.transport = state;
+    if (effect.connState != null) {
+      ctx?.handlers.onConnState?.(effect.connState);
+    }
+    return effect;
   }
 
   _clearConnectTimer() {
     if (this.connectTimer !== null) {
       clearTimeout(this.connectTimer);
       this.connectTimer = null;
-    }
-  }
-
-  _clearPersistTimer() {
-    if (this._persistTimer !== null) {
-      clearTimeout(this._persistTimer);
-      this._persistTimer = null;
     }
   }
 
@@ -76,26 +75,43 @@ export class ThreadSession {
       return;
     }
     this._loadingCtx = null;
-    this._loadingShown = false;
     ctx.handlers.onLoadingChange?.(false);
   }
 
-  close({ keepLoading = false } = {}) {
-    if (!keepLoading && this._loadingCtx) {
-      const pending = this._loadingCtx;
-      const shown = this._loadingShown;
-      this._loadingCtx = null;
-      this._loadingShown = false;
-      if (shown) {
-        pending.handlers.onLoadingChange?.(false);
+  _scheduleSnapshotPersist(tk, snap) {
+    if (this._persistTimer === null) {
+      this._persistTimer = setTimeout(() => {
+        this._persistTimer = null;
+        if (this._syncSnapshot) {
+          this.cache?.put?.(this._syncSnapshot.threadKey || tk, this._syncSnapshot);
+        }
+      }, SNAPSHOT_PERSIST_MS);
+      this._persistTimer?.unref?.();
+    }
+  }
+
+  _flushSnapshotPersist() {
+    if (this._persistTimer !== null) {
+      clearTimeout(this._persistTimer);
+      this._persistTimer = null;
+      if (this._syncSnapshot?.threadKey) {
+        this.cache?.put?.(this._syncSnapshot.threadKey, this._syncSnapshot);
       }
     }
+  }
+
+  close({ keepLoading = false } = {}) {
     this._flushSnapshotPersist();
-    this.generation += 1;
-    this.threadKey = '';
     this._syncSnapshot = null;
     this._syncInFlight = false;
     this._reconnectAfterSync = false;
+    if (!keepLoading && this._loadingCtx) {
+      const pending = this._loadingCtx;
+      this._loadingCtx = null;
+      pending.handlers.onLoadingChange?.(false);
+    }
+    this.generation += 1;
+    this.threadKey = '';
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -110,6 +126,7 @@ export class ThreadSession {
       this.source = null;
       previous.close();
     }
+    this._stepTransport(null, { type: 'close' });
   }
 
   clearCache() {
@@ -120,12 +137,12 @@ export class ThreadSession {
   begin(threadKey) {
     this.close({ keepLoading: threadKey === this.threadKey });
     this.threadKey = threadKey;
-    this.threadEpoch = '';
-    this.taskRev = 0;
     this.lastSeq = 0;
     this.sseSeq = 0;
-    this.retryFailures = 0;
-    this.sseRetryFailures = 0;
+    this.epoch = '';
+    this.threadEpoch = '';
+    this.taskRev = 0;
+    this._stepTransport(null, { type: 'open' });
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -137,112 +154,75 @@ export class ThreadSession {
   noteEpoch(epoch) {
     const ep = String(epoch || '');
     if (!ep) return;
-    if (this.threadEpoch && this.threadEpoch !== ep) {
+    if (this.epoch && this.epoch !== ep) {
       this.lastSeq = 0;
     }
-    this.threadEpoch = ep;
+    this.epoch = ep;
   }
 
   noteHistory(data) {
-    this.noteEpoch(data?.thread_epoch || data?.threadEpoch || '');
+    this.noteEpoch(data?.epoch);
+    const te = String(data?.thread_epoch || data?.threadEpoch || '');
+    if (te) this.threadEpoch = te;
+    const tr = Number(data?.task_rev ?? data?.taskRev);
+    if (Number.isFinite(tr) && tr > 0) this.taskRev = Math.max(this.taskRev, tr);
     this.noteSeq(data?.latest_seq || 0);
     for (const ev of data?.events || []) {
       this.noteSeq(ev?.seq);
     }
   }
 
-  _saveSnapshot(tk, snap, { immediate = false } = {}) {
-    if (!snap) return;
-    snap.threadKey = tk;
-    this.cache?.putMemory?.(tk, snap);
-    if (immediate) {
-      this._clearPersistTimer();
-      void this.cache?.put?.(tk, snap);
-      return;
-    }
-    if (this._persistTimer === null) {
-      this._persistTimer = setTimeout(() => {
-        this._persistTimer = null;
-        if (this._syncSnapshot) {
-          void this.cache?.put?.(this._syncSnapshot.threadKey, this._syncSnapshot);
-        }
-      }, SNAPSHOT_PERSIST_MS);
-      this._persistTimer?.unref?.();
-    }
-  }
-
-  _flushSnapshotPersist() {
-    if (this._persistTimer !== null) {
-      this._clearPersistTimer();
-      if (this._syncSnapshot) {
-        void this.cache?.put?.(this._syncSnapshot.threadKey, this._syncSnapshot);
-      }
-    }
-  }
-
-  prependEarlier(threadKey, pageData) {
-    const snap = this.cache?.getMemory?.(threadKey);
-    if (!snap) return;
-    const oldest = Number(pageData?.oldest_ordinal ?? pageData?.window_start_ordinal);
-    this.cache.putMemory(threadKey, {
-      ...snap,
-      oldestOrdinal: Number.isFinite(oldest) ? oldest : snap.oldestOrdinal,
-      nextBeforeOrdinal: pageData?.next_before_ordinal ?? snap.nextBeforeOrdinal ?? null,
-      hasMoreTurns: Boolean(pageData?.has_more_turns),
-    });
+  prependEarlier(threadKey, pageData, byteHint = 0) {
+    this.cache?.prependEarlier?.(threadKey, pageData, byteHint);
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
-    this.retryFailures += 1;
-    const exhaustedInitial = (
-      this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES
-    );
-    if (exhaustedInitial) {
+    // Keep the initial loading indicator steady across the first few retries;
+    // after that, unblock the feed and keep retrying with capped backoff so
+    // the session self-heals once the server recovers.
+    const effect = this._stepTransport(ctx, {
+      type: 'history_error',
+      hasSeq: this.lastSeq > 0,
+    });
+    if (effect.exhaustedInitial) {
       this._endLoading(ctx);
-      ctx.handlers.onConnState('offline');
-      if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
+      if (effect.firstExhausted) {
         ctx.handlers.onError(message + '（将持续自动重连）');
       }
-    } else {
-      ctx.handlers.onConnState('retry…');
-      if (!isRetry) {
-        ctx.handlers.onError(message);
-      }
+    } else if (!isRetry) {
+      ctx.handlers.onError(message);
     }
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    const backoff = Math.min(this.retryFailures - 1, 5);
-    const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.isCurrent(ctx)) {
         return;
       }
-      if (this.lastSeq > 0 && this._syncSnapshot?.threadEpoch) {
-        void this.syncHistory(ctx, this._syncSnapshot, true);
-        return;
-      }
-      if (this.lastSeq > 0) {
+      const hasSeq = this.lastSeq > 0;
+      this._stepTransport(ctx, { type: 'retry_fire', hasSeq });
+      if (hasSeq) {
         this._endLoading(ctx);
-        ctx.handlers.onConnState('connecting…');
-        this.connect(ctx);
+        if (!this.source) {
+          this.connect(ctx);
+        }
         return;
       }
+      // Internal history retry: reuse ctx so transport historyFailures and
+      // backoff keep advancing instead of being reset by open()/begin().
       void this.openHistory(ctx, true);
-    }, delay);
+    }, effect.retry.delayMs);
   }
 
   open(threadKey, handlers) {
     const next = makeContext(this, threadKey, handlers);
     const continuing = Boolean(this._loadingCtx);
-    const hasMem = Boolean(this.cache?.getMemory?.(threadKey));
+    const flatSnap = this.cache?.getMemory?.(threadKey);
+    const skipSpinner = Boolean(handlers.onSnapshot && flatSnap && !flatSnap.data);
     this._loadingCtx = next;
-    if (!continuing) {
-      this._loadingShown = !hasMem;
-      if (this._loadingShown) {
-        handlers.onLoadingChange?.(true);
-      }
+    if (!continuing && !skipSpinner) {
+      handlers.onLoadingChange?.(true);
     }
     return this.openHistory(next, false);
   }
@@ -271,21 +251,26 @@ export class ThreadSession {
     };
   }
 
-  applyCached(ctx, snap) {
-    this.retryFailures = 0;
-    this._syncSnapshot = snap;
-    this.threadEpoch = snap.threadEpoch || '';
-    this.taskRev = Number(snap.taskRev) || 0;
-    this.noteSeq(snap.latestSeq || 0);
-    for (const ev of snap.events || []) {
-      this.noteSeq(ev?.seq);
+  fetchHistory(threadKey, signal, etag = '') {
+    const opt = { signal, cache: 'no-store' };
+    if (etag) {
+      opt.headers = { 'If-None-Match': etag };
     }
-    if (ctx.handlers.onSnapshot) {
+    return this.fetchImpl(threadApiUrl(threadKey, '/history'), opt);
+  }
+
+  applyCached(ctx, entry) {
+    this._stepTransport(ctx, { type: 'history_ok' });
+    const snap = entry?.data || entry;
+    this._syncSnapshot = snap;
+    this.sseSeq = 0;
+    this.noteHistory(snap);
+    if (!entry?.data && ctx.handlers.onSnapshot) {
       ctx.handlers.onSnapshot(snap);
     } else {
-      ctx.handlers.onHistory?.(snap, { fromCache: true, fromSnapshot: true });
+      const view = entry?.data ? withEarlier(entry) : snap;
+      ctx.handlers.onHistory(view, { fromCache: true });
     }
-    ctx.handlers.onThreadMeta?.(snap);
     if (!this.isCurrent(ctx)) {
       return false;
     }
@@ -310,70 +295,96 @@ export class ThreadSession {
     }
   }
 
-  resubscribeAbort(ctx) {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this._clearConnectTimer();
-    if (this.source) {
-      const previous = this.source;
-      this.source = null;
-      previous.close();
-    }
-    ctx.handlers.onConnState?.('');
-  }
-
-  async syncHistory(ctx, prevSnap, isRetry) {
-    if (!this.isCurrent(ctx) || !this.abortController) {
+  _deliverRevalidated(ctx, data) {
+    const prevEpoch = this.epoch;
+    const entry = this.cache?.getMemory?.(ctx.threadKey) || null;
+    const sameEpoch = Boolean(
+      entry
+      && (!entry.data?.epoch || !data?.epoch || entry.data.epoch === data.epoch),
+    );
+    const view = sameEpoch && entry ? withEarlier({ ...entry, data }) : data;
+    ctx.handlers.onHistory(view, {
+      revalidate: true,
+      hasMoreTurns: entry
+        ? entry.hasMoreTurns
+        : Boolean(data?.has_more_turns),
+    });
+    if (!this.isCurrent(ctx)) {
       return;
     }
-    const signal = this.abortController.signal;
-    const baseSeq = Number(prevSnap.latestSeq) || 0;
+    const epochChanged = Boolean(
+      data?.epoch && String(data.epoch) !== String(prevEpoch || ''),
+    );
+    if (epochChanged) {
+      // DB epoch flipped while cached SSE was open on the old epoch's seq:
+      // drop the old stream and resubscribe at the fresh snapshot watermark.
+      this.lastSeq = 0;
+      this.epoch = '';
+      this.noteHistory(data);
+      this.resubscribe(ctx);
+    }
+  }
+
+  async _syncDelta(ctx, signal, entry, snap) {
+    const tk = ctx.threadKey;
+    const baseSeq = Number(snap.latestSeq ?? snap.latest_seq) || 0;
+    const taskRev = Number(snap.taskRev ?? snap.task_rev) || 0;
+    const ep = String(snap.threadEpoch || snap.thread_epoch || '');
     const sseFloorAtStart = this.sseSeq;
-    const query = '/history/sync?thread_epoch=' + encodeURIComponent(prevSnap.threadEpoch || '')
+    const query = '/history/sync?thread_epoch=' + encodeURIComponent(ep)
       + '&since_seq=' + String(baseSeq)
-      + '&since_task_rev=' + String(Number(prevSnap.taskRev) || 0);
+      + '&since_task_rev=' + String(taskRev);
     const req = this._requestTimeout(signal);
     this._syncInFlight = true;
     try {
-      const resp = await this.fetchImpl(threadApiUrl(ctx.threadKey, query), {
-        signal: req.signal,
-        cache: 'no-store',
-      });
-      if (!this.isCurrent(ctx)) {
+      let resp;
+      try {
+        resp = await this.fetchImpl(threadApiUrl(tk, query), {
+          signal: req.signal,
+          cache: 'no-store',
+        });
+      } catch {
         return;
       }
+      if (!this.isCurrent(ctx)) return;
       if (!resp.ok) {
         if (resp.status === 404 || resp.status === 410) {
           this.resubscribeAbort(ctx);
-          ctx.handlers.onHistory?.(null, { missing: true, status: resp.status });
-          return;
+          this.cache?.invalidate?.(tk);
+          this.cache?.remove?.(tk);
+          ctx.handlers.onHistory(null, { missing: true, status: resp.status });
         }
-        const msg = '历史同步失败: ' + String(resp.status);
-        this.scheduleHistoryRetry(ctx, msg, isRetry);
         return;
       }
-      const data = await resp.json();
-      if (!this.isCurrent(ctx)) {
+      let data;
+      try {
+        data = await resp.json();
+      } catch {
         return;
       }
-      this.retryFailures = 0;
-      if (data?.thread_epoch) {
-        this.threadEpoch = String(data.thread_epoch);
-      }
-      this.taskRev = Math.max(this.taskRev, Number(data?.task_rev) || 0);
+      if (!this.isCurrent(ctx)) return;
+      this._stepTransport(ctx, { type: 'history_ok' });
+      if (data?.epoch) this.noteEpoch(data.epoch);
+      if (data?.thread_epoch) this.threadEpoch = String(data.thread_epoch);
+      if (data?.task_rev) this.taskRev = Math.max(this.taskRev, Number(data.task_rev) || 0);
       if (data?.epoch_mismatch || data?.reset) {
         this.sseSeq = 0;
-        this.noteSeq(data?.latest_seq || 0);
-        const snap = snapshotFromHistory(ctx.threadKey, data, 0);
-        this._syncSnapshot = snap;
-        ctx.handlers.onCacheSave?.(snap);
-        this._saveSnapshot(ctx.threadKey, snap, { immediate: true });
-        if (ctx.handlers.onSyncReset) {
-          ctx.handlers.onSyncReset(data);
+        this.lastSeq = Number(data?.latest_seq) || 0;
+        this.epoch = String(data?.epoch || '');
+        const nextSnap = snapshotFromHistory(tk, data, 0);
+        this._syncSnapshot = nextSnap;
+        ctx.handlers.onCacheSave?.(nextSnap);
+        if (entry?.data) {
+          this.cache.put(tk, nextSnap, '');
         } else {
-          ctx.handlers.onHistory?.(data, { revalidate: true });
+          this.cache.putMemory?.(tk, nextSnap);
+          void this.cache.put?.(tk, nextSnap);
+        }
+        ctx.handlers.onThreadMeta?.(nextSnap);
+        if (ctx.handlers.onSyncReset) {
+          ctx.handlers.onSyncReset(nextSnap);
+        } else {
+          ctx.handlers.onHistory(nextSnap, { revalidate: true });
         }
         if (this.isCurrent(ctx)) {
           this.resubscribe(ctx);
@@ -381,10 +392,17 @@ export class ThreadSession {
         return;
       }
       this.noteSeq(data?.latest_seq || baseSeq);
-      const snap = mergeSyncIntoSnapshot(prevSnap, data, prevSnap.scrollTop);
-      this._syncSnapshot = snap;
-      ctx.handlers.onCacheSave?.(snap);
-      this._saveSnapshot(ctx.threadKey, snap);
+      const nextSnap = mergeSyncIntoSnapshot(snap, data, snap.scrollTop || 0);
+      nextSnap.threadKey = tk;
+      this._syncSnapshot = nextSnap;
+      ctx.handlers.onCacheSave?.(nextSnap);
+      if (entry?.data) {
+        // Preserve ETag + earlier pages on incremental delta updates.
+        this.cache.put(tk, nextSnap, entry.etag || '');
+      } else {
+        this.cache.putMemory?.(tk, nextSnap);
+        void this.cache.put?.(tk, nextSnap);
+      }
       if (data?.unchanged) {
         ctx.handlers.onSyncUnchanged?.(data);
       } else {
@@ -392,19 +410,9 @@ export class ThreadSession {
           baseSeq,
           appliedFloor: this.sseSeq,
           sseFloorAtStart,
-          snapshotEvents: snap.events,
+          snapshotEvents: nextSnap.events,
         });
       }
-      if (this._reconnectAfterSync) {
-        this._reconnectAfterSync = false;
-        this.resubscribe(ctx);
-      }
-    } catch (err) {
-      const aborted = err?.name === 'AbortError';
-      if ((aborted && !req.timedOut()) || !this.isCurrent(ctx)) {
-        return;
-      }
-      this.scheduleHistoryRetry(ctx, '历史同步失败，请重试', isRetry);
     } finally {
       req.dispose();
       if (this.isCurrent(ctx)) {
@@ -417,16 +425,87 @@ export class ThreadSession {
     }
   }
 
+  async revalidate(ctx, signal, etag) {
+    const memEntry = this.cache?.getMemory?.(ctx.threadKey) || null;
+    const snapData = memEntry?.data || memEntry;
+    if (snapData && (snapData.thread_epoch || snapData.threadEpoch)) {
+      try {
+        await this._syncDelta(ctx, signal, memEntry, snapData);
+      } finally {
+        if (this.isCurrent(ctx)) {
+          ctx.handlers.onRevalidateSettled?.();
+        }
+      }
+      return;
+    }
+    try {
+      let resp;
+      const req = this._requestTimeout(signal);
+      try {
+        resp = await this.fetchHistory(ctx.threadKey, req.signal, etag);
+      } catch {
+        // Keep cached view + SSE reconnect on transient failure.
+        return;
+      } finally {
+        req.dispose();
+      }
+      if (!this.isCurrent(ctx) || resp.status === 304) {
+        return;
+      }
+      if (!resp.ok) {
+        if (resp.status === 404 || resp.status === 410) {
+          this.resubscribeAbort(ctx);
+          this.cache?.invalidate?.(ctx.threadKey);
+          ctx.handlers.onHistory(null, {
+            missing: true,
+            status: resp.status,
+          });
+        }
+        return;
+      }
+      const nextEtag = resp.headers?.get?.('etag') || '';
+      let data;
+      try {
+        data = await resp.json();
+      } catch {
+        return;
+      }
+      if (!this.isCurrent(ctx)) {
+        return;
+      }
+      const byteHint = Number(resp.headers?.get?.('content-length')) || 0;
+      this._syncSnapshot = data;
+      this.sseSeq = 0;
+      this.cache.put(ctx.threadKey, data, nextEtag, byteHint);
+      ctx.handlers.onThreadMeta?.(data);
+      this._deliverRevalidated(ctx, data);
+    } finally {
+      if (this.isCurrent(ctx)) {
+        ctx.handlers.onRevalidateSettled?.();
+      }
+    }
+  }
+
+  resubscribeAbort(ctx) {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this._clearConnectTimer();
+    if (this.source) {
+      const previous = this.source;
+      this.source = null;
+      previous.close();
+    }
+    this._stepTransport(ctx, { type: 'missing' });
+  }
+
   async openHistory(ctx, isRetry) {
-    ctx.handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     const mem = this.cache?.getMemory?.(ctx.threadKey) || null;
     if (mem) {
       if (this.applyCached(ctx, mem)) {
-        await this.syncHistory(ctx, mem, false);
-        if (this.isCurrent(ctx)) {
-          ctx.handlers.onRevalidateSettled?.();
-        }
+        await this.revalidate(ctx, signal, mem.etag);
       }
       return;
     }
@@ -435,13 +514,13 @@ export class ThreadSession {
     let usedCache = false;
     let idbSettled = false;
     let idbEntry = null;
+    // Seed the initial request with the synchronous localStorage ETag hint so
+    // an unchanged F5 warm reload gets a 0-byte 304 instead of re-downloading.
+    const hintEtag = this.cache?.getEtag?.(ctx.threadKey) || '';
     const netReq = this._requestTimeout(signal);
-    const netPromise = this.fetchImpl(threadApiUrl(ctx.threadKey, '/history'), {
-      signal: netReq.signal,
-      cache: 'no-store',
-    });
-    const idbReady = typeof this.cache?._openDb !== 'function' || !this.cache._dbPromise;
-    const idbPromise = !idbReady && this.cache?.get
+    const netPromise = this.fetchHistory(ctx.threadKey, netReq.signal, hintEtag);
+    const idbReady = typeof this.cache?._getIdb !== 'function' || Boolean(this.cache._getIdb());
+    const idbPromise = this.cache?.get && idbReady
       ? Promise.resolve(this.cache.get(ctx.threadKey)).catch(() => null)
       : Promise.resolve(null);
     void idbPromise.then((entry) => {
@@ -451,42 +530,84 @@ export class ThreadSession {
         return;
       }
       usedCache = this.applyCached(ctx, entry);
-      if (usedCache) {
-        void this.syncHistory(ctx, entry, false).then(() => {
-          if (this.isCurrent(ctx)) ctx.handlers.onRevalidateSettled?.();
-        });
-      }
     });
 
-    const fallbackToCache = async () => {
-      if (this.lastSeq > 0 && !this.cache?.getMemory?.(ctx.threadKey)) {
+    const settleCatchUp = () => {
+      if (usedCache && this.isCurrent(ctx)) {
+        ctx.handlers.onRevalidateSettled?.();
+      }
+    };
+    const fallbackToCache = async (expectedEtag = '') => {
+      if (this.lastSeq > 0 && !expectedEtag && !this.cache?.getMemory?.(ctx.threadKey)) {
+        // An active session with a known SSE watermark reconnects via
+        // scheduleHistoryRetry -> connect() directly; don't stall on IDB.
         return false;
       }
       if (usedCache) {
-        return true;
+        return !expectedEtag || idbEntry?.etag === expectedEtag;
       }
       const entry = idbSettled ? idbEntry : await idbPromise;
+      if (expectedEtag && entry?.etag !== expectedEtag) {
+        return false;
+      }
       if (entry && this.isCurrent(ctx)) {
         usedCache = this.applyCached(ctx, entry);
-        if (usedCache) {
-          void this.syncHistory(ctx, entry, false).then(() => {
-            if (this.isCurrent(ctx)) ctx.handlers.onRevalidateSettled?.();
-          });
-        }
       }
       return usedCache;
     };
 
+    const applyFresh = async (resp) => {
+      const etag = resp.headers?.get?.('etag') || '';
+      const byteHint = Number(resp.headers?.get?.('content-length')) || 0;
+      const data = await resp.json();
+      if (!this.isCurrent(ctx)) {
+        return;
+      }
+      this._stepTransport(ctx, { type: 'history_ok' });
+      this._syncSnapshot = data;
+      if (data?.thread_epoch) {
+        ctx.handlers.onCacheSave?.(data);
+      }
+      this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
+      ctx.handlers.onThreadMeta?.(data);
+      if (usedCache) {
+        this._deliverRevalidated(ctx, data);
+        return;
+      }
+      this.noteHistory(data);
+      ctx.handlers.onHistory(data);
+      this._endLoading(ctx);
+      if (!this.isCurrent(ctx)) {
+        return;
+      }
+      this.connect(ctx);
+    };
+
     try {
-      const resp = await netPromise;
+      let resp = await netPromise;
       netSettled = true;
       if (!this.isCurrent(ctx)) {
         return;
       }
+      if (resp.status === 304) {
+        if (await fallbackToCache(hintEtag)) {
+          settleCatchUp();
+          return;
+        }
+        if (!this.isCurrent(ctx)) {
+          return;
+        }
+        // 304 without an IDB body (evicted / cleared): retry once without INM.
+        resp = await this.fetchHistory(ctx.threadKey, signal, '');
+        if (!this.isCurrent(ctx)) {
+          return;
+        }
+      }
       if (!resp.ok) {
         if (resp.status === 404 || resp.status === 410) {
           this.resubscribeAbort(ctx);
-          ctx.handlers.onHistory?.(null, {
+          this.cache?.invalidate?.(ctx.threadKey);
+          ctx.handlers.onHistory(null, {
             missing: true,
             status: resp.status,
           });
@@ -494,10 +615,11 @@ export class ThreadSession {
         }
         if (resp.status >= 500 || resp.status === 429) {
           if (await fallbackToCache()) {
+            settleCatchUp();
             return;
           }
         } else if (usedCache) {
-          return;
+          settleCatchUp();
         }
         if (!this.isCurrent(ctx)) {
           return;
@@ -506,36 +628,8 @@ export class ThreadSession {
         this.scheduleHistoryRetry(ctx, msg, isRetry);
         return;
       }
-      const data = await resp.json();
-      if (!this.isCurrent(ctx)) {
-        return;
-      }
-      this.retryFailures = 0;
-      this.sseSeq = 0;
-      this.noteHistory(data);
-      this.taskRev = Number(data?.task_rev) || 0;
-      const snap = snapshotFromHistory(ctx.threadKey, data, 0);
-      this._syncSnapshot = snap;
-      ctx.handlers.onCacheSave?.(snap);
-      this._saveSnapshot(ctx.threadKey, snap, { immediate: true });
-      ctx.handlers.onThreadMeta?.(data);
-      if (usedCache) {
-        if (ctx.handlers.onSyncReset) {
-          ctx.handlers.onSyncReset(data);
-        } else {
-          ctx.handlers.onHistory?.(data, { revalidate: true });
-        }
-        if (this.isCurrent(ctx)) {
-          this.resubscribe(ctx);
-        }
-        return;
-      }
-      ctx.handlers.onHistory?.(data);
-      this._endLoading(ctx);
-      if (!this.isCurrent(ctx)) {
-        return;
-      }
-      this.connect(ctx);
+      await applyFresh(resp);
+      settleCatchUp();
     } catch (err) {
       netSettled = true;
       const aborted = err?.name === 'AbortError';
@@ -544,6 +638,7 @@ export class ThreadSession {
         return;
       }
       if (await fallbackToCache()) {
+        settleCatchUp();
         return;
       }
       if (!this.isCurrent(ctx)) {
@@ -576,16 +671,18 @@ export class ThreadSession {
       }
       source.close();
       this.source = null;
-      ctx.handlers.onConnState('retry…');
-      this.scheduleReconnect(ctx);
+      const effect = this._stepTransport(ctx, { type: 'sse_timeout' });
+      this.scheduleReconnect(ctx, effect.retry.delayMs);
     }, SSE_CONNECT_TIMEOUT_MS);
     this.connectTimer?.unref?.();
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
         this._clearConnectTimer();
-        this.retryFailures = 0;
-        this.sseRetryFailures = 0;
-        ctx.handlers.onConnState('live');
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this._stepTransport(ctx, { type: 'sse_open' });
       }
     };
     source.onmessage = (event) => {
@@ -600,11 +697,16 @@ export class ThreadSession {
       const seq = Number(ev.seq);
       this.lastSeq = seq;
       this.sseSeq = Math.max(this.sseSeq, seq);
-      if (this._syncSnapshot) {
+      if (this._syncSnapshot && this.threadEpoch) {
         const next = appendLiveEventToSnapshot(this._syncSnapshot, ev);
         if (next !== this._syncSnapshot) {
+          next.threadKey = ctx.threadKey;
           this._syncSnapshot = next;
-          this._saveSnapshot(ctx.threadKey, next);
+          const mem = this.cache?.getMemory?.(ctx.threadKey);
+          if (mem && !mem.data) {
+            this.cache.putMemory?.(ctx.threadKey, next);
+          }
+          this._scheduleSnapshotPersist(ctx.threadKey, next);
         }
       }
       ctx.handlers.onEvent(ev);
@@ -613,39 +715,29 @@ export class ThreadSession {
       const wasCurrent = source === this.source;
       this._clearConnectTimer();
       source.close();
-      if (wasCurrent) {
-        this.source = null;
-        ctx.handlers.onConnState('retry…');
-      }
       if (!wasCurrent || !this.isCurrent(ctx)) {
         return;
       }
-      // While /history/sync is already revalidating, wait for its fresh
-      // thread_epoch before reconnecting instead of firing a blind timer that
-      // would hit 409 again with the stale epoch.
+      this.source = null;
+      const effect = this._stepTransport(ctx, { type: 'sse_error' });
       if (this._syncInFlight) {
         this._reconnectAfterSync = true;
         return;
       }
-      if (this._syncSnapshot?.threadEpoch) {
-        void this.syncHistory(ctx, this._syncSnapshot, true);
-      }
-      this.scheduleReconnect(ctx);
+      this.scheduleReconnect(ctx, effect.retry.delayMs);
     };
   }
 
-  scheduleReconnect(ctx) {
+  scheduleReconnect(ctx, delayMs) {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
-    const backoff = Math.min(this.sseRetryFailures, 4);
-    this.sseRetryFailures += 1;
-    const delay = Math.min(MAX_SSE_RECONNECT_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.isCurrent(ctx) && !this.source && !this._syncInFlight) {
+        this._stepTransport(ctx, { type: 'retry_fire', hasSeq: true });
         this.connect(ctx);
       }
-    }, delay);
+    }, delayMs);
   }
 }
