@@ -62,6 +62,11 @@ from .device_link import (
     DeviceLinkRunner,
     RemoteExecRequest,
 )
+from .memory_gate import (
+    MemoryAdmissionError,
+    get_memory_gate,
+    job_rss_limit_mb,
+)
 
 PROTECTED_LOWER = frozenset(
     {"agents.md", "claude.md", ".agents", "skills", "specialists", ".git"}
@@ -1078,6 +1083,22 @@ def _bash_truncation_notice(
     return f"[{label} truncated at {cap} bytes; {detail}]"
 
 
+def _memory_kill_outcome(
+    result: BoundedProcessResult, limit_mb: float | None
+) -> Completed:
+    if result.memory_kill_reason == "pressure":
+        detail = "system memory pressure"
+    else:
+        limit_text = (
+            f"{limit_mb:g} MB" if limit_mb is not None else "configured limit"
+        )
+        detail = (
+            f"process tree RSS exceeded limit {limit_text} "
+            f"(observed {result.observed_rss_mb:.1f} MB)"
+        )
+    return Completed(f"Command killed: {detail}", is_error=True)
+
+
 def _decode_bash_result(result: BoundedProcessResult) -> Completed:
     notices = [
         note
@@ -1547,6 +1568,7 @@ async def run_plan_readonly_command(
             if not is_git
             else _readonly_git_index_env(git_sub, cwd, env, git_args)
         ):
+            rss_limit = job_rss_limit_mb()
             result = await run_bounded_process(
                 argv,
                 cwd=cwd,
@@ -1555,6 +1577,7 @@ async def run_plan_readonly_command(
                 cancel=limit.cancel,
                 max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
                 spill_output=True,
+                rss_limit_mb=rss_limit,
             )
     except PermissionError as exc:
         return Completed(str(exc), is_error=True)
@@ -1562,6 +1585,8 @@ async def run_plan_readonly_command(
         return Cancelled(
             settled=True, partial_content="Command cancelled; pgid killed"
         )
+    if result.memory_exceeded:
+        return _memory_kill_outcome(result, job_rss_limit_mb())
     if result.timed_out:
         return Completed(
             f"Command timed out after {limit.timeout}s (process group killed)",
@@ -1611,22 +1636,36 @@ async def _run_bash_command(
         if local_jobs is not None:
             await local_jobs.record_foreground_pgids(job_id, pgids)
 
-    result = await run_bounded_process(
-        [_bash_executable(), "-c", command],
-        cwd=cwd,
-        env=clean_env,
-        max_seconds=limit.timeout,
-        cancel=limit.cancel,
-        max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
-        spill_output=True,
-        on_start=_on_start if local_jobs is not None else None,
-        on_finish=_on_finish if local_jobs is not None else None,
-        on_pgids=_on_pgids if local_jobs is not None else None,
-    )
+    gate = get_memory_gate()
+    lease_key = job_id or f"fg-{uuid.uuid4().hex[:12]}"
+    try:
+        lease = await gate.acquire(lease_key)
+    except MemoryAdmissionError as exc:
+        return Completed(str(exc), is_error=True)
+    rss_limit = job_rss_limit_mb()
+    try:
+        result = await run_bounded_process(
+            [_bash_executable(), "-c", command],
+            cwd=cwd,
+            env=clean_env,
+            max_seconds=limit.timeout,
+            cancel=limit.cancel,
+            max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
+            spill_output=True,
+            rss_limit_mb=rss_limit,
+            memory_lease=lease,
+            on_start=_on_start if local_jobs is not None else None,
+            on_finish=_on_finish if local_jobs is not None else None,
+            on_pgids=_on_pgids if local_jobs is not None else None,
+        )
+    finally:
+        lease.release()
     if result.cancelled:
         return Cancelled(
             settled=True, partial_content="Command cancelled; pgid killed"
         )
+    if result.memory_exceeded:
+        return _memory_kill_outcome(result, rss_limit)
     if result.timed_out:
         return Completed(
             f"Command timed out after {limit.timeout}s (process group killed)",
@@ -2125,14 +2164,19 @@ class _WorkspaceToolSet:
                     is_error=True,
                 )
             raw_timeout = args.get("timeout_seconds")
-            job = await self._local_jobs.start(
-                str(args["command"]),
-                cwd=str(cwd),
-                timeout_seconds=(
-                    float(raw_timeout) if raw_timeout is not None else None
-                ),
-                thread_key=thread_key,
-            )
+            try:
+                job = await self._local_jobs.start(
+                    str(args["command"]),
+                    cwd=str(cwd),
+                    timeout_seconds=(
+                        float(raw_timeout)
+                        if raw_timeout is not None
+                        else None
+                    ),
+                    thread_key=thread_key,
+                )
+            except MemoryAdmissionError as exc:
+                return Completed(str(exc), is_error=True)
             return Completed(
                 f"job_id={job.job_id}\nstatus={job.status}\n"
                 f"log_path={job.log_path}\n"
