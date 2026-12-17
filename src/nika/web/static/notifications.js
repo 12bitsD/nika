@@ -700,8 +700,10 @@ export class NotificationController {
     const epoch = ++this.epoch;
     this.lockRole = 'LEADER';
     const stored = this.readStoredSeq();
-    const warm = this.cursor > 0 || this.isWarmTakeover();
-    const startCursor = warm
+    // Only replay on a recent leader handoff (<15s). After sleep or a cold
+    // start, activity_snapshot already resyncs all open tasks; replaying a
+    // stale cursor forces the server to scan millions of step events.
+    const startCursor = this.isWarmTakeover()
       ? advanceLeaderCursor(this.cursor, stored)
       : 0;
     this.cursor = advanceLeaderCursor(this.cursor, stored);

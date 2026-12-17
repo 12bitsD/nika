@@ -663,7 +663,19 @@ class UnifiedPreviewBridge:
                         last_delta_at = 0.0
                     else:
                         last_delta_at = self._loop.time()
-                    await self._emit_batch_safely(batch)
+                    # Shield persistence of the already-dequeued batch: if
+                    # flush() is cancelled mid-emit, the finally block below
+                    # marks these items task_done(), so an interrupted write
+                    # would silently drop them from both queue and ledger.
+                    emit_task = asyncio.create_task(
+                        self._emit_batch_safely(batch)
+                    )
+                    try:
+                        await asyncio.shield(emit_task)
+                    except asyncio.CancelledError:
+                        with suppress(asyncio.CancelledError):
+                            await emit_task
+                        raise
                 finally:
                     # +1 balances the None stop sentinel popped by
                     # _collect_batch/_pop_ready_batch but not added to batch.

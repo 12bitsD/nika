@@ -1363,7 +1363,7 @@ class ClientThreadApi:
                 ),
             }
 
-        return await ledger.read_snapshot_locked(_read)
+        return await ledger.read_snapshot(_read)
 
     async def get_history(self, request: Request) -> Response:
         with observe("history.api"):

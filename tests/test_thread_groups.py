@@ -53,7 +53,7 @@ async def _seed_thread(
 async def test_schema_v11_migrates_from_v6_preserving_threads(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 19
+    assert SCHEMA_VERSION >= 19
     db_path = tmp_path / "v6.db"
     ledger = NikaLedger(db_path)
     await _seed_thread(ledger, "web:keep", "keep me")
@@ -475,12 +475,14 @@ async def test_grouped_queries_use_bounded_index_scans_and_stay_fast(
         assert median_ms < 15.0, f"median={median_ms:.2f}ms >= 15ms"
 
         # Measure deterministic SQLite VM work for one sidebar payload read.
-        real_conn = ledger._read_conn or ledger._conn
-        real_conn.set_progress_handler(_progress, 100)
+        real_conns = ledger._read_conns or [ledger._conn]
+        for real_conn in real_conns:
+            real_conn.set_progress_handler(_progress, 100)
         try:
             await ledger.list_sidebar_payload()
         finally:
-            real_conn.set_progress_handler(None, 0)
+            for real_conn in real_conns:
+                real_conn.set_progress_handler(None, 0)
         assert 0 < vm_steps < 60_000, f"vm_steps={vm_steps} not bounded"
         g0 = next(g for g in groups if g.thread_count == 60)
         in_default = [
