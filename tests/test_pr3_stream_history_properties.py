@@ -21,7 +21,7 @@ from nika.runtime.history_view import (
     select_turn_window,
 )
 from nika.storage.db import NikaLedger
-from nika.web.http_sse import _iter_replay_since, _ReplayCursor
+from nika.web.http_sse import _iter_replay_since, _ReplayState
 
 
 def _sym_item(sym: int) -> tuple[Any, dict[str, Any]]:
@@ -94,7 +94,7 @@ async def _assert_one_cursor(
         for r in consumed
         if r["kind"] != "text_delta"
     ]
-    state = _ReplayCursor(seq=after)
+    state = _ReplayState(cursor=after)
     got = [
         c
         async for c in _iter_replay_since(bus, tk, state=state, remaining=limit)
@@ -103,8 +103,8 @@ async def _assert_one_cursor(
     assert got_deltas == want_deltas, (after, limit, got_deltas, want_deltas)
     assert got_others == want_others, (after, limit, got_others, want_others)
     expected_seq = int(consumed[-1]["seq"]) if consumed else after
-    assert state.seq == expected_seq, (state.seq, expected_seq)
-    assert state.scanned == len(consumed)
+    assert state.cursor == expected_seq, (state.cursor, expected_seq)
+    assert state.count == len(consumed)
     seqs = [
         int(c.decode("utf-8").splitlines()[0][4:])
         for c in got
@@ -112,8 +112,8 @@ async def _assert_one_cursor(
     ]
     assert seqs == sorted(set(seqs))
     assert all(s > after for s in seqs)
-    # Monotone resume: tail from state.seq must match the remaining rows.
-    tail_state = _ReplayCursor(seq=state.seq)
+    # Monotone resume: tail from state.cursor must match the remaining rows.
+    tail_state = _ReplayState(cursor=state.cursor)
     tail = [
         c
         async for c in _iter_replay_since(
@@ -264,7 +264,7 @@ async def _compare_page(
             select_turn_window(py_tasks, turn_limit=limit, before_turn=cursor),
         )
 
-    _, (win, all_py) = await ledger.read_snapshot_locked(_read_pair)
+    _, (win, all_py) = await ledger.read_snapshot(_read_pair)
     kept, _total, has_more = win.kept, win.total, win.has_more
     py_kept, _pt, py_more = all_py
     ids = [t.task_id for t in kept]
