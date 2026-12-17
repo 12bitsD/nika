@@ -8,7 +8,7 @@ import json
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 from nextloop import (
@@ -563,9 +563,9 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             gen = _global_sse_event_stream(
                 bus,
                 ledger,
-                req,
+                cast(Any, req),
                 after_seq=0,
-                max_events=3,  # type: ignore[arg-type]
+                max_events=3,
             )
             assert (await anext(gen)).startswith(b": ping")
             snap_raw = (await anext(gen)).decode()
@@ -656,9 +656,9 @@ async def test_p07_global_sse_256_overflow_exactly_once(
         gen = _global_sse_event_stream(
             bus,
             ledger,
-            FakeRequest(),
+            cast(Any, FakeRequest()),
             after_seq=0,
-            max_events=2,  # type: ignore[arg-type]
+            max_events=2,
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot; generator now parked on queue.get()
@@ -694,9 +694,9 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         gen = _global_sse_event_stream(
             bus,
             ledger,
-            FakeRequest(),
+            cast(Any, FakeRequest()),
             after_seq=0,
-            max_events=1,  # type: ignore[arg-type]
+            max_events=1,
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot
@@ -736,9 +736,9 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         gen2 = _global_sse_event_stream(
             bus,
             ledger,
-            FakeRequest(),
+            cast(Any, FakeRequest()),
             after_seq=ev_fin.seq,
-            max_events=1,  # type: ignore[arg-type]
+            max_events=1,
         )
         await anext(gen2)
         await anext(
@@ -797,8 +797,8 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
 
         deps = HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=None,
-                allowlist=frozenset(),  # type: ignore[arg-type]
+                scheduler=cast(Any, None),
+                allowlist=frozenset(),
             ),
             event_bus=bus,
             auth=_fast_auth(),
@@ -935,9 +935,9 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
             gen = _global_sse_event_stream(
                 bus,
                 ledger,
-                req,
+                cast(Any, req),
                 after_seq=max_seq + 500,
-                max_events=2,  # type: ignore[arg-type]
+                max_events=2,
             )
             first = await anext(gen)
             assert first == b": ping\n\n"
