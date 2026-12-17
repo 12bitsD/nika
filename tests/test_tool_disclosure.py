@@ -55,6 +55,7 @@ from nika.im.pocket import (
     register_pocket_tools,
 )
 from nika.memory.wiki import (
+    READ_TOOL_SPEC,
     WIKI_ACTION_SCHEMA,
     WIKI_TOOL_SPEC,
     WikiMount,
@@ -74,11 +75,17 @@ from nika.skills.tool_admin import (
     register_tool_admin,
 )
 from nika.storage.db import NikaLedger
-from nika.tool_compact import compact_parameters, select_disclosure_strategy
+from nika.tool_compact import (
+    AUTO_SCHEMA_BYTES_THRESHOLD,
+    AUTO_TOOL_COUNT_THRESHOLD,
+    compact_catalog_bytes,
+    compact_parameters,
+    select_disclosure_strategy,
+)
 from nika.watch.schedules import SCHEDULE_CTL_SPEC
 from nika.workspace.extensions import FilesystemExtensionEngine
 from nika.workspace.host_git import GIT_HOST_PUSH_SPEC
-from nika.workspace.workspace import BASH_SPEC, WRITE_SPEC
+from nika.workspace.workspace import BASH_SPEC, EDIT_SPEC, GREP_SPEC, WRITE_SPEC
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -578,23 +585,51 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
 ) -> None:
     cfg = load_nika_config(tmp_path / "missing.toml")
     payloads: dict[str, list[dict[str, Any]]] = {}
+    strategies: dict[str, str] = {}
+    catalog_sizes: dict[str, tuple[int, int]] = {}
+
+    class _SessionCapturingProvider(_ToolCapturingProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.session_ids: list[str] = []
+
+        async def complete(
+            self, request: Any, *, attempt: int, cancel: asyncio.Event
+        ) -> Any:
+            self.session_ids.append(str(request.session_id))
+            return await super().complete(request, attempt=attempt, cancel=cancel)
+
     for scale in ("small", "large"):
         db_path = tmp_path / f"auto_{scale}.db"
         ledger = NikaLedger(db_path)
         store = SQLiteEventStore(str(db_path))
-        provider = _ToolCapturingProvider()
+        provider = _SessionCapturingProvider()
         async with httpx.AsyncClient() as client:
-            runtime = _build_runtime(
-                cfg,
-                store=store,
-                ledger=ledger,
-                http_client=client,
-                default_root=tmp_path,
-                extensions_dir=tmp_path / "ext",
-            )
-            for core_name in ("write", "edit", "bash"):
-                runtime.grant_role(core_name, "main")
-            if scale == "large":
+            if scale == "small":
+                # Keep the small fixture explicitly below both auto thresholds so
+                # growth of the default main tool pack cannot silently flip it.
+                runtime = NikaToolRuntime()
+                for spec in (
+                    READ_TOOL_SPEC,
+                    WRITE_SPEC,
+                    EDIT_SPEC,
+                    GREP_SPEC,
+                    BASH_SPEC,
+                    WIKI_TOOL_SPEC,
+                    POCKET_TOOL_SPEC,
+                ):
+                    runtime.register(spec, _echo_handler, roles=["main"])
+            else:
+                runtime = _build_runtime(
+                    cfg,
+                    store=store,
+                    ledger=ledger,
+                    http_client=client,
+                    default_root=tmp_path,
+                    extensions_dir=tmp_path / "ext",
+                )
+                for core_name in ("write", "edit", "bash"):
+                    runtime.grant_role(core_name, "main")
                 for i in range(25):
                     runtime.register(
                         _probe_spec(f"extra_{i}"), _echo_handler, roles=["main"]
@@ -631,10 +666,33 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
                 )
                 await sched.drain()
                 payloads[scale] = provider.tool_payloads[0]
+                sid = provider.session_ids[0]
+                target = runtime._target_for(sid)
+                specs = target.catalog()
+                strategies[scale] = target.resolve_session_strategy(
+                    sid, specs, "auto"
+                )
+                assert select_disclosure_strategy(specs, "auto") == strategies[scale]
+                catalog_sizes[scale] = (
+                    len(specs),
+                    compact_catalog_bytes(specs),
+                )
             finally:
                 await sched.close()
                 store.close()
                 await ledger.close()
+
+    small_count, small_bytes = catalog_sizes["small"]
+    large_count, large_bytes = catalog_sizes["large"]
+    assert strategies["small"] == "compact"
+    assert small_count < AUTO_TOOL_COUNT_THRESHOLD, catalog_sizes
+    assert small_bytes < AUTO_SCHEMA_BYTES_THRESHOLD, catalog_sizes
+    assert strategies["large"] == "pinned_disclosure"
+    assert (
+        large_count >= AUTO_TOOL_COUNT_THRESHOLD
+        or large_bytes >= AUTO_SCHEMA_BYTES_THRESHOLD
+    ), catalog_sizes
+
     small_tools = {t["name"]: t for t in payloads["small"]}
     large_tools = {t["name"]: t for t in payloads["large"]}
     assert "method" in small_tools["pocket"]["properties"]
