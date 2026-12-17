@@ -449,8 +449,11 @@ class _HandleScanner:
 _HANDLE_CARRY_TASK_RE = re.compile(r"\btask_[A-Za-z0-9_-]{8,}\b")
 _HANDLE_CARRY_JOB_RE = re.compile(r"\bjob_[A-Za-z0-9_-]{4,}\b")
 _HANDLE_CLOSED_WORD_RE = re.compile(
-    r"已完成|已回包|回包完成|已验收|已取消|已结束|已退出|已终止|已关闭|已合入|已合并"
-    r"|completed|closed|exited|killed|cancelled",
+    r"已回包|回包完成|已取消|已结束|已退出|已终止|(?<!未)关闭|exited|killed|cancelled|closed",
+    re.I,
+)
+_HANDLE_OPEN_OVERRIDE_RE = re.compile(
+    r"等待回包|等回包|等待结果|等待验收|在途|运行中|评审中|未闭合|queued|running|waiting",
     re.I,
 )
 _HANDLE_OPEN_LINE_RE = re.compile(
@@ -489,7 +492,7 @@ def _seed_handles_from_compaction(
     if isinstance(raw, Mapping):
         tids = raw.get("task_ids")
         jids = raw.get("job_ids")
-        if isinstance(tids, list) or isinstance(jids, list):
+        if (isinstance(tids, list) and tids) or (isinstance(jids, list) and jids):
             seeded = True
             for tid in tids if isinstance(tids, list) else ():
                 if isinstance(tid, str) and tid:
@@ -512,7 +515,9 @@ def _seed_handles_from_compaction(
                 nl = section.find("\n", m.end())
                 hi = len(section) if nl < 0 else nl
                 window = section[max(lo, m.start() - 32) : min(hi, m.end() + 32)]
-                if not _HANDLE_CLOSED_WORD_RE.search(window):
+                if _HANDLE_OPEN_OVERRIDE_RE.search(
+                    window
+                ) or not _HANDLE_CLOSED_WORD_RE.search(window):
                     target.setdefault(m.group(0), seq)
 
 
