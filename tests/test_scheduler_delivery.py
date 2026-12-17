@@ -22,6 +22,7 @@ import pytest
 from nextloop import (
     CandidateRequest,
     Completed,
+    EventStore,
     EventType,
     FinalMessage,
     FinishReason,
@@ -531,7 +532,7 @@ async def test_consult_excludes_v2_mutations_and_accepts_string_pack_keys(
 
 async def _stage4_seed_running_task(
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     event_id: str,
     events: list[NewEvent],
 ) -> str:
@@ -552,7 +553,7 @@ async def _stage4_seed_running_task(
 
 
 async def _stage4_seed_crash_states(
-    ledger: NikaLedger, store: SQLiteEventStore
+    ledger: NikaLedger, store: EventStore
 ) -> tuple[str, str, str]:
     pend_id = await _stage4_seed_running_task(
         ledger,

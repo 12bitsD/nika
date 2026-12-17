@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from nextloop import ModelProvider, SQLiteEventStore
+from nextloop import EventStore, ModelProvider
 
 from nika.config import NikaConfig
 from nika.core.attachments import AttachmentStore
@@ -30,7 +30,7 @@ def _build_dreaming_engine(
     *,
     cfg: NikaConfig,
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     memory_dir: Path | None,
     wiki_registry: WikiRegistry | None,
     main_routing: RoutingModelProvider | None,
@@ -85,7 +85,7 @@ class _ServeMaintenance:
         *,
         cfg: NikaConfig,
         ledger: NikaLedger,
-        store: SQLiteEventStore,
+        store: EventStore,
         attachments: AttachmentStore,
         dreaming: DreamingEngine | None,
         purge_threads: Callable[..., Awaitable[list[str]]] = (

@@ -178,7 +178,8 @@ async def test_rewind_chat_truncates_thread_without_touching_files(
         assert await env.ledger.get_task(t2) is None
         thread = await env.ledger.get_thread("web:rw")
         assert thread is not None and thread.last_task_id == t1
-        rows = env.store._connection.execute(
+        assert env.storage.raw_store is not None
+        rows = env.storage.raw_store._connection.execute(
             "SELECT turn FROM session_events ORDER BY seq"
         ).fetchall()
         assert [int(r[0]) for r in rows] == [1] * len(rows)
