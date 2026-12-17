@@ -870,7 +870,7 @@ async def test_ledger_close_is_exception_safe_and_idempotent(
         await asyncio.gather(ledger.close(), ledger.close())
     finally:
         Path.chmod = orig_chmod  # type: ignore[method-assign]
-    assert ledger._read_conn is None
+    assert ledger._read_conns == []
     with pytest.raises(RuntimeError, match="NikaLedger is closed"):
         await ledger.get_task("t1")
     with pytest.raises(sqlite3.ProgrammingError):
