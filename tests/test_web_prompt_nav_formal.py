@@ -210,6 +210,29 @@ async function runVariant(label, staticDir) {
     }
     const turns = full ? [u, u2, d1] : [d1];
     if (!forked) turns.push(d2);
+    if (full && !forked) {
+      turns.push({
+        task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'consult',
+        status: 'done', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval',
+        created_at: '2026-12-16T16:40:10Z', updated_at: '2026-12-16T16:40:12Z',
+        completed_at: '2026-12-16T16:40:12Z', parent_task_id: '', first_seq: 37, last_seq: 38,
+      });
+      events.push(
+        { seq: 37, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'task_started', created_at: '2026-12-16T16:40:10Z', payload: { kind: 'consult', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval' } },
+        { seq: 38, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'final', created_at: '2026-12-16T16:40:12Z', payload: { text: 'consult done' } },
+      );
+      if (!finished && !retryD1) {
+        events.push(
+          { seq: 545, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:30Z', payload: { step: 1, delta: 'OK' } },
+          { seq: 546, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:31Z', payload: { step: 2, delta: 'OK, next', first_seq: 546 } },
+        );
+      }
+      if (finished) {
+        events.push(
+          { seq: 544, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'error', created_at: '2026-12-16T16:42:40Z', payload: { error: 'd2 failed' } },
+        );
+      }
+    }
     if (full && resumed) {
       u2.status = 'done';
       u2.last_seq = 536;
@@ -281,6 +304,7 @@ async function runVariant(label, staticDir) {
     let serverRetryD1 = false;
     let lateSteerD1Served = false;
     let retryD1Served = false;
+    let d2ErrReplayed = false;
     let d1LiveSeq = 0;
     let d2LiveSeq = 0;
     let u2DecidedLive = false;
@@ -347,6 +371,23 @@ async function runVariant(label, staticDir) {
       fakeDoc, feed.feedEl, fakeDoc.getElementById('promptNav'), {},
     );
     feed.hooks.onPromptIndex = () => promptNav.sync(feed);
+    // Match real browser DOM: querySelectorAll returns a NodeList (no .some/.map).
+    const elProto = Object.getPrototypeOf(feed.feedEl);
+    if (!elProto.__nodeListPatched) {
+      elProto.__nodeListPatched = true;
+      const origQsa = elProto.querySelectorAll;
+      elProto.querySelectorAll = function (sel) {
+        const arr = origQsa.call(this, sel);
+        const nl = {
+          length: arr.length,
+          item: (i) => arr[i] || null,
+          forEach: (fn, thisArg) => arr.forEach(fn, thisArg),
+          [Symbol.iterator]: () => arr[Symbol.iterator](),
+        };
+        arr.forEach((el, i) => { nl[i] = el; });
+        return nl;
+      };
+    }
     let resetCalls = 0;
     let resetsBefore = 0;
     let resetOnResolve = false;
@@ -461,6 +502,12 @@ async function runVariant(label, staticDir) {
       } else if (type === 'server_retry_d1') {
         serverRetryD1 = true;
         serverHeadSeq = Math.max(serverHeadSeq, 570);
+      } else if (type === 'sse_replay_d2_err') {
+        d2ErrReplayed = true;
+        feed.applyEvent({
+          seq: 544, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
+          specialist: 'eval', kind: 'error', payload: { error: 'd2 failed' },
+        });
       } else if (type === 'http_503') {
         const idx = pendingByKind('history');
         if (idx < 0) return;
@@ -521,9 +568,11 @@ async function runVariant(label, staticDir) {
           specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:39:46Z',
           payload: { approval_id: 'AP2', text: 'continue?' },
         })) {
-          u2ApprovalExpected = true;
-          u2LiveApprovalSeq = feed.approvalSeq;
-          u2LiveDecisionSeen = true;
+          if (!feed.turns.get('U2')?.isHistorical) {
+            u2ApprovalExpected = true;
+            u2LiveApprovalSeq = feed.approvalSeq;
+            u2LiveDecisionSeen = true;
+          }
         }
       } else if (type === 'live_steer_u2') {
         // User sends an optimistic steer; the live echo is missed (offline), so
@@ -827,6 +876,18 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I25_sealed_delta_aligned';
       } else if (
+        !onB && uInHistory && !serverFinished && !serverForked && !retryD1Served
+        && (Number(feed.historyMeta?.latestSeq) || 0) >= 546 && feed.turns.has('D2')
+        && !(feed.turns.get('D2').composeText() || '').includes('OK\n\nOK, next')
+      ) {
+        violation = 'I26_cross_step_prefix_preserved';
+      } else if (
+        !onB && agentBar.focus === 'eval' && feed.turns.has('C1')
+        && feed.isTurnVisible(feed.turns.get('C1'))
+        && !promptNav.peerItems.some((it) => String(it.input.text).includes('consult prompt'))
+      ) {
+        violation = 'I27_consult_peer_indexed';
+      } else if (
         !onB && quiescent && uInHistory && agentBar.focus === 'main'
         && (!vis || !inNav || cnt !== String(
           2 + (resumeServed ? 1 : 0) + (u2?.userInputs.some((i) => i.isSteer) ? 1 : 0),
@@ -889,6 +950,7 @@ async function runVariant(label, staticDir) {
         serverHeadSeq > 45 ? 1 : 0, u2Steered ? 1 : 0,
         serverLateSteerD1 ? 1 : 0, serverRetryD1 ? 1 : 0,
         lateSteerD1Served ? 1 : 0, retryD1Served ? 1 : 0,
+        d2ErrReplayed ? 1 : 0,
         timerKind, Math.min(session.retryFailures, 6),
         Math.min(historyRequests, 2),
       ]);
@@ -914,7 +976,7 @@ async function runVariant(label, staticDir) {
       if (esLive) acts.push(['sse_error']);
       if (onA && esLive && !pendH) {
         if (!serverFinished && !uTerminalServed) acts.push(['live_u', 'delta'], ['live_u', 'step']);
-        if (!serverFinished && !u2ClearedServed && !u2DecidedLive && !u2Steered) {
+        if (!serverFinished && !uInHistory && !u2ClearedServed && !u2DecidedLive && !u2Steered) {
           acts.push(['live_decision']);
           if (!uInHistory && feed.scroller.pinned) acts.push(['live_steer_u2']);
         }
@@ -929,6 +991,9 @@ async function runVariant(label, staticDir) {
       if (onA && esLive && !pendH) {
         if (!uInHistory) acts.push(['live_u2']);
         if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
+      }
+      if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
+        acts.push(['sse_replay_d2_err']);
       }
       if (
         onA && d1SettledLive && !serverFinished && !serverLateSteerD1
@@ -1060,7 +1125,22 @@ def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
                 "BFS_MAX_DEPTH": str(_MAX_DEPTH),
             },
         )
-        assert proc.returncode == 0, proc.stderr
+        if proc.returncode != 0:
+            # Production must never throw; for mutants, an uncaught exception
+            # (e.g. NodeList.some is not a function) is itself the defect.
+            assert variant[0] != "production", proc.stderr
+            return {
+                "label": variant[0],
+                "states": 0,
+                "nonViolatingStates": 0,
+                "transitions": 0,
+                "violatingStates": 1,
+                "shortestCounterexample": {
+                    "trace": [],
+                    "violation": "I0_uncaught_exception",
+                    "detail": proc.stderr[-400:],
+                },
+            }
         return cast(dict[str, Any], json.loads(proc.stdout)[0])
 
     with ThreadPoolExecutor(max_workers=min(12, max(1, len(variants)))) as pool:
@@ -2098,5 +2178,74 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
                 "mutant_W5_fold_ignores_parent_and_latch",
                 ("I19_folded_resume_converges", "I18_second_approval_converges"),
             ),
+        ),
+    )
+
+
+def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
+    tmp_path: Path,
+) -> None:
+    # Mutant V1: call .some directly on the NodeList returned by querySelectorAll.
+    mut_v1 = _copy_static(tmp_path / "mut_v1")
+    _replace_once(
+        mut_v1 / "turns.js",
+        "    return Array.from(peerLines).some(",
+        "    return peerLines.some(",
+    )
+    # Mutant V2: strip cross-step prefixes even for single-step deltas.
+    mut_v2 = _copy_static(tmp_path / "mut_v2")
+    _replace_once(
+        mut_v2 / "turn_view.js",
+        "    if (Number(firstSeq) > 0) {\n      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];",
+        "    if (Number(firstSeq) > 0) {\n      candidates = [stepPrefix, currentStepText, raw, full];",
+    )
+    # Mutant V3: live SSE events at historyAppliedSeq re-apply (duplicate error).
+    mut_v3 = _copy_static(tmp_path / "mut_v3")
+    _replace_once(
+        mut_v3 / "turns.js",
+        "          || liveSeq <= (existing.historyAppliedSeq || 0)\n",
+        "",
+    )
+    _replace_once(
+        mut_v3 / "turns.js",
+        "    if (!this.replaying && view.terminal && view.root.querySelector?.('.err-box')) {\n      return;\n    }\n",
+        "",
+    )
+    # Mutant V4: PromptNavigator ignores .peer-input-line consult prompts.
+    mut_v4 = _copy_static(tmp_path / "mut_v4")
+    _replace_once(
+        mut_v4 / "prompt_nav.js",
+        "        const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];",
+        "        const peerLines = [];",
+    )
+
+    results = _run_real_bfs(
+        [
+            ("production", STATIC_URI.rstrip("/")),
+            ("mutant_V1_nodelist_some", mut_v1.as_uri()),
+            ("mutant_V2_cross_step_prefix_strip", mut_v2.as_uri()),
+            ("mutant_V3_no_history_seq_dedup", mut_v3.as_uri()),
+            ("mutant_V4_nav_ignores_peer_lines", mut_v4.as_uri()),
+        ]
+    )
+    by_label = {r["label"]: r for r in results}
+    assert by_label["production"]["violatingStates"] == 0, by_label["production"][
+        "shortestCounterexample"
+    ]
+    _assert_mutants_killed(
+        by_label,
+        (
+            (
+                "mutant_V1_nodelist_some",
+                (
+                    "I0_uncaught_exception",
+                    "I1_prompt_lost",
+                    "I8_approval_turn_prompt_duplicated_or_lost",
+                    "I27_consult_peer_indexed",
+                ),
+            ),
+            ("mutant_V2_cross_step_prefix_strip", ("I26_cross_step_prefix_preserved",)),
+            ("mutant_V3_no_history_seq_dedup", ("I20_idempotent_replay",)),
+            ("mutant_V4_nav_ignores_peer_lines", ("I27_consult_peer_indexed",)),
         ),
     )
