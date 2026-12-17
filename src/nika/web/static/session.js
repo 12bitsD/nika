@@ -305,6 +305,7 @@ export class ThreadSession {
       }
       const byteHint = Number(resp.headers?.get?.('content-length')) || 0;
       this.cache.put(ctx.threadKey, data, nextEtag, byteHint);
+      ctx.handlers.onThreadMeta?.(data);
       this._deliverRevalidated(ctx, data);
     } finally {
       if (this.isCurrent(ctx)) {
@@ -393,6 +394,7 @@ export class ThreadSession {
       }
       this.retryFailures = 0;
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
+      ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
         this._deliverRevalidated(ctx, data);
         return;

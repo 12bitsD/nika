@@ -111,6 +111,7 @@ from nika.storage.ledger_records import (
     OutboxRecord,
     SettlePolicy,
     TaskRecord,
+    ThreadRecord,
     task_prompt_preview,
 )
 from nika.timing import observe, observe_ms
@@ -1304,6 +1305,8 @@ class NikaScheduler:
                 depth=0,
                 prompt=envelope.prompt,
                 reply_target=envelope.reply_target,
+                workspace=envelope.requested_workspace,
+                device=envelope.requested_device,
             )
         )
         await self._emit_task_started(followup)
@@ -1369,6 +1372,8 @@ class NikaScheduler:
                 f"Ledger returned {decision.action.value} without task record"
             )
         task = decision.task
+        if decision.superseded_task_id:
+            self._deps.runtime.drop_task_route(decision.superseded_task_id)
         if (
             envelope.requested_model
             and decision.action != IngressAction.STEER_ACTIVE
@@ -1569,13 +1574,23 @@ class NikaScheduler:
             if thread is not None
             else task.thread_key.split(":", 1)[0]
         )
+        pinned = self._deps.runtime.task_route(task.task_id)
+        eff_ws = (
+            pinned[0]
+            if pinned is not None
+            else (thread.workspace if thread is not None else None)
+        )
+        eff_dev = (
+            pinned[1]
+            if pinned is not None
+            else (thread.device if thread is not None else None)
+        )
         header = format_soft_awareness(
             SoftAwareness(
                 specialist=str(task.specialist),
                 source=source,
-                workspace=(
-                    thread.workspace or "" if thread is not None else ""
-                ),
+                workspace=eff_ws or "",
+                device=eff_dev or "local",
             )
         )
         return f"{header}\n{envelope}\n\n{body}"
@@ -1782,16 +1797,15 @@ class NikaScheduler:
             self._card_sessions.pop(thread_key, None)
 
     async def _with_task_memory(
-        self, task: TaskRecord, loop_cfg: LoopConfig
+        self, task: TaskRecord, loop_cfg: LoopConfig, thread: ThreadRecord
     ) -> LoopConfig:
         tm = self._task_memory
         if tm is None or task.kind == TaskKind.CONSULT:
             return loop_cfg
         from nika.memory.memory_ops import MEMORY_OPS_PROMPT
 
-        thread = await self._deps.ledger.get_thread(task.thread_key)
-        ws = (thread.workspace or "") if thread is not None else ""
-        title = (thread.custom_title or "") if thread is not None else ""
+        ws = thread.workspace or ""
+        title = thread.custom_title or ""
         watches = await self._deps.ledger.list_watches()
         own = [w for w in watches if w.owner_thread_key == task.thread_key]
         from nika.memory.memory_prefix import TaskContext
@@ -1812,11 +1826,60 @@ class NikaScheduler:
             sections.append(MEMORY_OPS_PROMPT)
         return replace(loop_cfg, system_prompt="\n\n".join(sections))
 
+    async def _bind_task_route_snapshot(self, task: TaskRecord) -> ThreadRecord:
+        """Pin this task's persisted (workspace, device) in the runtime cache."""
+        runtime = self._deps.runtime
+        latest = await self._deps.ledger.get_task(task.task_id)
+        thread = await self._deps.ledger.get_thread(task.thread_key)
+        persisted_dev = (
+            latest.device if latest is not None else task.device
+        )
+        persisted_ws = (
+            latest.workspace if latest is not None else task.workspace
+        )
+        eff_ws = (
+            persisted_ws
+            if persisted_dev
+            else (thread.workspace if thread is not None else None)
+        )
+        eff_dev = (
+            persisted_dev
+            if persisted_dev
+            else ((thread.device or "local") if thread is not None else "local")
+        )
+        runtime.bind_task_route(
+            task.task_id, workspace=eff_ws, device=eff_dev
+        )
+        if thread is None:
+            return ThreadRecord(
+                thread_key=task.thread_key,
+                source="web",
+                workspace=eff_ws,
+                active_task_id=task.task_id,
+                last_session_id=task.session_id,
+                last_specialist=str(task.specialist),
+                last_task_id=task.task_id,
+                archived_at=None,
+                dreamed_at=None,
+                exported_at=None,
+                purged_at=None,
+                last_output_seq=0,
+                updated_at="",
+                device=eff_dev,
+            )
+        return replace(thread, workspace=eff_ws, device=eff_dev)
+
     async def _runtime_for_task(
-        self, task: TaskRecord, pack: SpecialistPack
+        self,
+        task: TaskRecord,
+        pack: SpecialistPack,
+        *,
+        thread: ThreadRecord | None = None,
     ) -> tuple[ToolRuntime, LoopConfig]:
+        if thread is None:
+            thread = await self._bind_task_route_snapshot(task)
         tools, loop_cfg = self._assemble_runtime_and_config(task, pack)
-        loop_cfg = await self._with_task_memory(task, loop_cfg)
+        loop_cfg = await self._with_task_memory(task, loop_cfg, thread)
         if task.kind == TaskKind.CONSULT or str(task.specialist) in (
             SpecialistId.MAIN.value,
             WISH_SPECIALIST,
@@ -2022,7 +2085,10 @@ class NikaScheduler:
                                 task.session_id, task.task_id
                             )
                     return
-            tools, loop_cfg = await self._runtime_for_task(task, pack)
+            thread = await self._bind_task_route_snapshot(task)
+            tools, loop_cfg = await self._runtime_for_task(
+                task, pack, thread=thread
+            )
             if isinstance(bridge, UnifiedPreviewBridge):
                 bridge.set_context_config(
                     context_window=loop_cfg.context_window,
@@ -2031,7 +2097,6 @@ class NikaScheduler:
                         loop_cfg, tools
                     ),
                 )
-            thread = await self._deps.ledger.get_thread(task.thread_key)
             skills_block = self._skills_prompt_block(pack)
             wt_header = ""
             wt_manager = getattr(self._deps, "worktrees", None)
@@ -2224,6 +2289,13 @@ class NikaScheduler:
             self._release_prefix(session_id)
         elif latest.status == TaskStatus.DONE:
             self._complete_prefix(session_id)
+        if latest is None or latest.status in (
+            TaskStatus.DONE,
+            TaskStatus.FAILED,
+            TaskStatus.INTERRUPTED,
+            TaskStatus.BLOCKED,
+        ):
+            self._deps.runtime.clear_task_route(task_id)
         if latest is not None and latest.status in (
             TaskStatus.DONE,
             TaskStatus.FAILED,
@@ -3330,6 +3402,10 @@ class NikaScheduler:
         thread = await self._deps.ledger.get_thread(action.thread_key)
         archived = await self._deps.ledger.archive_thread(action.thread_key)
         if archived:
+            for open_task in await self._deps.ledger.list_open_card_tasks(
+                action.thread_key
+            ):
+                self._deps.runtime.drop_task_route(open_task.task_id)
             if thread is not None and thread.last_session_id:
                 self._release_prefix(thread.last_session_id)
             await self._emit_state_sync(
@@ -3476,6 +3552,7 @@ class NikaScheduler:
         if not result.get("ok"):
             return result
         if not duplicate:
+            self._deps.runtime.drop_task_route(ctx.task.task_id)
             await self._close_rejected_native_approval(ctx.task)
             self._runs.notify_settled(ctx.task.task_id)
             self._runs.wake_all()
@@ -3527,6 +3604,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
+        self._deps.runtime.clear_task_route(task.task_id)
         if scope:
             self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
             self._deps.runtime.bind_task_grant(created.session_id, scope)
@@ -3661,6 +3739,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
+        self._deps.runtime.clear_task_route(ctx.task.task_id)
         self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
         self._deps.runtime.bind_task_grant(created.session_id, scope)
         invalidate_plan_cache()
@@ -3711,6 +3790,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
+        self._deps.runtime.clear_task_route(ctx.task.task_id)
         if self.watch_runner is not None:
             await self.watch_runner.notify_human_decision(
                 ctx.action.thread_key, created.task_id
@@ -3941,6 +4021,9 @@ class NikaScheduler:
                 requested_workspace=(
                     thread.workspace if thread is not None else None
                 ),
+                requested_device=(
+                    thread.device if thread is not None else None
+                ),
                 send_mode="queue",
             ),
             grant_scope=None,
@@ -4035,6 +4118,7 @@ class NikaScheduler:
                 "action": "queue_delete",
                 "error": "already_started",
             }
+        self._deps.runtime.drop_task_route(retired.task_id)
         if retired.granted_approval_scope:
             self._deps.runtime.revoke_task_grant(
                 retired.session_id, retired.granted_approval_scope
@@ -4196,6 +4280,7 @@ class NikaScheduler:
                 "action": "queue_steer",
                 "error": "turn_busy",
             }
+        self._deps.runtime.drop_task_route(claimed.task_id)
         if claimed.granted_approval_scope:
             self._deps.runtime.revoke_task_grant(
                 claimed.session_id, claimed.granted_approval_scope
@@ -4308,6 +4393,7 @@ class NikaScheduler:
         if not cancelled:
             return cancelled_compact
         for task in cancelled:
+            self._deps.runtime.drop_task_route(task.task_id)
             if task.granted_approval_scope:
                 self._deps.runtime.revoke_task_grant(
                     task.session_id, task.granted_approval_scope

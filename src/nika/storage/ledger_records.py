@@ -23,7 +23,7 @@ from nika.contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"
@@ -124,6 +124,8 @@ class TaskRecord:
     stop_reason: str = ""
     granted_approval_scope: str = ""
     waiting_approval_json: str = ""
+    workspace: str = ""
+    device: str = ""
     wake_retries: int = 0
 
 
@@ -167,6 +169,7 @@ class ThreadRecord:
     forked_from_task_id: str | None = None
     execution_mode: str = "normal"
     last_read_seq: int = 0
+    device: str = "local"
 
 
 @dataclass(frozen=True)
@@ -389,6 +392,7 @@ class IngressDecision:
 
     action: IngressAction
     task: TaskRecord | None
+    superseded_task_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -405,6 +409,8 @@ class ChildTaskSpec:
     prompt: str
     reply_target: ReplyTarget | None = None
     async_wait: bool = False
+    workspace: str | None = None
+    device: str | None = None
 
 
 _TARGET_STR_FIELDS = (
@@ -508,6 +514,8 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
             if "waiting_approval_json" in keys
             else ""
         ),
+        workspace=str(row["workspace"] or "") if "workspace" in keys else "",
+        device=str(row["device"] or "") if "device" in keys else "",
         wake_retries=_row_int_default(row, "wake_retries"),
     )
 
@@ -531,6 +539,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
         execution_mode=str(row["execution_mode"] or "normal"),
+        device=str(row["device"] or "local") if "device" in keys else "local",
         group_id=(
             str(row["group_id"])
             if "group_id" in keys and row["group_id"]
