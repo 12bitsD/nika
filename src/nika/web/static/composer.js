@@ -1054,7 +1054,8 @@ export class ComposerController {
         return;
       }
       this.afterSend({
-        threadKey, isCurrent, text, atts, data: res.data, sendMode: snap.sendMode,
+        threadKey, isCurrent, text, atts, data: res.data,
+        sendMode: snap.sendMode, clientRequestId,
       });
       this.hooks.onSettled(threadKey);
     } catch (err) {
@@ -1071,7 +1072,10 @@ export class ComposerController {
     }
   }
 
-  afterSend({ threadKey, isCurrent, text, atts, data, sendMode = '' }) {
+  afterSend({
+    threadKey, isCurrent, text, atts, data, sendMode = '',
+    clientRequestId = '',
+  }) {
     this.failedRequestIds?.delete(threadKey);
     const sentIds = new Set(atts.map((a) => a.attachment_id));
     const rest = this.attachmentsFor(threadKey).filter((a) => {
@@ -1084,13 +1088,22 @@ export class ComposerController {
       // A retried send (same client_request_id) the server already ingested:
       // the message is in the log and was steered/queued by the first attempt,
       // so never append a second user line or open a turn for it.
+      // The duplicate reply itself always reports steered=false, so the intent
+      // comes from the request's send mode; the retried request id must leave
+      // the pending set, otherwise its echo would later write a -1 shadow that
+      // no POST response will ever consume.
+      const mode = sendMode || (data.steered ? 'steer' : '');
+      if (clientRequestId) {
+        this.hooks.onSendSettled?.({ threadKey, clientRequestId });
+      }
       this.renderAtts(threadKey);
       if (isCurrent()) {
         this.hooks.onDuplicate?.({
           threadKey,
           text: label,
           taskId: data.task_id || '',
-          steered: Boolean(data.steered),
+          steered: mode === 'steer',
+          queued: mode === 'queue',
         });
       }
       return;

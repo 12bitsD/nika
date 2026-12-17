@@ -135,17 +135,33 @@ export function createComposerHooks(app) {
     onSendStart: ({ clientRequestId }) => {
       app.feed?.noteLocalSend?.(clientRequestId);
     },
-    onDuplicate: ({ text, steered = false }) => {
+    onDuplicate: ({ text, steered = false, queued = false }) => {
       // The retried send already landed server-side (first attempt timed out);
       // surface it without rendering a second user line or a ghost turn.
+      const sessionId = app.agentBar?.activeSessionId?.() || '';
+      const agent = app.composer?.specialist || app.agentBar?.focus || 'main';
       app.feed?.appendSystem?.(
-        steered ? '已送达（首次提交已生效，无需重试）' : '已送达（首次提交已生效）',
-        app.agentBar?.activeSessionId?.() || '',
-        app.composer?.specialist || app.agentBar?.focus || 'main',
+        steered
+          ? '已送达（首次提交已注入运行中的任务，无需重试）'
+          : queued
+            ? '已送达（首次提交已入队，无需重试）'
+            : '已送达（首次提交已生效，无需重试）',
+        sessionId,
+        agent,
       );
+      if (queued) {
+        // The first attempt's queue entry exists server-side: refresh the bar
+        // instead of leaving it stale until the next poll.
+        void app.queueBar?.refresh?.();
+      }
       app.feed?.hooks?.onPromptIndex?.();
     },
     onSendFailed: ({ clientRequestId }) => {
+      app.feed?.clearLocalSend?.(clientRequestId);
+    },
+    onSendSettled: ({ clientRequestId }) => {
+      // The request is done server-side with no further echo expected to claim
+      // it, so its pending id and any echo shadow leave the feed's registries.
       app.feed?.clearLocalSend?.(clientRequestId);
     },
     onRewind: ({ threadKey, text, active = true }) => {

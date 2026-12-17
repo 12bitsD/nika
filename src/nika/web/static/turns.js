@@ -3349,7 +3349,7 @@ export class FeedView {
       }
     }
     if (Number.isFinite(ev.payload?.ttft_ms)) {
-      view.recordTtft(step, ev.payload.ttft_ms);
+      view.recordTtft(step, ev.payload.ttft_ms, ev.payload?.attempt);
     }
     if (view.ingestDelta(delta, step) !== 'stream') {
       return;

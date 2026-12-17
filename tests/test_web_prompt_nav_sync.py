@@ -6089,6 +6089,96 @@ process.stdout.write(JSON.stringify({
     assert out["ttft"] == 420, out
 
 
+def test_pending_delta_ttft_does_not_leak_into_a_retry_row() -> None:
+    """R28-1a: a compacted delta's ttft for step N must not pre-fill a later
+    retry of the same step: the retry starts its own clock and its own ttft_ms
+    has to win, with the waiting indicator intact until then."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 130 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 130, activity_seq: 130, turns: [running],
+  events: [{
+    seq: 121, thread_key: TK, kind: 'text_delta',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1',
+    specialist: 'main', created_at: '2026-12-16T16:45:00Z',
+    payload: { step: 5, delta: '首字输出', ttft_ms: 420, attempt: 1 },
+  }],
+});
+await p0;
+await settle();
+// The step 5 retry opens the row for the first time on this page, then
+// reports its own first-token latency.
+w.feed.applyEvent({
+  seq: 260, thread_key: TK, kind: 'step',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1',
+  specialist: 'main', created_at: '2026-12-16T16:46:00Z',
+  payload: { step: 5, attempt: 2, status: 'running' },
+});
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+const beforeOwn = v.steps.byNum.get(5)?.ttftMs ?? null;
+w.feed.applyEvent({
+  seq: 262, thread_key: TK, kind: 'step',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1',
+  specialist: 'main', created_at: '2026-12-16T16:46:05Z',
+  payload: { step: 5, attempt: 2, status: 'running', ttft_ms: 900 },
+});
+await settle();
+process.stdout.write(JSON.stringify({
+  beforeOwn,
+  ttft: v.steps.byNum.get(5)?.ttftMs ?? null,
+}));
+"""
+    )
+    assert out["beforeOwn"] is None, out
+    assert out["ttft"] == 900, out
+
+
+def test_pending_delta_ttft_cleared_on_resume() -> None:
+    """R28-1b: a resume resets the step rows; a pending latency from before the
+    resume must not surface on the new run's rows or summary."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 130 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 130, activity_seq: 130, turns: [running],
+  events: [{
+    seq: 121, thread_key: TK, kind: 'text_delta',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1',
+    specialist: 'main', created_at: '2026-12-16T16:45:00Z',
+    payload: { step: 3, delta: '旧的输出', ttft_ms: 420, attempt: 1 },
+  }],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+v.steps.sealSegment?.();
+v.steps.awaitingResume = true;
+w.feed.applyEvent({
+  seq: 260, thread_key: TK, kind: 'step',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1',
+  specialist: 'main', created_at: '2026-12-16T16:50:00Z',
+  payload: { step: 3, attempt: 1, status: 'running' },
+});
+await settle();
+const row = v.steps.byNum.get(3);
+process.stdout.write(JSON.stringify({
+  pending: v.steps.pendingTtft.size,
+  ttft: row?.ttftMs ?? null,
+}));
+"""
+    )
+    assert out["pending"] == 0, out
+    assert out["ttft"] is None, out
+
+
 def test_steer_shadow_registry_stays_bounded() -> None:
     """R27-2: the per-request echo shadow registry must not grow without bound
     on a long-lived page (pending requests and own-request ids are capped)."""

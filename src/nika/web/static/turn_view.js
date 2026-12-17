@@ -1189,12 +1189,12 @@ export class TurnView {
     return changed;
   }
 
-  recordTtft(stepNum, ms) {
+  recordTtft(stepNum, ms, attempt = 0) {
     const sn = stepNum || this.steps.lastNum;
     if (!sn) {
       return;
     }
-    this.steps.recordTtft(sn, ms);
+    this.steps.recordTtft(sn, ms, attempt);
     if (!this.steps.waitingStep()) {
       this.stopWaiting();
     }
