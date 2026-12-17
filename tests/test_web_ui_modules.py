@@ -1277,7 +1277,9 @@ def test_palette_debounce_skips_local_modes_and_closed_state() -> None:
     assert out["searches"] == ["架构"]
 
 
-def test_conn_state_shows_connecting_then_retry_on_history_failure() -> None:
+def test_session_reports_retry_on_history_failure_without_connecting() -> None:
+    # Boot already starts in `connecting`; session.open() must not emit a fake
+    # `connecting…` on every switch (Issue #175), only real failures.
     out = _run_node(
         f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
         "const states = [];\n"
@@ -1292,7 +1294,7 @@ def test_conn_state_shows_connecting_then_retry_on_history_failure() -> None:
         "session.close();\n"
         "process.stdout.write(JSON.stringify({ states }));"
     )
-    assert out["states"] == ["connecting…", "retry…"]
+    assert out["states"] == ["retry…"]
 
 
 def test_sse_reports_live_only_after_open() -> None:
