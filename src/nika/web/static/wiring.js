@@ -42,6 +42,7 @@ export function createComposerHooks(app) {
     togglePlanMode: () => app.togglePlanMode(),
     openDashboard: () => app.dashboard?.open(),
     compactContext: () => app.compactContext(),
+    clearContext: (arg) => app.clearContext(arg),
     notify: (msg) => app.feed.appendSystem(
       msg,
       app.agentBar?.activeSessionId() || '',
@@ -55,6 +56,8 @@ export function createComposerHooks(app) {
     tryBindWorkspace: (arg) => app.tryBindWorkspace(arg),
     setMobilePage: (page) => app.setMobilePage(page),
     isMobile: () => app.isMobile(),
+    hasTurns: () => app.feed.turns.size > 0,
+    threadRow: (tk) => app.model.byKey.get(tk) || null,
     newSession: () => app.nav.newSession(),
     applyTheme: (id) => app.applyTheme(id),
     slashCommands: () => app.slashDefs,
@@ -101,6 +104,10 @@ function rootCommands(app) {
     compactContext: () => {
       app.palette.close();
       void app.compactContext();
+    },
+    clearContext: (arg) => {
+      app.palette.close();
+      void app.clearContext(arg);
     },
     startWish: () => {
       app.palette.close();

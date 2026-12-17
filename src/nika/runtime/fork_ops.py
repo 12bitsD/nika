@@ -104,6 +104,8 @@ class _TaskCopy(NamedTuple):
     summary: str | None
     created_at: str
     updated_at: str
+    workspace: str = ""
+    device: str = "local"
 
 
 class _SessionCopy(NamedTuple):
@@ -154,6 +156,7 @@ class ForkPlan:
     require_idle: bool
     custom_title: str
     workspace: str | None
+    device: str
     group_id: str | None
     focus_specialist: str
     parent_last_task_id: str | None
@@ -704,6 +707,16 @@ def prepare_fork(
                         summary=t["summary"],
                         created_at=str(t["created_at"]),
                         updated_at=str(t["updated_at"]),
+                        workspace=(
+                            str(t["workspace"] or "")
+                            if "workspace" in set(t.keys())
+                            else ""
+                        ),
+                        device=(
+                            str(t["device"] or "local")
+                            if "device" in set(t.keys())
+                            else "local"
+                        ),
                     )
                 )
             if not custom_title:
@@ -744,6 +757,20 @@ def prepare_fork(
     for t in card_tasks:
         if str(t["specialist"]) == focus:
             primary_sid = session_map[str(t["session_id"])]
+    anchor_route_row = (
+        effective_anchor if effective_anchor is not None else anchor
+    )
+    anchor_route_keys = set(anchor_route_row.keys())
+    anchor_ws = (
+        str(anchor_route_row["workspace"] or "")
+        if "workspace" in anchor_route_keys
+        else ""
+    )
+    anchor_dev = (
+        str(anchor_route_row["device"] or "")
+        if "device" in anchor_route_keys
+        else ""
+    )
     return ForkPlan(
         source_thread_key=thread_key,
         anchor_task_id=anchor_tid,
@@ -751,7 +778,17 @@ def prepare_fork(
         anchor_updated_at=str(anchor["updated_at"]),
         require_idle=not cleaned_anchor,
         custom_title=custom_title,
-        workspace=thread_row["workspace"],
+        workspace=(
+            (anchor_ws or None)
+            if anchor_dev
+            else thread_row["workspace"]
+        ),
+        device=anchor_dev
+        or (
+            str(thread_row["device"] or "local")
+            if "device" in set(thread_row.keys())
+            else "local"
+        ),
         group_id=(
             str(thread_row["group_id"])
             if "group_id" in set(thread_row.keys()) and thread_row["group_id"]
@@ -969,17 +1006,18 @@ def commit_fork(
                     group_id = None
             conn.execute(
                 "INSERT INTO threads("
-                "thread_key, source, workspace, active_task_id, "
+                "thread_key, source, workspace, device, active_task_id, "
                 "last_session_id, last_specialist, last_task_id, "
                 "archived_at, dreamed_at, exported_at, purged_at, "
                 "last_output_seq, updated_at, focus_specialist, custom_title, "
                 "group_id, forked_from_thread_key, forked_from_task_id, "
                 "fork_request_id"
-                ") VALUES (?, 'web', ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL, "
+                ") VALUES (?, 'web', ?, ?, NULL, ?, ?, ?, NULL, ?, NULL, NULL, "
                 "0, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     child_tk,
                     plan.workspace,
+                    plan.device,
                     last_sid,
                     last_spec,
                     last_tid,
@@ -999,9 +1037,10 @@ def commit_fork(
                 "origin_call_id, thread_key, kind, specialist, depth, status, "
                 "report_status, prompt, reply_target_json, summary, "
                 "final_message_id, created_at, updated_at, "
-                "pending_approval_scope, live_card_id, handoff_target"
+                "pending_approval_scope, live_card_id, handoff_target, "
+                "workspace, device"
                 ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, "
-                "?, ?, '', NULL, '')",
+                "?, ?, '', NULL, '', ?, ?)",
                 [
                     (
                         r.task_id,
@@ -1019,6 +1058,8 @@ def commit_fork(
                         r.summary,
                         r.created_at,
                         r.updated_at,
+                        r.workspace,
+                        r.device,
                     )
                     for r in plan.task_rows
                 ],

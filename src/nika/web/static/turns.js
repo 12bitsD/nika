@@ -62,6 +62,7 @@ const PHASE_RANK = Object.freeze({
 const WAITING_PHASES = new Set(['queued', 'ttft', 'tool']);
 const FEED_TICK_PHASES = new Set(['queued', 'ttft', 'tool']);
 const STOPWATCH_MS = 500;
+const MAX_LOCATE_HISTORY_PAGES = 20;
 
 function syncNoteText(p) {
   if (p.state === 'queued' && p.mode === 'async') {
@@ -110,6 +111,7 @@ export class FeedView {
     this.hooks = hooks;
     this.turns = new Map();
     this.sysLines = [];
+    this._sysSeqs?.clear();
     this.lastTaskId = '';
     this.inner = null;
     this.bootBanner = null;
@@ -350,6 +352,43 @@ export class FeedView {
     this.viewKey = key;
   }
 
+  beginCacheCatchUp() {
+    if (this.scroller.pinned) {
+      this.pendingCacheCatchUp = true;
+      this.catchUpTargetSeq = 0;
+      if (typeof this.scroller.beginCatchUpHold === 'function') {
+        this.scroller.beginCatchUpHold();
+      } else {
+        this.scroller.pinned = false;
+      }
+    }
+  }
+
+  cancelCacheCatchUp() {
+    this.pendingCacheCatchUp = false;
+    this.catchUpTargetSeq = 0;
+  }
+
+  finishCacheCatchUp() {
+    if (!this.pendingCacheCatchUp) {
+      return;
+    }
+    this.cancelCacheCatchUp();
+    if (this.scroller.state?.lastGesture !== 'NONE') {
+      return;
+    }
+    if (this.hooks.hasUnreadHistory?.()) {
+      this.restoreViewScroll();
+      return;
+    }
+    if (this.scroller.distanceFromBottom?.() > 24) {
+      this.scroller.scrollToBottom();
+    } else {
+      this.scroller.applyAction?.({ type: 'pin' });
+      this.scroller.hidePill?.();
+    }
+  }
+
   restoreViewScroll() {
     const hasSaved = this.scrollCache.has(this.viewKey);
     const saved = resolveRestoredScroll(this.scrollCache.get(this.viewKey));
@@ -451,6 +490,7 @@ export class FeedView {
   }
 
   reset() {
+    this.pendingCacheCatchUp = false;
     this.domReady = false;
     this.setHistoryLoading(false);
     this.historyMeta = {};
@@ -486,11 +526,17 @@ export class FeedView {
     this.emptyHint = null;
     this.loadMoreBtn = null;
     this.connNoticeEl = null;
+    this._locateSeq = (this._locateSeq || 0) + 1;
+    clearTimeout(this._locateHintTimer);
+    this._locateHint?.remove();
+    this._locateHint = null;
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
     this.board?.dispose();
+    const dock = this.doc.getElementById?.('dispatchBoardDock') || null;
     this.board = new DispatchBoard(this.doc, {
+      dock,
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onLocate: (id) => this.locateTurn(id),
       onStopTask: (id) => this.hooks.onStopTask?.(id),
@@ -499,7 +545,7 @@ export class FeedView {
     });
     this.bootBanner = buildBootBanner(this.doc);
     this.inner.appendChild(this.bootBanner);
-    this.feedEl.appendChild(this.board.root);
+    dock?.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
     this.scroller.observeContent?.();
   }
@@ -540,9 +586,7 @@ export class FeedView {
     return r.json();
   }
 
-  locateTurn(taskId) {
-    const view = this.turns.get(taskId);
-    if (!view?.dispatchCard) return;
+  highlightTurn(view) {
     this.scroller.unpin?.();
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
@@ -553,6 +597,72 @@ export class FeedView {
       view.dispatchCard?.root.classList.remove('is-located');
     }, 1400);
     this._locateTimer?.unref?.();
+  }
+
+  showLocateHint(text) {
+    announceStatus(this.doc, text);
+    const host = this.board?.root?.parentNode || this.feedEl;
+    if (!this._locateHint) {
+      this._locateHint = this.doc.createElement('div');
+      this._locateHint.className = 'dispatch-locate-hint';
+      this._locateHint.setAttribute('role', 'status');
+      host.appendChild(this._locateHint);
+    }
+    this._locateHint.textContent = text;
+    this._locateHint.classList.remove('hidden');
+    clearTimeout(this._locateHintTimer);
+    this._locateHintTimer = setTimeout(() => {
+      this._locateHint?.classList.add('hidden');
+    }, 3200);
+    this._locateHintTimer?.unref?.();
+  }
+
+  locateTurn(taskId) {
+    const seq = (this._locateSeq = (this._locateSeq || 0) + 1);
+    const view = this.turns.get(taskId);
+    if (view?.dispatchCard) {
+      this.highlightTurn(view);
+      return;
+    }
+    return this.locateHistoricalTurn(taskId, seq);
+  }
+
+  async loadEarlierForLocate(taskId, seq) {
+    const loadEarlier = this.hooks.loadEarlier;
+    if (!loadEarlier) {
+      return;
+    }
+    for (let i = 0; i < MAX_LOCATE_HISTORY_PAGES; i += 1) {
+      const oldest = this.oldestTurnId();
+      const found = this.turns.get(taskId)?.dispatchCard;
+      if (found || !oldest || !this.loadMoreBtn) {
+        return;
+      }
+      announceStatus(this.doc, '正在加载更早的历史记录…');
+      try {
+        await loadEarlier(oldest);
+      } catch {
+        return;
+      }
+      if (seq !== this._locateSeq || this.oldestTurnId() === oldest) {
+        return;
+      }
+    }
+  }
+
+  async locateHistoricalTurn(taskId, seq) {
+    await this.loadEarlierForLocate(taskId, seq);
+    if (seq !== this._locateSeq) {
+      return;
+    }
+    const view = this.turns.get(taskId);
+    if (view?.dispatchCard) {
+      this.highlightTurn(view);
+      return;
+    }
+    this.showLocateHint(
+      '该任务卡片在更早的历史记录中，向上滚动加载后查看',
+    );
   }
 
   applyDispatchBoardTasks(list, boardApplied = false) {
@@ -600,6 +710,7 @@ export class FeedView {
 
   linkResumedTurn(key, parent, specialist, sessionId) {
     const oldKey = parent.key;
+    parent.resetDeltaPrefixesForTask?.(key);
     this.turns.set(key, parent);
     if (this.activeTasks.delete(oldKey)) {
       this.activeTasks.add(key);
@@ -891,6 +1002,15 @@ export class FeedView {
             this.turns.delete(tid);
           }
         }
+        oldView.resetDeltaPrefixesForTask?.(newTaskId);
+        for (const [k, v] of existingNew.appliedDeltaByStep || []) {
+          if (k.startsWith(`${newTaskId}:`)) {
+            oldView.appliedDeltaByStep?.set(k, v);
+          }
+        }
+        oldView.appliedDeltaSeq = Math.max(
+          oldView.appliedDeltaSeq || 0, existingNew.appliedDeltaSeq || 0,
+        );
         existingNew.dispose();
         existingNew.root.remove();
         this.turns.set(newTaskId, oldView);
@@ -1172,26 +1292,38 @@ export class FeedView {
           continue;
         }
         if (ev.kind === 'text_delta' && view && !view.isHistorical) {
-          // /history compacts each step's deltas into one event stamped with
-          // the last delta's seq; replay only the unseen suffix of a step
-          // that was already streaming locally.
+          // /history compacts active deltas per (step, attempt) stamped with
+          // first_seq..seq. Compare against that stream's applied prefix (not
+          // the whole-turn _rawText, which spans steps and rolls back on retry)
+          // so reconnect fills only the unseen suffix without dropping text.
           const step = Number(ev.payload?.step) || 0;
           const delta = String(ev.payload?.delta || '');
-          const local = view._rawText || '';
-          if (step && step === view._lastStep && local) {
-            if (local.startsWith(delta)) {
+          const hasFirst = ev.payload?.first_seq !== undefined;
+          const firstSeq = Number(hasFirst ? ev.payload.first_seq : seq) || 0;
+          const dKey =
+            typeof view.deltaAttemptKey === 'function'
+              ? view.deltaAttemptKey(step, ev.payload?.attempt, id)
+              : `${id}:${Number(ev.payload?.attempt) || view.steps?.attemptByStep?.get(step) || 1}:${step}`;
+          const prefix = view.appliedDeltaByStep?.get(dKey) || '';
+          if (prefix) {
+            if (prefix.startsWith(delta)) {
               this.placeTurn(view, ev.seq);
               continue;
             }
-            if (!delta.startsWith(local)) {
-              continue;
-            }
-            const tail = delta.slice(local.length);
-            if (!tail) {
+            if (delta.startsWith(prefix)) {
+              const tail = delta.slice(prefix.length);
+              if (!tail) {
+                this.placeTurn(view, ev.seq);
+                continue;
+              }
+              ev = { ...ev, payload: { ...ev.payload, delta: tail } };
+            } else if (
+              (firstSeq > 0 && firstSeq <= (view.appliedDeltaSeq || 0))
+              || seq <= (view.appliedDeltaSeq || 0)
+            ) {
               this.placeTurn(view, ev.seq);
               continue;
             }
-            ev = { ...ev, payload: { ...ev.payload, delta: tail } };
           }
         }
         this.historicalOnly = false;
@@ -1214,13 +1346,19 @@ export class FeedView {
         }
         const serverTerminal =
           TERMINAL.has(turn.status) || turn.status === 'blocked';
-        if (turn.status === 'need_decision' && !view.terminal) {
+        const sharedWithActive = turns.some(
+          (other) => other?.task_id
+            && other.task_id !== turn.task_id
+            && this.turns.get(other.task_id) === view
+            && (ACTIVE_STATUSES.has(other.status) || other.status === 'need_decision'),
+        );
+        if (turn.status === 'need_decision' && !view.terminal && !sharedWithActive) {
           this.advancePhase(turn.task_id, 'approval', {
             specialist: turn.specialist,
           });
           this.waitingTasks.add(turn.task_id);
         }
-        if (serverTerminal && !view.terminal) {
+        if (serverTerminal && !view.terminal && !sharedWithActive) {
           if (turn.status === 'blocked') {
             view.isBlocked = true;
           }
@@ -1392,6 +1530,7 @@ export class FeedView {
     if (DECISION_PROMPT_RE.test(prompt)) {
       const prior = this.findPriorSessionTurn(turn.session_id);
       if (prior) {
+        prior.resetDeltaPrefixesForTask?.(turn.task_id);
         this.turns.set(turn.task_id, prior);
         prior.promptRendered = false;
         return prior;
@@ -1661,8 +1800,25 @@ export class FeedView {
   }
 
   appendSystem(text, sessionId, specialist = '', seq = 0) {
+    const evSeq = Number(seq) || 0;
+    if (evSeq > 0) {
+      // Event-backed system lines (state_sync) can arrive once via /history
+      // revalidation and again via SSE replay (including thread-level events
+      // with task_id === ''). Dedupe by event seq; seq=0 keeps ad-hoc UI notes.
+      this._sysSeqs ??= new Set();
+      if (this._sysSeqs.has(evSeq)) {
+        return;
+      }
+      this._sysSeqs.add(evSeq);
+      if (this._sysSeqs.size > 4096) {
+        const it = this._sysSeqs.values();
+        for (let i = 0; i < 2048; i += 1) {
+          this._sysSeqs.delete(it.next().value);
+        }
+      }
+    }
     const el = this.doc.createElement('div');
-    el._seq = Number(seq) || 0;
+    el._seq = evSeq;
     el.className = 'sys-line';
     el.dataset.sessionId = sessionId || '';
     el.dataset.specialist =
@@ -1679,6 +1835,7 @@ export class FeedView {
   }
 
   appendUserMessage(text, taskId, opts) {
+    this.cancelCacheCatchUp();
     const isSteer = Boolean(opts?.isSteer);
     const id = taskId || 'pending:' + String(Date.now());
     const spec = opts?.specialist || 'main';
@@ -1779,6 +1936,42 @@ export class FeedView {
         return;
       }
     }
+    const evSeq = Number(ev.seq) || 0;
+    if (ev.kind === 'text_delta' && !this.replaying && existing) {
+      const histSeq = existing.historyAppliedSeq || 0;
+      const hasFirst = ev.payload?.first_seq !== undefined;
+      const firstSeq = Number(hasFirst ? ev.payload.first_seq : evSeq) || 0;
+      if (histSeq > 0 && firstSeq > 0 && evSeq <= histSeq) {
+        // Wholly covered by a /history snapshot (e.g. backfillOpen during
+        // revalidation); SSE replay must not append these deltas twice.
+        return;
+      }
+      const appliedSeq = Math.max(histSeq, existing.appliedDeltaSeq || 0);
+      if (
+        appliedSeq > 0
+        && firstSeq > 0
+        && firstSeq <= appliedSeq
+        && (hasFirst || evSeq <= histSeq)
+      ) {
+        // Merged SSE replay frame (seq = last merged seq, first_seq = first
+        // merged seq) straddles already-applied deltas: strip that prefix.
+        const step = Number(ev.payload?.step) || 0;
+        const dKey =
+          typeof existing.deltaAttemptKey === 'function'
+            ? existing.deltaAttemptKey(step, ev.payload?.attempt, ev.task_id)
+            : `${ev.task_id}:${Number(ev.payload?.attempt) || existing.steps?.attemptByStep?.get(step) || 1}:${step}`;
+        const prefix = existing.appliedDeltaByStep?.get(dKey) || '';
+        const raw = String(ev.payload?.delta || '');
+        if (prefix && raw.startsWith(prefix)) {
+          const rest = raw.slice(prefix.length);
+          existing.historyAppliedSeq = Math.max(histSeq, evSeq);
+          if (!rest) {
+            return;
+          }
+          ev = { ...ev, payload: { ...ev.payload, delta: rest } };
+        }
+      }
+    }
     const liveBoard = this.board;
     if (this.historicalOnly) {
       this.board = null;
@@ -1790,6 +1983,9 @@ export class FeedView {
     }
     const view = this.turns.get(key);
     if (view) {
+      if (this.replaying && evSeq > 0) {
+        view.historyAppliedSeq = Math.max(view.historyAppliedSeq || 0, evSeq);
+      }
       this.placeTurn(view, ev.seq);
     }
     const activeAgent = this.hooks.activeAgent ? this.hooks.activeAgent() : '';
@@ -2291,6 +2487,16 @@ export class FeedView {
     }
     if (view.ingestDelta(ev.payload?.delta, step) !== 'stream') {
       return;
+    }
+    const deltaSeq = Number(ev.seq) || 0;
+    if (deltaSeq > 0 && deltaSeq >= (view.appliedDeltaSeq || 0)) {
+      const dKey = view.deltaAttemptKey(step, ev.payload?.attempt, ev.task_id);
+      const prior = view.appliedDeltaByStep?.get(dKey) || '';
+      view.appliedDeltaByStep?.set(
+        dKey,
+        prior + String(ev.payload?.delta || ''),
+      );
+      view.appliedDeltaSeq = deltaSeq;
     }
     view.steps.clearWaiting();
     view.stopWaiting?.();
