@@ -11,7 +11,7 @@ Apply these rules to EVERY document you write, rewrite, or update (Git Wiki, Fei
 
 ## 1. Links Embedded as `>>` (Inline, Never Drop, Zero Exposed URLs)
 - Embed every reference URL inline with `>>` right where it supports the sentence:
-  - Preferred: `默认超时 30 秒，详见网关规范 [>>](https://moonshot.feishu.cn/docx/GW001)` or `[网关规范 >>](https://moonshot.feishu.cn/docx/GW001)`
+  - Preferred: `默认超时 30 秒，详见网关规范 [>>](https://xxx.feishu.cn/docx/GW001)` or `[网关规范 >>](https://xxx.feishu.cn/docx/GW001)`
 - **Inline > standalone `## 参考资料`**: Whenever possible, embed links inside relevant sections instead of burning an extra H2 section just for links.
 - **FORBIDDEN**: bare URLs (`https://...`, `<https://...>`), URL-as-label (`[https://...](url)`), links without `>>`, or silently dropping source URLs.
 

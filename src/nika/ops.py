@@ -38,6 +38,7 @@ from nika.config import (
 )
 from nika.contracts import verify_nextloop_version
 from nika.core.file_snapshot import _atomic_output as _atomic_output
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
@@ -390,7 +391,7 @@ async def _recover_offline_async(
         sched = NikaScheduler(
             SchedulerDeps(
                 ledger=ledger,
-                store=store,
+                store=ProvenanceEventStore(store),
                 provider=_NoopRecoveryProvider(),
                 runtime=NikaToolRuntime(),
                 packs=packs,

@@ -268,7 +268,7 @@ async def test_roster_shows_global_busy_receipt_over_local_queued(
     store = storage.store
     await store.attach_writer_checked(
         remote.session_id,
-        None,  # type: ignore[arg-type]
+        lambda _history: None,
         initial_events=[
             NewEvent(
                 event_type=EventType.STEP_START,

@@ -30,7 +30,7 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/webhook_raw.md": "Webhook 接入规范：http"
-                    "s://moonshot.feishu.cn"
+                    "s://xxx.feishu.cn"
                     "/docx/WHK01 ，重试看板"
                     " https://metrics.inter"
                     "nal/d/webhook-retry 。"
@@ -57,8 +57,8 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
                 "min_chars": 160,
                 "max_chars": 2200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/WHK01",
-                    "https://metrics.internal/d/webhook-retry",
+                    "https://xxx.feishu.cn/docx/WHK01",
+                    "https://metrics.example.com/d/webhook-retry",
                 ),
                 "min_sections": 2,
                 "fact_groups": (
@@ -99,7 +99,7 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/bloated_config_doc.md": "配置规范原稿：https://"
-                    "moonshot.feishu.cn/doc"
+                    "xxx.feishu.cn/doc"
                     "x/CFG02 ，变更单 https"
                     "://github.com/nika-org"
                     "/nika/pull/88 。\n\n``"
@@ -137,7 +137,7 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
                 "min_chars": 160,
                 "max_chars": 1800,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/CFG02",
+                    "https://xxx.feishu.cn/docx/CFG02",
                     "https://github.com/nika-org/nika/pull/88",
                 ),
                 "min_sections": 2,
@@ -175,7 +175,7 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/pack_loading_raw.md": "设计文档 https://moons"
-                    "hot.feishu.cn/docx/PAC"
+                    "xxx.feishu.cn/docx/PAC"
                     "K3 ，历史排查 https://"
                     "github.com/nika-org/ni"
                     "ka/issues/142 。\n目录"
@@ -201,7 +201,7 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
                 "min_chars": 160,
                 "max_chars": 2200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/PACK3",
+                    "https://xxx.feishu.cn/docx/PACK3",
                     "https://github.com/nika-org/nika/issues/142",
                 ),
                 "min_sections": 2,
@@ -243,9 +243,9 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/deploy_mess.md": "发布规范 https://moons"
-                    "hot.feishu.cn/docx/DEP"
+                    "xxx.feishu.cn/docx/DEP"
                     "04 ，健康看板 https://"
-                    "metrics.internal/d/dep"
+                    "metrics.example.com/d/dep"
                     "loy-health 。\n四层流"
                     "量栈（见 scripts/deplo"
                     "y.sh:10-42）：CDN 边缘"
@@ -273,8 +273,8 @@ DOC_WRITE_P7_CASES = make_doc_write_cases(
                 "min_chars": 160,
                 "max_chars": 2200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/DEP04",
-                    "https://metrics.internal/d/deploy-health",
+                    "https://xxx.feishu.cn/docx/DEP04",
+                    "https://metrics.example.com/d/deploy-health",
                 ),
                 "min_sections": 2,
                 "fact_groups": (

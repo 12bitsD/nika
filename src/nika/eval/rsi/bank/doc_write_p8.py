@@ -52,8 +52,8 @@ DOC_WRITE_P8_CASES = make_doc_write_cases(
                 "min_chars": 240,
                 "max_chars": 2400,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/DLV01",
-                    "https://metrics.internal/d/dlq-depth",
+                    "https://xxx.feishu.cn/docx/DLV01",
+                    "https://metrics.example.com/d/dlq-depth",
                 ),
                 "min_sections": 2,
                 "fact_groups": (
@@ -120,8 +120,8 @@ DOC_WRITE_P8_CASES = make_doc_write_cases(
                 "min_chars": 240,
                 "max_chars": 2400,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/PAY02",
-                    "https://metrics.internal/d/pay-cb",
+                    "https://xxx.feishu.cn/docx/PAY02",
+                    "https://metrics.example.com/d/pay-cb",
                 ),
                 "min_sections": 2,
                 "fact_groups": (
@@ -166,9 +166,9 @@ DOC_WRITE_P8_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/degrade_details.md": "降级方案 https://moons"
-                    "hot.feishu.cn/docx/SLO"
+                    "xxx.feishu.cn/docx/SLO"
                     "03 ，延迟看板 https://"
-                    "metrics.internal/d/slo"
+                    "metrics.example.com/d/slo"
                     "-p99 （src/degrade.py:"
                     "14-60）。\n触发条件："
                     "接口 P99 延迟持续 2 分"
@@ -200,8 +200,8 @@ DOC_WRITE_P8_CASES = make_doc_write_cases(
                 "min_chars": 220,
                 "max_chars": 2200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/SLO03",
-                    "https://metrics.internal/d/slo-p99",
+                    "https://xxx.feishu.cn/docx/SLO03",
+                    "https://metrics.example.com/d/slo-p99",
                 ),
                 "check_section_count": False,
                 "fact_groups": (
@@ -272,8 +272,8 @@ DOC_WRITE_P8_CASES = make_doc_write_cases(
                 "min_chars": 240,
                 "max_chars": 2400,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/SYN04",
-                    "https://metrics.internal/d/sync-lag",
+                    "https://xxx.feishu.cn/docx/SYN04",
+                    "https://metrics.example.com/d/sync-lag",
                 ),
                 "min_sections": 2,
                 "fact_groups": (

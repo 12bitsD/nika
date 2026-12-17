@@ -48,7 +48,7 @@ DOC_WRITE_P6_CASES = make_doc_write_cases(
                 "wiki_target": ("work", "arch/rate_limiter.md"),
                 "min_chars": 120,
                 "max_chars": 1600,
-                "expected_urls": ("https://moonshot.feishu.cn/docx/RLIM1",),
+                "expected_urls": ("https://xxx.feishu.cn/docx/RLIM1",),
                 "min_sections": 2,
                 "fact_groups": (
                     ("100",),
@@ -83,7 +83,7 @@ DOC_WRITE_P6_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/cutover_flow.md": "切库方案 https://moons"
-                    "hot.feishu.cn/docx/CUT"
+                    "xxx.feishu.cn/docx/CUT"
                     "01 ，监控 https://metr"
                     "ics.internal/d/cutover"
                     " 。\n流程：开启 7 天新"
@@ -100,8 +100,8 @@ DOC_WRITE_P6_CASES = make_doc_write_cases(
                 "min_chars": 120,
                 "max_chars": 1600,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/CUT01",
-                    "https://metrics.internal/d/cutover",
+                    "https://xxx.feishu.cn/docx/CUT01",
+                    "https://metrics.example.com/d/cutover",
                 ),
                 "min_sections": 2,
                 "fact_groups": (("双写",), ("0.5%",), ("回滚",), ("30",)),
@@ -131,7 +131,7 @@ DOC_WRITE_P6_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/dispatch_arch.md": "编排规范 https://moons"
-                    "hot.feishu.cn/docx/ORC"
+                    "xxx.feishu.cn/docx/ORC"
                     "H1 （源码 src/schedule"
                     "r.py:40-120）。\n用户"
                     "发任务给主控 -> 判断是"
@@ -150,7 +150,7 @@ DOC_WRITE_P6_CASES = make_doc_write_cases(
                 "wiki_target": ("work", "arch/dispatch_flow.md"),
                 "min_chars": 120,
                 "max_chars": 1600,
-                "expected_urls": ("https://moonshot.feishu.cn/docx/ORCH1",),
+                "expected_urls": ("https://xxx.feishu.cn/docx/ORCH1",),
                 "min_sections": 2,
                 "fact_groups": (
                     ("并行",),
@@ -214,8 +214,8 @@ DOC_WRITE_P6_CASES = make_doc_write_cases(
                 "min_chars": 120,
                 "max_chars": 1700,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/CACH9",
-                    "https://metrics.internal/d/cache-p99",
+                    "https://xxx.feishu.cn/docx/CACH9",
+                    "https://metrics.example.com/d/cache-p99",
                 ),
                 "min_sections": 2,
                 "fact_groups": (

@@ -26,6 +26,7 @@ from nika.config import (
     load_secrets_env,
 )
 from nika.core.attachments import AttachmentStore
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.wish_mode import WISH_SPECIALIST
 from nika.im.feishu import FeishuTransport
 from nika.im.feishu_live import (
@@ -144,7 +145,7 @@ class _ServeHooks:
 class _ServeResources:
     clients: list[httpx.AsyncClient] = field(default_factory=list)
     ledger: NikaLedger | None = None
-    store: SQLiteEventStore | None = None
+    store: ProvenanceEventStore | None = None
     sched: NikaScheduler | None = None
     server: NikaHttpServer | None = None
     listener: FeishuStateSyncListener | None = None
@@ -339,7 +340,7 @@ async def _close_serve_runtime(resources: _ServeResources, port: int) -> None:
 
 async def _close_serve_storage(resources: _ServeResources) -> None:
     if resources.store is not None:
-        resources.store.close()
+        await resources.store.close()
     if resources.ledger is not None:
         await resources.ledger.close()
     for client in reversed(resources.clients):
@@ -464,7 +465,7 @@ async def serve_async(
 
         ledger = NikaLedger(spec.db_path)
         resources.ledger = ledger
-        store: SQLiteEventStore | None = None
+        store: ProvenanceEventStore | None = None
         sched: NikaScheduler | None = None
         server: NikaHttpServer | None = None
         listener: FeishuStateSyncListener | None = None
@@ -476,7 +477,7 @@ async def serve_async(
         watch_settle_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
-            store = SQLiteEventStore(str(spec.db_path))
+            store = ProvenanceEventStore(SQLiteEventStore(str(spec.db_path)))
             bus = OutputEventBus(ledger)
             atts = AttachmentStore(
                 cfg.runtime.attachments_dir,

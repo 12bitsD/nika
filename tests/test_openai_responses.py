@@ -1297,7 +1297,7 @@ _ROUTE_UNSUPPORTED_ERROR: dict[str, Any] = {
     "error": {
         "code": "model_unavailable",
         "message": (
-            "model unavailable: model gpt-6.3-astra "
+            "model unavailable: model gpt-test-responses "
             "does not support route chat_completions"
         ),
     }
@@ -1342,15 +1342,15 @@ def _route_chat_router(
         params.update(extra_params)
     entry = _entry("openai", name="gw", parameters=params)
     model = ModelEntry(
-        alias="astra",
+        alias="testresp",
         provider="gw",
-        model_id="gpt-6.3-astra",
+        model_id="gpt-test-responses",
         fallback=fallback,
         vision=vision,
     )
     backend = _build_backend(entry, model, "gw-key", _default_provider_factory)
-    models: dict[str, ModelEntry] = {"astra": model}
-    backends: dict[str, Any] = {"astra": backend}
+    models: dict[str, ModelEntry] = {"testresp": model}
+    backends: dict[str, Any] = {"testresp": backend}
     if fallback:
         backup = ModelEntry(
             alias=fallback, provider="gw", model_id="gpt-backup"
@@ -1362,7 +1362,7 @@ def _route_chat_router(
         backends=backends,
         providers={"gw": entry},
         env={"TEST_KEY": "gw-key"},
-        model_alias="astra",
+        model_alias="testresp",
     )
 
 
@@ -1428,7 +1428,7 @@ async def test_chat_route_unsupported_falls_back_to_responses_and_caches() -> (
 
     router = _route_chat_router()
     shared = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    _attach_owned_client(router._backends["astra"], shared)
+    _attach_owned_client(router._backends["testresp"], shared)
     try:
         res = await router.complete(
             _tool_request(), attempt=1, cancel=asyncio.Event()
@@ -1437,14 +1437,14 @@ async def test_chat_route_unsupported_falls_back_to_responses_and_caches() -> (
             ToolCall("call_weather", "get_weather", '{"city":"Paris"}'),
         )
         assert paths == ["/v1/chat/completions", "/v1/responses"]
-        assert bodies[0]["model"] == "gpt-6.3-astra"
+        assert bodies[0]["model"] == "gpt-test-responses"
         _assert_responses_budget_body(bodies[1], 4096)
         assert bodies[1]["reasoning"] == {"effort": "low"}
         assert bodies[1]["tools"][0]["type"] == "function"
         assert bodies[1]["tools"][0]["name"] == "get_weather"
 
         # Learned route is shared across specialist views and param overlays.
-        view = router.for_specialist("coder", "astra").with_parameters(
+        view = router.for_specialist("coder", "testresp").with_parameters(
             {"max_tokens": 2048}
         )
         res2 = await view.complete(
@@ -1481,7 +1481,7 @@ async def test_chat_route_unsupported_streams_preview_via_responses() -> None:
 
     router = _route_chat_router()
     shared = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    _attach_owned_client(router._backends["astra"], shared)
+    _attach_owned_client(router._backends["testresp"], shared)
     try:
         res = await router.complete_with_preview(
             _text_request(),
@@ -1559,9 +1559,9 @@ async def test_chat_route_unsupported_upgrades_vision_wrapper(
         )
 
     router = _route_chat_router(vision=True)
-    assert isinstance(router._backends["astra"], VisionModelProvider)
+    assert isinstance(router._backends["testresp"], VisionModelProvider)
     shared = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    _attach_owned_client(router._backends["astra"], shared)
+    _attach_owned_client(router._backends["testresp"], shared)
     try:
         res = await router.complete(
             _image_request(img), attempt=1, cancel=asyncio.Event()
@@ -1625,7 +1625,7 @@ async def test_non_route_errors_do_not_switch_to_responses(
 
     router = _route_chat_router()
     _attach_owned_client(
-        router._backends["astra"],
+        router._backends["testresp"],
         httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     try:
@@ -1649,7 +1649,7 @@ async def test_route_fallback_skipped_when_cancelled() -> None:
 
     router = _route_chat_router()
     _attach_owned_client(
-        router._backends["astra"],
+        router._backends["testresp"],
         httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     cancel = asyncio.Event()
@@ -1691,7 +1691,7 @@ async def test_responses_unusable_not_cached_and_falls_back(
         requests.append((req.url.path, model))
         if req.url.path.endswith("/responses"):
             return httpx.Response(resp_status, json=resp_payload)
-        if model == "gpt-6.3-astra":
+        if model == "gpt-test-responses":
             return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
         return httpx.Response(
             200,
@@ -1711,15 +1711,15 @@ async def test_responses_unusable_not_cached_and_falls_back(
         )
         assert res.content == "backup ok"
         assert requests == [
-            ("/v1/chat/completions", "gpt-6.3-astra"),
-            ("/v1/responses", "gpt-6.3-astra"),
+            ("/v1/chat/completions", "gpt-test-responses"),
+            ("/v1/responses", "gpt-test-responses"),
             ("/v1/chat/completions", "gpt-backup"),
         ]
         # Unusable /responses must not be pinned: next call retries chat first.
         await router.complete(
             _text_request(), attempt=1, cancel=asyncio.Event()
         )
-        assert requests[3] == ("/v1/chat/completions", "gpt-6.3-astra")
+        assert requests[3] == ("/v1/chat/completions", "gpt-test-responses")
     finally:
         await router.close()
     await _drain_asyncgens()
@@ -1741,7 +1741,7 @@ async def test_responses_codex_only_without_fallback_raises_clearly() -> None:
 
     router = _route_chat_router()
     _attach_owned_client(
-        router._backends["astra"],
+        router._backends["testresp"],
         httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     try:
@@ -1777,7 +1777,7 @@ async def test_responses_overload_keeps_route_cache_and_falls_back() -> None:
                 headers={"content-type": "text/event-stream"},
                 content=_responses_sse(_completed_events("astra ok")),
             )
-        if model == "gpt-6.3-astra":
+        if model == "gpt-test-responses":
             return httpx.Response(503, json=_ROUTE_UNSUPPORTED_ERROR)
         return httpx.Response(
             200,
@@ -1800,7 +1800,7 @@ async def test_responses_overload_keeps_route_cache_and_falls_back() -> None:
             _text_request(), attempt=1, cancel=asyncio.Event()
         )
         assert second.content == "astra ok"
-        assert requests[3] == ("/v1/responses", "gpt-6.3-astra")
+        assert requests[3] == ("/v1/responses", "gpt-test-responses")
     finally:
         await router.close()
     await _drain_asyncgens()
@@ -1875,7 +1875,7 @@ async def test_upgraded_responses_400_budget_clamps_and_learns() -> None:
 
     router = _route_chat_router()
     _attach_owned_client(
-        router._backends["astra"],
+        router._backends["testresp"],
         httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     try:
@@ -1911,31 +1911,31 @@ async def test_upsert_model_rebuilds_upgraded_backend() -> None:
 
     router = _route_chat_router()
     _attach_owned_client(
-        router._backends["astra"],
+        router._backends["testresp"],
         httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
     try:
         await router.complete(
             _text_request(), attempt=1, cancel=asyncio.Event()
         )
-        first_upgraded = router._graph.upgraded_backends.get("astra")
+        first_upgraded = router._graph.upgraded_backends.get("testresp")
         assert first_upgraded is not None
 
         await router.upsert_model(
-            "astra", model_id="gpt-6.3-astra", provider="gw"
+            "testresp", model_id="gpt-test-responses", provider="gw"
         )
         _attach_owned_client(
-            router._backends["astra"],
+            router._backends["testresp"],
             httpx.AsyncClient(transport=httpx.MockTransport(handler)),
         )
-        assert "astra" not in router._graph.upgraded_backends
+        assert "testresp" not in router._graph.upgraded_backends
 
         # Learned route still applies to the same (gateway, model) pair.
         await router.complete(
             _text_request(), attempt=1, cancel=asyncio.Event()
         )
         assert paths[-1] == "/v1/responses"
-        assert router._graph.upgraded_backends["astra"] is not first_upgraded
+        assert router._graph.upgraded_backends["testresp"] is not first_upgraded
     finally:
         await router.close()
     await _drain_asyncgens()

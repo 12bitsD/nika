@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from nextloop import ModelProvider, SQLiteEventStore, ToolConfig
+from nextloop import EventStore, ModelProvider, ToolConfig
 
 from nika.config import NikaConfig
 from nika.contracts import ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS
@@ -767,7 +767,7 @@ def _configured_device_link_runner(
 def _assemble_serve_tool_runtime(
     *,
     cfg: NikaConfig,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     wiki_registry: WikiRegistry | None,
     extension_engine: FilesystemExtensionEngine,
@@ -1001,7 +1001,7 @@ def build_configured_serve_runtime(
     *,
     repo_root: Path,
     cfg: NikaConfig,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     extension_engine: FilesystemExtensionEngine,
     env: Mapping[str, str],

@@ -780,7 +780,8 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
 ) -> None:
     storage = build_ledger_store(tmp_path / "win31.db")
     ledger = storage.ledger
-    storage.store.close()
+    assert storage.raw_store is not None
+    storage.raw_store.close()
     bus = OutputEventBus(ledger)
     try:
         tk = "web:win31"
@@ -878,8 +879,7 @@ def test_blocked_ingress_superseded_by_user_reply(tmp_path: Path) -> None:
             assert not any(t.task_id == t1 for t in attn_after)
             assert not any(t.task_id == t2 for t in attn_after)
         finally:
-            storage.store.close()
-            await ledger.close()
+            await storage.close()
 
     asyncio.run(_run())
 
@@ -1003,7 +1003,6 @@ def test_r2_backend_blocked_ingress_preserved_on_new_reply(
             assert old is not None
             assert old.status == TaskStatus.BLOCKED
         finally:
-            storage.store.close()
-            await ledger.close()
+            await storage.close()
 
     asyncio.run(_run())

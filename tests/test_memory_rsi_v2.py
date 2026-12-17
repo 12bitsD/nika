@@ -597,7 +597,7 @@ async def test_extractor_retries_truncated_json_and_preserves_watermark_on_fail(
         remaining = await bundle.ledger.list_undreamed_threads()
         assert any(t.thread_key == "web:fail" for t in remaining)
     finally:
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 

@@ -29,7 +29,7 @@ DOC_WRITE_P4_CASES = make_doc_write_cases(
                 "files": {
                     "notes/migration_mess.md": "1. 老板问什么时候切新"
                     "账务库，方案详见 https"
-                    "://moonshot.feishu.cn/"
+                    "://xxx.feishu.cn/"
                     "docx/MIG01\n2. 先开 7 "
                     "天双写，校验两边差异率"
                     "为 0。\n3. 切流监控看 "
@@ -61,8 +61,8 @@ DOC_WRITE_P4_CASES = make_doc_write_cases(
                 "min_chars": 120,
                 "max_chars": 1500,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/MIG01",
-                    "https://metrics.internal/d/db-cutover",
+                    "https://xxx.feishu.cn/docx/MIG01",
+                    "https://metrics.example.com/d/db-cutover",
                 ),
                 "min_sections": 2,
                 "max_sections": 5,
@@ -98,7 +98,7 @@ DOC_WRITE_P4_CASES = make_doc_write_cases(
                     "止重试。\n- 告警发到值"
                     "班群，oncall 10 分钟内"
                     "响应。\n- 监控大盘：ht"
-                    "tps://metrics.internal"
+                    "tps://metrics.example.com"
                     "/d/bot-sla\n- 模型超时"
                     " 30 秒后降级回简短提示"
                     "。\n- 核心失败率超 2% "
@@ -115,8 +115,8 @@ DOC_WRITE_P4_CASES = make_doc_write_cases(
                 "min_chars": 100,
                 "max_chars": 1300,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/BOT01",
-                    "https://metrics.internal/d/bot-sla",
+                    "https://xxx.feishu.cn/docx/BOT01",
+                    "https://metrics.example.com/d/bot-sla",
                 ),
                 "min_sections": 2,
                 "max_sections": 5,
@@ -149,7 +149,7 @@ DOC_WRITE_P4_CASES = make_doc_write_cases(
                     "，但遇到专有名词和精确"
                     "报错码常搜不准。\n- 实"
                     "验报告链接：https://mo"
-                    "onshot.feishu.cn/docx/"
+                    "xxx.feishu.cn/docx/"
                     "SRCH2\n- BM25 + 向量混"
                     "合后召回率提到 88%，P9"
                     "5 耗时 45ms。\n- 代码"
@@ -173,7 +173,7 @@ DOC_WRITE_P4_CASES = make_doc_write_cases(
                 "min_chars": 110,
                 "max_chars": 1400,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/SRCH2",
+                    "https://xxx.feishu.cn/docx/SRCH2",
                     "https://github.com/nika-org/search/issues/81",
                 ),
                 "min_sections": 2,
@@ -213,7 +213,7 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                     "projects/nika_overview.md": "# Nika 协作总览\n\n## "
                     "1 背景\n主控负责拆活派"
                     "单，方案文档 https://m"
-                    "oonshot.feishu.cn/docx"
+                    "xxx.feishu.cn/docx"
                     "/NIKA1 。\n\n## 2 并行"
                     "能力\n不同分身支持同轮"
                     "真并行，实现见 src/sch"
@@ -247,9 +247,9 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                 "min_chars": 120,
                 "max_chars": 1500,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/NIKA1",
+                    "https://xxx.feishu.cn/docx/NIKA1",
                     "https://github.com/nika-org/nika/pull/13",
-                    "https://metrics.internal/d/nika-prod",
+                    "https://metrics.example.com/d/nika-prod",
                 ),
                 "min_sections": 2,
                 "max_sections": 5,
@@ -276,7 +276,7 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                     "notes/gateway_v2_8parts.md": "# API Gateway v2 草案"
                     "\n## 1 目标\n统一出口"
                     "网关，设计稿 https://m"
-                    "oonshot.feishu.cn/docx"
+                    "xxx.feishu.cn/docx"
                     "/GW200\n## 2 鉴权\n全"
                     "部外部流量强制 JWT 鉴"
                     "权（见 src/gw.py:12-40"
@@ -303,7 +303,7 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                 "min_chars": 120,
                 "max_chars": 1500,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/GW200",
+                    "https://xxx.feishu.cn/docx/GW200",
                     "https://github.com/nika-org/gw/issues/90",
                 ),
                 "min_sections": 2,
@@ -343,7 +343,7 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                     "###### 细节\n- 高风险"
                     "改动需独立盲审 review"
                     "，规范见 https://moons"
-                    "hot.feishu.cn/docx/FLO"
+                    "xxx.feishu.cn/docx/FLO"
                     "W1 。\n### 发布\n- 异"
                     "常立即回滚，CI 踩坑见 "
                     "https://github.com/nik"
@@ -364,7 +364,7 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                 "min_chars": 100,
                 "max_chars": 1400,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/FLOW1",
+                    "https://xxx.feishu.cn/docx/FLOW1",
                     "https://github.com/nika-org/ci/issues/14",
                 ),
                 "check_section_count": False,
@@ -439,9 +439,9 @@ DOC_WRITE_P5_CASES = make_doc_write_cases(
                 "min_chars": 120,
                 "max_chars": 1600,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/MEM01",
+                    "https://xxx.feishu.cn/docx/MEM01",
                     "https://github.com/nika-org/nika/issues/310",
-                    "https://metrics.internal/d/mem-lat",
+                    "https://metrics.example.com/d/mem-lat",
                 ),
                 "min_sections": 2,
                 "max_sections": 5,

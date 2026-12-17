@@ -29,7 +29,7 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/raw_gateway.md": "网关超时规范链接: http"
-                    "s://moonshot.feishu.cn"
+                    "s://xxx.feishu.cn"
                     "/docx/GW001 （默认 30s"
                     "）\n重试踩坑记录: http"
                     "s://github.com/nika-or"
@@ -48,7 +48,7 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
                 "min_chars": 80,
                 "max_chars": 1200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/GW001",
+                    "https://xxx.feishu.cn/docx/GW001",
                     "https://github.com/nika-org/gateway/issues/412",
                     "https://datatracker.ietf.org/doc/html/rfc9110",
                 ),
@@ -74,7 +74,7 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/release_draft.md": "发布方案文档：https://"
-                    "moonshot.feishu.cn/doc"
+                    "xxx.feishu.cn/doc"
                     "x/REL99\n批量写入优化 "
                     "PR：https://github.com"
                     "/nika-org/app/pull/88 "
@@ -100,9 +100,9 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
                 "min_chars": 80,
                 "max_chars": 1200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/REL99",
+                    "https://xxx.feishu.cn/docx/REL99",
                     "https://github.com/nika-org/app/pull/88",
-                    "https://metrics.internal/d/lat-p99",
+                    "https://metrics.example.com/d/lat-p99",
                 ),
                 "check_section_count": False,
                 "fact_groups": (
@@ -131,7 +131,7 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
             setup_kwargs={
                 "files": {
                     "notes/rate_limit_links.md": "内部限流方案：https://"
-                    "moonshot.feishu.cn/doc"
+                    "xxx.feishu.cn/doc"
                     "x/SPEC7 （每分钟上限 6"
                     "0 次）\nSDK 踩坑单：ht"
                     "tps://github.com/nika-"
@@ -147,7 +147,7 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
                 "min_chars": 80,
                 "max_chars": 1200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/SPEC7",
+                    "https://xxx.feishu.cn/docx/SPEC7",
                     "https://github.com/nika-org/sdk/issues/205",
                     "https://datatracker.ietf.org/doc/html/rfc6585",
                 ),
@@ -174,7 +174,7 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
                     "rics.internal/d/api-er"
                     "r ：5xx 超过 5% 立刻止"
                     "损。\n值班手册 https:/"
-                    "/moonshot.feishu.cn/do"
+                    "/xxx.feishu.cn/do"
                     "cx/RUN01 ：先回滚最近"
                     "发布，15 分钟内定位不"
                     "了就切降级。\n上次事故"
@@ -191,9 +191,9 @@ DOC_WRITE_P1_CASES = make_doc_write_cases(
                 "min_chars": 90,
                 "max_chars": 1300,
                 "expected_urls": (
-                    "https://metrics.internal/d/api-err",
-                    "https://moonshot.feishu.cn/docx/RUN01",
-                    "https://moonshot.feishu.cn/docx/POST09",
+                    "https://metrics.example.com/d/api-err",
+                    "https://xxx.feishu.cn/docx/RUN01",
+                    "https://xxx.feishu.cn/docx/POST09",
                     "https://status.vendor.example/incidents/77",
                 ),
                 "min_sections": 2,
@@ -379,7 +379,7 @@ DOC_WRITE_P2_CASES = make_doc_write_cases(
                     "最久未用）淘汰（内部走"
                     " _evict_lru_bucket_nod"
                     "e）。\n架构讨论：https"
-                    "://moonshot.feishu.cn/"
+                    "://xxx.feishu.cn/"
                     "docx/CACHE1\n命中率看"
                     "板：https://metrics.in"
                     "ternal/d/cache-hit\n",
@@ -391,8 +391,8 @@ DOC_WRITE_P2_CASES = make_doc_write_cases(
                 "min_chars": 80,
                 "max_chars": 1200,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/CACHE1",
-                    "https://metrics.internal/d/cache-hit",
+                    "https://xxx.feishu.cn/docx/CACHE1",
+                    "https://metrics.example.com/d/cache-hit",
                 ),
                 "min_sections": 2,
                 "fact_groups": (
@@ -440,14 +440,14 @@ DOC_WRITE_P3_CASES = make_doc_write_cases(
                     "\n3. 流量打到阈值 80% "
                     "时触发告警。\n综上所述"
                     "，详情见 https://moons"
-                    "hot.feishu.cn/docx/LIM"
+                    "xxx.feishu.cn/docx/LIM"
                     "IT8 。\n"
                 }
             },
             verify_kwargs={
                 "min_chars": 60,
                 "max_chars": 900,
-                "expected_urls": ("https://moonshot.feishu.cn/docx/LIMIT8",),
+                "expected_urls": ("https://xxx.feishu.cn/docx/LIMIT8",),
                 "min_sections": 2,
                 "fact_groups": (
                     ("100",),
@@ -486,7 +486,7 @@ DOC_WRITE_P3_CASES = make_doc_write_cases(
                     " 题，调优期间绝不偷看"
                     "，只用于终考。\n综上所"
                     "述，请参考 https://moo"
-                    "nshot.feishu.cn/docx/E"
+                    "xxx.feishu.cn/docx/E"
                     "VAL1 以及 https://gith"
                     "ub.com/nika-org/eval/i"
                     "ssues/19 。\n"
@@ -498,7 +498,7 @@ DOC_WRITE_P3_CASES = make_doc_write_cases(
                 "min_chars": 80,
                 "max_chars": 1100,
                 "expected_urls": (
-                    "https://moonshot.feishu.cn/docx/EVAL1",
+                    "https://xxx.feishu.cn/docx/EVAL1",
                     "https://github.com/nika-org/eval/issues/19",
                 ),
                 "min_sections": 2,
@@ -556,7 +556,7 @@ DOC_WRITE_P3_CASES = make_doc_write_cases(
                 "min_chars": 70,
                 "max_chars": 1100,
                 "expected_urls": (
-                    "https://metrics.internal/d/db-pool",
+                    "https://metrics.example.com/d/db-pool",
                     "https://github.com/nika-org/api/pull/301",
                 ),
                 "check_section_count": False,

@@ -51,6 +51,7 @@ from nika.contracts import BTW_USAGE_TEXT as BTW_USAGE_TEXT
 from nika.contracts import extract_btw_body as extract_btw_body
 from nika.contracts import is_btw_prompt as is_btw_prompt
 from nika.core.tool_actions import narrow_oneof_branches
+from nika.core.tool_provenance import TOOL_PROVENANCE, ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime, PreToolHook
 from nika.core.wish_mode import render_context_snapshot
 from nika.error_view import redact_display_text
@@ -532,11 +533,14 @@ class BtwRunner:
             tools, loop_cfg = self._build_tools_and_config(
                 handle, mem_store, provider
             )
+            TOOL_PROVENANCE.set_bootstrap(
+                handle.session_id, loop_cfg.bootstrap_messages
+            )
             ctx = TurnContext(
                 session_id=handle.session_id,
                 initial_input=initial_input,
                 config=loop_cfg,
-                store=mem_store,
+                store=ProvenanceEventStore(mem_store),
                 provider=provider,
                 tools=tools,
                 delivery=delivery,
@@ -589,6 +593,7 @@ class BtwRunner:
         finally:
             USAGE_CONTEXT.reset(context_token)
             USAGE_LINEAGE.reset(lineage_token)
+            TOOL_PROVENANCE.evict(handle.session_id)
             _BTW_SESSIONS.discard(handle.session_id)
             self._runtime.cleanup_session(handle.session_id)
             self._runtime.release_session_state(handle.session_id)

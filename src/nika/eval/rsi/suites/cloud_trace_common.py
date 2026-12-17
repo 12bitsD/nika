@@ -188,7 +188,7 @@ if path.endswith("/api/datasources"):
 out({"error": "not_found", "method": method, "url": url}, code=22)
 '''
 
-_HIGHWAY_SHIM = r'''#!/usr/bin/env python3
+_RUNNER_SHIM = r'''#!/usr/bin/env python3
 """Mock BenchFlow CLI for dataset attachment staging and job submission."""
 import json
 import os
@@ -375,7 +375,7 @@ def _write_json(ws: Path, rel: str, data: Any) -> None:
 def _install_shims(ws: Path, names: Sequence[str]) -> None:
     mapping = {
         "curl": _CURL_SHIM,
-        "benchflow": _HIGHWAY_SHIM,
+        "benchflow": _RUNNER_SHIM,
         "arena-elo": _Arena_ELO_SHIM,
         "kubectl": _KUBECTL_SHIM,
         "argocd": _KUBECTL_SHIM,
