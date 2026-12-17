@@ -111,11 +111,20 @@ def _ensure_schema(conn: sqlite3.Connection) -> int:
 
 def _list_threads(conn: sqlite3.Connection, thread_key: str | None) -> list[str]:
     if thread_key:
-        return [thread_key]
+        return [] if _is_purged(conn, thread_key) else [thread_key]
     rows = conn.execute(
-        "SELECT DISTINCT thread_key FROM tasks ORDER BY thread_key"
+        "SELECT DISTINCT t.thread_key FROM tasks t "
+        "LEFT JOIN threads th ON th.thread_key = t.thread_key "
+        "WHERE th.purged_at IS NULL ORDER BY t.thread_key"
     ).fetchall()
     return [str(r["thread_key"]) for r in rows]
+
+
+def _is_purged(conn: sqlite3.Connection, thread_key: str) -> bool:
+    row = conn.execute(
+        "SELECT purged_at FROM threads WHERE thread_key = ?", (thread_key,)
+    ).fetchone()
+    return bool(row is not None and row["purged_at"])
 
 
 def _pending_terminal_ids(
@@ -146,6 +155,8 @@ def _backfill(
     threads = _list_threads(reader, thread_key)
     try:
         for idx, tk in enumerate(threads, start=1):
+            if _is_purged(reader, tk):
+                continue
             pending = _pending_terminal_ids(reader, tk)
             tk_written = 0
             for start in range(0, len(pending), max(1, batch_size)):

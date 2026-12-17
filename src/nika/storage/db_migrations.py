@@ -795,6 +795,26 @@ def migrate_v20(conn: sqlite3.Connection) -> None:
     # SCHEMA_SQL right after legacy column migrations.
 
 
+def migrate_v21(conn: sqlite3.Connection) -> None:
+    """Upgrade early draft v20 databases lacking tasks.rev / versioned epochs."""
+    migrate_v20(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS thread_task_watermarks (\n"
+        "    thread_key TEXT PRIMARY KEY,\n"
+        "    rev INTEGER NOT NULL DEFAULT 0\n"
+        ")"
+    )
+    conn.execute(
+        "INSERT INTO thread_task_watermarks(thread_key, rev) "
+        "SELECT thread_key, COUNT(*) FROM tasks GROUP BY thread_key "
+        "ON CONFLICT(thread_key) DO UPDATE SET rev = MAX(rev, excluded.rev)"
+    )
+    conn.execute(
+        "UPDATE tasks SET rev = COALESCE((SELECT w.rev FROM thread_task_watermarks w "
+        "WHERE w.thread_key = tasks.thread_key), 1) WHERE rev = 0"
+    )
+
+
 
 def _dedupe_peer_reply_wakes(
     conn: sqlite3.Connection,
@@ -869,6 +889,8 @@ def _run_legacy_migrations(conn: sqlite3.Connection, version: int) -> None:
         migrate_v19(conn)
     if version < 20:
         migrate_v20(conn)
+    if version < 21:
+        migrate_v21(conn)
 
 
 def init_or_migrate(
@@ -932,5 +954,7 @@ def init_or_migrate(
         migrate_v19(conn)
     if version < 20:
         migrate_v20(conn)
+    if version < 21:
+        migrate_v21(conn)
     if version < schema_version:
         conn.execute(f"PRAGMA user_version = {schema_version}")

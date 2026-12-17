@@ -77,16 +77,21 @@ def _task_max_seqs(
 ) -> dict[str, int]:
     if not task_ids:
         return {}
-    marks = ",".join("?" for _ in task_ids)
+    out: dict[str, int] = {}
     # Correlated scalar MAX() lets SQLite jump straight to the rightmost index
     # leaf per task (O(log N)) instead of scanning every index entry in a JOIN.
-    rows = conn.execute(
-        "SELECT t.task_id, (SELECT MAX(e.seq) FROM output_events e "
-        "WHERE e.thread_key = t.thread_key AND e.task_id = t.task_id) AS max_seq "
-        f"FROM tasks t WHERE t.thread_key = ? AND t.task_id IN ({marks})",
-        (thread_key, *task_ids),
-    ).fetchall()
-    return {str(r["task_id"]): int(r["max_seq"] or 0) for r in rows}
+    for start in range(0, len(task_ids), 400):
+        chunk = task_ids[start : start + 400]
+        marks = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            "SELECT t.task_id, (SELECT MAX(e.seq) FROM output_events e "
+            "WHERE e.thread_key = t.thread_key AND e.task_id = t.task_id) AS max_seq "
+            f"FROM tasks t WHERE t.thread_key = ? AND t.task_id IN ({marks})",
+            (thread_key, *chunk),
+        ).fetchall()
+        for r in rows:
+            out[str(r["task_id"])] = int(r["max_seq"] or 0)
+    return out
 
 
 def _resolve_before_ordinal(
@@ -149,6 +154,13 @@ def _thread_epoch_sync(conn: sqlite3.Connection, thread_key: str) -> str:
         "SELECT epoch FROM threads WHERE thread_key = ?", (thread_key,)
     ).fetchone()
     return str(row["epoch"] or "") if row is not None else ""
+
+
+def _thread_purged_sync(conn: sqlite3.Connection, thread_key: str) -> bool:
+    row = conn.execute(
+        "SELECT purged_at FROM threads WHERE thread_key = ?", (thread_key,)
+    ).fetchone()
+    return bool(row is not None and row["purged_at"])
 
 
 def _pending_for(
@@ -279,6 +291,26 @@ def read_projected_window_sync(
             next_before_ordinal=hi if hi > 0 else None,
             pending=[],
         )
+    if _thread_purged_sync(conn, thread_key):
+        # Purged threads expose task metadata only; never resurrect event bodies.
+        meta_rows = conn.execute(
+            "SELECT * FROM tasks WHERE thread_key = ? "
+            "ORDER BY created_at ASC, rowid ASC LIMIT ? OFFSET ?",
+            (thread_key, window_size, lo),
+        ).fetchall()
+        meta_turns = [
+            turn_wire_dict(_row_to_task(r), first_seq=None, last_seq=None)
+            for r in meta_rows
+        ]
+        return ProjectedWindow(
+            turns=meta_turns,
+            events=[],
+            total_turns=total_turns,
+            has_more=lo > 0,
+            window_start_ordinal=lo,
+            next_before_ordinal=lo if lo > 0 else None,
+            pending=[],
+        )
 
     proj_rows = conn.execute(
         "SELECT turn_ordinal, task_id, last_seq, task_updated_at, "
@@ -385,7 +417,8 @@ def persist_pending_projections_sync(
     for item in items:
         cur = conn.execute(
             "SELECT t.updated_at, t.status, "
-            "(SELECT epoch FROM threads WHERE thread_key = t.thread_key) AS epoch "
+            "(SELECT epoch FROM threads WHERE thread_key = t.thread_key "
+            "AND purged_at IS NULL) AS epoch "
             "FROM tasks t WHERE t.task_id = ?",
             (item.task_id,),
         ).fetchone()
@@ -434,7 +467,7 @@ def read_older_open_tasks_sync(
     pending: list[PendingProjection],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Include active turns older than the tail window so live work stays visible."""
-    if before_ordinal <= 0:
+    if before_ordinal <= 0 or _thread_purged_sync(conn, thread_key):
         return [], []
     rows = conn.execute(
         "SELECT t.*, p.turn_ordinal AS proj_ord, p.is_terminal AS proj_term, "
@@ -491,19 +524,23 @@ def read_older_open_tasks_sync(
 
 SYNC_MAX_RAW_EVENTS = 2000
 SYNC_MAX_PAYLOAD_BYTES = 4 * 1024 * 1024
+SYNC_MAX_TASK_REVISIONS = 500
 
 
 def _active_turn_context_sync(
     conn: sqlite3.Connection, thread_key: str, task_id: str
 ) -> tuple[int | None, int | None, str, Mapping[str, Any] | None]:
     """Fetch true (first_seq, last_seq), started_at, and task_started payload."""
-    rng = conn.execute(
-        "SELECT MIN(seq) AS first_seq, MAX(seq) AS last_seq "
-        "FROM output_events WHERE thread_key = ? AND task_id = ?",
+    min_row = conn.execute(
+        "SELECT MIN(seq) FROM output_events WHERE thread_key = ? AND task_id = ?",
         (thread_key, task_id),
     ).fetchone()
-    first_seq = int(rng["first_seq"]) if rng and rng["first_seq"] is not None else None
-    last_seq = int(rng["last_seq"]) if rng and rng["last_seq"] is not None else None
+    max_row = conn.execute(
+        "SELECT MAX(seq) FROM output_events WHERE thread_key = ? AND task_id = ?",
+        (thread_key, task_id),
+    ).fetchone()
+    first_seq = int(min_row[0]) if min_row and min_row[0] is not None else None
+    last_seq = int(max_row[0]) if max_row and max_row[0] is not None else None
     started_row = conn.execute(
         "SELECT payload_json FROM output_events "
         "WHERE thread_key = ? AND task_id = ? AND kind = 'task_started' "
@@ -540,49 +577,46 @@ def read_incremental_sync(
     empty = IncrementalSync(
         events=[], turns=[], replace_events={}, pending=[], deleted_task_ids=[]
     )
-    if since_seq <= 0:
-        return IncrementalSync(
-            events=[], turns=[], replace_events={}, pending=[],
-            deleted_task_ids=[], over_budget=True,
-        )
-    rows = conn.execute(
-        "SELECT seq, LENGTH(payload_json) AS nbytes FROM output_events "
-        "WHERE thread_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-        (thread_key, since_seq, SYNC_MAX_RAW_EVENTS + 1),
-    ).fetchall()
-    if (
-        len(rows) > SYNC_MAX_RAW_EVENTS
-        or sum(int(r["nbytes"] or 0) for r in rows) > SYNC_MAX_PAYLOAD_BYTES
-    ):
-        return IncrementalSync(
-            events=[], turns=[], replace_events={}, pending=[],
-            deleted_task_ids=[], over_budget=True,
-        )
+    over = IncrementalSync(
+        events=[], turns=[], replace_events={}, pending=[],
+        deleted_task_ids=[], over_budget=True,
+    )
+    if since_seq <= 0 or _thread_purged_sync(conn, thread_key):
+        return over
     event_rows = conn.execute(
         "SELECT * FROM output_events "
         "WHERE thread_key = ? AND seq > ? AND ("
         "kind != 'state_sync' OR COALESCE(json_extract(payload_json, '$.state'), '') "
         "NOT IN ('queue_updated', 'running')) "
-        "ORDER BY seq ASC",
-        (thread_key, since_seq),
+        "ORDER BY seq ASC LIMIT ?",
+        (thread_key, since_seq, SYNC_MAX_RAW_EVENTS + 1),
     ).fetchall()
+    if len(event_rows) > SYNC_MAX_RAW_EVENTS:
+        return over
+    total_bytes = 0
+    for r in event_rows:
+        total_bytes += len(str(r["payload_json"] or "").encode("utf-8"))
+        if total_bytes > SYNC_MAX_PAYLOAD_BYTES:
+            return over
     raw_evs = [_row_to_output(r) for r in event_rows]
     rev_tids = [
         str(r["task_id"])
         for r in conn.execute(
             "SELECT task_id FROM tasks WHERE thread_key = ? AND rev > ? "
-            "ORDER BY rev ASC",
-            (thread_key, since_task_rev),
+            "ORDER BY rev ASC LIMIT ?",
+            (thread_key, since_task_rev, SYNC_MAX_TASK_REVISIONS + 1),
         ).fetchall()
     ]
     deleted_ids = [
         str(r["task_id"])
         for r in conn.execute(
             "SELECT task_id FROM task_delete_log WHERE thread_key = ? AND rev > ? "
-            "ORDER BY rev ASC",
-            (thread_key, since_task_rev),
+            "ORDER BY rev ASC LIMIT ?",
+            (thread_key, since_task_rev, SYNC_MAX_TASK_REVISIONS + 1),
         ).fetchall()
     ]
+    if len(rev_tids) + len(deleted_ids) > SYNC_MAX_TASK_REVISIONS:
+        return over
     delta_tids = list(
         dict.fromkeys([*rev_tids, *(e.task_id for e in raw_evs if e.task_id)])
     )
@@ -594,16 +628,21 @@ def read_incremental_sync(
     if delta_tids:
         max_seqs = _task_max_seqs(conn, thread_key, delta_tids)
         thread_epoch = _thread_epoch_sync(conn, thread_key)
-        marks = ",".join("?" for _ in delta_tids)
-        task_rows = conn.execute(
-            "SELECT t.*, p.is_terminal AS proj_term, p.task_updated_at AS proj_stamp, "
-            "p.last_seq AS proj_seq, p.turn_json AS proj_turn, "
-            "p.events_json AS proj_events "
-            "FROM tasks t LEFT JOIN turn_projections p ON p.task_id = t.task_id "
-            f"WHERE t.thread_key = ? AND t.task_id IN ({marks}) "
-            "ORDER BY t.created_at ASC, t.rowid ASC",
-            (thread_key, *delta_tids),
-        ).fetchall()
+        task_rows: list[sqlite3.Row] = []
+        for start in range(0, len(delta_tids), 400):
+            chunk = delta_tids[start : start + 400]
+            marks = ",".join("?" for _ in chunk)
+            task_rows.extend(
+                conn.execute(
+                    "SELECT t.*, p.is_terminal AS proj_term, p.task_updated_at AS proj_stamp, "
+                    "p.last_seq AS proj_seq, p.turn_json AS proj_turn, "
+                    "p.events_json AS proj_events "
+                    "FROM tasks t LEFT JOIN turn_projections p ON p.task_id = t.task_id "
+                    f"WHERE t.thread_key = ? AND t.task_id IN ({marks}) "
+                    "ORDER BY t.created_at ASC, t.rowid ASC",
+                    (thread_key, *chunk),
+                ).fetchall()
+            )
         for row in task_rows:
             task = _row_to_task(row)
             if task.status in TASK_TERMINAL_STATUSES:
@@ -618,13 +657,20 @@ def read_incremental_sync(
                     if row["proj_turn"] is not None
                     else None
                 )
+                max_seq = max_seqs.get(task.task_id, 0)
+                needs_replace = (
+                    max_seq > since_seq
+                    or proj_row is None
+                    or not bool(proj_row["is_terminal"])
+                )
                 turn, full_evs = _load_or_build_task(
                     conn, thread_key, task, proj_row,
-                    max_seqs.get(task.task_id, 0), pending, thread_epoch,
+                    max_seq, pending, thread_epoch,
                 )
                 turns_by_id[task.task_id] = turn
-                replace_events[task.task_id] = full_evs
-                settled_ids.add(task.task_id)
+                if needs_replace:
+                    replace_events[task.task_id] = full_evs
+                    settled_ids.add(task.task_id)
             else:
                 proj_row = (
                     {
@@ -671,9 +717,6 @@ def read_incremental_sync(
 
     live_evs = [e for e in raw_evs if e.task_id not in settled_ids]
     events = [_event_wire_dict(e) for e in compact_history_events(live_evs)]
-    for tid in settled_ids:
-        events.extend(replace_events[tid])
-    events.sort(key=lambda e: int(e["seq"]))
     turns = [turns_by_id[tid] for tid in delta_tids if tid in turns_by_id]
     if not events and not turns and not deleted_ids:
         return empty
@@ -699,6 +742,8 @@ def backfill_thread_projections_sync(
     """
     from nika.runtime.turn_projection import materialize_task_sync
 
+    if _thread_purged_sync(conn, thread_key):
+        return 0, 0
     task_rows = conn.execute(
         "SELECT * FROM tasks WHERE thread_key = ? "
         "ORDER BY created_at ASC, rowid ASC",

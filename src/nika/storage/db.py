@@ -399,7 +399,16 @@ BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS tasks_rev_au
 AFTER UPDATE ON tasks
-WHEN NEW.rev = OLD.rev
+WHEN NEW.rev = OLD.rev AND (
+    NEW.status IS NOT OLD.status
+    OR NEW.summary IS NOT OLD.summary
+    OR NEW.report_status IS NOT OLD.report_status
+    OR NEW.updated_at IS NOT OLD.updated_at
+    OR NEW.prompt IS NOT OLD.prompt
+    OR NEW.specialist IS NOT OLD.specialist
+    OR NEW.parent_task_id IS NOT OLD.parent_task_id
+    OR NEW.async_wait IS NOT OLD.async_wait
+)
 BEGIN
     INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (NEW.thread_key, 1)
     ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
@@ -4640,10 +4649,12 @@ class NikaLedger:
                     "DELETE FROM turn_projections WHERE thread_key = ?",
                     (thread_key,),
                 )
+                now = utc_now()
                 conn.execute(
-                    f"UPDATE threads SET epoch = {THREAD_EPOCH_ROTATE_EXPR} "
+                    f"UPDATE threads SET epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
+                    "purged_at = COALESCE(purged_at, ?), updated_at = ? "
                     "WHERE thread_key = ?",
-                    (thread_key,),
+                    (now, now, thread_key),
                 )
 
         await self._submit(_delete)
@@ -4653,10 +4664,10 @@ class NikaLedger:
 
         def _delete(conn: sqlite3.Connection) -> None:
             for table in (
-                "task_delete_log",
                 "turn_projections",
                 "output_events",
                 "tasks",
+                "task_delete_log",
                 "delivery_outbox",
                 "search_docs",
                 "ingress_events",
