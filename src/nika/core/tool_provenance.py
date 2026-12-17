@@ -28,6 +28,7 @@ from nextloop import (
 )
 from nextloop.adapters.base import EventStoreWrapper
 from nextloop.adapters.capabilities import HistoryCheck
+from nextloop.events import project as _nl_project
 from nextloop.events.summary import SessionAttach, SessionSummary
 
 INTERRUPTED_TOOL_RESULT = (
@@ -197,37 +198,90 @@ def _head_end(
     return offset
 
 
-def _match_user_turns(
+_SUMMARY_HEADINGS = (
+    _nl_project._LEDGER_HEADING,
+    _nl_project._SUMMARY_HEADING,
+    "[compaction summary]",
+)
+
+
+def _is_summary_user(m: Message) -> bool:
+    return m.role == "user" and (m.content or "").startswith(_SUMMARY_HEADINGS)
+
+
+def _is_plain_user(m: Message) -> bool:
+    return m.role == "user" and not _is_summary_user(m)
+
+
+def _pending_user_indices(
     messages: Sequence[Message],
-    user_events: Sequence[tuple[int, int, str]],
+    pending_inputs: Mapping[str, str],
     head_end: int | None,
+) -> set[int]:
+    """Locate the contiguous run of unconsumed INPUT_ACCEPTED user injections.
+
+    ProjectionState injects pending inputs as one contiguous block immediately
+    before the current turn's first USER_MESSAGE (or at the log tail).
+    """
+    if not pending_inputs:
+        return set()
+    pendings = list(pending_inputs.values())
+    k = len(pendings)
+    best: tuple[int, int] | None = None
+    for s in range(head_end or 0, len(messages) - k + 1):
+        chunk = messages[s : s + k]
+        if all(
+            _is_plain_user(m) and (m.content or "") == want
+            for m, want in zip(chunk, pendings, strict=True)
+        ):
+            rank = int(s + k == len(messages) or messages[s + k].role == "user")
+            best = (rank, s)
+    if best is None:
+        return set()
+    return set(range(best[1], best[1] + k))
+
+
+def _scan_user_turns(
+    messages: Sequence[Message],
+    users: Sequence[int],
+    events: Sequence[tuple[int, int, str]],
 ) -> dict[int, int]:
-    """Map projected user message indices to their committed event turns."""
-    if not user_events:
-        return {}
-    # Without a known head, anchor from the end so leading bootstrap user
-    # messages (even identical to turn 1) are never mistaken for event turns.
-    if head_end is None:
-        indices = range(len(messages) - 1, -1, -1)
-        events = user_events[::-1]
-    else:
-        indices = range(head_end, len(messages))
-        events = user_events
     matched: dict[int, int] = {}
     u = 0
-    for i in indices:
-        if u >= len(events):
-            break
-        m = messages[i]
-        if m.role == "user" and (m.content or "") == events[u][2]:
+    for i in users:
+        if u < len(events) and (messages[i].content or "") == events[u][2]:
             matched[i] = events[u][1]
             u += 1
     return matched
 
 
-def _first_event_pos(
+def _match_user_turns(
     messages: Sequence[Message],
     user_events: Sequence[tuple[int, int, str]],
+    head_end: int | None,
+    pending_indices: set[int],
+) -> dict[int, int]:
+    """Map projected user message indices to their committed event turns."""
+    if not user_events:
+        return {}
+    event_users = [
+        i
+        for i in range(head_end or 0, len(messages))
+        if i not in pending_indices and _is_plain_user(messages[i])
+    ]
+    if len(event_users) == len(user_events):
+        return {
+            i: ev[1] for i, ev in zip(event_users, user_events, strict=True)
+        }
+    # With an unknown bootstrap prefix, anchor from the end so leading demo
+    # user messages (even identical to turn 1) are never taken as event turns.
+    if head_end is None:
+        return _scan_user_turns(messages, event_users[::-1], user_events[::-1])
+    return _scan_user_turns(messages, event_users, user_events)
+
+
+def _first_event_pos(
+    messages: Sequence[Message],
     matched: dict[int, int],
     head_end: int | None,
 ) -> int:
@@ -239,15 +293,7 @@ def _first_event_pos(
         return summaries[-1]
     if matched:
         return first_user
-    if user_events or all(m.role != "user" for m in messages):
-        return 0
-    return len(messages)
-
-
-def _is_summary_user(m: Message) -> bool:
-    return m.role == "user" and (m.content or "").startswith(
-        ("[Task summary]", "[compaction summary]")
-    )
+    return 0  # never mistake an unanchored real tail for static bootstrap
 
 
 def _entries_by_owner(
@@ -439,6 +485,7 @@ class _SessionToolIndex:
         self._consumed: dict[int, set[int]] = {}
         self._rejected: dict[tuple[int, int], int] = {}
         self._user_turns: list[tuple[int, int, str]] = []
+        self._pending_inputs: OrderedDict[str, str] = OrderedDict()
 
     def _rebuild_attempts(self) -> None:
         self._ord_by_seq = {s.seq: i for i, s in enumerate(self._attempts)}
@@ -475,6 +522,7 @@ class _SessionToolIndex:
             o: sq for o, sq in self._rejected.items() if sq >= cut
         }
         self._user_turns = [u for u in self._user_turns if u[0] >= cut]
+        self._pending_inputs.clear()
         # Surface snapshots list EPOCH(seq=N) before the retained tail
         # [cut, N). Lower the cursor to accept that tail on a fresh rebuild,
         # without re-accepting retained events already indexed live.
@@ -616,9 +664,16 @@ class _SessionToolIndex:
         ):
             self._record_result(e, msg)
         elif e.event_type == EventType.USER_MESSAGE and role == "user":
+            self._pending_inputs.pop(str(e.payload.get("input_id") or ""), None)
             self._user_turns.append(
                 (e.seq, e.turn, str(msg.get("content") or ""))
             )
+
+    def _record_input_accepted(self, e: Event) -> None:
+        input_id = str(e.payload.get("input_id") or "")
+        if input_id:
+            self._pending_inputs.pop(input_id, None)
+            self._pending_inputs[input_id] = str(e.payload.get("content") or "")
 
     def feed(self, events: Sequence[Event]) -> None:
         if not events:
@@ -637,6 +692,8 @@ class _SessionToolIndex:
             self.last_seq = e.seq
             if e.event_type == EventType.TOOL_BATCH_REJECTED:
                 self._drop_step((e.turn, e.step), e.seq)
+            elif e.event_type == EventType.INPUT_ACCEPTED:
+                self._record_input_accepted(e)
             elif e.surface_op == SurfaceOp.APPEND:
                 self._feed_surface(e)
         self.last_seq = max(self.last_seq, high_water)
@@ -683,10 +740,13 @@ class _SessionToolIndex:
         are never mistaken for event turns.
         """
         head_end = _head_end(messages, bootstrap)
-        matched = _match_user_turns(messages, self._user_turns, head_end)
-        event_pos = _first_event_pos(
-            messages, self._user_turns, matched, head_end
+        pending = _pending_user_indices(
+            messages, self._pending_inputs, head_end
         )
+        matched = _match_user_turns(
+            messages, self._user_turns, head_end, pending
+        )
+        event_pos = _first_event_pos(messages, matched, head_end)
         event_start = next(
             (k for k, pos in enumerate(blocks) if pos >= event_pos), len(blocks)
         )
@@ -1502,6 +1562,27 @@ class _Pairing:
                 emitted.add(anchor.key)
         return emitted
 
+    def _emit_leading_relocated(
+        self, i: int, keys: list[str], end: int, out: _Out
+    ) -> set[str]:
+        # Real results relocated from beyond this block's adjacent run already
+        # cross a non-tool message (out of the LCS); emitting leading ones in
+        # slot order before the adjacent anchors preserves every anchor's LCS.
+        anchor_slots = [
+            k
+            for k, key in enumerate(keys)
+            if (r_idx := self.slots[key].result_idx) is not None
+            and i < r_idx < end
+        ]
+        emitted: set[str] = set()
+        for k in range(min(anchor_slots, default=0)):
+            key = keys[k]
+            r_idx = self.slots[key].result_idx
+            if r_idx is not None and r_idx >= end:
+                out.push_tool(self.messages, r_idx, self.slots[key].call_id)
+                emitted.add(key)
+        return emitted
+
     def _emit_assistant(self, i: int, out: _Out) -> None:
         m = self.messages[i]
         keys = self.asst_keys[i]
@@ -1517,7 +1598,9 @@ class _Pairing:
             else replace(m, tool_calls=norm_calls)
         )
         out.push(norm_m, i, m)
-        emitted = self._emit_anchors(i, keys, out)
+        end = self._adjacent_end(i)
+        emitted = self._emit_leading_relocated(i, keys, end, out)
+        emitted |= self._emit_anchors(i, keys, out)
         for key, nc in zip(keys, norm_calls, strict=True):
             if key in emitted:
                 continue

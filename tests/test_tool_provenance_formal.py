@@ -1995,3 +1995,136 @@ async def test_conversational_bootstrap_multi_demo_exhaustive() -> None:
         assert [out[p + 1].content for p in event_pos] == [want1, want2], sid
         reg.evict(sid)
     assert cases == 36
+
+
+def _pend_led_call(turn: int, op_mode: str) -> dict[str, Any]:
+    c: dict[str, Any] = {
+        "call_id": "call_0",
+        "name": "read",
+        "arguments": "{}",
+    }
+    if op_mode == "with_op":
+        c["operation_id"] = f"op_{turn}"
+    return c
+
+
+async def _pend_led_turns(
+    commit: Any,
+    op_mode: str,
+    ledger_mode: str,
+    fates: tuple[str, ...],
+    bodies: tuple[str, ...],
+) -> tuple[list[str], list[NewEvent]]:
+    from nextloop.events.outcome import Completed, outcome_event
+
+    want: list[str] = []
+    late_evs: list[NewEvent] = []
+    await commit([_ab_user(1, "ok")])
+    for t, fate in enumerate(fates, start=1):
+        if t > 1:
+            await commit([_ab_user(t, "ok")])
+        c = _pend_led_call(t, op_mode)
+        await commit([_conv_demo_asst(t, c.get("operation_id", ""))])
+        body = bodies[t] if fate != "lost" else INTERRUPTED_TOOL_RESULT
+        want.append(body)
+        if fate == "sync":
+            tc = ToolCall(
+                "call_0", "read", "{}", operation_id=c.get("operation_id")
+            )
+            await commit([outcome_event(tc, Completed(body), turn=t, step=2)])
+        elif ledger_mode == "ledger":
+            await commit([_le_result_event(t, t, c, body)])
+        elif fate == "late":
+            late_evs.append(_le_result_event(4, t, c, body))
+    return want, late_evs
+
+
+async def _run_pend_led_case(
+    mem: ProvenanceEventStore,
+    reg: ToolProvenanceRegistry,
+    sid: str,
+    op_mode: str,
+    ledger_mode: str,
+    n_steers: int,
+    fates: tuple[str, ...],
+) -> None:
+    from nextloop.events.project import compaction_events
+
+    bodies = ("ok", "done", "R1", "R2")
+    ep, sq, _ = await mem.attach_writer(sid, force=True)
+    cursor = [sq + 1]
+
+    async def commit(evs: Sequence[NewEvent]) -> None:
+        committed = await mem.append(sid, ep, cursor[0], evs)
+        cursor[0] += len(committed)
+
+    want, late_evs = await _pend_led_turns(
+        commit, op_mode, ledger_mode, fates, bodies
+    )
+    if ledger_mode == "ledger":
+        surface = list(await mem.load_surface(sid))
+        cut = next(
+            e.seq
+            for e in surface
+            if e.event_type == EventType.ASSISTANT_MESSAGE and e.turn == 2
+        )
+        evs = compaction_events(
+            "Midway summary",
+            surface,
+            turn=3,
+            step=3,
+            retained_from_seq=cut,
+            ledger="Keep going",
+        )
+        await commit(list(evs))
+    else:
+        await commit(late_evs)
+    for s_idx in range(n_steers):
+        await commit(
+            [
+                NewEvent(
+                    EventType.INPUT_ACCEPTED,
+                    5 + s_idx,
+                    0,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"input_id": f"st_{s_idx}", "content": "ok"},
+                )
+            ]
+        )
+    surface = await mem.load_surface(sid)
+    expected = want[1:] if ledger_mode == "ledger" else want
+    for proj_turn in (3, 4):
+        ps = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=proj_turn,
+        )
+        ps.seed(surface)
+        raw = ps.project(turn=proj_turn, step=1).request.messages
+        out = pair_with_provenance(sid, raw, registry=reg)
+        assert pair_with_provenance(sid, out, registry=reg) is out, sid
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        got = [out[p + 1].content for p in asst_pos]
+        assert got == expected, f"{sid} turn={proj_turn}: {got} != {expected}"
+
+
+async def test_pending_inputs_and_ledger_compaction_differential() -> None:
+    """Pending INPUT_ACCEPTED steers + Ledger mid-turn compaction vs real turns."""
+    reg = ToolProvenanceRegistry(max_sessions=512)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    cases = 0
+    for op_mode, ledger_mode, n_steers, fates in itertools.product(
+        ("with_op", "no_op"),
+        ("plain", "ledger"),
+        (0, 1, 2),
+        itertools.product(("sync", "late", "lost"), repeat=3),
+    ):
+        cases += 1
+        sid = f"s_pend_led_{cases}"
+        await _run_pend_led_case(
+            mem, reg, sid, op_mode, ledger_mode, n_steers, fates
+        )
+        reg.evict(sid)
+    assert cases == 324

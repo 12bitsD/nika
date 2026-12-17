@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ import pytest
 from nextloop import (
     AgentLoop,
     CandidateRequest,
+    Event,
     EventStore,
     EventType,
     FinishReason,
@@ -4576,3 +4578,277 @@ async def test_late_result_never_binds_to_leading_rejected_block() -> None:
         "R2",
         "R3",
     ]
+
+
+# ---------------------------------------------------------------------------
+# 19. Round-16 review: Ledger mid-turn compaction + pending INPUT_ACCEPTED
+# sharing text with committed user messages.
+# ---------------------------------------------------------------------------
+
+
+class _R16Writer:
+    def __init__(
+        self, store: ProvenanceEventStore, sid: str, ep: int, seq: int
+    ) -> None:
+        self.store = store
+        self.sid = sid
+        self.ep = ep
+        self.seq = seq
+
+    async def commit(self, evs: Sequence[NewEvent | Event]) -> None:
+        drafts = [
+            e
+            if isinstance(e, NewEvent)
+            else NewEvent(
+                e.event_type,
+                e.turn,
+                e.step,
+                surface_op=e.surface_op,
+                payload=e.payload,
+            )
+            for e in evs
+        ]
+        committed = await self.store.append(self.sid, self.ep, self.seq, drafts)
+        self.seq += len(committed)
+
+
+async def test_midturn_ledger_compaction_keeps_step_results_aligned() -> None:
+    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop.events.project import compaction_events
+    from nextloop.events.repair import repair_events
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_r16_ledger_compact"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    commit = writer.commit
+
+    def asst_step(step: int) -> NewEvent:
+        op = f"op_1_{step}"
+        args = f'{{"step":{step}}}'
+        return NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            1,
+            step,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "call_id": "call_0",
+                            "name": "read",
+                            "arguments": args,
+                            "operation_id": op,
+                        }
+                    ],
+                },
+            },
+        )
+
+    await commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "in1"}),
+            _r15_user(1, "do a long task"),
+        ]
+    )
+    for s in range(1, 9):
+        tc = ToolCall(
+            "call_0", "read", f'{{"step":{s}}}', operation_id=f"op_1_{s}"
+        )
+        await commit(
+            [
+                NewEvent(EventType.STEP_START, 1, s),
+                asst_step(s),
+                outcome_event(
+                    tc, Completed(f"result of step {s}"), turn=1, step=s
+                ),
+            ]
+        )
+    surface = list(await store.load_surface(sid))
+    cut_seq = next(
+        e.seq
+        for e in surface
+        if e.event_type == EventType.ASSISTANT_MESSAGE and e.step == 5
+    )
+    await commit(
+        list(
+            compaction_events(
+                "Progress on long task",
+                surface,
+                turn=1,
+                step=9,
+                retained_from_seq=cut_seq,
+                ledger="Goal: finish long task",
+            )
+        )
+    )
+    await commit(
+        [
+            NewEvent(EventType.STEP_START, 1, 9),
+            asst_step(9),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                9,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1_9",
+                    "name": "read",
+                    "arguments": '{"step":9}',
+                    "resources": [],
+                },
+            ),
+            NewEvent(EventType.STEP_START, 1, 10),
+            asst_step(10),
+        ]
+    )
+    rep = repair_events(await store.load_recovery(sid))
+    await commit(list(rep.events))
+    ps = ProjectionState(
+        session_id=sid, config=LoopConfig(system_prompt="sys"), tools=()
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=2, step=1).request.messages
+    idx = reg.get(sid)
+    assert idx is not None and idx.resolve(raw) is not None
+    out = pair_with_provenance(sid, raw, registry=reg)
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _validate_all_protocols(out)
+    by_args = {
+        out[b].tool_calls[0].arguments: out[b + 1].content or ""
+        for b, m in enumerate(out)
+        if m.tool_calls
+    }
+    assert by_args['{"step":9}'].startswith("[UNCERTAIN_EFFECT_HANGING]")
+    assert by_args['{"step":10}'].startswith("[skipped]")
+
+
+@pytest.mark.parametrize("op_mode", ["with_op", "no_op"])
+@pytest.mark.parametrize("t3_text", ["continue", "ok"])
+async def test_pending_steer_same_text_as_history_keeps_turn_anchors(
+    op_mode: str, t3_text: str
+) -> None:
+    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop.events.repair import repair_events
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_r16_steer_{op_mode}_{t3_text}"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    commit = writer.commit
+
+    def calls_spec(calls: list[tuple[str, str]]) -> list[dict[str, str]]:
+        return [
+            {
+                "call_id": cid,
+                "name": "read",
+                "arguments": "{}",
+                **({"operation_id": op} if op_mode == "with_op" else {}),
+            }
+            for cid, op in calls
+        ]
+
+    tc_b = ToolCall(
+        "call_1",
+        "read",
+        "{}",
+        operation_id="op_1b" if op_mode == "with_op" else None,
+    )
+    await commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "ok"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": calls_spec(
+                            [("call_0", "op_1a"), ("call_1", "op_1b")]
+                        ),
+                    },
+                },
+            ),
+            outcome_event(tc_b, Completed("sync r1b"), turn=1, step=2),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1a",
+                    "name": "read",
+                    "arguments": "{}",
+                    "resources": [],
+                },
+            ),
+        ]
+    )
+    await commit(
+        [
+            NewEvent(EventType.TURN_START, 2, 0, payload={"input_id": "u2"}),
+            _r15_user(2, "ok"),
+            NewEvent(EventType.STEP_START, 2, 2),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                2,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": calls_spec([("call_0", "op_2")]),
+                    },
+                },
+            ),
+        ]
+    )
+    rep = repair_events(await store.load_recovery(sid))
+    await commit(list(rep.events))
+    await commit(
+        [
+            NewEvent(EventType.TURN_START, 3, 0, payload={"input_id": "u3"}),
+            _r15_user(3, t3_text),
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                4,
+                0,
+                surface_op=SurfaceOp.NONE,
+                payload={"input_id": "steer1", "content": "ok"},
+            ),
+        ]
+    )
+    ps = ProjectionState(
+        session_id=sid, config=LoopConfig(system_prompt="sys"), tools=(), turn=3
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=3, step=1).request.messages
+    idx = reg.get(sid)
+    assert idx is not None and idx.resolve(raw) is not None
+    out = pair_with_provenance(sid, raw, registry=reg)
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _validate_all_protocols(out)
+    for i, m in enumerate(out):
+        if not m.tool_calls:
+            continue
+        if len(m.tool_calls) == 2:
+            assert out[i + 1].tool_call_id == "call_0"
+            assert out[i + 1].content.startswith("[UNCERTAIN_EFFECT_HANGING]")
+            assert out[i + 2].tool_call_id == "call_1"
+            assert out[i + 2].content == "sync r1b"
+        else:
+            assert out[i + 1].tool_call_id == "call_0"
+            assert out[i + 1].content.startswith("[skipped]")
