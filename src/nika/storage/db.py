@@ -3126,6 +3126,38 @@ class NikaLedger:
         }
         return by_thread, group_active
 
+    def _read_thread_activity_sync(
+        self,
+        conn: sqlite3.Connection,
+        thread_key: str,
+    ) -> ThreadActivity:
+        """Single-card open-task activity via tasks_thread_open_idx."""
+        rows = conn.execute(
+            "SELECT specialist, status FROM tasks "
+            f"WHERE thread_key = ? AND kind != 'consult' "
+            f"AND status IN ({_OPEN_STATUS_IN})",
+            (thread_key,),
+        ).fetchall()
+        running = 0
+        queued = 0
+        waiting = 0
+        specs: set[str] = set()
+        for row in rows:
+            status = str(row["status"])
+            if status == "running":
+                running += 1
+                specs.add(str(row["specialist"]))
+            elif status == "queued":
+                queued += 1
+            else:
+                waiting += 1
+        return ThreadActivity(
+            running=running,
+            queued=queued,
+            waiting=waiting,
+            running_specs=tuple(sorted(specs)),
+        )
+
     async def get_open_activity(
         self,
     ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
