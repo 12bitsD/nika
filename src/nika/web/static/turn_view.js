@@ -119,6 +119,9 @@ export class TurnView {
     this.steps = new TurnSteps(doc);
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.lastSeq = 0;
+    this.historyAppliedSeq = 0;
+    this.appliedDeltaSeq = 0;
+    this.appliedDeltaByStep = new Map();
     this.placed = false;
     this.promptRendered = false;
     this.terminal = false;
@@ -146,6 +149,7 @@ export class TurnView {
     this.waitTimer = null;
     this.waitTick = null;
     this.onWaitingTick = null;
+    this.connLive = true;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -522,12 +526,35 @@ export class TurnView {
     return 'stream';
   }
 
+  deltaAttemptKey(step, attempt = 0, taskId = this.key) {
+    const att =
+      Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
+    return `${taskId || this.key}:${att}:${step}`;
+  }
+
+  resetDeltaPrefixesForTask(taskId) {
+    if (!this.appliedDeltaByStep || !taskId) {
+      return;
+    }
+    const prefix = `${taskId}:`;
+    for (const k of [...this.appliedDeltaByStep.keys()]) {
+      if (!k.startsWith(prefix)) {
+        this.appliedDeltaByStep.delete(k);
+      }
+    }
+  }
+
   settle({
     text = '', label = 'done', terminal = false, finalized = false,
     telemetry = '',
   } = {}) {
     this.stopWaiting();
     this.terminal = this.terminal || terminal;
+    if (this.terminal || label === 'waiting') {
+      // Terminal or approval-sealed segments no longer receive live deltas for
+      // this task; a resumed turn runs under a new task_id and step numbering.
+      this.appliedDeltaByStep?.clear();
+    }
     this.finalized = this.finalized || finalized;
     this.streaming = false;
     this.syncLiveFlag();
@@ -1058,10 +1085,25 @@ export class TurnView {
     }
   }
 
+  setConnectionLive(live) {
+    const next = Boolean(live);
+    if (this.connLive === next) {
+      return;
+    }
+    this.connLive = next;
+    this.steps.setSyncPending(!next);
+    if (!next) {
+      this.stopWaiting();
+    } else if (!this.terminal && this.steps.waitingStep()) {
+      this.startWaiting();
+    }
+  }
+
   startWaiting() {
     if (
       this.waitTimer !== null ||
       this.terminal ||
+      !this.connLive ||
       !this.steps.waitingStep() ||
       this.doc.visibilityState === 'hidden'
     ) {
@@ -1069,7 +1111,7 @@ export class TurnView {
     }
     const tick = () => {
       const sn = this.steps.waitingStep();
-      if (!sn || this.terminal) {
+      if (!sn || this.terminal || !this.connLive) {
         this.stopWaiting();
         return;
       }

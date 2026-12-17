@@ -1,9 +1,9 @@
 """Intra-card team awareness ('team_ctl') and child execution receipts.
 
 Spec / Ownership:
-- Exposes read-only 'team_ctl' (main-only) with actions 'roster' and 'inspect'
-  so main can inspect fellow specialists' status, resident session turns, and
-  objective tool-call telemetry on the active card/thread.
+- Exposes 'team_ctl' (main-only) with actions 'roster', 'queue', 'inspect', and
+  'clear' so main can inspect fellow specialists' status, resident session turns,
+  and tool-call telemetry, or clear an idle peer's resident context in place.
 - Projects nextloop ToolCallTrace records via project_traces() to append an
   objective [execution_receipt: ...] footer to child dispatch reports.
 """
@@ -33,7 +33,7 @@ from nextloop import (
 
 from nika.contracts import SessionIdentity, SpecialistId, TaskKind, TaskStatus
 from nika.core.tool_actions import ActionSchema, ActionSpec
-from nika.core.tools import NikaToolRuntime
+from nika.core.tools import NikaToolRuntime, read_only_refiner
 from nika.storage.db import NikaLedger, TaskRecord
 
 from .message_context import (
@@ -79,27 +79,38 @@ TEAM_CTL_ACTION_SCHEMA = ActionSchema(
                 },
             },
         ),
+        "clear": ActionSpec(
+            required=("specialist",),
+            properties={
+                "specialist": {
+                    "type": "string",
+                    "enum": list(_TEAM_SPECIALISTS),
+                    "description": "要清空上下文的目标分身（需该分身空闲）",
+                },
+            },
+        ),
     },
 )
 
 TEAM_CTL_SPEC = ToolSpec(
     name="team_ctl",
-    description="查看各分身状态、消息排队列表或最近对话与工具回执",
+    description="查看各分身状态、消息队列或最近对话，或原地清空指定分身上下文",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["roster", "queue", "inspect"],
+                "enum": ["roster", "queue", "inspect", "clear"],
                 "description": (
                     "roster 看全队状态与排队摘要，queue 看分身「忙完你的忙你的」"
-                    "消息队列，inspect 读本卡指定分身最近轮次"
+                    "消息队列，inspect 读本卡指定分身最近轮次，"
+                    "clear 原地清空本卡指定空闲分身的上下文"
                 ),
             },
             "specialist": {
                 "type": "string",
                 "enum": list(_TEAM_SPECIALISTS),
-                "description": "inspect 时的目标分身",
+                "description": "inspect / clear 时的目标分身",
             },
             "last_turns": {
                 "type": "integer",
@@ -112,7 +123,7 @@ TEAM_CTL_SPEC = ToolSpec(
         "additionalProperties": False,
     },
     mode=ToolExecutionMode.PARALLEL,
-    effect=ToolEffect.READ_ONLY,
+    effect=ToolEffect.NON_IDEMPOTENT,
 )
 
 
@@ -535,6 +546,16 @@ def _team_ctl_schema(
             },
         },
     )
+    actions["clear"] = replace(
+        actions["clear"],
+        properties={
+            "specialist": {
+                "type": "string",
+                "enum": names,
+                "description": "要清空上下文的目标分身（需该分身空闲）",
+            },
+        },
+    )
     return spec, ActionSchema(field="action", actions=actions)
 
 
@@ -544,8 +565,9 @@ def register_team_ops(
     store: EventStore,
     *,
     specialists: Sequence[str] | None = None,
+    scheduler: Any | None = None,
 ) -> None:
-    """Register read-only 'team_ctl' onto runtime for main."""
+    """Register 'team_ctl' (roster/queue/inspect/clear) onto runtime for main."""
     if "team_ctl" in {spec.name for spec in runtime.catalog()}:
         return
     known = list(specialists) if specialists else list(_TEAM_SPECIALISTS)
@@ -567,6 +589,35 @@ def register_team_ops(
                 thread_key=parent.thread_key,
                 specialists=known,
             )
+        if action == "clear":
+            target = str(args.get("specialist", "")).strip()
+            if target not in known or target in (
+                SpecialistId.MAIN.value,
+                "wish",
+            ):
+                raise ValueError(
+                    f"team_ctl clear requires a known non-main specialist; got '{target}'"
+                )
+            if scheduler is None:
+                return Completed(
+                    "当前运行环境未绑定 scheduler，无法清空上下文。",
+                    is_error=True,
+                )
+            from .clear_ops import clear_for_session
+
+            res = await clear_for_session(
+                scheduler, thread_key=parent.thread_key, specialist=target
+            )
+            if not res.get("ok"):
+                return Completed(
+                    f"清空 {target} 上下文失败（{res.get('code')}）：{res.get('error')}",
+                    is_error=True,
+                )
+            before = int(res.get("before_tokens") or 0) / 1000
+            after = int(res.get("after_tokens") or 0) / 1000
+            return Completed(
+                f"🧹 已清空 {target} 上下文（{before:.1f}k → {after:.1f}k tokens）。"
+            )
         return await _handle_inspect(
             ledger,
             store,
@@ -581,5 +632,6 @@ def register_team_ops(
         spec,
         _handle,
         roles=["main"],
+        refiner=read_only_refiner(("roster", "queue", "inspect")),
         actions=actions,
     )
