@@ -174,7 +174,7 @@ async def _settle_done(ledger: NikaLedger, task: TaskRecord) -> None:
 async def test_p01_schema_v14_migration_idempotent_default_zero(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION >= 20
+    assert SCHEMA_VERSION == 22
     fresh = tmp_path / "fresh.db"
     ledger = NikaLedger(fresh)
     try:
@@ -210,7 +210,7 @@ async def test_p01_schema_v14_migration_idempotent_default_zero(
         migrated = NikaLedger(legacy)
         try:
             ver = migrated._conn.execute("PRAGMA user_version").fetchone()[0]
-            assert int(ver) == SCHEMA_VERSION >= 20
+            assert int(ver) == SCHEMA_VERSION == 22
             th = await migrated.get_thread("web:legacy")
             assert th is not None
             assert th.last_read_seq == 0
@@ -565,7 +565,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
                 ledger,
                 req,
                 after_seq=0,
-                max_events=3,  # type: ignore[arg-type]
+                max_events=3,
             )
             assert (await anext(gen)).startswith(b": ping")
             snap_raw = (await anext(gen)).decode()
@@ -600,7 +600,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             gen2 = _global_sse_event_stream(
                 bus,
                 ledger,
-                FakeRequest(),  # type: ignore[arg-type]
+                FakeRequest(),
                 after_seq=live_final.seq,
                 max_events=3,
             )
@@ -658,7 +658,7 @@ async def test_p07_global_sse_256_overflow_exactly_once(
             ledger,
             FakeRequest(),
             after_seq=0,
-            max_events=2,  # type: ignore[arg-type]
+            max_events=2,
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot; generator now parked on queue.get()
@@ -696,7 +696,7 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
             ledger,
             FakeRequest(),
             after_seq=0,
-            max_events=1,  # type: ignore[arg-type]
+            max_events=1,
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot
@@ -738,7 +738,7 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
             ledger,
             FakeRequest(),
             after_seq=ev_fin.seq,
-            max_events=1,  # type: ignore[arg-type]
+            max_events=1,
         )
         await anext(gen2)
         await anext(
@@ -798,8 +798,8 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
 
         deps = HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=None,
-                allowlist=frozenset(),  # type: ignore[arg-type]
+                scheduler=None,  # type: ignore[arg-type]
+                allowlist=frozenset(),
             ),
             event_bus=bus,
             auth=_fast_auth(),
@@ -926,18 +926,18 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
 
             max_seq = await ledger.max_global_output_seq()
             # Client cursor far ahead of server (DB reset/restore).
-            req = httpx.Request("GET", "http://test.local/api/events")
+            req: Any = httpx.Request("GET", "http://test.local/api/events")
 
             async def _not_disconnected() -> bool:
                 return False
 
-            req.is_disconnected = _not_disconnected  # type: ignore[attr-defined]
+            req.is_disconnected = _not_disconnected
             gen = _global_sse_event_stream(
                 bus,
                 ledger,
                 req,
                 after_seq=max_seq + 500,
-                max_events=2,  # type: ignore[arg-type]
+                max_events=2,
             )
             first = await anext(gen)
             assert first == b": ping\n\n"

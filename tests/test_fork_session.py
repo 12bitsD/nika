@@ -1282,7 +1282,7 @@ def test_v8_schema_migrates_fork_columns_and_unique_index(
 ) -> None:
     from nika.storage.ledger_records import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION >= 20
+    assert SCHEMA_VERSION == 22
     db_path = tmp_path / "legacy_v8.db"
     conn = sqlite3.connect(db_path)
     conn.executescript(

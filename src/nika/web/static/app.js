@@ -163,7 +163,10 @@ class NikaApp {
         this.unread?.onUserSent(this.nav?.curThread || '', this.feed),
       api: (url, opt) => this.api(url, opt),
       currentThread: () => this.nav.curThread,
+      onSelectThread: (tk) => this.nav.select(tk),
+      onPreviewPath: (path, opt) => this.wsDrawer?.openPreviewPath(path, opt),
       onSwitchSpecialist: (spec) => this.agentBar?.switchTo(spec),
+      loadEarlier: (beforeId) => this.nav?.loadEarlier(beforeId),
       onFileChip: (file) => {
         void copyText(this.doc, file);
       },
@@ -803,7 +806,13 @@ class NikaApp {
     byId(this.doc, IDS.appView).classList.remove('hidden');
     this.resolveInitialRoute();
     void this.nav.refresh().then(() => this.finalizeQueryRoute());
-    this.syncConnectionChrome();
+    // Entering the app without a live SSE arms the >2s connecting banner
+    // clock here rather than downgrading on every session switch.
+    if (this.connState.status !== 'live') {
+      this.handleConnState('connecting');
+    } else {
+      this.syncConnectionChrome();
+    }
     void this.loadStatus();
     void this.syncModelChip();
     this.slashSkills?.list();
@@ -1451,6 +1460,8 @@ class NikaApp {
       this.promptNav.closeOverlay();
     } else if (this.findBar?.isOpen()) {
       this.findBar.close();
+    } else if (this.feed?.board?.open) {
+      this.feed.board.closePopover({ restoreFocus: true });
     } else {
       const stopConfirm = byId(this.doc, 'stopConfirmBar');
       if (stopConfirm && !stopConfirm.classList.contains('hidden')) {

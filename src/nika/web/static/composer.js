@@ -1069,6 +1069,14 @@ export class ComposerController {
     this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
       queued: Boolean(data.queued),
       sendMode,
+      attachments: atts.map((a) => ({
+        attachment_id: a.attachment_id,
+        filename: a.filename,
+        mime_type: a.mime_type,
+        width: a.width,
+        height: a.height,
+        url: a.url || '/api/attachments/' + a.attachment_id,
+      })),
     });
     this.renderAtts(threadKey);
   }

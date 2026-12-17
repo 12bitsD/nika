@@ -12,6 +12,7 @@ import {
   FEED_LANE,
   classifyFeedProvenance,
 } from './feed_provenance.js';
+import { createChatImageLazyLoader } from './ref_render.js';
 import { SmartScrollController } from './smart_scroll.js';
 import {
   READING,
@@ -61,6 +62,7 @@ const PHASE_RANK = Object.freeze({
 const WAITING_PHASES = new Set(['queued', 'ttft', 'tool']);
 const FEED_TICK_PHASES = new Set(['queued', 'ttft', 'tool']);
 const STOPWATCH_MS = 500;
+const MAX_LOCATE_HISTORY_PAGES = 20;
 
 function syncNoteText(p) {
   if (p.state === 'queued' && p.mode === 'async') {
@@ -193,6 +195,7 @@ export class FeedView {
       },
     );
     this.codePreview = new CodePreviewController(doc, feedEl, hooks.codeActions);
+    this.imageLazy = createChatImageLazyLoader();
     bindInternalAnchors(feedEl, doc, () => {
       this.scroller.unpin?.();
     });
@@ -495,6 +498,8 @@ export class FeedView {
     for (const view of disposed) {
       view.dispose();
     }
+    this.imageLazy?.disconnect?.();
+    this.imageLazy = createChatImageLazyLoader();
     this.turns = new Map();
     this.sysLines = [];
     this.lastTaskId = '';
@@ -521,11 +526,17 @@ export class FeedView {
     this.emptyHint = null;
     this.loadMoreBtn = null;
     this.connNoticeEl = null;
+    this._locateSeq = (this._locateSeq || 0) + 1;
+    clearTimeout(this._locateHintTimer);
+    this._locateHint?.remove();
+    this._locateHint = null;
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
     this.board?.dispose();
+    const dock = this.doc.getElementById?.('dispatchBoardDock') || null;
     this.board = new DispatchBoard(this.doc, {
+      dock,
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onLocate: (id) => this.locateTurn(id),
       onStopTask: (id) => this.hooks.onStopTask?.(id),
@@ -534,7 +545,7 @@ export class FeedView {
     });
     this.bootBanner = buildBootBanner(this.doc);
     this.inner.appendChild(this.bootBanner);
-    this.feedEl.appendChild(this.board.root);
+    dock?.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
     this.scroller.observeContent?.();
   }
@@ -575,9 +586,7 @@ export class FeedView {
     return r.json();
   }
 
-  locateTurn(taskId) {
-    const view = this.turns.get(taskId);
-    if (!view?.dispatchCard) return;
+  highlightTurn(view) {
     this.scroller.unpin?.();
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
@@ -588,6 +597,72 @@ export class FeedView {
       view.dispatchCard?.root.classList.remove('is-located');
     }, 1400);
     this._locateTimer?.unref?.();
+  }
+
+  showLocateHint(text) {
+    announceStatus(this.doc, text);
+    const host = this.board?.root?.parentNode || this.feedEl;
+    if (!this._locateHint) {
+      this._locateHint = this.doc.createElement('div');
+      this._locateHint.className = 'dispatch-locate-hint';
+      this._locateHint.setAttribute('role', 'status');
+      host.appendChild(this._locateHint);
+    }
+    this._locateHint.textContent = text;
+    this._locateHint.classList.remove('hidden');
+    clearTimeout(this._locateHintTimer);
+    this._locateHintTimer = setTimeout(() => {
+      this._locateHint?.classList.add('hidden');
+    }, 3200);
+    this._locateHintTimer?.unref?.();
+  }
+
+  locateTurn(taskId) {
+    const seq = (this._locateSeq = (this._locateSeq || 0) + 1);
+    const view = this.turns.get(taskId);
+    if (view?.dispatchCard) {
+      this.highlightTurn(view);
+      return;
+    }
+    return this.locateHistoricalTurn(taskId, seq);
+  }
+
+  async loadEarlierForLocate(taskId, seq) {
+    const loadEarlier = this.hooks.loadEarlier;
+    if (!loadEarlier) {
+      return;
+    }
+    for (let i = 0; i < MAX_LOCATE_HISTORY_PAGES; i += 1) {
+      const oldest = this.oldestTurnId();
+      const found = this.turns.get(taskId)?.dispatchCard;
+      if (found || !oldest || !this.loadMoreBtn) {
+        return;
+      }
+      announceStatus(this.doc, '正在加载更早的历史记录…');
+      try {
+        await loadEarlier(oldest);
+      } catch {
+        return;
+      }
+      if (seq !== this._locateSeq || this.oldestTurnId() === oldest) {
+        return;
+      }
+    }
+  }
+
+  async locateHistoricalTurn(taskId, seq) {
+    await this.loadEarlierForLocate(taskId, seq);
+    if (seq !== this._locateSeq) {
+      return;
+    }
+    const view = this.turns.get(taskId);
+    if (view?.dispatchCard) {
+      this.highlightTurn(view);
+      return;
+    }
+    this.showLocateHint(
+      '该任务卡片在更早的历史记录中，向上滚动加载后查看',
+    );
   }
 
   applyDispatchBoardTasks(list, boardApplied = false) {
@@ -706,6 +781,16 @@ export class FeedView {
     view.onFetchModels = (spec) => this.hooks.onFetchModels?.(spec);
     view.onOpenAttachment = (att) =>
       this.hooks.codeActions?.onOpenAttachment?.(att);
+    view.onObserveImage = (img) => this.imageLazy.observe(img);
+    view.onSelectThread = (tk) => this.hooks.onSelectThread?.(tk);
+    view.chatImageOpts = () => ({
+      threadKey: this.hooks.currentThread ? this.hooks.currentThread() : '',
+      observeImage: view.onObserveImage,
+      lazyLoader: this.imageLazy,
+      onOpenAttachment: view.onOpenAttachment,
+      onPreviewPath: (p, opt) => this.hooks.onPreviewPath?.(p, opt),
+      onMediaLoad: view.onMediaLoad,
+    });
     view.onWaitingTick = (elapsed) => {
       if (!this.replaying && this.isTurnVisible(view)) {
         this.hooks.onWaitingFirstToken?.(view.spec || 'main', elapsed);
@@ -1400,6 +1485,19 @@ export class FeedView {
     );
   }
 
+  hydrateTurnAttachments(view, attachments) {
+    if (!view || !Array.isArray(attachments)) {
+      return 0;
+    }
+    let added = 0;
+    for (const att of attachments) {
+      if (att?.url && view.attach(att)) {
+        added += 1;
+      }
+    }
+    return added;
+  }
+
   loadHistoryTurn(turn) {
     if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
       return null;
@@ -1418,6 +1516,14 @@ export class FeedView {
         existing.lastSeq = Math.max(existing.lastSeq || 0, Number(turn.last_seq));
       }
       existing.setSourceMeta(turn);
+      if (
+        !existing.promptRendered
+        && turn.prompt
+        && !this.isStructuredDispatch(turn)
+      ) {
+        this.renderPromptInput(existing, turn);
+      }
+      this.hydrateTurnAttachments(existing, turn.attachments);
       return existing;
     }
     const prompt = String(turn.prompt || '');
@@ -1494,6 +1600,7 @@ export class FeedView {
     } else if (prompt) {
       this.renderPromptInput(view, turn);
     }
+    this.hydrateTurnAttachments(view, turn.attachments);
     if (view.isTopLevel && turn.status && !ACTIVE_STATUSES.has(turn.status)) {
       view.markSettled();
     }
@@ -1739,6 +1846,9 @@ export class FeedView {
       this.clearApproval(id);
       this.waitingTasks.delete(id);
       this.markActive(id, view.spec);
+    }
+    if (Array.isArray(opts?.attachments) && opts.attachments.length) {
+      this.hydrateTurnAttachments(view, opts.attachments);
     }
     if (!view.addUserLine(text, { isSteer, source: USER_INPUT_SOURCE })) {
       return;

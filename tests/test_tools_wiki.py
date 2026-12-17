@@ -299,6 +299,14 @@ async def test_dual_wiki_upsert_and_revert_roundtrip(tmp_path: Path) -> None:
     register_wiki_tools(
         runtime, WikiMount(work=work_repo, personal=personal_repo)
     )
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="s_wiki_rt",
+            task_id="t_wiki_rt",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+        )
+    )
     upserted = await runtime.invoke_direct(
         "wiki",
         {
@@ -308,12 +316,15 @@ async def test_dual_wiki_upsert_and_revert_roundtrip(tmp_path: Path) -> None:
             "content": "# Beta\nval=42\n",
             "message": "add beta",
         },
+        session_id="s_wiki_rt",
     )
     assert upserted.is_error is False
     rev = upserted.content.split("rev ")[-1].strip().split()[0]
     assert (work_repo / "projects" / "beta.md").is_file()
     reverted = await runtime.invoke_direct(
-        "wiki", {"action": "revert", "repo": "work", "rev": rev}
+        "wiki",
+        {"action": "revert", "repo": "work", "rev": rev},
+        session_id="s_wiki_rt",
     )
     assert reverted.is_error is False
     assert not (work_repo / "projects" / "beta.md").exists()
@@ -1991,20 +2002,16 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
     ledger = NikaLedger(tmp_path / "wiki_single.db")
     store = SQLiteEventStore(str(tmp_path / "wiki_single.db"))
     async with httpx.AsyncClient() as client:
-        try:
-            runtime = _assemble_serve_tool_runtime(
-                cfg=cfg,
-                store=store,
-                ledger=ledger,
-                wiki_registry=WikiRegistry(cfg.wikis),
-                extension_engine=FilesystemExtensionEngine(tmp_path / "ext"),
-                env={},
-                callback_http=client,
-                lark_cli_available=False,
-            )
-        finally:
-            store.close()
-            await ledger.close()
+        runtime = _assemble_serve_tool_runtime(
+            cfg=cfg,
+            store=store,
+            ledger=ledger,
+            wiki_registry=WikiRegistry(cfg.wikis),
+            extension_engine=FilesystemExtensionEngine(tmp_path / "ext"),
+            env={},
+            callback_http=client,
+            lark_cli_available=False,
+        )
 
     names = [spec.name for spec in runtime.catalog()]
     assert names.count("wiki") == 1
@@ -2023,6 +2030,14 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
         assert found.is_error is False
         assert f"{configured}:notes/doc.md" in found.content
 
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="s_wiki_single",
+            task_id="t_wiki_single",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+        )
+    )
     upserted = await runtime.invoke_direct(
         "wiki",
         {
@@ -2032,6 +2047,7 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
             "content": "# New\n",
             "message": "add new",
         },
+        session_id="s_wiki_single",
     )
     assert upserted.is_error is False
     assert (repo_root / "notes" / "new.md").is_file()
@@ -2046,12 +2062,16 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
             "content": "# X\n",
         },
     ):
-        rejected = await runtime.invoke_direct("wiki", args)
+        rejected = await runtime.invoke_direct(
+            "wiki", args, session_id="s_wiki_single"
+        )
         assert rejected.is_error is True
     bad_read = await runtime.invoke_direct(
         "read", {"path": f"{missing}:notes/doc.md"}
     )
     assert bad_read.is_error is True
+    store.close()
+    await ledger.close()
 
 
 async def test_wiki_tool_reserves_all_for_search_only(tmp_path: Path) -> None:

@@ -97,7 +97,7 @@ def test_schema_v15_columns_receipts_and_record_defaults(
             assert ledger._conn.execute("PRAGMA user_version").fetchone()[
                 0
             ] == (SCHEMA_VERSION)
-            assert SCHEMA_VERSION >= 20
+            assert SCHEMA_VERSION == 22
             cols = {
                 r[1] for r in ledger._conn.execute("PRAGMA table_info(tasks)")
             }
@@ -379,6 +379,7 @@ async def test_approval_scope_survives_kill9_before_runner(
         cont = await storage.ledger.get_active_task(tk)
         assert cont is not None
         assert cont.granted_approval_scope == "git_host_push"
+        cont_session_id = cont.session_id
     finally:
         await sched.close()
         await storage.close()
@@ -392,10 +393,10 @@ async def test_approval_scope_survives_kill9_before_runner(
         async def complete(self, request, *, attempt, cancel):
             observed.append(
                 (
-                    runtime2.has_approval(cont.session_id, "git_host_push"),  # type: ignore[union-attr]
+                    runtime2.has_approval(cont_session_id, "git_host_push"),
                     runtime2.consume_approval(
-                        cont.session_id,
-                        "git_host_push",  # type: ignore[union-attr]
+                        cont_session_id,
+                        "git_host_push",
                     ),
                 )
             )

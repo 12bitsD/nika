@@ -353,14 +353,14 @@ def search_knowledge(
     *,
     query: str,
     repo_filter: str = "all",
-    scope: str = "wiki",
+    scope: str = "all",
     mode: str = "hybrid",
     regex: bool = False,
     ignore_case: bool = False,
     context: int = 2,
     limit: int = 0,
     offset: int = 0,
-    role: str = "main",
+    role: str = "anonymous",
     workspace: str = "",
 ) -> Completed:
     """Search authorized Wiki / Memory / Skill sources with literal + semantic."""
@@ -841,8 +841,8 @@ _SEARCH_PARAM_PROPS: dict[str, Any] = {
     },
     "scope": {
         "type": "string",
-        "enum": ["wiki", "memory", "skill", "all"],
-        "description": "知识源范围：wiki(默认) / memory(当前角色可见记忆) / skill(当前角色可见技能) / all",
+        "enum": ["all", "wiki", "memory", "skill"],
+        "description": "知识源范围：all(默认，一次搜齐 Wiki/Memory/Skill) / wiki / memory / skill",
     },
     "mode": {
         "type": "string",
@@ -911,14 +911,14 @@ WIKI_ACTION_SCHEMA = ActionSchema(
 
 WIKI_TOOL_SPEC = ToolSpec(
     name="wiki",
-    description="检索或更新知识库：search 支持 Wiki/Memory/Skill 语义检索与精确行号",
+    description="跨知识库/记忆/技能混合检索（行号保底+语义）；查历史决策/偏好/流程优先用",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["search", "upsert", "revert"],
-                "description": "search 检索，upsert 写入，revert 撤回",
+                "description": "search 跨源检索（查历史决策、用户偏好、项目事实或操作流程时优先用）；upsert/revert 写 Git Wiki",
             },
             **_SEARCH_PARAM_PROPS,
             "path": {"type": "string"},
@@ -1061,17 +1061,27 @@ def _wiki_specs_for_repos(
         **top_props["repo"],
         "enum": ["all", *names],
     }
+    desc = WIKI_TOOL_SPEC.description
+    if not names:
+        desc = "跨 Memory/Skill 混合检索（行号保底+语义）；未挂载 Git Wiki 仅支持 search"
+        top_props["action"] = {**top_props["action"], "enum": ["search"]}
     spec = replace(
         WIKI_TOOL_SPEC,
+        description=desc,
         parameters={**WIKI_TOOL_SPEC.parameters, "properties": top_props},
     )
     actions: dict[str, ActionSpec] = {}
     for name, action in WIKI_ACTION_SCHEMA.actions.items():
         props = dict(action.properties)
-        if "repo" in props:
+        if not names and name != "search":
+            props.pop("repo", None)
+        elif "repo" in props:
             allowed = ["all", *names] if name == "search" else names
             props["repo"] = {**props["repo"], "enum": allowed}
-        actions[name] = replace(action, properties=props)
+        required = action.required
+        if not names and name != "search":
+            required = tuple(k for k in required if k != "repo")
+        actions[name] = replace(action, properties=props, required=required)
     return spec, replace(WIKI_ACTION_SCHEMA, actions=actions)
 
 
@@ -1097,24 +1107,25 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
     ) -> Completed:
         action = str(args["action"])
         repo_name = str(args.get("repo", "all"))
+        ident = runtime.get_identity(ctx.session_id)
         if action == "search":
-            ident = runtime.get_identity(ctx.session_id)
-            role = str(ident.specialist) if ident is not None else "main"
+            role = str(ident.specialist) if ident is not None else "anonymous"
             ws_mount = getattr(runtime, "workspace_mount", None)
             ws_roots: Sequence[Path] = getattr(ws_mount, "roots", ())
-            ws = (
-                await _session_explicit_workspace(
-                    runtime, ctx.session_id, ws_roots
-                )
-                if ws_roots
-                else None
-            )
+            ws = None
+            if ws_roots and ident is not None:
+                try:
+                    ws = await _session_explicit_workspace(
+                        runtime, ctx.session_id, ws_roots
+                    )
+                except RuntimeError:
+                    ws = None
             return await asyncio.to_thread(
                 search_knowledge,
                 mount,
                 query=str(args.get("query", "")),
                 repo_filter=repo_name,
-                scope=str(args.get("scope", "wiki")),
+                scope=str(args.get("scope", "all")),
                 mode=str(args.get("mode", "hybrid")),
                 regex=bool(args.get("regex", False)),
                 ignore_case=bool(args.get("ignore_case", False)),
@@ -1123,6 +1134,20 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
                 offset=int(args.get("offset", 0)),
                 role=role,
                 workspace=str(ws) if ws is not None else "",
+            )
+        if (
+            ident is None
+            or ident.kind == TaskKind.CONSULT
+            or str(ident.specialist) not in ("main", "doc_research")
+        ):
+            return Completed(
+                "Wiki 写入仅限已绑定的 main/doc_research 会话；请使用 action='search' 只读检索",
+                is_error=True,
+            )
+        if not repos:
+            return Completed(
+                "未挂载 Git Wiki：当前仅支持 action='search' 检索 Memory/Skill",
+                is_error=True,
             )
         if repo_name == "all":
             return Completed(
@@ -1135,9 +1160,6 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
                 f"Unknown Wiki repo '{repo_name}' (available: {known})",
                 is_error=True,
             )
-        ident = runtime.get_identity(ctx.session_id)
-        if ident is not None and ident.kind == TaskKind.CONSULT:
-            return Completed("Consult peer review is read-only", is_error=True)
 
         async def _write_and_record() -> str:
             receipt = await _run_wiki_write(
@@ -1160,7 +1182,7 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
         wiki_spec,
         _handle_wiki,
         refiner=_refine_wiki_spec,
-        roles=["main", "doc_research"],
+        roles=["main", "doc_research", "coder", "eval", "top_talent"],
         actions=wiki_actions,
     )
 
