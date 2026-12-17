@@ -19,7 +19,6 @@ from nextloop import (
     EventType,
     Message,
     NewEvent,
-    SQLiteEventStore,
     SurfaceOp,
     ToolCall,
     ToolContext,
@@ -55,6 +54,7 @@ from nika.core.history_boundary import (
     ForkBusyError,
     ForkNotFoundError,
 )
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.runtime.events import OutputEventBus
 from nika.runtime.fork_ops import commit_fork, fork_thread, prepare_fork
@@ -83,7 +83,7 @@ _PAGED_SPEC = ToolSpec(
 class _Env:
     db_path: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     attachments: AttachmentStore
 
     async def close(self) -> None:
@@ -364,10 +364,9 @@ async def test_tip_and_historical_anchor_fork_exclude_future(
         assert [t.prompt for t in child_tasks] == ["第一轮问题"]
         assert child_tasks[0].task_id != t1
         assert child_tasks[0].session_id != sid
-        assert (
-            child_tasks[0].created_at
-            == (await env.ledger.get_task(t1)).created_at
-        )  # type: ignore[union-attr]
+        parent_task = await env.ledger.get_task(t1)
+        assert parent_task is not None
+        assert child_tasks[0].created_at == parent_task.created_at
 
         child_sid = child_tasks[0].session_id
         surface = await env.store.load_surface(child_sid)

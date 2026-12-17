@@ -18,6 +18,7 @@ from typing import Any
 
 from nextloop import (
     CandidateRequest,
+    Event,
     EventType,
     FinishReason,
     InMemoryEventStore,
@@ -2015,7 +2016,8 @@ async def _pend_led_turns(
     fates: tuple[str, ...],
     bodies: tuple[str, ...],
 ) -> tuple[list[str], list[NewEvent]]:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
 
     want: list[str] = []
     late_evs: list[NewEvent] = []
@@ -2062,13 +2064,13 @@ async def _run_pend_led_case(
         commit, op_mode, ledger_mode, fates, bodies
     )
     if ledger_mode == "ledger":
-        surface = list(await mem.load_surface(sid))
+        surface: Sequence[Event] = list(await mem.load_surface(sid))
         cut = next(
             e.seq
             for e in surface
             if e.event_type == EventType.ASSISTANT_MESSAGE and e.turn == 2
         )
-        evs = compaction_events(
+        comp_evs: Sequence[NewEvent] = compaction_events(
             "Midway summary",
             surface,
             turn=3,
@@ -2076,7 +2078,7 @@ async def _run_pend_led_case(
             retained_from_seq=cut,
             ledger="Keep going",
         )
-        await commit(list(evs))
+        await commit(comp_evs)
     else:
         await commit(late_evs)
     for s_idx in range(n_steers):

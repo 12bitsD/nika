@@ -11,6 +11,7 @@ from typing import Any
 from nextloop import (
     CandidateRequest,
     Event,
+    EventStore,
     EventType,
     FinishReason,
     LoopConfig,
@@ -19,7 +20,6 @@ from nextloop import (
     ModelResponse,
     NewEvent,
     ProviderError,
-    SQLiteEventStore,
     SurfaceOp,
     ToolCall,
     ValidatedCall,
@@ -107,7 +107,7 @@ def _closed_turn(text_size: int = 6_000) -> list[NewEvent]:
 
 
 async def _write_events(
-    store: SQLiteEventStore, sid: str, drafts: Sequence[NewEvent]
+    store: EventStore, sid: str, drafts: Sequence[NewEvent]
 ) -> tuple[Event, ...]:
     epoch, seq, _ = await store.attach_writer(sid, force=True)
     if drafts:

@@ -3926,12 +3926,12 @@ async def test_pairing_2000_misaligned_blocks_bounded_work(
     await store.append(sid, ep, sq + 1, evs)
     await store.load_surface(sid)
     calls = {"matches": 0, "align": 0}
-    orig_matches = tp_mod._SessionToolIndex._attempt_matches.__func__
+    orig_matches = tp_mod._SessionToolIndex._attempt_matches
     orig_align = tp_mod._SessionToolIndex._align
 
-    def _count_matches(cls: Any, calls_tc: Any, step: Any) -> bool:
+    def _count_matches(calls_tc: Any, step: Any) -> bool:
         calls["matches"] += 1
-        return orig_matches(cls, calls_tc, step)
+        return orig_matches(calls_tc, step)
 
     def _count_align(self: Any, m: Any, *args: Any, **kwargs: Any) -> Any:
         calls["align"] += 1
@@ -3940,7 +3940,7 @@ async def test_pairing_2000_misaligned_blocks_bounded_work(
     monkeypatch.setattr(
         tp_mod._SessionToolIndex,
         "_attempt_matches",
-        classmethod(_count_matches),
+        staticmethod(_count_matches),
     )
     monkeypatch.setattr(tp_mod._SessionToolIndex, "_align", _count_align)
     wire = tuple(msgs)
@@ -4622,7 +4622,8 @@ class _R16Writer:
 
 
 async def test_midturn_ledger_compaction_keeps_step_results_aligned() -> None:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
     from nextloop.events.project import compaction_events
     from nextloop.events.repair import repair_events
 
@@ -4741,7 +4742,8 @@ async def test_midturn_ledger_compaction_keeps_step_results_aligned() -> None:
 async def test_pending_steer_same_text_as_history_keeps_turn_anchors(
     op_mode: str, t3_text: str
 ) -> None:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
     from nextloop.events.repair import repair_events
 
     reg = ToolProvenanceRegistry()
@@ -4870,11 +4872,8 @@ async def test_pending_steer_same_text_as_history_keeps_turn_anchors(
 
 
 async def test_multiple_late_results_preserve_commit_order_lcs() -> None:
-    from nextloop.events.outcome import (
-        Completed,
-        UncertainSettled,
-        outcome_event,
-    )
+    from nextloop import Completed, UncertainSettled
+    from nextloop.events.outcome import outcome_event
 
     from tests.test_tool_provenance_formal import _exact_min_indel_dp, _indel
 
@@ -4952,13 +4951,9 @@ async def test_multiple_late_results_preserve_commit_order_lcs() -> None:
 async def test_pending_steer_injected_at_approval_slot_is_not_mislocated() -> (
     None
 ):
+    from nextloop import Completed, Skipped, UncertainSettled
     from nextloop.events.codec import with_origin
-    from nextloop.events.outcome import (
-        Completed,
-        Skipped,
-        UncertainSettled,
-        outcome_event,
-    )
+    from nextloop.events.outcome import outcome_event
 
     reg = ToolProvenanceRegistry()
     sid = "s_r17_pending_approval"
@@ -5113,7 +5108,8 @@ async def test_pending_steer_injected_at_approval_slot_is_not_mislocated() -> (
 async def test_pending_steer_step2_multiturn_keeps_turn_anchors(
     boot_mode: str, register_mode: str
 ) -> None:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
     from nextloop.events.repair import repair_events
 
     reg = ToolProvenanceRegistry()
@@ -5296,7 +5292,8 @@ async def test_pending_steer_step2_multiturn_keeps_turn_anchors(
 async def test_pending_steer_with_midturn_extra_user_keeps_anchors(
     user_kind: str, op_mode: str
 ) -> None:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
     from nextloop.events.project import make_working_context_message
     from nextloop.events.repair import repair_events
 
@@ -5453,8 +5450,9 @@ async def test_pending_steer_with_midturn_extra_user_keeps_anchors(
 async def test_consecutive_identical_users_pending_steer_latest_turn(
     op_mode: str, variant: str
 ) -> None:
+    from nextloop import Completed
     from nextloop.events.codec import message_to_data
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop.events.outcome import outcome_event
 
     reg = ToolProvenanceRegistry()
     sid = f"s_r20_consec_{op_mode}_{variant}"
@@ -5589,7 +5587,8 @@ def _op_asst(turn: int, step: int, ops: list[tuple[str, str]]) -> NewEvent:
 async def test_pending_steer_historical_pair_and_inbox_probes(
     probe: str,
 ) -> None:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
     from nextloop.events.repair import repair_events
 
     reg = ToolProvenanceRegistry()
@@ -5742,7 +5741,8 @@ async def test_pending_steer_historical_pair_and_inbox_probes(
 async def test_trailing_inbox_or_compaction_prompt_keeps_turn_anchors(
     tail_kind: str,
 ) -> None:
-    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop import Completed
+    from nextloop.events.outcome import outcome_event
     from nextloop.events.project import make_compaction_request
     from nextloop.events.repair import repair_events
 
@@ -5881,13 +5881,9 @@ async def test_trailing_inbox_or_compaction_prompt_keeps_turn_anchors(
 async def test_unregistered_bootstrap_never_strips_trailing_real_user(
     mode: str,
 ) -> None:
+    from nextloop import Completed, Skipped, UncertainSettled
     from nextloop.events.codec import with_origin
-    from nextloop.events.outcome import (
-        Completed,
-        Skipped,
-        UncertainSettled,
-        outcome_event,
-    )
+    from nextloop.events.outcome import outcome_event
 
     reg = ToolProvenanceRegistry()
     sid = f"s_r22_boot_excess_{mode}"

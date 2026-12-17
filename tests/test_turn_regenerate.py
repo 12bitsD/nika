@@ -22,7 +22,6 @@ from nextloop import (
     ModelResponse,
     ModelUsage,
     NewEvent,
-    SQLiteEventStore,
     SurfaceOp,
     ToolCall,
 )
@@ -41,6 +40,7 @@ from nika.contracts import (
 )
 from nika.core.attachments import AttachmentStore, format_attachments_block
 from nika.core.history_boundary import _is_clean_prefix
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import RecordedFeishuTransport
 from nika.model_routes import ModelRouteStore
@@ -67,7 +67,7 @@ from tests.support import (
 class _Stack:
     db_path: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     attachments: AttachmentStore
     sched: NikaScheduler
     runtime: NikaToolRuntime

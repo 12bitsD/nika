@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 from nextloop import (
+    EventStore,
     EventType,
     NewEvent,
     SQLiteEventStore,
@@ -296,7 +297,7 @@ async def test_focus_specialist_cas_and_missing_thread(
 
 async def _stage4_seed_running_task(
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     event_id: str,
     events: list[NewEvent],
 ) -> str:
@@ -317,7 +318,7 @@ async def _stage4_seed_running_task(
 
 
 async def _stage4_seed_crash_states(
-    ledger: NikaLedger, store: SQLiteEventStore
+    ledger: NikaLedger, store: EventStore
 ) -> tuple[str, str, str]:
     pend_id = await _stage4_seed_running_task(
         ledger,

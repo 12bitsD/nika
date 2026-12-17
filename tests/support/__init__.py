@@ -150,18 +150,11 @@ class AckModelProvider:
 class LedgerStore:
     path: Path
     ledger: NikaLedger
-    store: EventStore
+    store: ProvenanceEventStore
     raw_store: SQLiteEventStore | None = None
 
     async def close(self) -> None:
-        if self.raw_store is not None:
-            self.raw_store.close()
-        else:
-            close_fn = getattr(self.store, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    await res
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -219,7 +212,7 @@ class SchedulerStack:
         return self.storage.ledger
 
     @property
-    def store(self) -> EventStore:
+    def store(self) -> ProvenanceEventStore:
         return self.storage.store
 
 
@@ -319,7 +312,7 @@ def load_integration_packs(
 class IntegrationStack:
     db_path: Path
     ledger: NikaLedger
-    store: EventStore
+    store: ProvenanceEventStore
     tx: RecordedFeishuTransport
     pocket_srv: LocalPocketContractServer
     pocket_adapter: PocketAdapter
@@ -531,7 +524,7 @@ def chat_message_payload(role: str, content: str) -> dict[str, Any]:
 
 
 async def record_session_turn(
-    store: SQLiteEventStore,
+    store: EventStore,
     session_id: str,
     turn: int,
     events: Sequence[tuple[EventType, int, Mapping[str, Any]]],
