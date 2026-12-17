@@ -158,7 +158,9 @@ export class ThreadSession {
       this._stepTransport(ctx, { type: 'retry_fire', hasSeq });
       if (hasSeq) {
         this._endLoading(ctx);
-        this.connect(ctx);
+        if (!this.source) {
+          this.connect(ctx);
+        }
         return;
       }
       // Internal history retry: reuse ctx so transport historyFailures and
@@ -498,6 +500,10 @@ export class ThreadSession {
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
         this._clearConnectTimer();
+        if (this.reconnectTimer !== null) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
         this._stepTransport(ctx, { type: 'sse_open' });
       }
     };

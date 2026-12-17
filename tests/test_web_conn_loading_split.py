@@ -437,6 +437,147 @@ process.stdout.write(JSON.stringify({
     assert out["healed"]["banner"] == "", out
 
 
+def test_missing_thread_during_retry_preserves_failure_state() -> None:
+    out = run_web_module(
+        _HARNESS_JS
+        + """
+const h = makeAppHarness();
+h.app.showApp();
+h.takeHistory('web%3Aa').resolve(h.okJson(h.runningPayload('ta', 10)));
+await h.clock.advance(0);
+h.net.sources.at(-1).onopen();
+await h.clock.advance(0);
+
+// 1. Real SSE failure -> retry + reconnect banner.
+h.net.sources.at(-1).onerror();
+await h.clock.advance(2100);
+const beforeSwitch = h.snap('retry_before_404_switch');
+
+// 2. User switches to an unsaved/deleted thread while server stream is down.
+const pGone = h.session.open('web:unsaved', h.handlers);
+h.takeHistory('web%3Aunsaved').resolve({ ok: false, status: 404 });
+await pGone;
+const afterSwitch = h.snap('after_404_during_retry');
+
+// 3. Background revalidate 404 arriving while transport is in retry phase.
+const h2 = makeAppHarness();
+h2.session.cache.put('web:c', {
+  epoch: 'e1', latest_seq: 5, turns: [], events: [],
+}, '"v1"');
+const pCached = h2.session.open('web:c', h2.handlers);
+await h2.clock.advance(0);
+h2.net.sources.at(-1).onerror();
+await h2.clock.advance(2100);
+h2.takeHistory('web%3Ac').resolve({ ok: false, status: 410 });
+await pCached;
+const afterRevalidate = h2.snap('after_revalidate_410_in_retry');
+h.session.close();
+h2.session.close();
+process.stdout.write(JSON.stringify({
+  beforeSwitch, afterSwitch, afterRevalidate,
+}));
+"""
+    )
+    assert out["beforeSwitch"]["status"] == "retry", out
+    assert out["afterSwitch"]["status"] == "retry", out
+    assert out["afterSwitch"]["banner"] == "连接中断，正在重连…", out
+    assert out["afterRevalidate"]["status"] == "retry", out
+
+
+def test_cold_boot_missing_thread_proves_server_reachable() -> None:
+    out = run_web_module(
+        _HARNESS_JS
+        + """
+const h = makeAppHarness();
+h.app.showApp();
+h.takeHistory('web%3Aa').resolve({ ok: false, status: 404 });
+await h.clock.advance(3000);
+const frame = h.snap('cold_boot_404_t3000');
+h.session.close();
+process.stdout.write(JSON.stringify({ frame }));
+"""
+    )
+    assert out["frame"]["status"] == "live", out
+    assert out["frame"]["banner"] == "", out
+    assert out["frame"]["health"] == "就绪", out
+
+
+def test_show_app_reentry_when_live_keeps_live_without_timer() -> None:
+    out = run_web_module(
+        _HARNESS_JS
+        + """
+const h = makeAppHarness();
+h.app.showApp();
+h.takeHistory('web%3Aa').resolve(h.okJson(h.runningPayload('ta', 10)));
+await h.clock.advance(0);
+h.net.sources.at(-1).onopen();
+await h.clock.advance(0);
+const timerBefore = h.app.connTimer;
+// Re-entering showApp while already live must not reset to connecting.
+h.app.showApp();
+const frame = h.snap('reentry');
+const timerAfter = h.app.connTimer;
+await h.clock.advance(3000);
+const later = h.snap('reentry_t3000');
+h.session.close();
+process.stdout.write(JSON.stringify({
+  timerBefore, timerAfter, disconnectedAt: h.app.connState.disconnectedAt,
+  frame, later,
+}));
+"""
+    )
+    assert out["timerBefore"] is None, out
+    assert out["timerAfter"] is None, out
+    assert out["disconnectedAt"] == 0, out
+    assert out["frame"]["status"] == "live", out
+    assert out["later"]["status"] == "live", out
+    assert out["later"]["banner"] == "", out
+
+
+def test_history_retry_timer_does_not_displace_healthy_sse() -> None:
+    out = run_web_module(
+        _HARNESS_JS
+        + """
+const h = makeAppHarness();
+h.app.showApp();
+h.session.noteSeq(12);
+h.takeHistory('web%3Aa').resolve({ ok: false, status: 503 });
+await h.clock.advance(0);
+const sourcesBefore = h.net.sources.length;
+// Suppose a healthy SSE stream is already attached before the stale
+// history retry timer fires (e.g. catch-up reconnected in the meantime).
+const existing = { url: 'existing', closed: false, close() { this.closed = true; } };
+h.session.source = existing;
+await h.clock.advance(5000);
+const sourcesAfter = h.net.sources.length;
+const stillCurrent = h.session.source === existing && !existing.closed;
+const existingClosed = existing.closed;
+h.session.close();
+process.stdout.write(JSON.stringify({
+  sourcesBefore, sourcesAfter, stillCurrent, existingClosed,
+}));
+"""
+    )
+    assert out["sourcesAfter"] == out["sourcesBefore"], out
+    assert out["stillCurrent"] is True, out
+    assert out["existingClosed"] is False, out
+
+
+def test_production_transport_fsm_has_no_mutant_switches() -> None:
+    from pathlib import Path
+
+    src = STATIC_URI.removeprefix("file://") + "connection_state.js"
+
+    text = Path(src).read_text(encoding="utf-8")
+    for flag in (
+        "legacyConnectingOnOpen",
+        "legacyBlankOnMissing",
+        "muteErrors",
+        "noRetry",
+    ):
+        assert flag not in text, flag
+
+
 _BFS_JS = f"""
 import {{
   createConnectionState,
@@ -458,11 +599,37 @@ const EVENTS = [
   'sse_open', 'sse_error', 'sse_timeout', 'missing', 'tick_1s', 'tick_2_5s',
 ];
 
+// Test-side mutants wrap the real production stepTransport; production code
+// carries zero mutant switches.
+function mutantStep(kind) {{
+  return (state, event) => {{
+    const res = stepTransport(state, event);
+    if (kind === 'legacy_open_connecting' && event?.type === 'open') {{
+      return {{ ...res, effect: {{ ...res.effect, connState: 'connecting…' }} }};
+    }}
+    if (kind === 'legacy_missing_live' && event?.type === 'missing') {{
+      return {{ ...res, effect: {{ ...res.effect, connState: 'live' }} }};
+    }}
+    if (kind === 'legacy_missing_blank' && event?.type === 'missing') {{
+      return {{ ...res, effect: {{ ...res.effect, connState: '' }} }};
+    }}
+    if (kind === 'muted_errors' && res.effect.connState
+      && res.effect.connState !== 'live') {{
+      return {{ ...res, effect: {{ ...res.effect, connState: null }} }};
+    }}
+    if (kind === 'no_retry' && res.effect.retry) {{
+      return {{ ...res, effect: {{ ...res.effect, retry: null }} }};
+    }}
+    return res;
+  }};
+}}
+
 function initialWorld() {{
   return {{
     started: false,
     wm: false,
     healthy: false,
+    pending: 'none',
     now: CLOCKS[0],
     tr: createTransportState(),
     conn: createConnectionState(),
@@ -472,51 +639,53 @@ function initialWorld() {{
 function allowed(w, ev) {{
   if (ev === 'boot') return !w.started;
   if (!w.started) return false;
-  if (ev === 'history_ok' || ev === 'history_err' || ev === 'missing') {{
-    return w.tr.phase === 'history';
-  }}
-  if (ev === 'retry_fire') return w.tr.phase === 'retry';
-  if (ev === 'sse_open') {{
-    return w.tr.phase === 'connecting' || w.tr.phase === 'retry';
-  }}
-  if (ev === 'sse_error' || ev === 'sse_timeout') {{
-    return w.tr.phase === 'live' || w.tr.phase === 'connecting';
-  }}
+  if (ev === 'history_ok' || ev === 'history_err') return w.pending === 'history';
+  if (ev === 'missing') return w.pending !== 'retry_history';
+  if (ev === 'retry_fire') return w.pending.startsWith('retry_');
+  if (ev === 'sse_open' || ev === 'sse_timeout') return w.pending === 'sse';
+  if (ev === 'sse_error') return w.pending === 'sse' || w.pending === 'none';
   return true;
 }}
 
 // Joint step drives ONLY the production transport + connection reducers.
-function stepWorld(w, ev, opts) {{
+function stepWorld(w, ev, step = stepTransport) {{
   let now = w.now;
   if (ev === 'tick_1s') now = bumpClock(now, 1000);
   if (ev === 'tick_2_5s') now = bumpClock(now, 2500);
-  const TR_EVENTS = {{
-    switch: {{ type: 'open' }},
-    history_ok: {{ type: 'history_ok' }},
-    history_err: {{ type: 'history_error', hasSeq: w.wm }},
-    retry_fire: {{ type: 'retry_fire', hasSeq: w.wm }},
-    sse_open: {{ type: 'sse_open' }},
-    sse_error: {{ type: 'sse_error' }},
-    sse_timeout: {{ type: 'sse_timeout' }},
-    missing: {{ type: 'missing' }},
-  }};
-  let tr = w.tr;
-  let effect = {{ connState: null, retry: null }};
-  if (ev === 'boot') {{
-    effect = {{ connState: 'connecting', retry: null }};
-    tr = stepTransport(tr, {{ type: 'open' }}, opts).state;
-  }} else if (TR_EVENTS[ev]) {{
-    const res = stepTransport(tr, TR_EVENTS[ev], opts);
-    tr = res.state;
-    effect = res.effect;
-  }} else if (ev === 'tick_1s' || ev === 'tick_2_5s') {{
+  if (ev === 'tick_1s' || ev === 'tick_2_5s') {{
     return {{
       world: {{
         ...w, now,
         conn: stepConnection(w.conn, {{ type: 'tick', now }}),
       }},
-      effect,
+      effect: {{ connState: null, retry: null }},
     }};
+  }}
+  let pending = w.pending;
+  if (ev === 'boot' || ev === 'switch') pending = 'history';
+  else if (ev === 'history_ok') pending = 'sse';
+  else if (ev === 'history_err') pending = w.wm ? 'retry_sse' : 'retry_history';
+  else if (ev === 'retry_fire') pending = w.pending === 'retry_sse' ? 'sse' : 'history';
+  else if (ev === 'sse_open' || ev === 'missing') pending = 'none';
+  else if (ev === 'sse_error' || ev === 'sse_timeout') pending = 'retry_sse';
+
+  let tr = w.tr;
+  let effect = {{ connState: null, retry: null }};
+  if (ev === 'boot') {{
+    effect = {{ connState: 'connecting', retry: null }};
+    tr = step(tr, {{ type: 'open' }}).state;
+  }} else {{
+    const TR_EVENTS = {{
+      switch: {{ type: 'open' }},
+      history_ok: {{ type: 'history_ok' }},
+      history_err: {{ type: 'history_error', hasSeq: w.wm }},
+      retry_fire: {{ type: 'retry_fire', hasSeq: w.wm }},
+      sse_open: {{ type: 'sse_open' }},
+      sse_error: {{ type: 'sse_error' }},
+      sse_timeout: {{ type: 'sse_timeout' }},
+      missing: {{ type: 'missing' }},
+    }};
+    ({{ state: tr, effect }} = step(tr, TR_EVENTS[ev]));
   }}
   let conn = w.conn;
   if (effect.connState != null) {{
@@ -527,35 +696,36 @@ function stepWorld(w, ev, opts) {{
   const wm = ev === 'switch' ? false : (ev === 'sse_open' ? true : w.wm);
   let healthy = w.healthy;
   if (REAL_ERRORS.has(ev)) healthy = false;
-  else if (ev === 'sse_open' || ev === 'missing') healthy = true;
+  else if (ev === 'sse_open' || (ev === 'missing' && conn.status === 'live')) {{
+    healthy = true;
+  }}
   return {{
-    world: {{
-      started: true, wm, healthy, now, tr, conn,
-    }},
+    world: {{ started: true, wm, healthy, pending, now, tr, conn }},
     effect,
   }};
 }}
 
 const keyOf = (w) => JSON.stringify([
-  w.started, w.wm, w.healthy, w.now,
+  w.started, w.wm, w.healthy, w.pending, w.now,
   w.tr.phase, w.tr.historyFailures, w.tr.sseFailures,
   w.conn.status, w.conn.disconnectedAt, w.conn.durationBucket,
 ]);
 
-function recoveryDistance(start, opts) {{
-  // BFS for shortest path back to a fully live + clean UI state.
+function isFullyLive(w) {{
+  return w.tr.phase === 'live' && w.conn.status === 'live'
+    && w.conn.disconnectedAt === 0 && w.conn.durationBucket === 'short';
+}}
+
+function recoveryDistance(start, step) {{
   const queue = [{{ w: start, d: 0 }}];
   const seen = new Set([keyOf(start)]);
   for (let qi = 0; qi < queue.length; qi++) {{
     const {{ w, d }} = queue[qi];
-    if (w.tr.phase === 'live' && w.conn.status === 'live'
-      && w.conn.disconnectedAt === 0 && w.conn.durationBucket === 'short') {{
-      return d;
-    }}
+    if (isFullyLive(w)) return d;
     if (d >= 4) continue;
-    for (const ev of ['history_ok', 'retry_fire', 'sse_open', 'missing']) {{
+    for (const ev of ['switch', 'history_ok', 'retry_fire', 'sse_open']) {{
       if (!allowed(w, ev)) continue;
-      const {{ world: w2 }} = stepWorld(w, ev, opts);
+      const {{ world: w2 }} = stepWorld(w, ev, step);
       const k = keyOf(w2);
       if (!seen.has(k)) {{
         seen.add(k);
@@ -566,7 +736,7 @@ function recoveryDistance(start, opts) {{
   return Infinity;
 }}
 
-function verifyFsm(opts = {{}}) {{
+function verifyFsm(step = stepTransport) {{
   const violations = [];
   const record = (inv, detail) => {{
     if (violations.length < 12) violations.push({{ inv, ...detail }});
@@ -578,11 +748,11 @@ function verifyFsm(opts = {{}}) {{
   let maxRecovery = 0;
   for (let qi = 0; qi < queue.length; qi++) {{
     const w = queue[qi];
-    if (w.started && w.tr.phase !== 'idle') {{
-      const dist = recoveryDistance(w, opts);
+    if (w.started && !isFullyLive(w)) {{
+      const dist = recoveryDistance(w, step);
       if (!Number.isFinite(dist)) {{
         record('L3_no_bounded_recovery', {{
-          phase: w.tr.phase, status: w.conn.status,
+          phase: w.tr.phase, status: w.conn.status, pending: w.pending,
         }});
       }} else if (dist > maxRecovery) {{
         maxRecovery = dist;
@@ -591,7 +761,7 @@ function verifyFsm(opts = {{}}) {{
     for (const ev of EVENTS) {{
       if (!allowed(w, ev)) continue;
       edges++;
-      const {{ world: w2, effect }} = stepWorld(w, ev, opts);
+      const {{ world: w2, effect }} = stepWorld(w, ev, step);
       const ui2 = describeConnectionUi(w2.conn, {{ viewportWidth: 1440 }});
       // S1: healthy live session must NEVER degrade on switch/history/tick.
       if (w.healthy && !REAL_ERRORS.has(ev)) {{
@@ -600,6 +770,15 @@ function verifyFsm(opts = {{}}) {{
           record('S1_false_disconnect', {{
             ev, from: w.conn.status, to: w2.conn.status,
             bucket: w2.conn.durationBucket, banner: ui2.bannerText,
+          }});
+        }}
+      }}
+      // S2: missing (404/410) must NEVER upgrade an active retry/offline state.
+      if (ev === 'missing' && w.tr.phase === 'retry') {{
+        if (effect.connState !== null || w2.conn.status === 'live'
+          || w2.conn.status !== w.conn.status) {{
+          record('S2_missing_erased_retry', {{
+            phase: w.tr.phase, from: w.conn.status, to: w2.conn.status,
           }});
         }}
       }}
@@ -623,9 +802,9 @@ function verifyFsm(opts = {{}}) {{
           record('L2_missing_offline_banner', {{ ev, status: w2.conn.status }});
         }}
       }}
-      // L4: retry_fire must make progress out of retry phase.
-      if (ev === 'retry_fire' && w2.tr.phase === 'retry') {{
-        record('L4_retry_stuck', {{ phase: w2.tr.phase }});
+      // L4: retry_fire must advance the pending operation out of backoff.
+      if (ev === 'retry_fire' && w2.pending.startsWith('retry_')) {{
+        record('L4_retry_stuck', {{ pending: w2.pending }});
       }}
       const k = keyOf(w2);
       if (!visited.has(k)) {{
@@ -637,12 +816,13 @@ function verifyFsm(opts = {{}}) {{
   return {{ states: visited.size, edges, maxRecovery, violations }};
 }}
 
-const production = verifyFsm({{}});
+const production = verifyFsm();
 const mutants = {{
-  legacy_open_connecting: verifyFsm({{ legacyConnectingOnOpen: true }}),
-  legacy_missing_blank: verifyFsm({{ legacyBlankOnMissing: true }}),
-  muted_errors: verifyFsm({{ muteErrors: true }}),
-  no_retry: verifyFsm({{ noRetry: true }}),
+  legacy_open_connecting: verifyFsm(mutantStep('legacy_open_connecting')),
+  legacy_missing_live: verifyFsm(mutantStep('legacy_missing_live')),
+  legacy_missing_blank: verifyFsm(mutantStep('legacy_missing_blank')),
+  muted_errors: verifyFsm(mutantStep('muted_errors')),
+  no_retry: verifyFsm(mutantStep('no_retry')),
 }};
 process.stdout.write(JSON.stringify({{ production, mutants }}));
 """
@@ -662,6 +842,10 @@ def test_bfs_transport_connection_invariants_and_mutants() -> None:
         v["inv"] for v in mutants["legacy_open_connecting"]["violations"]
     }
     assert "S1_false_disconnect" in legacy_invs, mutants
+    missing_live_invs = {
+        v["inv"] for v in mutants["legacy_missing_live"]["violations"]
+    }
+    assert "S2_missing_erased_retry" in missing_live_invs, mutants
     missing_invs = {
         v["inv"] for v in mutants["legacy_missing_blank"]["violations"]
     }

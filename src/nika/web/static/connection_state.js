@@ -169,36 +169,35 @@ const MAX_SSE_RECONNECT_MS = 15000;
 
 // Session transport lifecycle (history load vs SSE liveness) shared by
 // ThreadSession and BFS proofs. Opening/loading a thread's history is NOT a
-// server disconnect: only transport failures (or cold boot) leave `live`.
+// server disconnect: `phase` stays `live` until a real transport failure, and
+// stays `retry` until SSE `open` confirms recovery.
 export function createTransportState() {
   return { phase: 'idle', historyFailures: 0, sseFailures: 0 };
 }
 
-export function stepTransport(state, event, opts = {}) {
+function resetTransportCounters(phase) {
+  return { phase, historyFailures: 0, sseFailures: 0 };
+}
+
+function keepSettledPhase(phase, fallback) {
+  return phase === 'live' || phase === 'retry' ? phase : fallback;
+}
+
+export function stepTransport(state, event) {
   const none = { connState: null, retry: null, exhaustedInitial: false, firstExhausted: false };
   switch (event?.type) {
     case 'open':
       return {
-        state: { phase: 'history', historyFailures: 0, sseFailures: 0 },
-        effect: {
-          ...none,
-          connState: opts.legacyConnectingOnOpen ? 'connecting…' : null,
-        },
+        state: resetTransportCounters(keepSettledPhase(state.phase, 'history')),
+        effect: none,
       };
     case 'history_ok':
       return {
-        state: {
-          phase: state.phase === 'live' ? 'live' : 'connecting',
-          historyFailures: 0,
-          sseFailures: 0,
-        },
+        state: resetTransportCounters(keepSettledPhase(state.phase, 'connecting')),
         effect: none,
       };
     case 'retry_fire':
-      return {
-        state: { ...state, phase: event.hasSeq ? 'connecting' : 'history' },
-        effect: none,
-      };
+      return { state, effect: none };
     case 'history_error': {
       const historyFailures = Math.min(state.historyFailures + 1, MAX_HISTORY_RETRIES + 2);
       const exhaustedInitial = !event.hasSeq && historyFailures > MAX_HISTORY_RETRIES;
@@ -206,15 +205,11 @@ export function stepTransport(state, event, opts = {}) {
       return {
         state: { ...state, phase: 'retry', historyFailures },
         effect: {
-          connState: opts.muteErrors
-            ? null
-            : (exhaustedInitial ? 'offline' : 'retry…'),
-          retry: opts.noRetry
-            ? null
-            : {
-                kind: event.hasSeq ? 'sse' : 'history',
-                delayMs: Math.min(MAX_HISTORY_RETRY_MS, RETRY_BASE_MS * 2 ** exp),
-              },
+          connState: exhaustedInitial ? 'offline' : 'retry…',
+          retry: {
+            kind: event.hasSeq ? 'sse' : 'history',
+            delayMs: Math.min(MAX_HISTORY_RETRY_MS, RETRY_BASE_MS * 2 ** exp),
+          },
           exhaustedInitial,
           firstExhausted: exhaustedInitial && historyFailures === MAX_HISTORY_RETRIES + 1,
         },
@@ -222,7 +217,7 @@ export function stepTransport(state, event, opts = {}) {
     }
     case 'sse_open':
       return {
-        state: { phase: 'live', historyFailures: 0, sseFailures: 0 },
+        state: resetTransportCounters('live'),
         effect: { ...none, connState: 'live' },
       };
     case 'sse_error':
@@ -233,27 +228,26 @@ export function stepTransport(state, event, opts = {}) {
         state: { ...state, phase: 'retry', sseFailures },
         effect: {
           ...none,
-          connState: opts.muteErrors ? null : 'retry…',
-          retry: opts.noRetry
-            ? null
-            : {
-                kind: 'sse',
-                delayMs: Math.min(MAX_SSE_RECONNECT_MS, RETRY_BASE_MS * 2 ** exp),
-              },
+          connState: 'retry…',
+          retry: {
+            kind: 'sse',
+            delayMs: Math.min(MAX_SSE_RECONNECT_MS, RETRY_BASE_MS * 2 ** exp),
+          },
         },
       };
     }
-    case 'missing':
-      // HTTP 404/410 proves the server is reachable; only the thread is gone.
+    case 'missing': {
+      // 404/410 stops SSE and retries for this thread. It proves reachability
+      // on cold boot (no failure yet), but must never erase an active
+      // retry/offline state or re-emit live when already live.
+      const settled = state.phase === 'live' || state.phase === 'retry';
       return {
-        state: { phase: 'idle', historyFailures: 0, sseFailures: 0 },
-        effect: { ...none, connState: opts.legacyBlankOnMissing ? '' : 'live' },
+        state: resetTransportCounters(settled ? state.phase : 'live'),
+        effect: { ...none, connState: settled ? null : 'live' },
       };
+    }
     case 'close':
-      return {
-        state: { phase: 'idle', historyFailures: 0, sseFailures: 0 },
-        effect: none,
-      };
+      return { state: resetTransportCounters(state.phase), effect: none };
     default:
       return { state, effect: none };
   }
