@@ -174,23 +174,36 @@ export class ThreadSession {
 
   scheduleHistoryRetry(ctx, message, isRetry) {
     // Keep the initial loading indicator steady across the first few retries;
-    // after that, unblock the feed and keep retrying with capped backoff so
-    // the session self-heals once the server recovers.
+    // after that, unblock the feed. Cold offline keeps retrying forever;
+    // already-loaded / stale revalidation shares the bounded retryFailures
+    // budget (<= MAX_HISTORY_RETRIES) and relies on SSE reconnect or the
+    // low-frequency activity poll to restart the cycle.
     this.retryFailures += 1;
+    const retryingRevalidation = (
+      this.lastSeq > 0 || this._isHistoryStale(ctx)
+    );
     const exhaustedInitial = (
       this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES
     );
-    if (exhaustedInitial) {
+    const exhaustedBounded = (
+      retryingRevalidation && this.retryFailures > MAX_HISTORY_RETRIES
+    );
+    if (exhaustedInitial || exhaustedBounded) {
       this._endLoading(ctx);
       ctx.handlers.onConnState('offline');
       if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
-        ctx.handlers.onError(message + '（将持续自动重连）');
+        ctx.handlers.onError(
+          message + (exhaustedBounded ? '（等待自动恢复）' : '（将持续自动重连）'),
+        );
       }
     } else {
       ctx.handlers.onConnState('retry…');
       if (!isRetry) {
         ctx.handlers.onError(message);
       }
+    }
+    if (exhaustedBounded) {
+      return;
     }
     const backoff = Math.min(Math.max(this.retryFailures - 1, 0), 5);
     const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
@@ -387,6 +400,14 @@ export class ThreadSession {
           // fresh backoff retry when none is pending. Successful refreshes
           // (not stale) drop the coalesced rerun entirely.
           this.revalidateHistory(ctx);
+          if (
+            this.reconnectTimer === null
+            && this.retryFailures > MAX_HISTORY_RETRIES
+          ) {
+            // Budget exhausted: surface offline and let the activity poll /
+            // SSE reconnect restart revalidation instead of dropping silently.
+            ctx.handlers.onConnState?.('offline');
+          }
         }
       }
     }

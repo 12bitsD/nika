@@ -1504,7 +1504,10 @@ export class ThreadNavigator {
                 serverLatest,
               );
             }
-            feed?.hooks?.onHistoryRendered?.(false);
+            feed?.hooks?.onHistoryRendered?.({
+              prepend: false,
+              preserveScroll: true,
+            });
             feed?.finishCacheCatchUp?.();
             return;
           }

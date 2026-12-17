@@ -8,21 +8,29 @@ import {
 const rewindNotices = new Map();
 const rewindWiredFeeds = new WeakSet();
 
-function queueRewindNotice(tk, text) {
+function queueRewindNotice(tk, text, gen = 0) {
   if (!tk || !text) return;
   const list = rewindNotices.get(tk) || [];
-  list.push(text);
+  list.push({ text, gen: Number(gen) || 0 });
   rewindNotices.set(tk, list);
 }
 
-function flushRewindNotices(app) {
+function flushRewindNotices(app, { force = false } = {}) {
   const tk = app.nav?.curThread || '';
   const list = tk ? rewindNotices.get(tk) : null;
   if (!list || !list.length) return;
-  rewindNotices.delete(tk);
-  for (const text of list) {
+  const curGen = Number(app.session?.generation) || 0;
+  const ready = [];
+  const rest = [];
+  for (const entry of list) {
+    if (force || entry.gen <= curGen) ready.push(entry);
+    else rest.push(entry);
+  }
+  if (rest.length) rewindNotices.set(tk, rest);
+  else rewindNotices.delete(tk);
+  for (const entry of ready) {
     app.feed?.appendSystem?.(
-      text,
+      entry.text,
       app.agentBar?.activeSessionId?.() || '',
       'main',
     );
@@ -117,23 +125,33 @@ export function createComposerHooks(app) {
     onRewind: ({ threadKey, text, active = true }) => {
       const tk = threadKey || app.nav?.curThread || '';
       if (tk) app.session?.cache?.invalidate?.(tk);
-      if (tk && text) queueRewindNotice(tk, text);
       if (app.feed && !rewindWiredFeeds.has(app.feed)) {
         rewindWiredFeeds.add(app.feed);
         const hooks = app.feed.hooks || (app.feed.hooks = {});
         const prev = hooks.onHistoryRendered;
-        hooks.onHistoryRendered = (flag, info) => {
-          prev?.(flag, info);
-          // info.prepend distinguishes loadEarlier prepends from in-place
-          // refreshes (which also pass preserveScroll=true).
-          const isPrepend = info && typeof info === 'object'
-            ? Boolean(info.prepend)
-            : Boolean(flag);
-          if (!isPrepend) flushRewindNotices(app);
+        hooks.onHistoryRendered = (info = {}) => {
+          prev?.(info);
+          // prepend distinguishes loadEarlier pages from in-place refreshes
+          // (which also pass preserveScroll=true).
+          if (!info || !info.prepend) flushRewindNotices(app);
         };
       }
-      if (active && tk && tk === app.nav?.curThread) {
-        void app.nav?.reloadCurrent?.();
+      const reload = active && tk && tk === app.nav?.curThread
+        ? app.nav?.reloadCurrent?.()
+        : null;
+      const gen = Number(app.session?.generation) || 0;
+      if (tk && text) queueRewindNotice(tk, text, gen);
+      if (reload) {
+        void Promise.resolve(reload).finally(() => {
+          // 404/410 / retired-snapshot paths never call onHistoryRendered:
+          // flush once reload settles and the session is no longer stale.
+          if (
+            app.nav?.curThread === tk
+            && !app.session?.isHistoryStale?.()
+          ) {
+            flushRewindNotices(app);
+          }
+        });
       }
     },
   };

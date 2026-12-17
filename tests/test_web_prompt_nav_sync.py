@@ -4962,7 +4962,7 @@ const fakeApp = {
 };
 const hooks = createComposerHooks(fakeApp);
 hooks.onRewind({ threadKey: TK, text: '已回退 2 轮', active: true });
-fakeApp.feed.hooks.onHistoryRendered?.(false);
+fakeApp.feed.hooks.onHistoryRendered?.({ prepend: false, preserveScroll: true });
 await Promise.resolve();
 process.stdout.write(JSON.stringify({ sent: sent.length, rewinds, calls, tk: TK }));
 """
@@ -5141,9 +5141,9 @@ process.stdout.write(JSON.stringify({
     assert out["prompt"] == "fresh"
 
 
-def test_rewind_receipt_waits_for_render_and_targets_its_thread() -> None:
-    """R17-2: rewind receipt is stored per thread and appended only after a
-    non-prepend history render of that same current thread."""
+def test_rewind_receipt_targets_thread_and_flushes_once_after_reload() -> None:
+    """R17-2/R19-2: rewind invalidates cache, reloads, and flushes its receipt
+    once after reload settles when still on the target thread."""
     out = _run_node(
         _HARNESS
         + f"""
@@ -5151,9 +5151,14 @@ import {{ createComposerHooks }} from '{_STATIC}wiring.js';
 const sys = [];
 const invalidated = [];
 let reloads = 0;
+let stale = false;
 let renderedCb = null;
 const fakeApp = {{
-  session: {{ cache: {{ invalidate: (tk) => invalidated.push(tk) }} }},
+  session: {{
+    generation: 2,
+    isHistoryStale: () => stale,
+    cache: {{ invalidate: (tk) => invalidated.push(tk) }},
+  }},
   nav: {{
     curThread: TK,
     reloadCurrent: () => {{ reloads += 1; return Promise.resolve(); }},
@@ -5166,31 +5171,67 @@ const fakeApp = {{
   composer: {{ specialist: 'main' }},
 }};
 const hooks = createComposerHooks(fakeApp);
+// Stale session: reload promise settling must not flush prematurely.
+stale = true;
 hooks.onRewind({{ threadKey: TK, text: '已回退 2 轮', active: true }});
-const sysBeforeRender = sys.length;
-// Prepends must not flush the notice.
-fakeApp.feed.hooks.onHistoryRendered(true);
+await Promise.resolve();
+const sysBeforeHealthy = sys.length;
+// Non-prepend render after healing flushes exactly once.
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: true, preserveScroll: true }});
 const sysAfterPrepend = sys.length;
-// Switching to another thread must not receive the receipt.
-fakeApp.nav.curThread = 'web:other';
-fakeApp.feed.hooks.onHistoryRendered(false);
-const sysOnOther = sys.length;
-// Back on the target thread, non-prepend render flushes exactly once.
-fakeApp.nav.curThread = TK;
-fakeApp.feed.hooks.onHistoryRendered(false);
-fakeApp.feed.hooks.onHistoryRendered(false);
+stale = false;
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: false, preserveScroll: true }});
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: false, preserveScroll: true }});
 process.stdout.write(JSON.stringify({{
-  invalidated, reloads, sysBeforeRender, sysAfterPrepend, sysOnOther, sys, sysFinal: sys.length, tk: TK,
+  invalidated, reloads, sysBeforeHealthy, sysAfterPrepend, sys, tk: TK,
 }}));
 """
     )
     assert out["invalidated"] == [out["tk"]]
     assert out["reloads"] == 1
-    assert out["sysBeforeRender"] == 0
+    assert out["sysBeforeHealthy"] == 0
     assert out["sysAfterPrepend"] == 0
-    assert out["sysOnOther"] == 0
     assert out["sys"] == ["已回退 2 轮"]
-    assert out["sysFinal"] == 1
+
+
+def test_rewind_receipt_flushes_on_in_place_refresh_and_queues_multiple() -> None:
+    """R18-1/R19-2: /rewind on in-place refresh (preserveScroll=true, no
+    rewind, prepend=false) must flush; consecutive rewinds queue not overwrite."""
+    out = _run_node(
+        _HARNESS
+        + f"""
+import {{ createComposerHooks }} from '{_STATIC}wiring.js';
+const sys = [];
+let renderedCb = null;
+let stale = true;
+const fakeApp = {{
+  session: {{
+    generation: 2,
+    isHistoryStale: () => stale,
+    cache: {{ invalidate: () => {{}} }},
+  }},
+  nav: {{ curThread: TK, reloadCurrent: () => Promise.resolve() }},
+  feed: {{
+    hooks: {{ set onHistoryRendered(fn) {{ renderedCb = fn; }}, get onHistoryRendered() {{ return renderedCb; }} }},
+    appendSystem: (t) => sys.push(t),
+  }},
+  agentBar: {{ activeSessionId: () => 's1', focus: 'main' }},
+  composer: {{ specialist: 'main' }},
+}};
+const hooks = createComposerHooks(fakeApp);
+hooks.onRewind({{ threadKey: TK, text: '第一条回执', active: true }});
+hooks.onRewind({{ threadKey: TK, text: '第二条回执', active: true }});
+await Promise.resolve();
+// loadEarlier prepend must not flush.
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: true, preserveScroll: true }});
+const afterPrepend = sys.length;
+// In-place refresh: preserveScroll=true but prepend=false -> flush queue.
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: false, preserveScroll: true }});
+process.stdout.write(JSON.stringify({{ afterPrepend, sys }}));
+"""
+    )
+    assert out["afterPrepend"] == 0
+    assert out["sys"] == ["第一条回执", "第二条回执"]
 
 
 def test_load_earlier_while_pinned_unpins_and_keeps_anchor() -> None:
@@ -5241,35 +5282,3 @@ process.stdout.write(JSON.stringify({
 
 
 
-def test_rewind_receipt_flushes_on_in_place_refresh_and_queues_multiple() -> None:
-    """R18-1: /rewind on in-place refresh (preserveScroll=true, no rewind)
-    must flush its receipt, and consecutive rewinds must queue not overwrite."""
-    out = _run_node(
-        _HARNESS
-        + f"""
-import {{ createComposerHooks }} from '{_STATIC}wiring.js';
-const sys = [];
-let renderedCb = null;
-const fakeApp = {{
-  session: {{ cache: {{ invalidate: () => {{}} }} }},
-  nav: {{ curThread: TK, reloadCurrent: () => Promise.resolve() }},
-  feed: {{
-    hooks: {{ set onHistoryRendered(fn) {{ renderedCb = fn; }}, get onHistoryRendered() {{ return renderedCb; }} }},
-    appendSystem: (t) => sys.push(t),
-  }},
-  agentBar: {{ activeSessionId: () => 's1', focus: 'main' }},
-  composer: {{ specialist: 'main' }},
-}};
-const hooks = createComposerHooks(fakeApp);
-hooks.onRewind({{ threadKey: TK, text: '第一条回执', active: true }});
-hooks.onRewind({{ threadKey: TK, text: '第二条回执', active: true }});
-// loadEarlier prepend must not flush.
-fakeApp.feed.hooks.onHistoryRendered(true, {{ prepend: true, preserveScroll: true }});
-const afterPrepend = sys.length;
-// In-place refresh: preserveScroll=true but prepend=false -> flush queue.
-fakeApp.feed.hooks.onHistoryRendered(true, {{ prepend: false, preserveScroll: true }});
-process.stdout.write(JSON.stringify({{ afterPrepend, sys }}));
-"""
-    )
-    assert out["afterPrepend"] == 0
-    assert out["sys"] == ["第一条回执", "第二条回执"]

@@ -1589,7 +1589,7 @@ export class FeedView {
     }
     try {
       this.syncRunning();
-      this.hooks.onHistoryRendered?.(Boolean(preserveScroll), {
+      this.hooks.onHistoryRendered?.({
         prepend: Boolean(prepend),
         preserveScroll: Boolean(preserveScroll),
       });
@@ -1880,7 +1880,7 @@ export class FeedView {
       } else if (snap) {
         this.scroller.restoreAnchor(snap, { settle: false });
       }
-      this.hooks.onHistoryRendered?.(true, {
+      this.hooks.onHistoryRendered?.({
         prepend: false,
         preserveScroll: true,
       });
