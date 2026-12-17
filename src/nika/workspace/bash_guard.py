@@ -11,6 +11,7 @@ from nika.contracts import ApprovalScope
 from nika.core.shell_lex import (
     GIT_VALUE_FLAGS,
     command_basename,
+    command_substitutions,
     iter_shell_segments,
     iter_write_redirections,
     split_command_argv,
@@ -355,6 +356,275 @@ def protected_specialists_reason(
             f"Protected specialist directory '{hit}' cannot be modified via bash"
         )
     return ""
+
+
+
+
+_PURE_READONLY_COMMANDS = frozenset(
+    {
+        "ls",
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "pwd",
+        "tree",
+        "stat",
+        "file",
+        "du",
+        "df",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "basename",
+        "dirname",
+        "realpath",
+        "readlink",
+        "nl",
+        "cut",
+        "tr",
+        "uniq",
+        "sort",
+        "column",
+        "rg",
+        "grep",
+        "git",
+        "pytest",
+        "find",
+        "jq",
+    }
+)
+_FLAG_DENY_RULES: dict[str, tuple[str, ...]] = {
+    "rg": ("--pre", "--pre-glob", "--hostname-bin"),
+    "head": ("-f", "-F", "--follow", "--pid", "--retry"),
+    "tail": ("-f", "-F", "--follow", "--pid", "--retry"),
+    "sort": ("-o", "--output"),
+    "tree": ("-o",),
+    "du": ("--files0-from",),
+    "file": ("-f", "--files-from", "-C", "--compile", "-m", "--magic-file"),
+    "find": (
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+        "-H",
+        "-L",
+        "-follow",
+    ),
+}
+_GIT_READONLY_SUBS = frozenset(
+    {
+        "status",
+        "log",
+        "diff",
+        "show",
+        "rev-parse",
+        "ls-files",
+        "ls-tree",
+        "describe",
+        "shortlog",
+        "blame",
+        "grep",
+        "cat-file",
+        "branch",
+        "remote",
+    }
+)
+_GIT_VALUE_GLOBAL = frozenset(
+    {"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix"}
+)
+_GIT_DENY_GLOBAL = frozenset(
+    {"-c", "--config-env", "--exec-path", "--upload-pack"}
+)
+_GIT_WRITE_FLAGS = (
+    "--output",
+    "--ext-diff",
+    "--textconv",
+    "--no-index",
+)
+_GIT_BRANCH_WRITE_FLAGS = frozenset(
+    {
+        "-d",
+        "-D",
+        "-m",
+        "-M",
+        "-c",
+        "-C",
+        "-f",
+        "-u",
+        "--delete",
+        "--move",
+        "--copy",
+        "--edit-description",
+        "--set-upstream-to",
+        "--unset-upstream",
+        "--track",
+        "--no-track",
+        "--create-reflog",
+        "--force",
+    }
+)
+_SHELL_OPERATORS = frozenset({"&", "(", ")", "|&", ";;", ";&"})
+
+
+def _flag_present(args: Sequence[str], flags: Sequence[str]) -> bool:
+    for arg in args:
+        if arg == "--":
+            break
+        if _arg_matches_flag(arg, flags):
+            return True
+    return False
+
+
+def _arg_matches_flag(arg: str, flags: Sequence[str]) -> bool:
+    for flag in flags:
+        if arg == flag or arg.startswith(flag + "="):
+            return True
+        if (
+            len(flag) == 2
+            and flag.startswith("-")
+            and arg.startswith("-")
+            and not arg.startswith("--")
+            and flag[1] in arg[1:]
+        ):
+            return True
+    return False
+
+
+def _shell_tokens(command: str) -> list[str] | None:
+    import shlex
+
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=";&|<>()\n")
+        lex.whitespace_split = True
+        lex.commenters = "#"
+        return list(lex)
+    except ValueError:
+        return None
+
+
+def _has_shell_meta(command: str) -> bool:
+    tokens = _shell_tokens(command)
+    if tokens is None:
+        return True
+    for token in tokens:
+        if any(ch in token for ch in "<>"):
+            return True
+        if token in _SHELL_OPERATORS:
+            return True
+    return False
+
+
+def _strip_git_globals(
+    args: Sequence[str],
+) -> tuple[str, list[str]] | None:
+    idx = 0
+    while idx < len(args):
+        arg = args[idx]
+        if arg == "--":
+            idx += 1
+            break
+        if arg in _GIT_DENY_GLOBAL:
+            return None
+        if arg in _GIT_VALUE_GLOBAL:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            return None
+        break
+    if idx >= len(args):
+        return None
+    return args[idx], list(args[idx + 1 :])
+
+
+def _git_branch_readonly(rest: Sequence[str]) -> bool:
+    for arg in rest:
+        if not arg.startswith("-"):
+            continue
+        if arg in _GIT_BRANCH_WRITE_FLAGS or arg.startswith(
+            "--set-upstream-to="
+        ):
+            return False
+    positional = [arg for arg in rest if not arg.startswith("-")]
+    return not positional or "-l" in rest or "--list" in rest
+
+
+def _git_remote_readonly(rest: Sequence[str]) -> bool:
+    if not rest:
+        return True
+    if all(arg in {"-v", "--verbose"} for arg in rest):
+        return True
+    return rest[0] in {"show", "get-url"} and len(rest) <= 3
+
+
+def _git_sub_readonly(sub: str, rest: Sequence[str]) -> bool:
+    if sub not in _GIT_READONLY_SUBS:
+        return False
+    if _flag_present(rest, _GIT_WRITE_FLAGS):
+        return False
+    if sub == "branch":
+        return _git_branch_readonly(rest)
+    if sub == "remote":
+        return _git_remote_readonly(rest)
+    return True
+
+
+def _readonly_git(args: Sequence[str]) -> bool:
+    parsed = _strip_git_globals(args)
+    if parsed is None:
+        return False
+    sub, rest = parsed
+    return _git_sub_readonly(sub, rest)
+
+
+def _is_assignment_token(token: str) -> bool:
+    if token.startswith("-") or "=" not in token:
+        return False
+    head, _, _ = token.partition("=")
+    if not head or "/" in head:
+        return False
+    if not (head[0].isalpha() or head[0] == "_"):
+        return False
+    return head.replace("_", "a").isalnum()
+
+
+def _readonly_argv(argv: Sequence[str]) -> bool:
+    if not argv or _is_assignment_token(argv[0]):
+        return False
+    name = command_basename(argv[0])
+    if name not in _PURE_READONLY_COMMANDS:
+        return False
+    args = list(argv[1:])
+    if name == "git":
+        return _readonly_git(args)
+    if name == "pytest":
+        return "--collect-only" in args
+    deny = _FLAG_DENY_RULES.get(name)
+    return deny is None or not _flag_present(args, deny)
+
+
+def is_pure_readonly_bash(command: str) -> bool:
+    """Conservative fail-closed check for read-only shell commands.
+
+    Allows only compound commands made entirely of allowlisted read-only
+    commands with no redirections, no command substitutions, no shell
+    wrappers/assignments, and no write-capable options. Unknown commands,
+    interpreters, or parse failures return False.
+    """
+    if not command or "\x00" in command:
+        return False
+    if any(sub.strip() for sub in command_substitutions(command)):
+        return False
+    if list(iter_write_redirections(command)) or _has_shell_meta(command):
+        return False
+    commands = split_command_argv(command)
+    return bool(commands) and all(_readonly_argv(argv) for argv in commands)
 
 
 def register_bash_guard(

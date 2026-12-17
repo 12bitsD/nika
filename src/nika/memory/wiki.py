@@ -30,7 +30,7 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.contracts import SpecialistId, TaskKind
+from nika.contracts import TaskKind
 from nika.core.doc_lint import format_doc_lint_notice, lint_document_markdown
 from nika.core.markdown_sections import h2_outline
 from nika.core.tool_actions import ActionSchema, ActionSpec
@@ -39,9 +39,10 @@ from nika.workspace.workspace import (
     HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD,
 )
 from nika.workspace.workspace import (
+    ReadScope,
     _session_explicit_workspace,
     resolve_dir_nofollow,
-    resolve_read_path,
+    resolve_read_scope,
     resolve_write_path,
     walk_safe_files,
 )
@@ -169,7 +170,7 @@ def _search_repos(mount: WikiMount, repo_filter: str, query: str) -> Completed:
     terms = [t.lower() for t in query.split() if t]
     if not terms:
         return Completed("query must be non-empty", is_error=True)
-    repos = mount.repo_map()
+    repos = ReadScope(roots=(), wiki_repos=mount.repo_map()).wiki_repos
     if repo_filter == "all":
         selected = list(repos.items())
     elif repo_filter in repos:
@@ -763,11 +764,9 @@ def _read_target_path(
     raw_path: str, repos: Mapping[str, Path], extra_roots: Sequence[Path]
 ) -> Path:
     """Resolve '<repo>:<rel>' or filesystem path against allowed read roots."""
-    if ":" in raw_path:
-        prefix, rel = raw_path.split(":", 1)
-        if prefix in repos:
-            return resolve_read_path(rel.lstrip("/"), (repos[prefix],))
-    return resolve_read_path(raw_path, (*repos.values(), *extra_roots))
+    scope = ReadScope(roots=tuple(extra_roots), wiki_repos=repos)
+    target, _ = scope.resolve(raw_path)
+    return target
 
 
 def _list_dir_direct(target: Path, *, root: Path | None = None) -> str | None:
@@ -974,15 +973,6 @@ def _optional_int(args: Mapping[str, Any], key: str) -> int | None:
     return int(val) if val is not None else None
 
 
-def _matching_read_root(target: Path, roots: Sequence[Path]) -> Path | None:
-    matches = [
-        resolved
-        for resolved in (r.expanduser().resolve() for r in roots)
-        if target == resolved or resolved in target.parents
-    ]
-    return max(matches, key=lambda r: len(r.parts)) if matches else None
-
-
 def _make_read_handler(
     runtime: NikaToolRuntime,
     *,
@@ -994,33 +984,17 @@ def _make_read_handler(
         args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
         raw_path = str(args["path"])
-        ident = runtime.get_identity(ctx.session_id)
+        mount = getattr(runtime, "workspace_mount", None)
+        scope = await resolve_read_scope(
+            runtime,
+            ctx.session_id,
+            mount=mount,
+            read_roots=read_roots,
+            scratch_roots=scratch_roots,
+            wiki_repos=wiki_repos,
+        )
         try:
-            if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
-                if ":" in raw_path and not raw_path.startswith("/"):
-                    return Completed(
-                        "top_talent read is limited to scratch directories",
-                        is_error=True,
-                    )
-                target = resolve_read_path(raw_path, scratch_roots)
-                allowed_root = _matching_read_root(target, scratch_roots)
-            else:
-                mount = getattr(runtime, "workspace_mount", None)
-                ws_roots: Sequence[Path] = getattr(mount, "roots", ()) or tuple(
-                    r for r in read_roots if r not in scratch_roots
-                )
-                ws = await _session_explicit_workspace(
-                    runtime, ctx.session_id, ws_roots
-                )
-                extra = (ws, *read_roots) if ws is not None else read_roots
-                target = _read_target_path(raw_path, wiki_repos, extra)
-                prefix = raw_path.split(":", 1)[0] if ":" in raw_path else ""
-                candidates: Sequence[Path] = (
-                    (wiki_repos[prefix],)
-                    if prefix in wiki_repos
-                    else (*wiki_repos.values(), *extra)
-                )
-                allowed_root = _matching_read_root(target, candidates)
+            target, allowed_root = scope.resolve(raw_path)
         except PermissionError as exc:
             return Completed(str(exc), is_error=True)
         return Completed(

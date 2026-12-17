@@ -26,7 +26,7 @@ import uuid
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -101,6 +101,69 @@ class WorkspaceMount:
     roots: tuple[Path, ...]
     scratch_roots: tuple[Path, ...] = ()
     denied_write_roots: tuple[Path, ...] = ()
+    wiki_repos: Mapping[str, Path] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ReadScope:
+    """Unified read-only root set shared by read, grep, and wiki search."""
+
+    roots: tuple[Path, ...]
+    wiki_repos: Mapping[str, Path] = field(default_factory=dict)
+    restrict_scratch_only: bool = False
+
+    def allowed_roots(self) -> tuple[Path, ...]:
+        resolved_roots = [
+            r.expanduser().resolve()
+            for r in (
+                self.roots
+                if self.restrict_scratch_only
+                else (*self.roots, *self.wiki_repos.values())
+            )
+        ]
+        deduped: list[Path] = []
+        for root in resolved_roots:
+            if root not in deduped:
+                deduped.append(root)
+        return tuple(deduped)
+
+    def resolve(self, raw_path: str) -> tuple[Path, Path | None]:
+        if self.restrict_scratch_only:
+            if ":" in raw_path and not raw_path.startswith("/"):
+                raise PermissionError(
+                    tool_error(
+                        "PATH_OUTSIDE_ROOTS",
+                        "top_talent read is limited to scratch directories",
+                        fields=[_roots_field(self.allowed_roots())],
+                        hint="top_talent 仅可读 scratch 目录",
+                    )
+                )
+            target = resolve_read_path(raw_path, self.roots)
+            return target, _matching_root(target, self.roots)
+        wiki_map = {
+            str(name): path.expanduser().resolve()
+            for name, path in self.wiki_repos.items()
+        }
+        if ":" in raw_path:
+            prefix, rel = raw_path.split(":", 1)
+            if prefix in wiki_map:
+                root = wiki_map[prefix]
+                target = resolve_read_path(rel.lstrip("/"), (root,))
+                return target, root
+        allowed = self.allowed_roots()
+        target = resolve_read_path(raw_path, allowed)
+        return target, _matching_root(target, allowed)
+
+
+def _matching_root(
+    target: Path, roots: Sequence[Path]
+) -> Path | None:
+    matches = [
+        r
+        for r in (root.expanduser().resolve() for root in roots)
+        if target == r or r in target.parents
+    ]
+    return max(matches, key=lambda r: len(r.parts)) if matches else None
 
 
 @dataclass(frozen=True)
@@ -128,6 +191,31 @@ def _sanitize_env(base_env: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in base_env.items() if not _is_secret_env_key(k)}
 
 
+def _refine_bash_readonly(
+    spec: ToolSpec, args: Mapping[str, Any]
+) -> ToolSpec:
+    """Downgrade provably read-only local bash commands to PARALLEL/READ_ONLY."""
+    from .bash_guard import is_pure_readonly_bash
+
+    if (
+        spec.mode == ToolExecutionMode.PARALLEL
+        and spec.effect == ToolEffect.READ_ONLY
+    ):
+        return spec
+    if str(args.get("detach") or "").strip().lower() in {"1", "true"}:
+        return spec
+    device = str(args.get("device") or "").strip()
+    if device and device != "local":
+        return spec
+    if not is_pure_readonly_bash(str(args.get("command") or "")):
+        return spec
+    return replace(
+        spec,
+        mode=ToolExecutionMode.PARALLEL,
+        effect=ToolEffect.READ_ONLY,
+    )
+
+
 def _session_worktree(runtime: NikaToolRuntime, session_id: str) -> Any | None:
     lookup = getattr(runtime, "session_worktree", None)
     return lookup(session_id) if callable(lookup) else None
@@ -144,6 +232,68 @@ def _allowed_roots_for(
     prefix = (wt.path,) if wt is not None else ()
     combined = (*prefix, *mount.roots, *mount.scratch_roots)
     return tuple(r.expanduser().resolve() for r in combined)
+
+
+def _resolved_roots(roots: Sequence[Path]) -> tuple[Path, ...]:
+    return tuple(r.expanduser().resolve() for r in roots)
+
+
+def _merged_wiki_repos(
+    mount: WorkspaceMount | None, wiki_repos: Mapping[str, Path] | None
+) -> dict[str, Path]:
+    repos = dict(wiki_repos or {})
+    if mount is not None and mount.wiki_repos:
+        return {**repos, **mount.wiki_repos}
+    return repos
+
+
+async def _scope_roots_for(
+    runtime: NikaToolRuntime,
+    session_id: str,
+    mount: WorkspaceMount | None,
+    read_roots: Sequence[Path],
+    scratch_roots: Sequence[Path],
+    ledger: Any | None,
+) -> tuple[Path, ...]:
+    if mount is not None:
+        roots = _allowed_roots_for(runtime, session_id, mount)
+        if _session_worktree(runtime, session_id) is not None:
+            return roots
+        ws_roots: Sequence[Path] = mount.roots
+    else:
+        roots = _resolved_roots(read_roots)
+        scratch_set = set(_resolved_roots(scratch_roots))
+        ws_roots = tuple(r for r in roots if r not in scratch_set) or roots
+    ws = await _session_explicit_workspace(
+        runtime, session_id, ws_roots, ledger
+    )
+    if ws is not None and ws not in roots:
+        return (ws, *roots)
+    return roots
+
+
+async def resolve_read_scope(
+    runtime: NikaToolRuntime,
+    session_id: str,
+    *,
+    mount: WorkspaceMount | None = None,
+    read_roots: Sequence[Path] = (),
+    scratch_roots: Sequence[Path] = (),
+    wiki_repos: Mapping[str, Path] | None = None,
+    ledger: Any | None = None,
+) -> ReadScope:
+    """Build the unified read scope for read / grep / wiki search."""
+    ident = runtime.get_identity(session_id)
+    repos = _merged_wiki_repos(mount, wiki_repos)
+    if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
+        scratch = mount.scratch_roots if mount is not None else scratch_roots
+        return ReadScope(
+            roots=_resolved_roots(scratch), restrict_scratch_only=True
+        )
+    roots = await _scope_roots_for(
+        runtime, session_id, mount, read_roots, scratch_roots, ledger
+    )
+    return ReadScope(roots=roots, wiki_repos=repos)
 
 
 async def _session_route(
@@ -1714,10 +1864,16 @@ class _WorkspaceToolSet:
             return Completed(
                 "offset, limit, and context must be >= 0", is_error=True
             )
-        roots = await self._tool_roots(ctx.session_id)
+        scope = await resolve_read_scope(
+            self._runtime,
+            ctx.session_id,
+            mount=self._mount,
+            ledger=self._ledger,
+        )
+        roots = scope.allowed_roots()
         raw_p = str(args.get("path") or "") or (str(roots[0]) if roots else "")
         try:
-            target = resolve_read_path(raw_p, roots)
+            target, _ = scope.resolve(raw_p)
         except PermissionError as exc:
             return Completed(str(exc), is_error=True)
         return await asyncio.to_thread(
@@ -2036,4 +2192,9 @@ def register_workspace_tools(
     runtime.register(WRITE_SPEC, toolset.write, roles=fs_roles)
     runtime.register(EDIT_SPEC, toolset.edit, roles=fs_roles)
     runtime.register(GREP_SPEC, toolset.grep, roles=read_roles)
-    runtime.register(BASH_SPEC, toolset.bash, roles=read_roles)
+    runtime.register(
+        BASH_SPEC,
+        toolset.bash,
+        roles=read_roles,
+        refiner=_refine_bash_readonly,
+    )

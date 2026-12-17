@@ -1012,6 +1012,18 @@ class OutermostToolRuntime:
             None,
         )
 
+    def _keep_in_plan_mode(
+        self, spec: ToolSpec, orchestration: frozenset[str]
+    ) -> bool:
+        if spec.effect == ToolEffect.READ_ONLY:
+            return True
+        if spec.name in orchestration:
+            return True
+        if spec.name == "bash":
+            return True
+        actions = self._parent.action_schemas()
+        return spec.name in actions and self._parent.has_refiner(spec.name)
+
     def _rebuild_routing(self) -> None:
         catalog: list[ToolSpec] = []
         specs: dict[str, ToolSpec] = {}
@@ -1021,20 +1033,20 @@ class OutermostToolRuntime:
             self._parent.plan_taint_for_task
             and self._parent.plan_taint_for_task(self._identity.task_id)
         )
-        plan_orchestration = (
-            "submit_plan",
-            "report_task",
-            "consult_peer",
-            "dispatch_task",
-            "message_peer",
+        plan_orchestration = frozenset(
+            {
+                "submit_plan",
+                "report_task",
+                "consult_peer",
+                "dispatch_task",
+                "message_peer",
+            }
         )
         managed = () if plan_tainted else self._managed
         for runtime in (self._inner, *managed):
             for spec in runtime.catalog():
-                if (
-                    plan_tainted
-                    and spec.effect != ToolEffect.READ_ONLY
-                    and spec.name not in plan_orchestration
+                if plan_tainted and not self._keep_in_plan_mode(
+                    spec, plan_orchestration
                 ):
                     continue
                 if runtime is self._inner and spec.name == "read_tool_result":
