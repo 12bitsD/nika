@@ -1422,6 +1422,20 @@ class NikaLedger:
             )
         )
 
+    async def update_local_job_token(
+        self, job_id: str, started_token: str
+    ) -> None:
+        """Backfill a missing started_token once the process group is seen."""
+        if not started_token:
+            return
+        await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE local_jobs SET started_token = ? "
+                "WHERE job_id = ? AND started_token = ''",
+                (started_token, job_id),
+            )
+        )
+
     async def append_local_job_pgids(
         self, job_id: str, entries: Sequence[Mapping[str, Any]]
     ) -> None:

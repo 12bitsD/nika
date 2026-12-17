@@ -7,7 +7,6 @@ import logging
 import os
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 from collections.abc import (
@@ -221,27 +220,34 @@ def _run_ps(args: Sequence[str]) -> list[str]:
     return proc.stdout.splitlines()
 
 
+def _leader_lstart_tokens(pgid: int) -> set[str]:
+    out: set[str] = set()
+    for ln in _run_ps(["-o", "stat=,lstart=", "-p", str(pgid)]):
+        stat, _, lstart = ln.strip().partition(" ")
+        if lstart.strip() and not stat.startswith("Z"):
+            out.add(lstart.strip())
+    return out
+
+
+def _table_lstart_tokens(pgid: int) -> set[str]:
+    out: set[str] = set()
+    for ln in _run_ps(["-axo", "pgid=,stat=,lstart="]):
+        parts = ln.strip().split(None, 2)
+        if len(parts) < 3 or not parts[0].isdigit():
+            continue
+        if int(parts[0]) == pgid and not parts[1].startswith("Z"):
+            out.add(parts[2].strip())
+    return out
+
+
 def posix_group_start_tokens(pgid: int) -> set[str]:
     """Return LC_ALL=C lstart tokens for non-zombie processes in pgid."""
     if os.name == "nt" or pgid <= 1:
         return set()
-
-    def _tokens(lines: Sequence[str]) -> set[str]:
-        out: set[str] = set()
-        for ln in lines:
-            stat, _, lstart = ln.strip().partition(" ")
-            if lstart.strip() and not stat.startswith("Z"):
-                out.add(lstart.strip())
-        return out
-
-    leader = _tokens(_run_ps(["-o", "stat=,lstart=", "-p", str(pgid)]))
-    if leader:
-        return leader
-    flag = "-g" if sys.platform == "darwin" else "--pgid"
-    return _tokens(_run_ps([flag, str(pgid), "-o", "stat=,lstart="]))
+    return _leader_lstart_tokens(pgid) or _table_lstart_tokens(pgid)
 
 
-def _posix_group_exists(pgid: int) -> bool:
+def posix_group_exists(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -255,7 +261,7 @@ def posix_group_alive(pgid: int, started_token: str) -> bool:
     """True iff pgid exists and a non-empty started_token matches its lstart."""
     if os.name == "nt" or pgid <= 1 or not started_token:
         return False
-    if not _posix_group_exists(pgid):
+    if not posix_group_exists(pgid):
         return False
     return started_token in posix_group_start_tokens(pgid)
 

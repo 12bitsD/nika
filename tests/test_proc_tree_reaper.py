@@ -8,7 +8,7 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 
@@ -610,15 +610,19 @@ async def test_empty_started_token_does_not_kill_recycled_pgid(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    dead = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "pass", start_new_session=True
+    )
+    await dead.wait()
     try:
-        for jid, kind in (
-            ("job_fg_empty", "foreground"),
-            ("job_det_empty", "detached"),
+        for jid, kind, pid in (
+            ("job_fg_empty", "foreground", bystander.pid),
+            ("job_det_dead_empty", "detached", dead.pid),
         ):
             await ledger.insert_local_job(
                 {
                     "job_id": jid,
-                    "pgid": bystander.pid,
+                    "pgid": pid,
                     "status": "running",
                     "command": "sleep 60",
                     "cwd": str(tmp_path),
@@ -634,16 +638,118 @@ async def test_empty_started_token_does_not_kill_recycled_pgid(
             )
         await manager.reconcile()
         await manager.kill("job_fg_empty")
-        await manager.kill("job_det_empty")
         assert _pid_running(bystander.pid), (
-            "empty started_token must never authorize killing a PGID"
+            "foreground empty started_token must never authorize killing"
         )
-        for jid in ("job_fg_empty", "job_det_empty"):
+        for jid in ("job_fg_empty", "job_det_dead_empty"):
             rec = await manager.get(jid)
             assert rec is not None and rec.status == "lost"
     finally:
         _cleanup_pids([bystander.pid])
         await bystander.wait()
+        await manager.close()
+        await ledger.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
+async def test_posix_group_start_tokens_uses_full_table_after_leader_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika import proc as proc_mod
+
+    pid_file = tmp_path / "orphan_sleep.pid"
+    leader = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-c",
+        f"sleep 60 &\necho $! > {pid_file}\nexit 0",
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pgid = leader.pid
+    await leader.wait()
+    try:
+        child_pid = await _read_pid_file(pid_file)
+        assert child_pid is not None
+        assert _pid_running(child_pid)
+        assert not _pid_running(pgid), "leader must have exited"
+
+        real_run_ps = proc_mod._run_ps
+
+        def _no_scoped_group_ps(args: Sequence[str]) -> list[str]:
+            argv = list(args)
+            if "--pgid" in argv or (argv[:1] == ["-g"]):
+                return []
+            return real_run_ps(argv)
+
+        monkeypatch.setattr(proc_mod, "_run_ps", _no_scoped_group_ps)
+        tokens = proc_mod.posix_group_start_tokens(pgid)
+        expected = set(
+            " ".join(ln.split()[2:])
+            for ln in real_run_ps(["-axo", "pgid=,stat=,lstart="])
+            if len(ln.split()) >= 7
+            and ln.split()[0] == str(pgid)
+            and not ln.split()[1].startswith("Z")
+        )
+        assert expected, "full ps table must see the orphaned sleep"
+        assert tokens == expected
+    finally:
+        _cleanup_pids([pgid])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
+async def test_reconcile_backfills_missing_detached_token_and_adopts(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "nika.db")
+    home = tmp_path / "home"
+    home.mkdir()
+    pid_file = tmp_path / "det_orphan_sleep.pid"
+    leader = await asyncio.create_subprocess_exec(
+        "/bin/bash",
+        "-c",
+        f"sleep 60 &\necho $! > {pid_file}\nexit 0",
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    pgid = leader.pid
+    await leader.wait()
+    manager = LocalJobManager(home, ledger, base_env=_job_env())
+    try:
+        child_pid = await _read_pid_file(pid_file)
+        assert child_pid is not None and _pid_running(child_pid)
+        assert not _pid_running(pgid)
+        await ledger.insert_local_job(
+            {
+                "job_id": "job_det_legacy",
+                "pgid": pgid,
+                "status": "running",
+                "command": "sleep 60 &",
+                "cwd": str(tmp_path),
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "exited_at": None,
+                "exit_code": None,
+                "log_path": str(home / "job_det_legacy.log"),
+                "started_token": "",
+                "timeout_seconds": 300,
+                "thread_key": "",
+                "kind": "detached",
+            }
+        )
+        await manager.reconcile()
+        adopted = await manager.get("job_det_legacy")
+        assert adopted is not None and adopted.status == "running", (
+            "live detached group with empty token must be adopted, not lost"
+        )
+        assert adopted.started_token != "", "token must be backfilled"
+        os.killpg(pgid, 0)
+
+        killed = await manager.kill("job_det_legacy")
+        assert killed is not None and killed.status == "killed"
+        assert await _wait_dead(child_pid)
+    finally:
+        _cleanup_pids([pgid])
         await manager.close()
         await ledger.close()
 
