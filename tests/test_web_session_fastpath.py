@@ -322,8 +322,12 @@ def test_sse_reconnect_uses_bounded_exponential_backoff() -> None:
         "});\n"
         "const generation = session.begin('web:a');\n"
         "const ctx = { threadKey: 'web:a', generation, handlers: { onConnState() {}, onEvent() {} } };\n"
-        "for (let i = 0; i < 10; i++) session.scheduleReconnect(ctx);\n"
-        "process.stdout.write(JSON.stringify({ delays }));"
+        "for (let i = 0; i < 10; i++) {\n"
+        "  session.connect(ctx);\n"
+        "  session.source.onerror();\n"
+        "}\n"
+        "const reconnectDelays = delays.filter((d) => d < 15000);\n"
+        "process.stdout.write(JSON.stringify({ delays: reconnectDelays }));"
     )
     assert out["delays"][1] > out["delays"][0]
     assert out["delays"][2] > out["delays"][1]

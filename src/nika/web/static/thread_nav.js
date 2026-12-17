@@ -1191,12 +1191,13 @@ export class ThreadNavigator {
   async loadEarlier(beforeTurn) {
     const { api, feed } = this.deps;
     const tk = this.curThread;
-    if (!tk) {
+    const oldestOrd = Number(feed?.historyMeta?.oldest_ordinal);
+    const hasOrdinal = Number.isFinite(oldestOrd) && oldestOrd > 0;
+    if (!tk || (!beforeTurn && !hasOrdinal)) {
       return;
     }
     const sessionGen = this.deps.session?.generation;
-    const oldestOrd = Number(feed?.historyMeta?.oldest_ordinal);
-    const query = Number.isFinite(oldestOrd) && oldestOrd > 0
+    const query = hasOrdinal
       ? '/history?turn_limit=40&before_ordinal=' + String(oldestOrd)
       : '/history?turn_limit=40&before_turn=' + encodeURIComponent(beforeTurn || '');
     const r = await api(threadApiUrl(tk, query));
@@ -1204,17 +1205,20 @@ export class ThreadNavigator {
       return;
     }
     const data = await r.json();
-    const activeEpoch = String(
-      this.renderedEpoch || this.deps.session?.threadEpoch || '',
+    const activeDbEpoch = String(this.deps.session?.epoch || '');
+    const respDbEpoch = String(data?.epoch || '');
+    const activeThreadEpoch = String(
+      this.renderedThreadEpoch || this.deps.session?.threadEpoch || '',
     );
-    const respEpoch = String(data?.thread_epoch || '');
+    const respThreadEpoch = String(data?.thread_epoch || '');
     if (
       tk !== this.curThread
       || (
         sessionGen !== undefined
         && this.deps.session?.generation !== sessionGen
       )
-      || (activeEpoch && respEpoch && respEpoch !== activeEpoch)
+      || (activeDbEpoch && respDbEpoch && respDbEpoch !== activeDbEpoch)
+      || (activeThreadEpoch && respThreadEpoch && respThreadEpoch !== activeThreadEpoch)
     ) {
       return;
     }
@@ -1258,6 +1262,7 @@ export class ThreadNavigator {
     const baseGen = threadStore.localGen(tk);
     const baseSeq = threadStore.threadSeq(tk);
     const baseStamp = threadStore.threadStamp(tk);
+    const startStamp = threadStore.stamp;
     const applyFull = (data, { fromSnapshot = false, meta = {} } = {}) => {
         if (meta.missing) {
           this.renderedEpoch = '';
@@ -1283,9 +1288,16 @@ export class ThreadNavigator {
         // /history also carries a per-thread epoch for snapshot SWR. Never feed
         // the per-thread UUID into the global store or it wipes sidebar state.
         const globalEpoch = data?.epoch;
-        const ep = String(data?.thread_epoch || data?.threadEpoch || '');
+        const ep = String(globalEpoch || '');
+        const te = String(data?.thread_epoch || data?.threadEpoch || '');
         const viewEpochChanged = Boolean(
           ep && this.renderedEpoch && ep !== this.renderedEpoch,
+        );
+        const sessionEpochChanged = Boolean(
+          ep && session?.epoch && ep !== session.epoch,
+        );
+        const threadEpochChanged = Boolean(
+          te && this.renderedThreadEpoch && te !== this.renderedThreadEpoch,
         );
         const epChanged = Boolean(
           globalEpoch
@@ -1304,6 +1316,79 @@ export class ThreadNavigator {
           || liveChatSeqAdvanced
           || (!coldStartEmpty && sidebarStampMoved)
         );
+        const merged = threadStore.mergeHistoryActivity?.(tk, data, {
+          row: this.deps.model.byKey?.get?.(tk),
+          startStamp: hasNewerLive ? -1 : startStamp,
+        });
+        if (merged?.dropped) {
+          return;
+        }
+        if (data?.thread_activity && merged?.applied) {
+          if (tk === this.curThread) {
+            this.syncRunningUi?.(this.deps.feed.activeTasks?.size > 0, '');
+          }
+          if (!this.deps.sidebar?.dragTk) {
+            this.renderLists();
+          }
+        }
+        feed?.setConnectionNotice?.('');
+        this.deps.onExecutionMode?.(data.execution_mode || 'normal');
+        if (
+          meta.revalidate
+          && !viewEpochChanged
+          && !epChanged
+          && !sessionEpochChanged
+          && !threadEpochChanged
+        ) {
+          const liveSeq = Number(session?.lastSeq) || 0;
+          const sameAgentThread = (
+            !agentBar?.threadKey || agentBar.threadKey === tk
+          );
+          if (agentBar && sameAgentThread && histSeq > liveSeq) {
+            if (
+              Array.isArray(data.agents)
+              && typeof agentBar.applyAgentsSnapshot === 'function'
+            ) {
+              agentBar.applyAgentsSnapshot(data.agents, histSeq);
+            } else if (!agentBar.threadKey) {
+              agentBar.load(data);
+            }
+            void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
+          }
+          if (feed?.domReady && liveSeq >= serverLatest) {
+            session.noteSeq(serverLatest);
+            if (feed?.historyMeta) {
+              feed.historyMeta.lastReadSeq = Number(data.last_read_seq) || 0;
+            }
+            feed?.hooks?.onHistoryRendered?.(false);
+            feed?.finishCacheCatchUp?.();
+            return;
+          }
+          if (feed?.domReady && liveSeq < serverLatest) {
+            this.renderedEpoch = ep || this.renderedEpoch;
+            this.renderedThreadEpoch = te || this.renderedThreadEpoch;
+            feed.applyHistory(data.turns || [], data.events || [], {
+              hasMoreTurns: Boolean(meta.hasMoreTurns ?? data.has_more_turns),
+              lastReadSeq: Number(data.last_read_seq) || 0,
+              onLoadEarlier: (tid) => this.loadEarlier(tid),
+              preserveScroll: true,
+              historicalOnly: true,
+              backfillOpen: true,
+            });
+            if (feed.pendingCacheCatchUp) {
+              feed.catchUpTargetSeq = Math.max(
+                Number(feed.catchUpTargetSeq) || 0,
+                serverLatest,
+              );
+            } else {
+              feed.finishCacheCatchUp?.();
+            }
+            return;
+          }
+        }
+        if (viewEpochChanged || epChanged || sessionEpochChanged) {
+          session.noteEpoch?.(ep);
+        }
         session.noteSeq(serverLatest);
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
@@ -1341,6 +1426,7 @@ export class ThreadNavigator {
           return;
         }
         this.renderedEpoch = ep;
+        this.renderedThreadEpoch = te;
         // Single reset per open: skip if open() already cleared an empty feed.
         if (feed.domReady || feed.turns?.size > 0) {
           feed.reset();
@@ -1577,6 +1663,7 @@ export class ThreadNavigator {
       }
     }
     this.renderedEpoch = '';
+    this.renderedThreadEpoch = '';
     this.reconcileSeq += 1;
     if (this.reconcileTimer !== null) {
       clearTimeout(this.reconcileTimer);
@@ -1607,6 +1694,7 @@ export class ThreadNavigator {
     }
     this.reqGen += 1;
     this.renderedEpoch = '';
+    this.renderedThreadEpoch = '';
     return this.deps.session.open(tk, this.sessionHandlers());
   }
 

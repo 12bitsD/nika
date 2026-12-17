@@ -724,6 +724,14 @@ export class ThreadSession {
         this._reconnectAfterSync = true;
         return;
       }
+      if (this._syncSnapshot && this.threadEpoch && this.abortController) {
+        const entry = this.cache?.getMemory?.(ctx.threadKey) || null;
+        if (entry) {
+          void this._syncDelta(
+            ctx, this.abortController.signal, entry, this._syncSnapshot,
+          );
+        }
+      }
       this.scheduleReconnect(ctx, effect.retry.delayMs);
     };
   }

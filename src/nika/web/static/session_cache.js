@@ -371,5 +371,3 @@ export class SessionSnapshotCache {
     });
   }
 }
-
-export const sessionCache = new SessionSnapshotCache();
