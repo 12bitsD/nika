@@ -58,7 +58,10 @@ def _tool_fragments() -> list[str]:
 
 
 async def _seed_bridge(
-    tmp_path: Path, db_name: str = "tool_delta.db"
+    tmp_path: Path,
+    db_name: str = "tool_delta.db",
+    *,
+    card_bridge: Any = None,
 ) -> tuple[Any, Any, OutputEventBus, UnifiedPreviewBridge]:
     storage = build_ledger_store(tmp_path / db_name)
     dec = await storage.ledger.accept_ingress(
@@ -79,6 +82,7 @@ async def _seed_bridge(
         task_id=task.task_id,
         session_id=task.session_id,
         specialist="main",
+        card_bridge=card_bridge,
     )
     return storage, task, bus, bridge
 
@@ -202,6 +206,46 @@ async def test_streamed_tool_args_persist_one_frame(
     assert _tool_hint_from_step(
         "write", snapshots[-1]["tools"][0]
     ) == {"op": "write", "path": "src/big.py"}
+
+
+class _RecordingCardBridge:
+    """In-memory stand-in for the IM progress card bridge."""
+
+    def __init__(self) -> None:
+        self.events: list[PreviewEvent] = []
+        self.flushed = 0
+
+    def publish(self, event: PreviewEvent) -> None:
+        self.events.append(event)
+
+    async def flush(self) -> None:
+        self.flushed += 1
+
+
+async def test_progress_card_still_sees_every_tool_fragment(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Dropping DB rows must not thin out the in-memory progress stream."""
+    monkeypatch.delenv(_PERSIST_ENV, raising=False)
+    card = _RecordingCardBridge()
+    storage, task, _bus, bridge = await _seed_bridge(
+        tmp_path, "progress_card.db", card_bridge=card
+    )
+    _publish_tool_stream(bridge, task)
+    await bridge.flush()
+
+    arg_events = [
+        ev
+        for ev in card.events
+        if ev.kind == PreviewKind.DELTA
+        and ev.delta.get("channel") == "tool_call"
+    ]
+    assert len(arg_events) == len(_tool_fragments())
+    assert "".join(
+        str(ev.delta.get("arguments_delta")) for ev in arg_events
+    ) == _BIG_ARGS
+    rows = _task_rows(tmp_path / "progress_card.db", task.task_id)
+    assert len(_tool_call_frames(rows)) == 1
 
 
 async def test_rollback_switch_restores_per_token_rows(
