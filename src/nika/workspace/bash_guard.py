@@ -384,13 +384,11 @@ _PURE_READONLY_COMMANDS = frozenset(
         "nl",
         "cut",
         "tr",
-        "uniq",
         "sort",
         "column",
         "rg",
         "grep",
         "git",
-        "pytest",
         "find",
         "jq",
     }
@@ -603,8 +601,6 @@ def _readonly_argv(argv: Sequence[str]) -> bool:
     args = list(argv[1:])
     if name == "git":
         return _readonly_git(args)
-    if name == "pytest":
-        return "--collect-only" in args
     deny = _FLAG_DENY_RULES.get(name)
     return deny is None or not _flag_present(args, deny)
 

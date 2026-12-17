@@ -279,7 +279,6 @@ async def test_pure_readonly_bash_refiner_is_fail_closed(
         "git diff",
         "git show HEAD",
         "git branch -a",
-        "pytest --collect-only -q",
         "cat a.txt && ls -la",
         "rg needle | head -n 5",
     )
@@ -289,6 +288,10 @@ async def test_pure_readonly_bash_refiner_is_fail_closed(
         assert spec.effect == ToolEffect.READ_ONLY, cmd
     write_cmds = (
         "rg x > out.txt",
+        "uniq a.txt out.txt",
+        "uniq a b",
+        "pytest --collect-only",
+        "pytest --collect-only -q",
         "rg x >> out.txt",
         "cat a.txt | tee out.txt",
         "echo hi > out",
