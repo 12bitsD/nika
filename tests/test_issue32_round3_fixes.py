@@ -78,7 +78,7 @@ def _env(
         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
         requested_workspace=workspace,
         requested_device=device,
-        send_mode=send_mode,  # type: ignore[arg-type]
+        send_mode=send_mode,
     )
 
 
@@ -495,7 +495,7 @@ async def test_approval_resume_inherits_waiting_task_route(
         bound_views[task.task_id] = (view.workspace, view.device)
         return view
 
-    sched._bind_task_route_snapshot = _spy_bind  # type: ignore[method-assign]
+    sched._bind_task_route_snapshot = _spy_bind
 
     async def _probe_env(args: dict[str, Any], ctx: ToolContext) -> Any:
         del args
