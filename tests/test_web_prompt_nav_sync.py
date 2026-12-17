@@ -4789,3 +4789,46 @@ def test_legacy_missing_attempt_tool_step_still_inherits_ttft() -> None:
     compacted = compact_history_events(evs)
     step2 = [e for e in compacted if e.kind == "step" and int(e.payload.get("step") or 0) == 2]
     assert any((e.payload.get("ttft_ms") or 0) == 150 for e in step2)
+
+
+def test_title_updated_in_flight_does_not_trigger_rewound() -> None:
+    """R14-extra: non-turn SSE title_updated@600 bumps session/thread seq while
+    an epoch-switch /history (latest_seq=500, T1@400) is in flight. Baseline
+    was snapshotted at 500 before the fetch, so 500 is not a rewind."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 395, last_seq: 400,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 500, turns: [t1], events: [] });
+await p0;
+await settle();
+const view = w.feed.turns.get('T1');
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({ data: JSON.stringify({
+  seq: 600, thread_key: TK, kind: 'title_updated',
+  payload: { title: 'renamed', custom_title: '' },
+}) });
+if (w.pendingHist.length > 0) {
+  w.pendingHist[w.pendingHist.length - 1].resolve({
+    ...HIST, epoch: 'E2', latest_seq: 500, turns: [{ ...t1, last_seq: 400 }], events: [],
+  });
+}
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  sameView: w.feed.turns.get('T1') === view,
+  domReady: w.feed.domReady,
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["domReady"] is True

@@ -1335,12 +1335,6 @@ export class ThreadNavigator {
         // True server log rewind (never use global threadSeq, which can be
         // polluted by other threads' activity cursor or lead a lagging snapshot
         // during normal streaming): compare snapshot-to-snapshot cursors.
-        const knownCursor = Math.max(
-          Number(prevSessionSeq) || 0,
-          Number(session.lastSeq) || 0,
-          Number(feed?.historyMeta?.latestSeq) || 0,
-          Number(threadStore.threadSeq(tk)) || 0,
-        );
         // Compare each view's watermark against the max last_seq across ALL
         // snapshot task_ids folded into it (T1@20 + resumed T2@45 share a view).
         const maxSeqByView = new Map();
@@ -1363,34 +1357,16 @@ export class ThreadNavigator {
             }
           }
         }
-        // An epoch-switch response whose head is >= the cursor applied at
-        // request start, while live SSE pushed some view ahead of that head,
-        // is a lagging in-flight snapshot (not a DB rollback). A response head
-        // below requestBaseSeq is always a true rewind and must reset.
+        // A response head below the cursor snapshotted at fetch start (after
+        // any cache render) is a true server-side rollback; any SSE that
+        // arrived during the flight (turn or non-turn like title_updated) is
+        // excluded from baseSeqAtRequest and cannot force a reset.
         const baseSeqAtRequest = baseSeqArg === null || baseSeqArg === undefined
           ? Number(requestBaseSeq())
           : Number(baseSeqArg) || 0;
-        const inFlightAdvanced = Boolean(
-          epochSwitched
-          && latestSeq >= baseSeqAtRequest
-          && [...new Set(feed?.turns?.values?.() || [])].some(
-            (v) => (Number(v.lastSeq) || 0) > latestSeq,
-          ),
-        );
         const rewound = !retired && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
-          || (
-            epochSwitched
-            && latestSeq < baseSeqAtRequest
-            && latestSeq < knownCursor
-            && maxTurnSeq < knownCursor
-          )
-          || (
-            epochSwitched
-            && latestSeq < knownCursor
-            && maxTurnSeq < knownCursor
-            && !inFlightAdvanced
-          )
+          || (epochSwitched && latestSeq < baseSeqAtRequest)
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
           || perTurnRegressed
         );
