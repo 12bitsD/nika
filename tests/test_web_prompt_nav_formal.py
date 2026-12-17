@@ -113,7 +113,7 @@ async function runVariant(label, staticDir) {
   globalThis.history = { replaceState() {} };
   globalThis.location = { hash: '#web:A' };
 
-  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, headSeq = 45 } = {}) {
+  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, lateSteerD1 = false, retryD1 = false, headSeq = 45 } = {}) {
     const u = {
       task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress',
       status: finished ? 'done' : 'running', prompt: 'hi from user', sender: 'user', sender_specialist: '',
@@ -167,8 +167,8 @@ async function runVariant(label, staticDir) {
         );
       } else {
         events.unshift(
-          { seq: 503, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:34Z', payload: { step: 1, delta: 'Hello' } },
-          { seq: 504, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 2, delta: 'Hello\n\nWorld' } },
+          { seq: 503, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:34Z', payload: { step: 1, delta: 'Hello world' } },
+          { seq: 504, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 2, delta: 'Hello world\n\nStep two' } },
           { seq: 505, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:36Z', payload: { step: 2, status: 'running' } },
           { seq: 534, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:39:46Z', payload: { approval_id: 'AP2', text: 'continue?' } },
         );
@@ -183,8 +183,29 @@ async function runVariant(label, staticDir) {
       u2.status = 'need_decision';
       u2.last_seq = 538;
       events.push(
+        { seq: 507, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:39:37Z', payload: { approval_id: 'APU', text: 'Hello world\n\nStep two' } },
+        { seq: 508, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'state_sync', created_at: '2026-12-16T16:39:38Z', payload: { state: 'decided', decision: 'approve' } },
+        { seq: 509, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:39Z', payload: { step: 3, delta: 'Hello world\n\nStep two\n\nMore work' } },
         { seq: 536, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'state_sync', created_at: '2026-12-16T16:42:21Z', payload: { state: 'decided', decision: 'approve' } },
         { seq: 538, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:42:23Z', payload: { approval_id: 'AP2', text: 'second approval?' } },
+      );
+    }
+    if (full && lateSteerD1 && !retryD1) {
+      d1.status = 'done';
+      d1.last_seq = 522;
+      events.push(
+        { seq: 522, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'state_sync', created_at: '2026-12-16T16:43:05Z', payload: { state: 'steered', text: 'd1 late steer' } },
+      );
+    }
+    if (full && retryD1) {
+      // In-place retry of terminal D1: started_at stays older than settledAt,
+      // while the snapshot row is active with a newer last_seq.
+      d1.status = 'running';
+      d1.last_seq = 570;
+      d1.started_at = '2026-12-16T16:42:50Z';
+      d1.updated_at = '2026-12-16T16:43:20Z';
+      events.push(
+        { seq: 570, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'text_delta', created_at: '2026-12-16T16:43:20Z', payload: { step: 2, delta: 'retry tail' } },
       );
     }
     const turns = full ? [u, u2, d1] : [d1];
@@ -195,14 +216,19 @@ async function runVariant(label, staticDir) {
       u2.completed_at = '2026-12-16T16:42:21Z';
       turns.push({
         task_id: 'U3', session_id: 'S_main', specialist: 'main', kind: 'ingress',
-        status: finished ? 'done' : 'running', prompt: '[Decision from web: approve]',
+        status: finished ? 'done' : 'need_decision', prompt: '[Decision from web: approve]',
         sender: 'user', sender_specialist: '', parent_task_id: 'U2',
         created_at: '2026-12-16T16:43:00Z', updated_at: '2026-12-16T16:43:10Z',
         completed_at: finished ? '2026-12-16T16:43:10Z' : undefined,
-        first_seq: 541, last_seq: finished ? 548 : 543,
+        first_seq: 541, last_seq: finished ? 548 : 547,
       });
+      events.push(
+        { seq: 536, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'state_sync', created_at: '2026-12-16T16:42:21Z', payload: { state: 'decided', decision: 'approve' } },
+      );
       if (finished) {
         events.push({ seq: 548, thread_key: 'web:A', task_id: 'U3', session_id: 'S_main', specialist: 'main', kind: 'final', created_at: '2026-12-16T16:43:10Z', payload: { text: 'resumed child done' } });
+      } else {
+        events.push({ seq: 547, thread_key: 'web:A', task_id: 'U3', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:43:08Z', payload: { approval_id: 'AP3', text: 'child approval?' } });
       }
     }
     const latest = !full
@@ -211,6 +237,7 @@ async function runVariant(label, staticDir) {
         forked ? 560 : (finished ? 555 : 534),
         reapproved && !finished ? 540 : 0,
         resumed ? (finished ? 548 : 543) : 0,
+        retryD1 ? 570 : (lateSteerD1 ? 522 : 0),
         headSeq,
       );
     return {
@@ -250,6 +277,10 @@ async function runVariant(label, staticDir) {
     let d1DoneServed = false;
     let d2ForkServed = false;
     let d1SettledLive = false;
+    let serverLateSteerD1 = false;
+    let serverRetryD1 = false;
+    let lateSteerD1Served = false;
+    let retryD1Served = false;
     let d1LiveSeq = 0;
     let d2LiveSeq = 0;
     let u2DecidedLive = false;
@@ -292,6 +323,7 @@ async function runVariant(label, staticDir) {
         gen: session ? session.generation : 0,
         finished: serverFinished, forked: serverForked,
         reapproved: serverReapproved, resumed: serverResumed,
+        lateSteerD1: serverLateSteerD1, retryD1: serverRetryD1,
         // Stuck retired-epoch server: keeps serving E0 until server_catchup.
         epoch: serverCaughtUp ? 'E1' : 'E0',
         releaseJson: null,
@@ -423,6 +455,12 @@ async function runVariant(label, staticDir) {
         serverReapproved = true;
       } else if (type === 'server_resume_u2') {
         serverResumed = true;
+      } else if (type === 'server_late_steer_d1') {
+        serverLateSteerD1 = true;
+        serverHeadSeq = Math.max(serverHeadSeq, 522);
+      } else if (type === 'server_retry_d1') {
+        serverRetryD1 = true;
+        serverHeadSeq = Math.max(serverHeadSeq, 570);
       } else if (type === 'http_503') {
         const idx = pendingByKind('history');
         if (idx < 0) return;
@@ -470,7 +508,7 @@ async function runVariant(label, staticDir) {
           tasks: [{ thread_key: 'web:A', task_id: 'U', specialist: 'main', status: 'done' }],
         });
       } else if (type === 'live_u') {
-        const seq = arg === 'step' ? 502 : 503;
+        const seq = 502;
         sendLive(
           seq,
           arg === 'step'
@@ -547,6 +585,8 @@ async function runVariant(label, staticDir) {
               finished: f.finished, forked: f.forked,
               reapproved: f.reapproved, resumed: f.resumed,
               steered: u2Steered, headSeq: serverHeadSeq,
+              lateSteerD1: f.lateSteerD1 && !f.finished,
+              retryD1: f.retryD1 && !f.finished,
             });
           if (!isB && !f.full && d1SettledLive) {
             d.latest_seq = Math.max(d.latest_seq, 520);
@@ -569,6 +609,8 @@ async function runVariant(label, staticDir) {
             }
             if (f.full) {
               uInHistory = true;
+              if (f.lateSteerD1 && !f.finished && feed.turns.has('D1')) lateSteerD1Served = true;
+              if (f.retryD1 && !f.finished && feed.turns.has('D1')) retryD1Served = true;
               if (f.reapproved) reapproveServed = true;
               if (f.resumed) resumeServed = true;
               u2ApprovalExpected = !f.finished && !f.resumed && !u2DecidedLive && !u2Steered;
@@ -713,7 +755,7 @@ async function runVariant(label, staticDir) {
         )
       ) {
         violation = 'I10_open_turn_converges';
-      } else if (!onB && d1SettledLive && feed.activeTasks.has('D1')) {
+      } else if (!onB && d1SettledLive && !retryD1Served && feed.activeTasks.has('D1')) {
         violation = 'I11_zombie_active_after_earlier';
       } else if (
         histStale && session.retryFailures >= 1 && session.retryFailures <= 5
@@ -722,7 +764,10 @@ async function runVariant(label, staticDir) {
         violation = 'I12_revalidation_stalled';
       } else if (!onB && d2ForkServed && d2LiveSeq < 560 && feed.turns.has('D2')) {
         violation = 'I13_ghost_turn_retained';
-      } else if (!onB && u2DecidedLive && !u2ClearedServed && (u2Approval || feed.waitingTasks.has('U2'))) {
+      } else if (
+        !onB && u2DecidedLive && !u2ClearedServed && !resumeServed
+        && (u2Approval || feed.waitingTasks.has('U2'))
+      ) {
         violation = 'I14_approval_resurrected_after_decide';
       } else if (
         !onB && u2LiveDecisionSeen && !reapproveServed && u2Approval === 'AP2'
@@ -742,6 +787,7 @@ async function runVariant(label, staticDir) {
           if (!u3 || u3 !== u2) return true;
           const decLines = u3.userInputs.filter((i) => i.text.startsWith('[Decision')).length;
           if (decLines !== 1) return true;
+          if (!uTerminalServed && u3.approval?.id !== 'AP3') return true;
           return uTerminalServed ? !u3.terminal : Boolean(u3.terminal);
         })()
       ) {
@@ -763,6 +809,23 @@ async function runVariant(label, staticDir) {
         violation = 'I21_waiting_and_active_overlap';
       } else if (!onB && domReadyAtStep && resetOnResolve && resetCalls > resetsBefore) {
         violation = 'I22_snapshot_forced_view_reset';
+      } else if (
+        !onB && lateSteerD1Served && !retryD1Served
+        && !d1?.userInputs?.some((i) => i.isSteer && i.text === 'd1 late steer')
+      ) {
+        violation = 'I23_late_terminal_steer_kept';
+      } else if (
+        !onB && retryD1Served
+        && (Boolean(d1?.terminal) || !(d1?.composeText() || '').includes('retry tail'))
+      ) {
+        violation = 'I24_inplace_retry_reopened';
+      } else if (
+        !onB && reapproveServed && !serverFinished && (() => {
+          const txt = u?.composeText() || '';
+          return !txt.includes('More work') || txt.split('Hello').length - 1 > 1;
+        })()
+      ) {
+        violation = 'I25_sealed_delta_aligned';
       } else if (
         !onB && quiescent && uInHistory && agentBar.focus === 'main'
         && (!vis || !inNav || cnt !== String(
@@ -824,6 +887,8 @@ async function runVariant(label, staticDir) {
           ? 2
           : (threadStore.threadSeq('web:A') > 0 ? 1 : 0),
         serverHeadSeq > 45 ? 1 : 0, u2Steered ? 1 : 0,
+        serverLateSteerD1 ? 1 : 0, serverRetryD1 ? 1 : 0,
+        lateSteerD1Served ? 1 : 0, retryD1Served ? 1 : 0,
         timerKind, Math.min(session.retryFailures, 6),
         Math.min(historyRequests, 2),
       ]);
@@ -856,7 +921,7 @@ async function runVariant(label, staticDir) {
       }
       if (
         onA && esLive && pendH && !u2ClearedServed && !u2DecidedLive
-        && !serverReapproved && !serverResumed
+        && !serverReapproved
         && feed.turns.get('U2')?.approval?.id === 'AP2'
       ) {
         acts.push(['decide_u2']);
@@ -864,6 +929,12 @@ async function runVariant(label, staticDir) {
       if (onA && esLive && !pendH) {
         if (!uInHistory) acts.push(['live_u2']);
         if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
+      }
+      if (
+        onA && d1SettledLive && !serverFinished && !serverLateSteerD1
+        && !serverRetryD1 && !d1DoneServed
+      ) {
+        acts.push(['server_late_steer_d1'], ['server_retry_d1']);
       }
       if (onA && esLive && pendH && serverForked && !d2LiveSeq) {
         acts.push(['live_d2']);
@@ -1939,3 +2010,85 @@ process.stdout.write(JSON.stringify({ kept: feed.turns.has('LIVE_NEW') }));
 
     assert run_empty(STATIC_URI.rstrip("/"))["kept"] is True
     assert run_empty(mut_y.as_uri().rstrip("/"))["kept"] is False
+
+
+def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
+    tmp_path: Path,
+) -> None:
+    # Mutant W1: onDelta only aligns cross-step deltas (same-step duplicates).
+    mut_w1 = _copy_static(tmp_path / "mut_w1")
+    _replace_once(
+        mut_w1 / "turns.js",
+        "    if (this.replaying && rawDelta) {",
+        "    if (this.replaying && rawDelta && step !== view._lastStep) {",
+    )
+    # Mutant W2: alignReplayDelta ignores sealed segments (composeText).
+    mut_w2 = _copy_static(tmp_path / "mut_w2")
+    _replace_once(
+        mut_w2 / "turn_view.js",
+        "    const candidates = [stepPrefix, currentStepText, raw, full];",
+        "    const candidates = [stepPrefix, currentStepText, raw];",
+    )
+    # Mutant W3: terminal views drop late steered echoes during replay.
+    mut_w3 = _copy_static(tmp_path / "mut_w3")
+    _replace_once(
+        mut_w3 / "turns.js",
+        "          && !(ev.kind === 'state_sync' && (syncState === 'steered' || syncState === 'switched'))\n",
+        "",
+    )
+    # Mutant W4: in-place retry with unchanged started_at never reopens terminal.
+    mut_w4 = _copy_static(tmp_path / "mut_w4")
+    _replace_once(
+        mut_w4 / "turns.js",
+        "      if (!view?.terminal || !ACTIVE_STATUSES.has(turn.status)) {\n        continue;\n      }",
+        "      if (true) {\n        continue;\n      }",
+    )
+    _replace_once(
+        mut_w4 / "turns.js",
+        "      && !(\n        Number(ev?.seq) > (",
+        "      && (\n        false && Number(ev?.seq) > (",
+    )
+    # Mutant W5: compact decision fold skips resume-latch consumption.
+    mut_w5 = _copy_static(tmp_path / "mut_w5")
+    _replace_once(
+        mut_w5 / "turns.js",
+        "        this.linkResumedTurn(\n"
+        "          turn.task_id,\n"
+        "          prior,\n"
+        "          turn.specialist || prior.spec,\n"
+        "          turn.session_id,\n"
+        "        );",
+        "        prior.resetDeltaPrefixesForTask?.(turn.task_id);\n"
+        "        this.turns.set(turn.task_id, prior);",
+    )
+
+    results = _run_real_bfs(
+        [
+            ("production", STATIC_URI.rstrip("/")),
+            ("mutant_W1_same_step_delta_unaligned", mut_w1.as_uri()),
+            ("mutant_W2_sealed_segments_ignored", mut_w2.as_uri()),
+            ("mutant_W3_terminal_drops_late_steer", mut_w3.as_uri()),
+            ("mutant_W4_no_inplace_retry_reopen", mut_w4.as_uri()),
+            ("mutant_W5_fold_ignores_parent_and_latch", mut_w5.as_uri()),
+        ]
+    )
+    by_label = {r["label"]: r for r in results}
+    assert by_label["production"]["violatingStates"] == 0, by_label["production"][
+        "shortestCounterexample"
+    ]
+    _assert_mutants_killed(
+        by_label,
+        (
+            ("mutant_W1_same_step_delta_unaligned", ("I20_idempotent_replay",)),
+            (
+                "mutant_W2_sealed_segments_ignored",
+                ("I25_sealed_delta_aligned", "I20_idempotent_replay"),
+            ),
+            ("mutant_W3_terminal_drops_late_steer", ("I23_late_terminal_steer_kept",)),
+            ("mutant_W4_no_inplace_retry_reopen", ("I24_inplace_retry_reopened",)),
+            (
+                "mutant_W5_fold_ignores_parent_and_latch",
+                ("I19_folded_resume_converges", "I18_second_approval_converges"),
+            ),
+        ),
+    )

@@ -1031,8 +1031,10 @@ export class FeedView {
     // Per-view watermark captured before replay starts (local to this replay;
     // zero persistent instance fields).
     const preSeqs = new Map();
+    const preHistorical = new Set();
     for (const v of new Set(this.turns.values())) {
       preSeqs.set(v, Number(v.lastSeq) || 0);
+      if (v.isHistorical) preHistorical.add(v);
     }
     this._preHistoryKeys = new Set(this.turns.keys());
     this.replaying = true;
@@ -1060,7 +1062,7 @@ export class FeedView {
         (a, b) => (Number(a?.seq) || 0) - (Number(b?.seq) || 0),
       );
       for (const ev of sortedEvents) {
-        this.applyEvent(ev, preSeqs);
+        this.applyEvent(ev, preSeqs, preHistorical);
       }
       if (historicalOnly) {
         // Group folded/resumed task rows by their shared TurnView so a done
@@ -1914,6 +1916,20 @@ export class FeedView {
           turn.specialist || prior.spec,
           turn.session_id,
         );
+        // loadTurns iterates parent rows before their resumed child, so the
+        // parent may already have been classified historical/terminal from its
+        // own done row; adopt the active child's lifecycle for the folded view.
+        if (this.historicalOnly) {
+          prior.isHistorical = !(
+            this.backfillOpen
+            && ACTIVE_STATUSES.has(turn.status)
+            && !this.isStaleSnapshotTurn(turn)
+          );
+        }
+        if (!TERMINAL.has(turn.status) && prior.terminal) {
+          prior.terminal = false;
+          prior.finalized = false;
+        }
         prior.promptRendered = false;
         prior._provMemoKey = '';
         prior.setSourceMeta(turn);
@@ -2285,7 +2301,7 @@ export class FeedView {
     this.applyFilter();
   }
 
-  applyEvent(ev, preSeqs = null) {
+  applyEvent(ev, preSeqs = null, preHistorical = null) {
     const ctx = ev.payload?.context;
     if (ctx && !this.replaying && this.hooks.onContext) {
       const isSync = ev.kind === 'state_sync';
@@ -2353,10 +2369,14 @@ export class FeedView {
     if (this.replaying && preSeqs && existing && preSeqs.has(existing)) {
       const evSeq = Number(ev.seq) || 0;
       const preSeq = preSeqs.get(existing) || 0;
-      // Approval previously suppressed in historical mode (view.isHistorical
-      // was true) must still materialize once the view is open and undecided.
+      // Approval suppressed by an earlier historical-mode replay (the view was
+      // historical when this replay started) must still materialize once the
+      // view is open and undecided. Views that were already live never had
+      // their approval suppressed, so a missing approval there means it was
+      // already decided/steered past.
       const unshownApproval =
         ev.kind === 'need_decision'
+        && Boolean(preHistorical?.has(existing))
         && !existing.terminal
         && !existing.isHistorical
         && !existing.approval
