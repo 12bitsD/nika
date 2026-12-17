@@ -8,7 +8,7 @@ from typing import Any
 from nika.contracts import OutputEvent
 
 
-def _event_wire_dict(ev: Any) -> dict[str, Any]:
+def _serialize_event_wire(ev: Any) -> dict[str, Any]:
     return {
         "seq": ev.seq,
         "thread_key": ev.thread_key,
@@ -19,6 +19,10 @@ def _event_wire_dict(ev: Any) -> dict[str, Any]:
         "payload": dict(ev.payload),
         "created_at": ev.created_at,
     }
+
+
+def _event_wire_dict(ev: Any) -> dict[str, Any]:
+    return _serialize_event_wire(ev)
 
 
 def wire_to_output_event(wire: Mapping[str, Any]) -> OutputEvent:

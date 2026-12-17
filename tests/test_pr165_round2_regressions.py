@@ -356,3 +356,42 @@ async def test_ci_trigger_sql_avoids_schema_qualified_names_and_materializes(
         assert proj2 is not None and "late-tail-frame" in str(proj2["events_json"])
     finally:
         await ledger.close()
+
+
+async def test_ci_compact_history_preserves_thread_running_activity(
+    tmp_path: Path,
+) -> None:
+    """Compact /history must not zero out sidebar running_specs/thread_activity."""
+    from nika.contracts import TaskKind
+    from nika.storage.ledger_records import ChildTaskSpec
+
+    ledger = NikaLedger(tmp_path / "hist_act.db")
+    bus = OutputEventBus(ledger)
+    tk = "web:hist_act"
+    c = await _client(ledger, bus)
+    try:
+        root = await _seed(ledger, tk, "耗时优化", 1, terminal=True)
+        for spec in ("coder", "eval", "top_talent"):
+            child = await ledger.create_child_task(
+                ChildTaskSpec(
+                    parent_task_id=root.task_id,
+                    origin_event_id=f"{tk}:{spec}",
+                    origin_call_id=f"call_{spec}",
+                    thread_key=tk,
+                    kind=TaskKind.DISPATCH,
+                    specialist=spec,
+                    depth=0,
+                    prompt=f"{spec} 子任务",
+                )
+            )
+            await ledger.mark_task_running(child.task_id)
+        data = (await c.get(f"/api/threads/{tk}/history")).json()
+        th = data["thread"]
+        assert th["activity_state"] == "running", th
+        assert th["running_count"] == 3, th
+        assert th["running_specs"] == ["coder", "eval", "top_talent"], th
+        assert data["thread_activity"]["running"] == 3, data["thread_activity"]
+        assert data["thread_activity"]["specs"] == ["coder", "eval", "top_talent"]
+    finally:
+        await c.aclose()
+        await ledger.close()
