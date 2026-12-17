@@ -71,67 +71,51 @@ def _format_merged_run(run: Sequence[OutputEvent]) -> bytes:
 
 
 @dataclass
-class _ReplayCursor:
-    """Mutable replay position shared between paged generator and caller."""
-
-    seq: int
-    scanned: int = 0
-
-
-def _consume_replay_event(
-    ev: OutputEvent,
-    run: list[OutputEvent],
-    initial_run_bytes: int,
-) -> tuple[list[bytes], int]:
-    """Advance delta-run state for one event; return any ready SSE frames."""
-    run_bytes = initial_run_bytes
-    nbytes = _delta_nbytes(ev) if ev.kind == "text_delta" else 0
-    frames: list[bytes] = []
-    if run and (
-        not _same_delta_stream(run[-1], ev)
-        or len(run) >= _DELTA_COALESCE_MAX_EVENTS
-        or run_bytes + nbytes > _DELTA_COALESCE_MAX_BYTES
-    ):
-        frames.append(_format_merged_run(run))
-        run.clear()
-        run_bytes = 0
-    if ev.kind == "text_delta":
-        run.append(ev)
-        run_bytes += nbytes
-    else:
-        frames.append(_format_sse_event(ev.seq, _event_wire_dict(ev)))
-    return frames, run_bytes
+class _ReplayState:
+    cursor: int
+    count: int = 0
 
 
 async def _iter_replay_since(
     bus: OutputEventBus,
     thread_key: str,
     *,
-    state: _ReplayCursor,
+    state: _ReplayState,
     remaining: int,
 ) -> AsyncIterator[bytes]:
-    """Yield SSE frames incrementally, one SQLite page at a time.
+    """Stream persisted events page by page, coalescing same-stream deltas.
 
-    Memory stays bounded by one page (_SSE_REPLAY_PAGE_SIZE events) plus one
-    coalesced delta run. `remaining` caps source events consumed so
-    Last-Event-ID resumes from the exact last consumed seq.
+    `remaining` caps source events consumed, not coalesced SSE frames, so
+    `Last-Event-ID` / `?limit=N` resume from the exact last consumed seq.
+    Updates `state.cursor` / `state.count` without buffering the full replay.
     """
     run: list[OutputEvent] = []
     run_bytes = 0
-    while not remaining or state.scanned < remaining:
+    while not remaining or state.count < remaining:
         page = await bus.replay(
-            thread_key, after_seq=state.seq, limit=_SSE_REPLAY_PAGE_SIZE
+            thread_key, after_seq=state.cursor, limit=_SSE_REPLAY_PAGE_SIZE
         )
         for ev in page:
-            state.seq = ev.seq
-            state.scanned += 1
-            frames, run_bytes = _consume_replay_event(ev, run, run_bytes)
-            for frame in frames:
-                yield frame
-            if remaining and state.scanned >= remaining:
+            state.cursor = ev.seq
+            state.count += 1
+            nbytes = _delta_nbytes(ev) if ev.kind == "text_delta" else 0
+            if run and (
+                not _same_delta_stream(run[-1], ev)
+                or len(run) >= _DELTA_COALESCE_MAX_EVENTS
+                or run_bytes + nbytes > _DELTA_COALESCE_MAX_BYTES
+            ):
+                yield _format_merged_run(run)
+                run.clear()
+                run_bytes = 0
+            if ev.kind == "text_delta":
+                run.append(ev)
+                run_bytes += nbytes
+            else:
+                yield _format_sse_event(ev.seq, _event_wire_dict(ev))
+            if remaining and state.count >= remaining:
                 break
         if len(page) < _SSE_REPLAY_PAGE_SIZE or (
-            remaining and state.scanned >= remaining
+            remaining and state.count >= remaining
         ):
             break
     if run:
@@ -145,15 +129,23 @@ async def _replay_since(
     after_seq: int,
     remaining: int,
 ) -> tuple[list[bytes], int, int]:
-    """Buffered wrapper retained for callers/tests needing a materialized list."""
-    state = _ReplayCursor(seq=after_seq)
+    """Collect `_iter_replay_since` into `(chunks, cursor, scanned)`."""
+    state = _ReplayState(cursor=after_seq)
     chunks = [
-        chunk
-        async for chunk in _iter_replay_since(
+        frame
+        async for frame in _iter_replay_since(
             bus, thread_key, state=state, remaining=remaining
         )
     ]
-    return chunks, state.seq, state.scanned
+    return chunks, state.cursor, state.count
+
+
+def _purge_queue(queue: asyncio.Queue[Any]) -> None:
+    while not queue.empty():
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
 
 
 async def _drain_overflow(
@@ -167,8 +159,13 @@ async def _drain_overflow(
 ) -> tuple[list[bytes], int, int] | None:
     if not bus.consume_overflow(queue):
         return None
+    # Drop already-superseded queued frames so the backlog does not
+    # immediately re-overflow while replay catches up from SQLite.
+    _purge_queue(queue)
     rem = max_events - sent if max_events else 0
-    return await _replay_since(bus, thread_key, after_seq=cursor, remaining=rem)
+    return await _replay_since(
+        bus, thread_key, after_seq=cursor, remaining=rem
+    )
 
 
 async def _live_sse_event_stream(
@@ -197,6 +194,7 @@ async def _live_sse_event_stream(
         if replayed is not None:
             chunks, cursor, consumed = replayed
             sent += consumed
+            pending = None
             for chunk in chunks:
                 yield chunk
             continue
@@ -263,6 +261,8 @@ async def _live_sse_event_stream(
             run.append(nxt)
             run_bytes += nbytes
         if overflowed:
+            pending = None
+            _purge_queue(queue)
             rem = max_events - sent if max_events else 0
             chunks, cursor, consumed = await _replay_since(
                 bus, thread_key, after_seq=cursor, remaining=rem
@@ -287,28 +287,32 @@ async def _sse_event_stream(
 ) -> AsyncGenerator[bytes, None]:
     yield b": ping\n\n"
     async with bus.subscribe(thread_key) as queue:
-        state = _ReplayCursor(seq=after_seq)
-        async for chunk in _iter_replay_since(
+        state = _ReplayState(cursor=after_seq)
+        async for frame in _iter_replay_since(
             bus, thread_key, state=state, remaining=max_events
         ):
-            yield chunk
-        if max_events and state.scanned >= max_events:
+            yield frame
+        if max_events and state.count >= max_events:
             return
-        remaining = max_events - state.scanned if max_events else 0
+        remaining = max_events - state.count if max_events else 0
         async for chunk in _live_sse_event_stream(
             bus,
             thread_key,
             request,
             queue,
-            last_seq=state.seq,
+            last_seq=state.cursor,
             max_events=remaining,
         ):
             yield chunk
 
 
-_GLOBAL_LIFECYCLE_KINDS = frozenset(
+_GLOBAL_LIFECYCLE_KINDS = tuple(sorted(
     {"task_started", "final", "need_decision", "error", "state_sync"}
-)
+))
+# Initial global catch-up is bounded: `activity_snapshot` already carries the
+# authoritative open-task set, so a cursor millions of step events behind
+# (sleeping tab / stale localStorage) must not trigger a full-table scan.
+_GLOBAL_REPLAY_MAX_SEQ_LAG = 100_000
 _GLOBAL_PAYLOAD_KEYS = (
     "alert_reason",
     "state",
@@ -359,33 +363,33 @@ async def _global_activity_snapshot(
     }
 
 
-async def _replay_global_lifecycle(
+async def _iter_global_lifecycle(
     ledger: NikaLedger,
     *,
-    cursor: int,
+    state: _ReplayState,
     until_seq: int,
-    sent: int,
     max_events: int,
-) -> tuple[list[bytes], int, int]:
-    chunks: list[bytes] = []
-    while cursor < until_seq and (not max_events or sent < max_events):
-        page = await ledger.list_recent_output_events(
-            after_seq=cursor, limit=_SSE_REPLAY_PAGE_SIZE
+) -> AsyncIterator[bytes]:
+    while (
+        state.cursor < until_seq
+        and (not max_events or state.count < max_events)
+    ):
+        page = await ledger.list_lifecycle_output_events(
+            _GLOBAL_LIFECYCLE_KINDS,
+            after_seq=state.cursor,
+            until_seq=until_seq,
+            limit=_SSE_REPLAY_PAGE_SIZE,
         )
-        for ev in page:
-            if ev.seq > until_seq:
-                break
-            cursor = ev.seq
-            if ev.kind in _GLOBAL_LIFECYCLE_KINDS:
-                chunks.append(
-                    _format_sse_event(ev.seq, _global_event_wire_dict(ev))
-                )
-                sent += 1
-                if max_events and sent >= max_events:
-                    break
-        if len(page) < _SSE_REPLAY_PAGE_SIZE or cursor >= until_seq:
+        if not page:
             break
-    return chunks, cursor, sent
+        for ev in page:
+            state.cursor = ev.seq
+            state.count += 1
+            yield _format_sse_event(ev.seq, _global_event_wire_dict(ev))
+            if max_events and state.count >= max_events:
+                return
+        if len(page) < _SSE_REPLAY_PAGE_SIZE:
+            break
 
 
 async def _global_sse_event_stream(
@@ -397,23 +401,25 @@ async def _global_sse_event_stream(
     max_events: int,
 ) -> AsyncGenerator[bytes, None]:
     yield b": ping\n\n"
-    sent = 0
     async with bus.subscribe(None) as queue:
         # Subscribe BEFORE reading MAX(seq) so no concurrent event is lost.
         snapshot_seq = await ledger.max_global_output_seq()
         # If client cursor exceeds server MAX(seq) (DB restore/purge), reset
         # to server epoch instead of stalling on a permanently ahead cursor.
-        cursor = snapshot_seq
+        state = _ReplayState(cursor=snapshot_seq)
         if after_seq > 0 and after_seq < snapshot_seq:
-            chunks, cursor, sent = await _replay_global_lifecycle(
+            start = max(after_seq, snapshot_seq - _GLOBAL_REPLAY_MAX_SEQ_LAG)
+            state.cursor = start
+            async for frame in _iter_global_lifecycle(
                 ledger,
-                cursor=after_seq,
+                state=state,
                 until_seq=snapshot_seq,
-                sent=sent,
                 max_events=max_events,
-            )
-            for chunk in chunks:
-                yield chunk
+            ):
+                yield frame
+            if not (max_events and state.count >= max_events):
+                state.cursor = snapshot_seq
+        cursor = state.cursor
         snapshot = await _global_activity_snapshot(ledger, cursor)
         snap_bytes = _format_sse_event(cursor, snapshot)
         yield b"event: activity_snapshot\n" + snap_bytes
@@ -421,26 +427,22 @@ async def _global_sse_event_stream(
         # publish seq N+1 (delta) before seq N (final); cursor only advances
         # once every intermediate seq has been observed on the live queue.
         ahead: set[int] = set()
-        while not max_events or sent < max_events:
+        while not max_events or state.count < max_events:
             if await request.is_disconnected():
                 return
             if bus.consume_overflow(queue):
-                while not queue.empty():
-                    try:
-                        queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
+                _purge_queue(queue)
                 ahead.clear()
                 until = await ledger.max_global_output_seq()
-                chunks, cursor, sent = await _replay_global_lifecycle(
+                state.cursor = cursor
+                async for frame in _iter_global_lifecycle(
                     ledger,
-                    cursor=cursor,
+                    state=state,
                     until_seq=until,
-                    sent=sent,
                     max_events=max_events,
-                )
-                for chunk in chunks:
-                    yield chunk
+                ):
+                    yield frame
+                cursor = max(state.cursor, until)
                 continue
             try:
                 ev = await asyncio.wait_for(
@@ -452,8 +454,10 @@ async def _global_sse_event_stream(
             if ev.seq <= cursor or ev.seq in ahead:
                 continue
             if ev.kind in _GLOBAL_LIFECYCLE_KINDS:
-                sent += 1
-                yield _format_sse_event(ev.seq, _global_event_wire_dict(ev))
+                state.count += 1
+                yield _format_sse_event(
+                    ev.seq, _global_event_wire_dict(ev)
+                )
             if ev.seq == cursor + 1:
                 cursor += 1
                 while cursor + 1 in ahead:
@@ -464,13 +468,12 @@ async def _global_sse_event_stream(
                 if len(ahead) > 512:
                     ahead.clear()
                     until = await ledger.max_global_output_seq()
-                    chunks, cursor, sent = await _replay_global_lifecycle(
+                    state.cursor = cursor
+                    async for frame in _iter_global_lifecycle(
                         ledger,
-                        cursor=cursor,
+                        state=state,
                         until_seq=until,
-                        sent=sent,
                         max_events=max_events,
-                    )
-                    for chunk in chunks:
-                        yield chunk
-                    cursor = max(cursor, until)
+                    ):
+                        yield frame
+                    cursor = max(state.cursor, until)
