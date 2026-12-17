@@ -2214,7 +2214,20 @@ export class FeedView {
     if (this.replaying && preSeqs && existing && preSeqs.has(existing)) {
       const evSeq = Number(ev.seq) || 0;
       const preSeq = preSeqs.get(existing) || 0;
-      if (evSeq > 0 && evSeq <= preSeq && ev.kind !== 'task_started') {
+      // Approval previously suppressed in historical mode (view.isHistorical
+      // was true) must still materialize once the view is open and undecided.
+      const unshownApproval =
+        ev.kind === 'need_decision'
+        && !existing.terminal
+        && !existing.isHistorical
+        && !existing.approval
+        && !this.hasLocalDecision(existing, key);
+      if (
+        evSeq > 0
+        && evSeq <= preSeq
+        && ev.kind !== 'task_started'
+        && !unshownApproval
+      ) {
         this.placeTurn(existing, ev.seq);
         return;
       }

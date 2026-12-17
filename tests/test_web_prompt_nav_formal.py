@@ -567,6 +567,7 @@ async function runVariant(label, staticDir) {
           f.done = true;
           f.releaseJson({
             ...d,
+            latest_seq: Number(feed.historyMeta?.latestSeq) || 0,
             turns: [d.turns[0], d.turns[1], staleD1],
             events: d.events.filter((e) => e.task_id === 'U' || e.task_id === 'U2'),
             has_more_turns: false,
