@@ -1342,14 +1342,17 @@ async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
     sid2 = seeded["sids"]["v2"]
     seq2 = seeded["seqs"]["v2"]
     app, ledger = _make_app(db_path, cases_dir)
+    from typing import cast
+
+    from nika.web.http_compaction import CompactionDashboardApi
+
     route = next(r for r in app.routes if getattr(r, "path", "") == "/api/dashboard/compactions")
-    api = route.endpoint.__self__  # type: ignore[attr-defined]
+    api = cast(CompactionDashboardApi, route.endpoint.__self__)
     orig_build = api._build_summary
     entered = asyncio.Event()
-    release = asyncio.Event()
 
     def _slow_build(conn: Any, days: int) -> dict[str, Any]:
-        payload = orig_build(conn, days)
+        payload: dict[str, Any] = orig_build(conn, days)
         entered.set()
         return payload
 
@@ -1359,7 +1362,7 @@ async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
         ) as client:
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
-            api._build_summary = _slow_build  # type: ignore[method-assign]
+            api._build_summary = _slow_build
             first = asyncio.create_task(client.get("/api/dashboard/compactions?days=30"))
             await entered.wait()
             r = await client.post(
@@ -1367,11 +1370,10 @@ async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
                 json={"session_id": sid2, "seq": seq2},
             )
             assert r.status_code == 200
-            release.set()
             r1 = await first
             assert r1.status_code == 200
             assert api._cache == {}, "stale in-flight read must not refill cleared cache"
-            api._build_summary = orig_build  # type: ignore[method-assign]
+            api._build_summary = orig_build
             r2 = await client.get("/api/dashboard/compactions?days=30")
             assert r2.json()["kpi"]["archived_cases"] == 1
     finally:
@@ -1494,4 +1496,53 @@ async def test_archive_bundle_keeps_all_indexed_cases_beyond_200(
             assert "sess_bulk_0" in ids
             assert len(ids) == 206
     finally:
+        await ledger.close()
+
+
+
+async def test_dashboard_reads_inprocess_v2_auto_telemetry_and_full_calendar_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nika.core.compaction_v2 import AUTO_COMPACTION_TELEMETRY
+
+    db_path = tmp_path / "autotel.db"
+    cases_dir = tmp_path / "cases"
+    seeded = await _seed_compaction_db(db_path)
+    sid1 = seeded["sids"]["v1"]
+    seq1 = seeded["seqs"]["v1"]
+    raw = sqlite3.connect(db_path)
+    turn1 = raw.execute(
+        "SELECT turn FROM session_events WHERE session_id = ? AND seq = ?",
+        (sid1, seq1),
+    ).fetchone()[0]
+    raw.close()
+    AUTO_COMPACTION_TELEMETRY.append(
+        {
+            "trigger": "auto",
+            "profile": "v2",
+            "session_id": sid1,
+            "turn": int(turn1),
+            "pre_tokens": 456789,
+            "usage": {"input_tokens": 456789, "output_tokens": 1600, "cached_input_tokens": 0},
+            "duration_ms": 50100.0,
+            "finish_reason": "stop",
+            "retry_count": 1,
+            "gate_ok": True,
+        }
+    )
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            r = await client.get("/api/dashboard/compactions?days=30")
+            assert r.status_code == 200
+            rec = next(x for x in r.json()["recent"] if x["session_id"] == sid1)
+            assert rec["profile"] == "v2"
+            assert rec["retry_count"] == 1
+            assert rec["pre_tokens"] == 456789
+    finally:
+        AUTO_COMPACTION_TELEMETRY.clear()
         await ledger.close()

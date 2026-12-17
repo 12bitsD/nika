@@ -30,6 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from nika.core.compaction_v2 import lookup_auto_compaction_telemetry
 from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
 from nika.redaction import redact_secrets
 from nika.storage.compaction_cases import export_compaction_case
@@ -330,8 +331,9 @@ class CompactionDashboardApi:
         seq = int(row["seq"])
         turn = int(row["turn"])
         payload = _parse_json_map(row["payload_json"])
+        auto_tel = lookup_auto_compaction_telemetry(sid, turn) or {}
         attempt = self._attempt_for_compaction(conn, sid, seq)
-        usage = payload.get("usage")
+        usage = payload.get("usage") or auto_tel.get("usage")
         usage_map = usage if isinstance(usage, Mapping) else attempt.get("usage")
         usage_dict = usage_map if isinstance(usage_map, Mapping) else {}
 
@@ -346,12 +348,15 @@ class CompactionDashboardApi:
             or usage_dict.get("cached_input_tokens")
         )
         duration_ms = float(
-            payload.get("duration_ms") or attempt.get("duration_ms") or 0.0
+            payload.get("duration_ms")
+            or auto_tel.get("duration_ms")
+            or attempt.get("duration_ms")
+            or 0.0
         )
 
         summary = redact_secrets(str(payload.get("summary") or ""))
         ledger = redact_secrets(str(payload.get("ledger") or ""))
-        raw_pre = payload.get("pre_tokens")
+        raw_pre = payload.get("pre_tokens") or auto_tel.get("pre_tokens")
         raw_post = payload.get("post_tokens")
         pre_val = (
             raw_pre
@@ -420,7 +425,7 @@ class CompactionDashboardApi:
             "specialist": specialist,
             "thread_key": thread_key,
             "trigger": self._infer_trigger(conn, sid, turn, payload),
-            "profile": str(payload.get("profile") or "improved"),
+            "profile": str(payload.get("profile") or auto_tel.get("profile") or "improved"),
             "pre_tokens": pre_tokens,
             "post_tokens": post_tokens,
             "compression_ratio": ratio,
@@ -431,10 +436,15 @@ class CompactionDashboardApi:
             "duration_ms": round(duration_ms, 2),
             "finish_reason": str(
                 payload.get("finish_reason")
+                or auto_tel.get("finish_reason")
                 or attempt.get("finish_reason")
                 or "unknown"
             ),
-            "retry_count": _safe_int(payload.get("retry_count")),
+            "retry_count": _safe_int(
+                payload.get("retry_count")
+                if "retry_count" in payload
+                else auto_tel.get("retry_count")
+            ),
             "ledger_item_count": item_count,
             "prev_compaction_seq": payload.get("prev_compaction_seq"),
             "summary_preview": summary[:200],
@@ -445,7 +455,9 @@ class CompactionDashboardApi:
         self, conn: sqlite3.Connection, days: int
     ) -> dict[str, Any]:
         now = datetime.now(UTC)
-        start_dt = now - timedelta(days=days)
+        start_dt = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(
+            days=days - 1
+        )
         start_iso = start_dt.isoformat()
         session_lookback = (now - timedelta(days=max(90, days))).isoformat()
         archived = self._read_archive_index()
