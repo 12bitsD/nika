@@ -413,6 +413,14 @@ class DecisionContext:
         return self.action.approval_id
 
 
+_ACTIVE_TURN_ERROR = "Cannot recover a Session with an active Turn"
+
+
+def _is_active_turn_error(exc: BaseException) -> bool:
+    """True when nextloop refused recover() because a turn is still active."""
+    return isinstance(exc, RuntimeError) and _ACTIVE_TURN_ERROR in str(exc)
+
+
 class _NoopDeliveryOwner:
     """Fallback owner for closing orphaned turns whose task row is gone."""
 
@@ -426,6 +434,9 @@ class NikaScheduler:
     def __init__(self, deps: SchedulerDeps) -> None:
         self._closing = False
         self._recovery_task_ids: set[str] = set()
+        # Sessions whose orphaned-turn repair was skipped because a live turn
+        # already owns them; retried on the next recovery sweep.
+        self._active_turn_skips: set[str] = set()
         verify_nextloop_version()
         self._deps = deps
         self._loop = AgentLoop()
@@ -3007,6 +3018,22 @@ class NikaScheduler:
             await self._loop.recover(
                 session_id, self._deps.store, _NoopDeliveryOwner(), force=True
             )
+        except RuntimeError as exc:
+            if not _is_active_turn_error(exc):
+                logger.exception(
+                    "Pre-turn repair failed for session %s; continuing with "
+                    "request-layer tool pairing fallback",
+                    session_id,
+                )
+                return
+            # Pre-turn repair runs on the session that is about to take over;
+            # the live turn owns it, so just skip without recording a marker
+            # (unlike startup sweeps, there is no retry bookkeeping here).
+            logger.warning(
+                "Skipping pre-turn repair for session %s: a turn is "
+                "already active",
+                session_id,
+            )
         except Exception:
             # Degrade to Loop.run + the request-layer tool pairing guard rather
             # than bricking the session when legacy history cannot be repaired.
@@ -3054,6 +3081,7 @@ class NikaScheduler:
                 continue
             try:
                 if not await self._session_has_open_turns(sid):
+                    self._active_turn_skips.discard(sid)
                     continue
                 latest = await self._deps.ledger.get_task_by_session(sid)
                 delivery: Any = (
@@ -3066,9 +3094,23 @@ class NikaScheduler:
                     "in session %s",
                     sid,
                 )
-                await self._loop.recover(
-                    sid, self._deps.store, delivery, force=True
-                )
+                try:
+                    await self._loop.recover(
+                        sid, self._deps.store, delivery, force=True
+                    )
+                except RuntimeError as exc:
+                    if not _is_active_turn_error(exc):
+                        raise
+                    # A live turn already owns this session; skip safely and
+                    # let that turn (or the next sweep) settle it.
+                    self._active_turn_skips.add(sid)
+                    logger.warning(
+                        "Skipping orphaned-turn repair for session %s: "
+                        "a turn is already active",
+                        sid,
+                    )
+                    continue
+                self._active_turn_skips.discard(sid)
             except Exception:
                 # A legacy/corrupt archived session must not block daemon
                 # startup; pre-turn repair and the request-layer guard still

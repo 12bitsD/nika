@@ -35,6 +35,7 @@ from .http_errors import (
     ERR_INVALID_JSON,
     ERR_PAYLOAD_TOO_LARGE,
 )
+from .http_model_api import _resolve_model_router
 
 if TYPE_CHECKING:
     import sqlite3
@@ -1691,7 +1692,8 @@ def _resolve_run_sha(
 
 
 def _dreaming_model_status(deps: HttpDaemonDeps) -> dict[str, Any]:
-    router = getattr(deps, "model_router", None)
+    # deps.model_router may be a provider getter (post-SIGHUP swaps).
+    router = _resolve_model_router(deps)
     if router is None:
         return {
             "configured_alias": "",
