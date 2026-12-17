@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import fnmatch
+import json
 import math
 import os
 import re
@@ -45,6 +46,7 @@ from nika.contracts import SpecialistId, is_btw_session
 if TYPE_CHECKING:
     from .local_jobs import LocalJobManager
 
+from nika.core.tool_actions import tool_error
 from nika.core.tools import NikaToolRuntime
 from nika.proc import (
     BoundedProcessResult,
@@ -242,15 +244,31 @@ def _has_symlink_below_root(matching_root: Path, lexical: Path) -> bool:
     )
 
 
+def _roots_field(roots: Sequence[Path]) -> tuple[str, str]:
+    return ("allowed_roots", json.dumps([str(r) for r in roots]))
+
+
 def _check_protected_rel(rel_parts: Sequence[str], raw_path: str) -> None:
     """Reject writes targeting repo root or protected behavior paths."""
     lowered = [p.lower() for p in rel_parts]
     if not lowered:
-        raise PermissionError(f"Cannot overwrite root directory: {raw_path}")
+        raise PermissionError(
+            tool_error(
+                "PATH_PROTECTED",
+                f"Cannot overwrite root directory: {raw_path}",
+                hint="请指定根目录内的具体文件路径",
+            )
+        )
     if lowered[0] in PROTECTED_LOWER or any(
         p in PROTECTED_ANYWHERE for p in lowered
     ):
-        raise PermissionError(f"Protected behavior path denied: {raw_path}")
+        raise PermissionError(
+            tool_error(
+                "PATH_PROTECTED",
+                f"Protected behavior path denied: {raw_path}",
+                hint="该路径受保护，请改用其他文件路径",
+            )
+        )
 
 
 def _first_existing_in_roots(raw: Path, roots: Sequence[Path]) -> Path | None:
@@ -283,7 +301,13 @@ def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
     """Resolve a read target and enforce containment within allowed_roots."""
     roots = [r.expanduser().resolve() for r in allowed_roots]
     if not roots or not raw_path.strip():
-        raise PermissionError("No permitted read roots or empty path")
+        raise PermissionError(
+            tool_error(
+                "NO_ALLOWED_ROOTS",
+                "No permitted read roots or empty path",
+                hint="请先配置 workspace.roots 或传入允许根目录内的路径",
+            )
+        )
     raw = Path(raw_path).expanduser()
     existing = _first_existing_in_roots(raw, roots)
     if existing is not None:
@@ -293,7 +317,14 @@ def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
         return resolved
     if raw.is_absolute() and _is_bash_spill_file(resolved):
         return resolved
-    raise PermissionError(f"Path outside allowed roots: {raw_path}")
+    raise PermissionError(
+        tool_error(
+            "PATH_OUTSIDE_ROOTS",
+            f"Path outside allowed roots: {raw_path}",
+            fields=[_roots_field(roots)],
+            hint="请在允许的根目录内指定路径，或改用相对路径",
+        )
+    )
 
 
 def resolve_write_path(
@@ -304,23 +335,54 @@ def resolve_write_path(
     """Resolve a write target: deny '..', escapes, denied roots, symlinks, protected files."""
     roots = [r.expanduser().resolve() for r in allowed_roots]
     if not roots or not raw_path.strip():
-        raise PermissionError("No permitted write roots or empty path")
+        raise PermissionError(
+            tool_error(
+                "NO_ALLOWED_ROOTS",
+                "No permitted write roots or empty path",
+                hint="请先配置 workspace.roots 或在允许根目录内指定文件",
+            )
+        )
     raw = Path(raw_path).expanduser()
     if ".." in raw.parts:
-        raise PermissionError(f"Parent traversal '..' denied: {raw_path}")
+        raise PermissionError(
+            tool_error(
+                "PATH_TRAVERSAL",
+                f"Parent traversal '..' denied: {raw_path}",
+                fields=[_roots_field(roots)],
+                hint="路径不能包含 '..'，请改用允许根目录内的直接路径",
+            )
+        )
     lexical = raw if raw.is_absolute() else (roots[0] / raw)
     resolved = lexical.resolve()
     matching_roots = [r for r in roots if r in resolved.parents]
     if not matching_roots:
-        raise PermissionError(f"Write target escapes allowed root: {raw_path}")
+        raise PermissionError(
+            tool_error(
+                "PATH_OUTSIDE_ROOTS",
+                f"Write target escapes allowed root: {raw_path}",
+                fields=[_roots_field(roots)],
+                hint="请在允许的根目录内指定写入目标",
+            )
+        )
     matching_root = max(matching_roots, key=lambda r: len(r.parts))
     resolved_denied = [d.expanduser().resolve() for d in denied_roots]
     if any(resolved == d or d in resolved.parents for d in resolved_denied):
         raise PermissionError(
-            f"Denied write root (use dedicated tool): {raw_path}"
+            tool_error(
+                "PATH_DENIED",
+                f"Denied write root (use dedicated tool): {raw_path}",
+                fields=[_roots_field(roots)],
+                hint="该根目录由专用工具管理，请改用对应工具",
+            )
         )
     if lexical.is_symlink() or _has_symlink_below_root(matching_root, lexical):
-        raise PermissionError(f"Symlink write denied: {raw_path}")
+        raise PermissionError(
+            tool_error(
+                "PATH_SYMLINK_DENIED",
+                f"Symlink write denied: {raw_path}",
+                hint="禁止通过符号链接写入，请改为真实路径",
+            )
+        )
     _check_protected_rel(resolved.relative_to(matching_root).parts, raw_path)
     return resolved
 
@@ -1593,9 +1655,12 @@ class _WorkspaceToolSet:
         if blocked is not None:
             return blocked
         roots = await self._tool_roots(ctx.session_id)
-        target = resolve_write_path(
-            str(args["path"]), roots, self._mount.denied_write_roots
-        )
+        try:
+            target = resolve_write_path(
+                str(args["path"]), roots, self._mount.denied_write_roots
+            )
+        except PermissionError as exc:
+            return Completed(str(exc), is_error=True)
         journal = self._runtime.write_journal
         task_id = self._journal_task_id(ctx.session_id)
         journal.capture_before(task_id, target)
@@ -1617,9 +1682,12 @@ class _WorkspaceToolSet:
         if blocked is not None:
             return blocked
         roots = await self._tool_roots(ctx.session_id)
-        target = resolve_write_path(
-            str(args["path"]), roots, self._mount.denied_write_roots
-        )
+        try:
+            target = resolve_write_path(
+                str(args["path"]), roots, self._mount.denied_write_roots
+            )
+        except PermissionError as exc:
+            return Completed(str(exc), is_error=True)
         journal = self._runtime.write_journal
         task_id = self._journal_task_id(ctx.session_id)
         journal.capture_before(task_id, target)
@@ -1648,7 +1716,10 @@ class _WorkspaceToolSet:
             )
         roots = await self._tool_roots(ctx.session_id)
         raw_p = str(args.get("path") or "") or (str(roots[0]) if roots else "")
-        target = resolve_read_path(raw_p, roots)
+        try:
+            target = resolve_read_path(raw_p, roots)
+        except PermissionError as exc:
+            return Completed(str(exc), is_error=True)
         return await asyncio.to_thread(
             _run_grep_sync,
             target,

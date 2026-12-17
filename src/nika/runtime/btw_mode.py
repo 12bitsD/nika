@@ -50,6 +50,7 @@ from nika.contracts import (
 from nika.contracts import BTW_USAGE_TEXT as BTW_USAGE_TEXT
 from nika.contracts import extract_btw_body as extract_btw_body
 from nika.contracts import is_btw_prompt as is_btw_prompt
+from nika.core.tool_actions import narrow_oneof_branches
 from nika.core.tool_provenance import TOOL_PROVENANCE, ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime, PreToolHook
 from nika.core.wish_mode import render_context_snapshot
@@ -233,15 +234,8 @@ class BtwToolView:
                 continue
             if spec.name == "wiki":
                 params = dict(spec.parameters)
-                props = dict(params.get("properties") or {})
-                action = dict(props.get("action") or {})
-                if "enum" in action:
-                    action["enum"] = [
-                        a for a in action["enum"] if a == "search"
-                    ]
-                    props["action"] = action
-                    params["properties"] = props
-                    spec = replace(spec, parameters=params)
+                narrow_oneof_branches(params, "action", ("search",))
+                spec = replace(spec, parameters=params)
             elif spec.name == "bash":
                 params = dict(spec.parameters)
                 props = dict(params.get("properties") or {})

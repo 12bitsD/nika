@@ -34,6 +34,8 @@ from nextloop import (
 )
 from nextloop.events.codec import message_from_data, message_to_data
 
+from .tool_actions import narrow_oneof_branches
+
 WISH_SPECIALIST = "wish"
 WISH_MISSION_PREFIX = "wish_mission_"
 _CONTEXT_BUDGET_CHARS = 8_000
@@ -154,15 +156,8 @@ class ReadOnlyToolView:
             ro_action = _READONLY_ACTIONS.get(spec.name)
             if ro_action is not None:
                 params = dict(spec.parameters)
-                props = dict(params.get("properties") or {})
-                action = dict(props.get("action") or {})
-                if "enum" in action:
-                    action["enum"] = [
-                        a for a in action["enum"] if a == ro_action
-                    ]
-                    props["action"] = action
-                    params["properties"] = props
-                    spec = replace(spec, parameters=params)
+                narrow_oneof_branches(params, "action", (ro_action,))
+                spec = replace(spec, parameters=params)
             specs.append(spec)
         return specs
 
