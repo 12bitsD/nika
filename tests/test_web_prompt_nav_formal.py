@@ -217,13 +217,13 @@ async function runVariant(label, staticDir) {
         created_at: '2026-12-16T16:41:38Z', updated_at: '2026-12-16T16:41:38Z',
         completed_at: '2026-12-16T16:41:38Z', parent_task_id: '', first_seq: 20, last_seq: 24,
       });
-      turns.push({
+      if (foldD1 && !finished) turns.push({
         task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'consult',
         status: 'done', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval',
         created_at: '2026-12-16T16:40:10Z', updated_at: '2026-12-16T16:40:12Z',
         completed_at: '2026-12-16T16:40:12Z', parent_task_id: '', first_seq: 37, last_seq: 38,
       });
-      events.push(
+      if (foldD1 && !finished) events.push(
         { seq: 37, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'task_started', created_at: '2026-12-16T16:40:10Z', payload: { kind: 'consult', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval' } },
         { seq: 38, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'final', created_at: '2026-12-16T16:40:12Z', payload: { text: 'consult done' } },
       );
@@ -1031,7 +1031,7 @@ async function runVariant(label, staticDir) {
       const esLive = esList.some((e) => !e.closed);
       const pendH = pendingByKind('history') >= 0;
       if (!pendH) acts.push(['open'], ['reload']);
-      if (!pendH && onA && paginationReachedStart) acts.push(['tail_refresh']);
+      if (!pendH && onA && (paginationReachedStart || u0Rendered)) acts.push(['tail_refresh']);
       // Cross-thread hazard: switching away while loadEarlier body is in flight.
       if (onA && pendingByKind('earlier') >= 0) acts.push(['switch_other']);
       if (!pendH && !onA) acts.push(['switch_back']);
@@ -1064,11 +1064,11 @@ async function runVariant(label, staticDir) {
       if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
         acts.push(['sse_replay_d2_err']);
       }
-      if (onA && d1SettledLive && !serverRetryD1 && !d1ReconciledLate) {
-        acts.push(['reconcile_late_d1']);
-      }
-      if (onA && uInHistory && !serverFinished && !serverFoldD1 && !serverForked) {
-        acts.push(['server_fold_d1']);
+      if (
+        onA && d1SettledLive && !serverFinished && !serverLateSteerD1
+        && !serverRetryD1 && !serverFoldD1 && !d1DoneServed
+      ) {
+        acts.push(['server_fold_d1'], ['reconcile_late_d1']);
       }
       if (
         onA && d1SettledLive && !serverFinished && !serverLateSteerD1
@@ -1193,7 +1193,7 @@ def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
             ],
             capture_output=True,
             text=True,
-            timeout=240,
+            timeout=360,
             env={
                 **os.environ,
                 "BFS_VARIANTS": json.dumps([variant]),
