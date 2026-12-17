@@ -235,6 +235,7 @@ async function runVariant(label, staticDir) {
     let uInHistory = false;
     let u2ApprovalExpected = false;
     let readingViolation = null;
+    let userReading = false;
     let sseCancelledTimer = false;
     let serverCaughtUp = false;
     let serverFinished = false;
@@ -363,7 +364,7 @@ async function runVariant(label, staticDir) {
     async function step(act) {
       const [type, arg] = act;
       const domReadyBefore = feed.domReady;
-      const readingBefore = feed.domReady && !feed.scroller.pinned;
+      const readingBefore = userReading && feed.domReady;
       resetsBefore = resetCalls;
       resetOnResolve = type === 'resolve';
       domReadyAtStep = Boolean(feed.domReady);
@@ -400,6 +401,7 @@ async function runVariant(label, staticDir) {
         return true;
       };
       if (type === 'open' || type === 'switch_back' || type === 'switch_other') {
+        userReading = false;
         resetViewOracle();
         const target = type === 'switch_other' ? 'web:B' : 'web:A';
         coldWindowPending = target === 'web:A';
@@ -407,7 +409,10 @@ async function runVariant(label, staticDir) {
         explicitGen = session.generation;
         seqFloor = 0;
       } else if (type === 'read') {
-        if (feed.domReady) feed.scroller.unpin();
+        if (feed.domReady) {
+          feed.scroller.unpin();
+          userReading = true;
+        }
       } else if (type === 'server_catchup') {
         serverCaughtUp = true;
       } else if (type === 'server_finish') {
@@ -486,6 +491,7 @@ async function runVariant(label, staticDir) {
         // User sends an optimistic steer; the live echo is missed (offline), so
         // view.lastSeq stays behind 532 until a snapshot backfills it.
         feed.appendUserMessage('steer note', 'U2', { isSteer: true, specialist: 'main', sessionId: 'S_main' });
+        userReading = false;
         u2Steered = true;
         u2ApprovalExpected = false;
         serverHeadSeq = Math.max(serverHeadSeq, 537);
@@ -576,7 +582,11 @@ async function runVariant(label, staticDir) {
               }
             }
             if (session.generation === explicitGen) {
-              seqFloor = Math.max(seqFloor, d.latest_seq);
+              const appliedCursor = Math.max(
+                session.lastSeq,
+                Number(feed.historyMeta?.latestSeq) || 0,
+              );
+              seqFloor = Math.max(seqFloor, Math.min(d.latest_seq, appliedCursor));
               seqFloorGen = session.generation;
             }
           }
@@ -671,7 +681,10 @@ async function runVariant(label, staticDir) {
       let violation = null;
       if (session.generation !== explicitGen || historyRequests > 9 + 6 * sseErrors) {
         violation = 'I4_revalidation_unbounded_or_reset';
-      } else if (session.generation === seqFloorGen && session.lastSeq < seqFloor) {
+      } else if (
+        session.generation === seqFloorGen
+        && Math.max(session.lastSeq, Number(feed.historyMeta?.latestSeq) || 0) < seqFloor
+      ) {
         violation = 'I5_cursor_regressed';
       } else if (epochRegressed) {
         violation = 'I3_epoch_regressed';

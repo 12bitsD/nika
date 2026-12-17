@@ -1555,40 +1555,14 @@ export class FeedView {
         if (view?.terminal && !isTerm && ev.kind !== 'need_decision') {
           continue;
         }
-        if (ev.kind === 'text_delta' && view && !view.isHistorical) {
-          // Align compacted snapshot deltas against the rendered text (active
-          // segment + sealed segments) via the shared helper used by onDelta.
-          const step = Number(ev.payload?.step) || 0;
-          const raw = String(ev.payload?.delta || '');
-          if (raw) {
-            const tail = view.alignReplayDelta(raw, step, ev.payload?.attempt, id);
-            if (!tail) {
-              if (seq > 0 && seq >= (view.appliedDeltaSeq || 0)) {
-                view.appliedDeltaByStep?.set(
-                  view.deltaAttemptKey(step, ev.payload?.attempt, id),
-                  raw,
-                );
-                view.appliedDeltaSeq = seq;
-              }
-              this.placeTurn(view, ev.seq);
-              continue;
-            }
-            ev = { ...ev, payload: { ...ev.payload, delta: tail } };
-          }
-        }
+        // onDelta aligns compacted snapshot deltas against the rendered text
+        // (active step, active segment, and sealed segments) via alignReplayDelta
+        // whenever this.replaying is true, and records the full step prefix.
         this.historicalOnly = false;
         try {
           this.handlers[ev.kind]?.(ev);
         } finally {
           this.historicalOnly = true;
-        }
-        if (ev.kind === 'text_delta' && view && !view.isHistorical && seq > 0) {
-          const step = Number(ev.payload?.step) || 0;
-          view.appliedDeltaByStep?.set(
-            view.deltaAttemptKey(step, ev.payload?.attempt, id),
-            String(rawEv.payload?.delta || ''),
-          );
-          view.appliedDeltaSeq = Math.max(view.appliedDeltaSeq || 0, seq);
         }
         if (view) {
           this.placeTurn(view, ev.seq);
@@ -2176,7 +2150,18 @@ export class FeedView {
       }
       const tk = this.eventThreadKey();
       const snapSeq = Number(turn.last_seq) || 0;
-      const latchSeq = Number(threadStore.runLatch(tk, turn.task_id)?.seq) || 0;
+      const latchSeq =
+        Number(threadStore.runLatch(tk, turn.task_id)?.seq)
+        || (Number(view.lastSeq) || 0);
+      const settledMs = Date.parse(view.settledAt || '');
+      const updatedMs = Date.parse(turn.updated_at || turn.created_at || '');
+      if (
+        Number.isFinite(settledMs)
+        && Number.isFinite(updatedMs)
+        && updatedMs < settledMs
+      ) {
+        continue;
+      }
       const wire = {
         task_id: turn.task_id,
         specialist: turn.specialist || view.spec,
@@ -2330,8 +2315,15 @@ export class FeedView {
       if (
         liveSeq > 0
         && existing
-        && liveSeq < (existing.lastSeq || 0)
         && ev.kind !== 'task_started'
+        && (
+          liveSeq < (existing.lastSeq || 0)
+          || (
+            ev.kind === 'text_delta'
+            && !ev.payload?.first_seq
+            && liveSeq <= (existing.appliedDeltaSeq || 0)
+          )
+        )
       ) {
         return;
       }
@@ -2382,9 +2374,19 @@ export class FeedView {
       }
       if (existing.terminal) {
         const syncState = ev.payload?.state || '';
-        const latchSeq = Number(threadStore.runLatch(tk, id)?.seq) || 0;
+        const latchSeq =
+          Number(threadStore.runLatch(tk, id)?.seq)
+          || preSeq
+          || (Number(existing.lastSeq) || 0);
+        const settledMs = Date.parse(existing.settledAt || '');
+        const evMs = Date.parse(ev.created_at || '');
         const explicitRestart =
           evSeq > latchSeq
+          && !(
+            Number.isFinite(settledMs)
+            && Number.isFinite(evMs)
+            && evMs < settledMs
+          )
           && (
             ev.kind === 'task_started'
             || (ev.kind === 'state_sync' && syncState === 'running')
@@ -2970,7 +2972,7 @@ export class FeedView {
     const step = Number(ev.payload?.step) || 0;
     const rawDelta = String(ev.payload?.delta || '');
     let delta = rawDelta;
-    if (this.replaying && this.historicalOnly && rawDelta) {
+    if (this.replaying && rawDelta) {
       delta = view.alignReplayDelta(
         rawDelta,
         step,
@@ -3263,7 +3265,10 @@ export class FeedView {
       && view?.settledAt
       && (p.state === 'running' || p.state === 'queued')
       && !(
-        Number(ev?.seq) > (Number(threadStore.runLatch(this.eventThreadKey(ev), id)?.seq) || 0)
+        Number(ev?.seq) > (
+          Number(threadStore.runLatch(this.eventThreadKey(ev), id)?.seq)
+          || (Number(view.lastSeq) || 0)
+        )
       )
     ) {
       return;

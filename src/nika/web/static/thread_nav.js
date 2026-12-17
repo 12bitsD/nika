@@ -1405,9 +1405,14 @@ export class ThreadNavigator {
             }
             void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
           }
-          if (feed?.domReady && liveSeq >= serverLatest) {
-            // SSE already brought the view up to date (or nothing changed):
-            // refresh metadata only, never reset or rebuild rendered turns.
+          const hasMissingTurns = (data.turns || []).some((t) => {
+            if (!t?.task_id) return false;
+            const v = feed?.turns?.get(t.task_id);
+            return !v || Boolean(t.prompt && !v.userInputs?.some((i) => !i.isSteer));
+          });
+          if (feed?.domReady && liveSeq >= serverLatest && !hasMissingTurns) {
+            // SSE already brought the view up to date and every snapshot turn
+            // is on screen: refresh metadata only, never reset rendered turns.
             session.noteSeq(serverLatest);
             if (feed?.historyMeta) {
               feed.historyMeta.lastReadSeq = Number(data.last_read_seq) || 0;
@@ -1457,7 +1462,8 @@ export class ThreadNavigator {
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
-        if (!rewound && (hasNewerLive || feed.domReady)) {
+        const wasDomReady = Boolean(feed.domReady);
+        if (!rewound && (hasNewerLive || wasDomReady)) {
           this.renderedEpoch = ep || this.renderedEpoch;
           // Background refresh/revalidation (domReady=true) or live SSE arrived
           // while /history was in flight: backfill in place without resetting
@@ -1488,7 +1494,7 @@ export class ThreadNavigator {
             latestSeq,
             baseSeq,
           });
-          if (meta.fromCache) {
+          if (meta.fromCache && !wasDomReady) {
             feed.beginCacheCatchUp?.();
           }
           return;
