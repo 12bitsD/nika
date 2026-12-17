@@ -43,11 +43,13 @@ class RunQueue:
         run_turn: TurnRunner,
         *,
         journal: FileWriteJournal | None = None,
+        on_task_failed: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         self._ledger = ledger
         self._loop = loop
         self._run_turn = run_turn
         self._journal = journal
+        self._on_task_failed = on_task_failed
         self._superseded: set[str] = set()
         self._bg_tasks: set[asyncio.Task[None]] = set()
         self._failures: list[BaseException] = []
@@ -180,6 +182,12 @@ class RunQueue:
         after = await self._ledger.get_task(task.task_id)
         if after is not None and after.status == TaskStatus.QUEUED:
             await asyncio.sleep(0.001)
+        if (
+            after is not None
+            and after.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+            and self._on_task_failed is not None
+        ):
+            await self._on_task_failed(task.task_id)
 
     async def _drain_ready(
         self, fetch_next: NextTask, errors: list[Exception]
@@ -255,6 +263,21 @@ class RunQueue:
                 bucket.discard(ev)
                 if not bucket:
                     self._settled_events.pop(task_id, None)
+
+    def is_session_executing(self, session_id: str) -> bool:
+        """True while any task coroutine for session_id is still unwinding."""
+        return any(
+            sid == session_id and not task.done()
+            for sid, task in self._executing.values()
+        )
+
+    async def wait_exit(self, task_id: str, *, timeout_s: float = 5.0) -> bool:
+        """Wait for a task's executing coroutine to unwind after cancellation."""
+        entry = self._executing.get(task_id)
+        if entry is None or entry[1].done():
+            return True
+        done, _ = await asyncio.wait((entry[1],), timeout=timeout_s)
+        return bool(done)
 
     def _mark_cancelled(self, task_id: str) -> None:
         if task_id in self._cancelled_ids:

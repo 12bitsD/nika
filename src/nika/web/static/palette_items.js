@@ -171,6 +171,14 @@ export const COMMAND_CATALOG = Object.freeze({
     action: 'compactContext',
     directHook: true,
   },
+  clear: {
+    cmd: '/clear',
+    slashDesc: '清空当前或指定分身上下文（如 /clear coder）',
+    rootLabel: '清空当前分身上下文',
+    rootHint: '/clear',
+    action: 'clearContext',
+    argHandler: 'clear',
+  },
   dashboard: {
     cmd: '/dashboard',
     slashDesc: '打开看板 (盯盘 · 分身 · 记忆)',
@@ -193,11 +201,11 @@ export const COMMAND_CATALOG = Object.freeze({
 
 const SLASH_COMMAND_IDS = [
   'new', 'wish', 'btw', 'sessions', 'files', 'search', 'theme', 'agent',
-  'ws', 'model', 'archive', 'stop', 'compact', 'dashboard', 'help',
+  'ws', 'model', 'archive', 'stop', 'compact', 'clear', 'dashboard', 'help',
 ];
 
 const ROOT_COMMAND_IDS = [
-  'new', 'search', 'plan', 'dashboard', 'compact', 'wish', 'sessions',
+  'new', 'search', 'plan', 'dashboard', 'compact', 'clear', 'wish', 'sessions',
   'files', 'theme', 'agent', 'ws', 'model', 'source', 'toggleArchived',
   'archive', 'logout',
 ];

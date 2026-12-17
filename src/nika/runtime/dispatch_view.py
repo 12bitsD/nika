@@ -528,7 +528,10 @@ async def build_dispatch_board(
     started_at_map: dict[str, str] = {}
     if include_started_at and started_ids:
         task_evs = await ledger.list_output_events_for_tasks(
-            thread_key, started_ids, include_thread_events=False
+            thread_key,
+            started_ids,
+            include_thread_events=False,
+            kinds=("state_sync",),
         )
         for ev in task_evs:
             if (

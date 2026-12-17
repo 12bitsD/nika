@@ -862,6 +862,27 @@ def list_recent_output_events(
     return tuple(_row_to_output(r) for r in rows)
 
 
+def list_lifecycle_output_events(
+    conn: sqlite3.Connection,
+    kinds: Sequence[str],
+    *,
+    after_seq: int,
+    until_seq: int,
+    limit: int = 200,
+) -> tuple[OutputEvent, ...]:
+    """Read only matching lifecycle rows, skipping step/delta payloads in SQL."""
+    if not kinds or limit <= 0 or after_seq >= until_seq:
+        return ()
+    marks = ",".join("?" for _ in kinds)
+    rows = conn.execute(
+        "SELECT * FROM output_events "
+        f"WHERE seq > ? AND seq <= ? AND kind IN ({marks}) "
+        "ORDER BY seq ASC LIMIT ?",
+        (after_seq, until_seq, *kinds, limit),
+    ).fetchall()
+    return tuple(_row_to_output(r) for r in rows)
+
+
 def update_watch_spec(
     conn: sqlite3.Connection,
     watch_id: str,

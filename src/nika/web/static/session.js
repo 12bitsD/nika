@@ -3,7 +3,10 @@ import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_SSE_RECONNECT_MS = 15000;
 const MAX_HISTORY_RETRIES = 5;
+const HISTORY_TIMEOUT_MS = 15000;
+const SSE_CONNECT_TIMEOUT_MS = 15000;
 
 function makeContext(session, threadKey, handlers) {
   return Object.freeze({
@@ -29,8 +32,17 @@ export class ThreadSession {
     this.abortController = null;
     this.source = null;
     this.reconnectTimer = null;
+    this.connectTimer = null;
     this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this._loadingCtx = null;
+  }
+
+  _clearConnectTimer() {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 
   isCurrent(ctx) {
@@ -63,6 +75,7 @@ export class ThreadSession {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._clearConnectTimer();
     if (this.source) {
       const previous = this.source;
       this.source = null;
@@ -81,6 +94,7 @@ export class ThreadSession {
     this.lastSeq = 0;
     this.epoch = '';
     this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -155,11 +169,28 @@ export class ThreadSession {
     return this.openHistory(next, false);
   }
 
-  withRevalidateTimeout(signal) {
-    if (typeof AbortSignal?.any === 'function' && typeof AbortSignal?.timeout === 'function') {
-      return AbortSignal.any([signal, AbortSignal.timeout(10000)]);
+  _requestTimeout(signal, ms = HISTORY_TIMEOUT_MS) {
+    const reqAbort = new AbortController();
+    const state = { timedOut: false };
+    const onSessionAbort = () => reqAbort.abort();
+    if (signal?.aborted) {
+      reqAbort.abort();
+    } else {
+      signal?.addEventListener('abort', onSessionAbort, { once: true });
     }
-    return signal;
+    const timeoutId = setTimeout(() => {
+      state.timedOut = true;
+      reqAbort.abort();
+    }, ms);
+    timeoutId?.unref?.();
+    return {
+      signal: reqAbort.signal,
+      timedOut: () => state.timedOut,
+      dispose: () => {
+        clearTimeout(timeoutId);
+        signal?.removeEventListener('abort', onSessionAbort);
+      },
+    };
   }
 
   fetchHistory(threadKey, signal, etag = '') {
@@ -187,6 +218,7 @@ export class ThreadSession {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._clearConnectTimer();
     if (this.source) {
       const previous = this.source;
       this.source = null;
@@ -230,15 +262,14 @@ export class ThreadSession {
   async revalidate(ctx, signal, etag) {
     try {
       let resp;
+      const req = this._requestTimeout(signal);
       try {
-        resp = await this.fetchHistory(
-          ctx.threadKey,
-          this.withRevalidateTimeout(signal),
-          etag,
-        );
+        resp = await this.fetchHistory(ctx.threadKey, req.signal, etag);
       } catch {
         // Keep cached view + SSE reconnect on transient failure.
         return;
+      } finally {
+        req.dispose();
       }
       if (!this.isCurrent(ctx) || resp.status === 304) {
         return;
@@ -279,6 +310,7 @@ export class ThreadSession {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._clearConnectTimer();
     if (this.source) {
       const previous = this.source;
       this.source = null;
@@ -305,11 +337,8 @@ export class ThreadSession {
     // Seed the initial request with the synchronous localStorage ETag hint so
     // an unchanged F5 warm reload gets a 0-byte 304 instead of re-downloading.
     const hintEtag = this.cache?.getEtag?.(ctx.threadKey) || '';
-    const netPromise = this.fetchHistory(
-      ctx.threadKey,
-      this.withRevalidateTimeout(signal),
-      hintEtag,
-    );
+    const netReq = this._requestTimeout(signal);
+    const netPromise = this.fetchHistory(ctx.threadKey, netReq.signal, hintEtag);
     const idbPromise = this.cache?.get
       ? Promise.resolve(this.cache.get(ctx.threadKey)).catch(() => null)
       : Promise.resolve(null);
@@ -413,7 +442,8 @@ export class ThreadSession {
     } catch (err) {
       netSettled = true;
       const aborted = err?.name === 'AbortError';
-      if (aborted || !this.isCurrent(ctx)) {
+      const timedOut = netReq.timedOut();
+      if (!this.isCurrent(ctx) || (aborted && !timedOut)) {
         return;
       }
       if (await fallbackToCache()) {
@@ -424,17 +454,37 @@ export class ThreadSession {
         return;
       }
       console.error('[nika] history load failed', err);
-      this.scheduleHistoryRetry(ctx, '历史加载失败，请重试', isRetry);
+      this.scheduleHistoryRetry(
+        ctx,
+        timedOut ? '历史加载超时，请重试' : '历史加载失败，请重试',
+        isRetry,
+      );
+    } finally {
+      netReq.dispose();
     }
   }
 
   connect(ctx) {
+    this._clearConnectTimer();
     const path = '/events?after_seq=' + this.lastSeq;
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (!this.isCurrent(ctx) || source !== this.source) {
+        return;
+      }
+      source.close();
+      this.source = null;
+      ctx.handlers.onConnState('retry…');
+      this.scheduleReconnect(ctx);
+    }, SSE_CONNECT_TIMEOUT_MS);
+    this.connectTimer?.unref?.();
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
+        this._clearConnectTimer();
         this.retryFailures = 0;
+        this.sseRetryFailures = 0;
         ctx.handlers.onConnState('live');
       }
     };
@@ -452,6 +502,7 @@ export class ThreadSession {
     };
     source.onerror = () => {
       const wasCurrent = source === this.source;
+      this._clearConnectTimer();
       source.close();
       if (wasCurrent) {
         this.source = null;
@@ -468,11 +519,14 @@ export class ThreadSession {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
+    const backoff = Math.min(this.sseRetryFailures, 4);
+    this.sseRetryFailures += 1;
+    const delay = Math.min(MAX_SSE_RECONNECT_MS, RECONNECT_MS * 2 ** backoff);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.isCurrent(ctx) && !this.source) {
         this.connect(ctx);
       }
-    }, RECONNECT_MS);
+    }, delay);
   }
 }
