@@ -1941,6 +1941,19 @@ export class FeedView {
     );
   }
 
+  hydrateTurnAttachments(view, attachments) {
+    if (!view || !Array.isArray(attachments)) {
+      return 0;
+    }
+    let added = 0;
+    for (const att of attachments) {
+      if (att?.url && view.attach(att)) {
+        added += 1;
+      }
+    }
+    return added;
+  }
+
   loadHistoryTurn(turn) {
     if (turn.queue_state === 'queue_deleted' || turn.queue_state === 'queue_steered') {
       if (turn.task_id) {
