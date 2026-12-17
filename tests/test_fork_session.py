@@ -66,6 +66,7 @@ from nika.runtime.sessions import (
 )
 from nika.skills.trace_tools import purge_eligible_threads
 from nika.storage.db import ChildTaskSpec, NikaLedger
+from nika.storage.ledger_records import truncate_thread_title
 from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import STATIC_URI as _STATIC
@@ -324,6 +325,42 @@ async def _seed_ingress_turn(
     if settle:
         await env.ledger.settle_delivered(tid, f"fm_{turn}", body)
     return tid, sid, paged_eid
+
+
+_FAKE_SK = "sk-" + "abcdefghijklmnopqrstuvwx"
+
+
+@pytest.mark.parametrize(
+    ("prompt", "leaks"),
+    (
+        (_FAKE_SK + " 帮我排查网关报错", (_FAKE_SK[:15],)),
+        ("Cookie: session=abcdef1234567890 打不开", ("abcdef1234567890", "session=abc")),
+        ("password=hunter2hunter2 登录失败", ("hunter2hunter2",)),
+    ),
+)
+async def test_fork_default_title_is_redacted_and_matches_list_title(
+    tmp_path: Path, prompt: str, leaks: tuple[str, ...]
+) -> None:
+    env = _make_env(tmp_path)
+    tk = "web:secret_parent"
+    try:
+        await _seed_ingress_turn(env, tk, 1, prompt=prompt)
+        list_auto = (await env.ledger.first_prompts_for_threads([tk]))[tk]
+        tip = await fork_thread(
+            env.ledger, env.store, env.attachments, thread_key=tk
+        )
+        assert len(tip.custom_title) <= 20
+        assert tip.custom_title.endswith("…") or tip.custom_title.endswith("(分支)")
+        # The default child name is derived from the same redacted auto title
+        # the sidebar list shows, never from the raw prompt.
+        assert tip.custom_title == truncate_thread_title(
+            (list_auto or tk) + " (分支)"
+        ), (tip.custom_title, list_auto)
+        for leak in leaks:
+            assert leak not in tip.custom_title, (leak, tip.custom_title)
+            assert leak not in list_auto, (leak, list_auto)
+    finally:
+        await env.close()
 
 
 async def test_tip_and_historical_anchor_fork_exclude_future(

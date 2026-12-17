@@ -86,7 +86,7 @@ from nika.runtime.events import OutputEventBus
 from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
 from nika.skills.packs import load_specialist_packs
 from nika.storage.db import NikaLedger
-from nika.storage.ledger_records import ChildTaskSpec
+from nika.storage.ledger_records import ChildTaskSpec, redacted_auto_title
 from nika.web.auth import SingleUserAuth, verify_password_hash, write_auth_hash
 from nika.web.http_app import HttpDaemonDeps, NikaHttpServer, create_http_app
 from tests.support import (
@@ -2408,5 +2408,193 @@ async def test_http_put_thread_title_and_list_returns_custom_title(
             rows = (await client.get("/api/threads")).json()["threads"]
             assert rows[0]["title"] == "发布复盘"
             assert rows[0]["custom_title"] == "发布复盘"
+    finally:
+        await ledger.close()
+
+
+def test_redacted_auto_title_is_idempotent_for_redaction_cases() -> None:
+    """Nested title call sites re-derive from an already-titled value."""
+    for prompt, _ in _REDACTION_TITLE_CASES:
+        once = redacted_auto_title(prompt)
+        assert redacted_auto_title(once) == once, once
+
+
+# Fake provider key assembled at runtime so the repo secret scanner
+# never sees a literal key-shaped token.
+_FAKE_SK = "sk-" + "abcdefghijklmnopqrstuvwx"
+_FAKE_GHP = "ghp_" + "abcdefghijklmnopqrstuvwxyz0123"
+_FAKE_GKEY = "AIza" + "SyA1234567890abcdefghijk"
+
+# prompt + raw fragments that must never survive into a session title.
+_REDACTION_TITLE_CASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("password=hunter2hunter2 登录失败", ("hunter2hunter2",)),
+    ("Cookie: session=abcdef1234567890 打不开", ("abcdef1234567890", "session=abc")),
+    (_FAKE_SK + " 帮我排查网关报错", (_FAKE_SK[:15],)),  # noqa: E501
+    (
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc 请求 401",
+        ("eyJhbGciOiJIUzI1NiJ9",),
+    ),
+    ("https://user:passw0rd@example.com/api 挂了", ("passw0rd", "user:pass")),
+    ("OPENAI_API_KEY=abcdef1234567890 帮我看看", ("abcdef1234567890",)),
+    ("普通中文提示词没有任何密钥内容", ()),
+    ("\n\n[Quoted Message]\n真正的第二行需求", ()),
+    ("mysql://root:secretpw@10.0.0.5/db 备份失败", ("secretpw", "root:secret")),
+    (_FAKE_GHP + " 推送被拒", (_FAKE_GHP[:11],)),
+    ("token: abcdef1234567890 重启后失效", ("abcdef1234567890",)),
+    (_FAKE_GKEY + " 地图报错", (_FAKE_GKEY[:8],)),
+    ("NIKA_SESSION=deadbeefdeadbeef 登录态丢了", ("deadbeefdeadbeef",)),
+    ("[附件]", ()),
+)
+
+
+@pytest.mark.parametrize(
+    ("prompt", "leaks"),
+    _REDACTION_TITLE_CASES,
+    ids=[f"case{i}" for i in range(len(_REDACTION_TITLE_CASES))],
+)
+async def test_auto_title_matches_across_five_endpoints(
+    tmp_path: Path, prompt: str, leaks: tuple[str, ...]
+) -> None:
+    ledger = NikaLedger(tmp_path / "http_title_parity.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    tk = "web:redact"
+    try:
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                event_id="ev-redact",
+                source="web",
+                thread_key=tk,
+                prompt=prompt,
+                reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            )
+        )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+                event_bus=bus,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+
+            list_row = next(
+                r
+                for r in (await client.get("/api/threads")).json()["threads"]
+                if r["thread_key"] == tk
+            )
+            compact = (await client.get(f"/api/threads/{tk}/history")).json()
+            panels = (
+                await client.get(f"/api/threads/{tk}/history?include_panels=1")
+            ).json()
+            synced = (
+                await client.get(
+                    f"/api/threads/{tk}/history/sync",
+                    params={"thread_epoch": "bogus", "since_seq": "1"},
+                )
+            ).json()
+            put = await client.put(f"/api/threads/{tk}/title", json={"title": ""})
+            # IM / session_ctl resolve sessions by title through the ledger.
+            matches = await ledger.search_threads_by_title(tk)
+
+            titles = {
+                "list": list_row["title"],
+                "compact": compact["thread"]["title"],
+                "panels": panels["thread"]["title"],
+                "sync": synced["thread"]["title"],
+                "put": put.json()["title"],
+                "lookup": matches[0].title if matches else "",
+            }
+            assert set(titles.values()) == {titles["list"]}, titles
+            assert list_row["custom_title"] == ""
+            for title in titles.values():
+                for leak in leaks:
+                    assert leak not in title, (leak, title, titles)
+    finally:
+        await ledger.close()
+
+
+async def test_http_put_thread_title_trims_path_key_and_matches_list_redaction(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "http_title_trim.db")
+    bus = OutputEventBus(ledger)
+    auth = SingleUserAuth(password_hash=_m1_fast_password_hash("pw"))
+    secret_prompt = _FAKE_SK + " 帮我排查一下网关报错"
+    try:
+        for tk, prompt in (
+            ("web:trim", "先跑一遍回归"),
+            ("web:secret", secret_prompt),
+        ):
+            await ledger.accept_ingress(
+                IngressEnvelope(
+                    event_id=f"ev-{tk}",
+                    source="web",
+                    thread_key=tk,
+                    prompt=prompt,
+                    reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+                )
+            )
+        app = create_http_app(
+            HttpDaemonDeps(
+                feishu_adapter=FeishuAdapter(
+                    scheduler=_m1_RecordingHttpScheduler(),
+                    allowlist=frozenset({"ou_owner"}),
+                ),
+                auth=auth,
+                ledger=ledger,
+                event_bus=bus,
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+
+            # Whitespace-only key: rejected before any write, no dirty row.
+            blank = await client.put("/api/threads/%20%20/title", json={"title": "幽灵会话"})
+            assert blank.status_code == 400, blank.text
+            assert blank.json()["error"] == "invalid_thread_key"
+            assert await ledger.get_thread("  ") is None
+            assert await ledger.get_thread("") is None
+
+            # Padded key: trimmed once and used for every later read/write, so
+            # the old upsert-then-assert 500 is gone and no padded row lands.
+            padded = await client.put(
+                "/api/threads/%20web:trim%20/title", json={"title": "带空白的会话"}
+            )
+            assert padded.status_code == 200, padded.text
+            assert padded.json()["thread_key"] == "web:trim"
+            assert padded.json()["custom_title"] == "带空白的会话"
+            assert await ledger.get_thread(" web:trim ") is None
+            rows = (await client.get("/api/threads")).json()["threads"]
+            assert sorted(r["thread_key"] for r in rows) == ["web:secret", "web:trim"]
+            trim_row = next(r for r in rows if r["thread_key"] == "web:trim")
+            assert trim_row["custom_title"] == "带空白的会话"
+
+            # Secret-like first prompt: list title and /history title must be
+            # the same redacted string (no key leak, no title drift on open).
+            list_row = next(r for r in rows if r["thread_key"] == "web:secret")
+            history = (await client.get("/api/threads/web:secret/history")).json()
+            panels = (
+                await client.get("/api/threads/web:secret/history?include_panels=1")
+            ).json()
+            for title in (
+                list_row["title"],
+                history["thread"]["title"],
+                panels["thread"]["title"],
+            ):
+                assert title == list_row["title"], (title, list_row["title"])
+                assert _FAKE_SK not in title, title
+                assert title.startswith("[REDACTED]"), title
     finally:
         await ledger.close()
