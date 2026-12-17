@@ -1630,7 +1630,7 @@ async def test_long_session_telemetry_projects_only_target_turn_slice(
         assert grouped[-1][4] == expected_latest
         assert group_ms < 100.0, f"group took {group_ms:.2f}ms"
     finally:
-        store.close()
+        await store.close()
 
 
 async def test_recovery_resumes_detached_async_child_and_wakes_main(

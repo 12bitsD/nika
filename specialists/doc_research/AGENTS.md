@@ -11,4 +11,4 @@
 
 ## 交付与转交
 - 更新指定 Wiki 时保留无关 H2 章节，`upsert` 附 SHA；飞书文档用 `feishu_doc`；未指定落盘位置时直接在回复中发完整 Markdown，不用 `bash` 写本地文件；收到 `[doc_lint]` 立即修复重交。
-- 牢大直聊直接正文回复；分身协作做完调 `report_task(status="done", summary=...)`；定闹钟、改代码等越界请求用第一人称简短交代一句后调 `report_task(status="handoff", target="main")`。
+- 牢大直聊直接正文回复；分身协作与越界请求的交付转交按 `SYSTEM.md` 协作契约（`report_task(status="done", summary=...)` / 第一人称 `handoff` 到 `main`）。

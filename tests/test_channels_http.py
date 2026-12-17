@@ -2244,7 +2244,7 @@ async def test_http_control_switch_and_history_agents(tmp_path: Path) -> None:
             assert resp.status_code == 200
             assert resp.json()["ok"] is True
             assert resp.json()["specialist"] == "coder"
-            hist = await http.get("/api/threads/web:http_sw/history")
+            hist = await http.get("/api/threads/web:http_sw/history?include_panels=1")
             assert hist.status_code == 200
             body = hist.json()
             assert body["focus_specialist"] == "coder"

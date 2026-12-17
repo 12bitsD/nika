@@ -6,9 +6,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from nextloop import ModelProvider, SQLiteEventStore
+from nextloop import EventStore, ModelProvider, SQLiteEventStore
 
 from nika.contracts import SpecialistId, TaskKind
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import (
     FeishuAdapter,
@@ -43,7 +44,7 @@ from .runner import (
 @dataclass(frozen=True)
 class _Stage1Env:
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: EventStore
     transport: RecordedFeishuTransport
     sched: NikaScheduler
     feishu: FeishuAdapter
@@ -66,7 +67,9 @@ def _setup_stage1_env(
         {"notes/life.md": "# Life\n\n## Routine\ngym=07:30\n"},
     )
     ledger = NikaLedger(tmp / "nika.storage.db")
-    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
+    store: EventStore = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp / "nika.storage.db"))
+    )
     transport = RecordedFeishuTransport()
     runtime = NikaToolRuntime()
     register_wiki_tools(

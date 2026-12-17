@@ -92,8 +92,7 @@ async def test_message_peer_replaces_dispatch_task_in_main_catalog(
         assert "goal" not in props
         assert spec.parameters["required"] == ["specialist"]
     finally:
-        storage.store.close()
-        await storage.ledger.close()
+        await storage.close()
 
 
 def test_format_execution_receipt_flags_zero_tools_and_bash_errors() -> None:

@@ -2829,17 +2829,42 @@ def test_device_tools_refiners_split_read_only_from_mutations(
     register_device_link_tools(runtime, runner)
     register_device_transfer_tools(runtime, runner)
 
+    link_args: dict[str, dict[str, Any]] = {
+        "ls": {},
+        "job_status": {"job_id": "j1"},
+        "job_logs": {"job_id": "j1"},
+        "invite": {"name": "dev1"},
+        "ttl": {"name": "dev1", "ttl": "24h"},
+        "rm": {"name": "dev1"},
+        "job_kill": {"job_id": "j1"},
+    }
     for action in ("ls", "job_status", "job_logs"):
-        spec = _refined_spec(runtime, "device_link", {"action": action})
+        spec = _refined_spec(
+            runtime, "device_link", {"action": action, **link_args[action]}
+        )
         assert spec.mode == ToolExecutionMode.PARALLEL
         assert spec.effect == ToolEffect.READ_ONLY
     for action in ("invite", "ttl", "rm", "job_kill"):
-        spec = _refined_spec(runtime, "device_link", {"action": action})
+        spec = _refined_spec(
+            runtime, "device_link", {"action": action, **link_args[action]}
+        )
         assert spec.mode == ToolExecutionMode.EXCLUSIVE
         assert spec.effect == ToolEffect.NON_IDEMPOTENT
-    status = _refined_spec(runtime, "device_transfer", {"action": "status"})
+    status = _refined_spec(
+        runtime,
+        "device_transfer",
+        {"action": "status", "transfer_id": "t1"},
+    )
     assert status.effect == ToolEffect.READ_ONLY
-    cp = _refined_spec(runtime, "device_transfer", {"action": "cp"})
+    cp = _refined_spec(
+        runtime,
+        "device_transfer",
+        {
+            "action": "cp",
+            "sources": ["/tmp/a"],
+            "target_dir": "/tmp/b",
+        },
+    )
     assert cp.mode == ToolExecutionMode.EXCLUSIVE
 
 

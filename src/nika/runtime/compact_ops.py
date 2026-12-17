@@ -473,6 +473,9 @@ async def _execute_compact(
         page_bytes=loop_cfg.tool_result_bytes,
         planning=mode == "plan",
     )
+    from nika.core.tool_provenance import TOOL_PROVENANCE
+
+    TOOL_PROVENANCE.set_bootstrap(sid, loop_cfg.bootstrap_messages)
     preflight_seq = history[-1].seq if history else 0
     turn = (history[-1].turn if history else 0) + 1
     projection = project_events(

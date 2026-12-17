@@ -8,11 +8,15 @@ Spec / Ownership:
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
+import stat
 import tempfile
 import tomllib
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -798,3 +802,367 @@ def _resolve_db_path(
 
 DEFAULT_EVAL_MODEL = "kimi-k3.1-pro"
 DEFAULT_EVAL_TIMEOUT = 90.0
+
+
+# --- TOML layout helpers (shared with skills.plugin_convert) -----------------
+# These keep line-level edits comment-preserving: they only touch the target
+# key inside a table body and leave every other byte of the document alone.
+
+
+def _toml_key(key: str) -> str:
+    return (
+        key
+        if re.fullmatch(r"[A-Za-z0-9_-]+", key)
+        else json.dumps(key, ensure_ascii=False)
+    )
+
+
+def _unquote_toml_key(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            return str(json.loads(s))
+        except ValueError:
+            return s[1:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1]
+    return s
+
+
+def _section_path(header_inner: str) -> tuple[str, ...]:
+    parts: list[str] = []
+    buf = ""
+    quote = ""
+    i = 0
+    text = header_inner.strip()
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if quote == '"' and ch == "\\" and i + 1 < len(text):
+                buf += text[i : i + 2]
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            buf += ch
+        elif ch in ('"', "'"):
+            quote = ch
+            buf += ch
+        elif ch == ".":
+            parts.append(_unquote_toml_key(buf))
+            buf = ""
+        else:
+            buf += ch
+        i += 1
+    if buf.strip():
+        parts.append(_unquote_toml_key(buf))
+    return tuple(parts)
+
+
+def _scan_toml(text: str) -> tuple[bytearray, list[int]]:
+    """Mark code characters (outside strings/comments) and bracket depth."""
+    n = len(text)
+    code = bytearray(n)
+    depth_at = [0] * n
+    depth = 0
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "#":
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if text.startswith('"""', i) or text.startswith("'''", i):
+            quote = text[i : i + 3]
+            basic = quote[0] == '"'
+            i += 3
+            while i < n:
+                if basic and text[i] == "\\":
+                    i += 2
+                    continue
+                if text.startswith(quote, i):
+                    i += 3
+                    while i < n and text[i] == quote[0]:
+                        i += 1
+                    break
+                i += 1
+            continue
+        if ch == '"' or ch == "'":
+            basic = ch == '"'
+            quote = ch
+            i += 1
+            while i < n:
+                c = text[i]
+                if basic and c == "\\":
+                    i += 2
+                    continue
+                if c == quote or c == "\n":
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch in "[{":
+            depth += 1
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+        code[i] = 1
+        depth_at[i] = depth
+        i += 1
+    return code, depth_at
+
+
+def _table_spans(
+    text: str,
+) -> list[tuple[tuple[str, ...], bool, int, int]]:
+    """Return (table_path, is_array_table, body_start, body_end) per header.
+
+    Headers are recognized lexically at line start when bracket depth moves
+    0->1 (`[table]`) or 0->2 (`[[array_of_tables]]`), so `[`/`]` inside quoted
+    keys never confuse table boundaries.
+    """
+    code, depth_at = _scan_toml(text)
+    lines = text.splitlines(keepends=True)
+    headers: list[tuple[tuple[str, ...], bool, int, int]] = []
+    offset = 0
+    for line in lines:
+        stripped = line.lstrip(" \t")
+        col = len(line) - len(stripped)
+        pos = offset + col
+        if (
+            stripped.startswith("[")
+            and pos < len(text)
+            and code[pos]
+            and depth_at[pos] == 1
+        ):
+            is_array = (
+                pos + 1 < len(text)
+                and text[pos + 1] == "["
+                and bool(code[pos + 1])
+                and depth_at[pos + 1] == 2
+            )
+            close_rel = -1
+            for j in range(col + 1, len(line)):
+                gpos = offset + j
+                if code[gpos] and depth_at[gpos] == 0:
+                    close_rel = j
+                    break
+            if close_rel > col and not any(
+                code[offset + k] and text[offset + k] not in " \t\r\n"
+                for k in range(close_rel + 1, len(line))
+            ):
+                inner_start = col + (2 if is_array else 1)
+                inner_end = close_rel - (1 if is_array else 0)
+                headers.append(
+                    (
+                        _section_path(line[inner_start:inner_end]),
+                        is_array,
+                        offset,
+                        offset + len(line),
+                    )
+                )
+        offset += len(line)
+    spans: list[tuple[tuple[str, ...], bool, int, int]] = []
+    for idx, (path, is_array, _h_start, body_start) in enumerate(headers):
+        body_end = headers[idx + 1][2] if idx + 1 < len(headers) else len(text)
+        spans.append((path, is_array, body_start, body_end))
+    return spans
+
+
+def _split_inline_comment(line: str) -> tuple[str, str]:
+    """Split one TOML line into (code, trailing `#` comment)."""
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if quote == '"' and ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return line[:i], line[i:].rstrip()
+        i += 1
+    return line, ""
+
+
+def _replace_key_in_span(body: str, key: str, new_line: str) -> str | None:
+    """Replace a top-level bare/quoted key (incl. multi-line arrays) in a table."""
+    code, depth_at = _scan_toml(body)
+    quoted_double = json.dumps(key, ensure_ascii=False)
+    alternatives = [re.escape(key), re.escape(quoted_double)]
+    if "'" not in key:
+        alternatives.append(re.escape(f"'{key}'"))
+    pattern = re.compile(rf"(?m)^([ \t]*)(?:{'|'.join(alternatives)})[ \t]*=")
+    match: re.Match[str] | None = None
+    for candidate in pattern.finditer(body):
+        # Quoted keys are lexed as strings (code==0), so anchor on the '='
+        # sign that follows the key: it is always outside quotes at depth 0.
+        eq_pos = candidate.end() - 1
+        if code[eq_pos] and depth_at[eq_pos] == 0:
+            match = candidate
+            break
+    if match is None:
+        return None
+    m = match
+    pos = m.end()
+    while pos < len(body):
+        if code[pos] and body[pos] == "\n" and depth_at[pos] == 0:
+            break
+        pos += 1
+    end = pos + 1 if pos < len(body) and body[pos] == "\n" else pos
+    indent = m.group(1)
+    # Only a comment on the closing line survives; comments inside a replaced
+    # multi-line value belong to the value being dropped.
+    tail_lines = body[m.start() : end].splitlines()
+    _code, comment = (
+        _split_inline_comment(tail_lines[-1])
+        if tail_lines
+        else (body[:0], "")
+    )
+    line = new_line.rstrip("\n")
+    if comment:
+        line = f"{line}  {comment}"
+    return body[: m.start()] + indent + line + "\n" + body[end:]
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace `path` via a sibling temp file, keeping its permission bits."""
+    mode: int | None = None
+    with suppress(FileNotFoundError, NotADirectoryError):
+        mode = stat.S_IMODE(path.stat().st_mode)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=".config-", suffix=".tmp", dir=path.parent
+    )
+    temp = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(temp, mode)
+        os.replace(temp, path)
+    except BaseException:
+        with suppress(OSError):
+            temp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_config_text(text: str) -> Mapping[str, Any]:
+    if not text.strip():
+        return {}
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ValueError(f"config.toml is not valid TOML: {exc}") from exc
+
+
+def _unwrap_mapping(parsed: Mapping[str, Any], table: str) -> Mapping[str, Any]:
+    section = parsed.get(table)
+    return section if isinstance(section, Mapping) else {}
+
+
+def _newline_style(text: str) -> str:
+    """Detect CRLF documents so the rewrite keeps the original line endings."""
+    if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+        return "\r\n"
+    return "\n"
+
+
+def _has_budget_header(text: str) -> bool:
+    return any(
+        path == ("budget",) and not is_array
+        for path, is_array, _body_start, _body_end in _table_spans(text)
+    )
+
+
+def write_daily_warn_usd(config_path: Path, value: float) -> None:
+    """Persist `[budget].daily_warn_usd` in place, keeping every other line.
+
+    The rewrite is validated with tomllib before and after the edit and the
+    original file stays untouched when anything fails.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("daily_warn_usd must be a finite non-negative number")
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0.0:
+        raise ValueError("daily_warn_usd must be a finite non-negative number")
+
+    target = Path(config_path).expanduser()
+    if target.is_symlink():
+        target = target.resolve()
+    text = ""
+    if target.is_file():
+        with target.open("r", encoding="utf-8", newline="") as fh:
+            text = fh.read()
+    before = _parse_config_text(text)
+    if "budget" in before and not _has_budget_header(text):
+        raise ValueError(
+            "config.toml defines budget as an inline table or dotted keys; "
+            "use a [budget] table header before saving daily_warn_usd"
+        )
+
+    newline = _newline_style(text)
+    working = text.replace("\r\n", "\n") if newline == "\r\n" else text
+
+    key_line = f"daily_warn_usd = {amount!r}"
+    rendered = _set_budget_key_line(working, key_line)
+
+    after = _parse_config_text(rendered)
+    budget = _unwrap_mapping(after, "budget")
+    if budget.get("daily_warn_usd") != amount:
+        raise ValueError("config.toml write failed to round-trip daily_warn_usd")
+    if _without_key(_unwrap_mapping(before, "budget"), "daily_warn_usd") != (
+        _without_key(budget, "daily_warn_usd")
+    ):
+        raise ValueError("config.toml write altered other [budget] settings")
+    if {k: v for k, v in before.items() if k != "budget"} != {
+        k: v for k, v in after.items() if k != "budget"
+    }:
+        raise ValueError("config.toml write altered unrelated config tables")
+
+    if newline == "\r\n":
+        rendered = rendered.replace("\n", "\r\n")
+    if not target.parent.is_dir():
+        raise FileNotFoundError(f"config directory missing: {target.parent}")
+    _atomic_write_text(target, rendered)
+
+
+def _without_key(table: Mapping[str, Any], key: str) -> dict[str, Any]:
+    return {k: v for k, v in table.items() if k != key}
+
+
+def _set_budget_key_line(text: str, key_line: str) -> str:
+    """Rewrite the budget table body (or append a fresh `[budget]` table)."""
+    edits: list[tuple[int, int, str]] = []
+    for path, is_array, body_start, body_end in _table_spans(text):
+        if is_array or path != ("budget",):
+            continue
+        body = text[body_start:body_end]
+        replaced = _replace_key_in_span(body, "daily_warn_usd", key_line)
+        if replaced is not None:
+            new_body = replaced
+        elif body_start > 0 and text[body_start - 1] != "\n":
+            # `[budget]` sits at EOF without a trailing newline.
+            new_body = f"\n{key_line}\n{body}"
+        else:
+            new_body = f"{key_line}\n{body}"
+        edits.append((body_start, body_end, new_body))
+
+    if edits:
+        if len(edits) > 1:
+            raise ValueError("config.toml defines more than one [budget] table")
+        start, end, replacement = edits[0]
+        out = text[:start] + replacement + text[end:]
+    else:
+        if not text.strip():
+            out = f"[budget]\n{key_line}\n"
+        else:
+            base = text if text.endswith("\n") else text + "\n"
+            out = f"{base}\n[budget]\n{key_line}\n"
+    if not out.endswith("\n"):
+        out += "\n"
+    return out

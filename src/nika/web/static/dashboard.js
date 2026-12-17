@@ -35,6 +35,14 @@ const MEMORY_VIEWS = [
 const RANGE_DAYS = [1, 7, 14, 30];
 const TZ_OFFSET_MIN = 480;
 const L0_BUDGET_BYTES = 6144;
+const BUDGET_SAVE_ERRORS = {
+  400: '预算金额不合法（需为 ≥ 0 且 ≤ 100000 的数字）',
+  401: '登录状态已失效，请重新登录',
+  403: '没有权限修改每日预算',
+  413: '请求内容过大',
+  503: '配置文件暂时不可写，请稍后重试',
+};
+const BUDGET_SAVE_FALLBACK_ERROR = '保存每日预算失败，请稍后重试';
 
 const SPEC_META = {
   main: { role: '主助理 · 调度', tone: 'accent' },
@@ -244,6 +252,7 @@ export class DashboardController {
     this.data = null;
     this.summary = null;
     this.summaryEtag = '';
+    this.budgetEdit = null;
     this.watches = [];
     this.memoryView = 'library';
     this.dreaming = null;
@@ -1108,6 +1117,110 @@ export class DashboardController {
     return card;
   }
 
+  openBudgetEditor(host, restore, limit) {
+    const state = this.budgetEdit || {
+      value: limit > 0 ? String(limit) : '',
+    };
+    this.budgetEdit = state;
+    const editor = this.renderBudgetEditor(limit, () => {
+      this.budgetEdit = null;
+      restore();
+    });
+    host.replaceChildren(editor);
+    const input = editor.querySelector('.dash-budget-input');
+    if (input && typeof input.focus === 'function') {
+      input.focus();
+    }
+  }
+
+  renderBudgetEditor(limit, onClose) {
+    const state = this.budgetEdit || {
+      value: limit > 0 ? String(limit) : '',
+    };
+    this.budgetEdit = state;
+    const form = this.el('div', 'dash-budget-editor');
+    const input = this.el('input', 'dash-budget-input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = '100000';
+    input.step = '0.5';
+    input.inputMode = 'decimal';
+    input.placeholder = '每日预算 (USD)';
+    input.setAttribute('aria-label', '每日预算上限（美元）');
+    input.value = state.value;
+    input.oninput = () => {
+      state.value = String(input.value ?? '');
+    };
+    const saveBtn = this.el('button', 'dash-budget-btn is-primary', '保存');
+    saveBtn.type = 'button';
+    const cancelBtn = this.el('button', 'dash-budget-btn', '取消');
+    cancelBtn.type = 'button';
+    const hint = this.el('span', 'dash-budget-hint muted', '');
+    let saving = false;
+    const setBusy = (busy) => {
+      saving = busy;
+      saveBtn.disabled = busy;
+      cancelBtn.disabled = busy;
+      input.disabled = busy;
+    };
+    const close = () => {
+      if (typeof onClose === 'function') {
+        onClose();
+      }
+    };
+    const submit = async () => {
+      if (saving) {
+        return;
+      }
+      const raw = String(input.value ?? '').trim();
+      const value = Number(raw);
+      if (raw === '' || !Number.isFinite(value) || value < 0 || value > 100000) {
+        hint.textContent = '请输入 0 ~ 100000 的数字';
+        this.hooks.notify?.('每日预算需为 0 ~ 100000 的数字（美元）');
+        return;
+      }
+      setBusy(true);
+      hint.textContent = '保存中…';
+      try {
+        const res = await this.hooks.api('/api/dashboard/budget', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ daily_warn_usd: value }),
+        });
+        if (!res || !res.ok) {
+          const status = res ? Number(res.status) : 0;
+          throw new Error(BUDGET_SAVE_ERRORS[status] || BUDGET_SAVE_FALLBACK_ERROR);
+        }
+        this.summaryEtag = '';
+        this.budgetEdit = null;
+        close();
+        await this.refresh(true);
+      } catch (err) {
+        setBusy(false);
+        hint.textContent = '';
+        this.hooks.notify?.(`保存每日预算失败：${err?.message || '网络错误'}`);
+      }
+    };
+    saveBtn.onclick = submit;
+    cancelBtn.onclick = close;
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault?.();
+        submit();
+      } else if (ev.key === 'Escape') {
+        close();
+      }
+    });
+    form.append(input, saveBtn, cancelBtn, hint);
+    return form;
+  }
+
+  budgetEditButton(label) {
+    const btn = this.el('button', 'dash-budget-edit', label);
+    btn.type = 'button';
+    return btn;
+  }
+
   renderTodayReport() {
     const ov = this.data?.overview || {};
     const today = this.summary?.today || {};
@@ -1169,13 +1282,22 @@ export class DashboardController {
       const ratio = budget.ratio !== undefined ? Number(budget.ratio) || 0 : cost / limit;
       const exceeded = Boolean(budget.exceeded) || ratio >= 1;
       const head = this.el('div', `dash-budget-head${exceeded ? ' is-exceeded' : ''}`);
+      const right = this.el('div', 'dash-budget-head-right');
+      const tag = this.el(
+        'span',
+        exceeded ? 'dash-budget-tag is-exceeded' : 'dash-budget-tag',
+        exceeded ? `已超支 ${Math.round(ratio * 100)}%` : `${Math.round(ratio * 100)}%`,
+      );
+      const editBtn = this.budgetEditButton('调整');
+      const restore = () => right.replaceChildren(tag, editBtn);
+      editBtn.onclick = () => this.openBudgetEditor(right, restore, limit);
+      restore();
+      if (this.budgetEdit) {
+        this.openBudgetEditor(right, restore, limit);
+      }
       head.append(
         this.el('span', '', `预算进度 ${formatUsd(cost)} / ${formatUsd(limit)}`),
-        this.el(
-          'span',
-          exceeded ? 'dash-budget-tag is-exceeded' : 'dash-budget-tag',
-          exceeded ? `已超支 ${Math.round(ratio * 100)}%` : `${Math.round(ratio * 100)}%`,
-        ),
+        right,
       );
       const track = this.el('div', 'dash-budget-bar');
       const fill = this.el('div', `dash-budget-fill${exceeded ? ' is-exceeded' : ''}`);
@@ -1183,9 +1305,20 @@ export class DashboardController {
       track.appendChild(fill);
       barWrap.append(head, track);
     } else {
-      barWrap.appendChild(
-        this.el('div', 'dash-budget-head muted', '未配置每日预算告警线 · 可在配置中设置 daily_warn_usd'),
+      const head = this.el('div', 'dash-budget-head muted');
+      const right = this.el('div', 'dash-budget-head-right');
+      const editBtn = this.budgetEditButton('设置每日预算');
+      const restore = () => right.replaceChildren(editBtn);
+      editBtn.onclick = () => this.openBudgetEditor(right, restore, 0);
+      restore();
+      if (this.budgetEdit) {
+        this.openBudgetEditor(right, restore, 0);
+      }
+      head.append(
+        this.el('span', '', '未配置每日预算告警线（设为 0 即关闭告警）'),
+        right,
       );
+      barWrap.appendChild(head);
     }
     card.appendChild(barWrap);
     return card;
