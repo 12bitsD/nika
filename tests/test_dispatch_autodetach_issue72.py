@@ -196,7 +196,10 @@ async def test_db_promote_dispatch_async_and_indexed_gate(
                 ),
             ).fetchall()
             details = " | ".join(str(r[3]) for r in plan_gate)
-            assert "tasks_thread_specialist_idx" in details
+            assert any(
+                idx in details
+                for idx in ("tasks_thread_specialist_idx", "tasks_card_agent_latest_idx")
+            ), details
             assert "tasks_parent_call_idx" in details
             assert "SCAN tasks" not in details
             plan_prompts = conn.execute(

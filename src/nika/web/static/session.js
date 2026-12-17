@@ -176,6 +176,7 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
+      ctx.handlers.onThreadMeta?.(data);
       ctx.handlers.onHistory(data);
       this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
