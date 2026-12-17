@@ -1780,3 +1780,99 @@ async def test_rejected_steps_cold_surface_partial_alignment_differential(
         ], sid
         reg.evict(sid)
     assert cases == 36
+
+
+def _rej_fuzz_events(
+    rng: random.Random, op_mode: str
+) -> tuple[
+    list[NewEvent], list[tuple[int, dict[str, Any], str]], list[str], int
+]:
+    evs: list[NewEvent] = []
+    late: list[tuple[int, dict[str, Any], str]] = []
+    expected: list[str] = []
+    n_turns = rng.randint(2, 5)
+    for t in range(1, n_turns + 1):
+        fate = rng.choice(("sync", "sync", "late", "lost", "rejected"))
+        body = rng.choice(_LOW_ENTROPY_BODIES)
+        call = _le_call(t, 1, 0, op_mode, "reuse")
+        evs.append(_ab_user(t, f"q{t}"))
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                t,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [call],
+                    },
+                },
+            )
+        )
+        if fate == "rejected":
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_BATCH_REJECTED,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"issues": [], "executed": False},
+                )
+            )
+            continue
+        if fate == "sync":
+            evs.append(_le_result_event(t, t, call, body))
+        elif fate == "late":
+            late.append((t, call, body))
+        expected.append(INTERRUPTED_TOOL_RESULT if fate == "lost" else body)
+    return evs, late, expected, n_turns
+
+
+async def test_noop_rejected_bootstrap_low_entropy_fuzz() -> None:
+    """Bootstrap 'ok' + rejected steps + repeated outputs must never steal."""
+    reg = ToolProvenanceRegistry(max_sessions=512)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    rng = random.Random(1313)
+    boot = _le_boot("boot")
+    for case in range(160):
+        op_mode = "with_op" if case % 2 == 0 else "no_op"
+        with_boot = case % 4 < 2
+        sid = f"s_rej_fuzz_{case}"
+        evs, late, expected, n_turns = _rej_fuzz_events(rng, op_mode)
+        ep, sq, _ = await mem.attach_writer(sid, force=True)
+        await mem.append(sid, ep, sq + 1, evs)
+        committed = await mem.load_recovery(sid)
+        reg.reset(sid).feed(
+            [e for e in committed if e.surface_op != SurfaceOp.NONE]
+        )
+        for t, call, body in late:
+            last = (await mem.load_recovery(sid))[-1].seq
+            await mem.append(
+                sid,
+                ep,
+                last + 1,
+                [_le_result_event(n_turns + 1, t, call, body)],
+            )
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(
+                system_prompt="sys",
+                bootstrap_messages=boot if with_boot else (),
+            ),
+            tools=(),
+            turn=n_turns + 2,
+        )
+        proj.seed(await mem.load_recovery(sid))
+        raw = proj.project(turn=n_turns + 2, step=1).request.messages
+        out = pair_with_provenance(sid, raw, registry=reg)
+        _validate_all_protocols(out)
+        assert pair_with_provenance(sid, out, registry=reg) is out, sid
+        if with_boot:
+            assert out[2] is raw[2], f"{sid} bootstrap example mutated"
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        event_pos = asst_pos[1 if with_boot else 0 :]
+        assert [out[p + 1].content for p in event_pos] == expected, sid
+        reg.evict(sid)

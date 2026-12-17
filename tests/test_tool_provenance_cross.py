@@ -3722,3 +3722,242 @@ async def test_extra_projected_attempt_block_never_skips_first_event_turn(
     bodies = [m.content for m in out if m.role == "tool"]
     assert bodies == ["R1", INTERRUPTED_TOOL_RESULT, "R3"]
     assert pair_with_provenance(sid, out, registry=reg) is out
+
+
+# 16. Round-13 review: bootstrap sharing later output text, O(N*W) alignment
+# budget on 2000 blocks, and casefold tool names in storeless fallback.
+async def test_bootstrap_same_text_as_later_turn_never_steals_first_turn(
+    tmp_path: Path,
+) -> None:
+    del tmp_path
+    reg = ToolProvenanceRegistry()
+    sid = "s_boot_late_ok"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    evs: list[NewEvent] = []
+    for t, body in ((1, "R1"), (2, None), (3, None), (4, "ok")):
+        evs.append(
+            NewEvent(
+                EventType.USER_MESSAGE,
+                t,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": f"in_{t}",
+                    "message": {"role": "user", "content": f"q{t}"},
+                },
+            )
+        )
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                t,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                            }
+                        ],
+                    },
+                },
+            )
+        )
+        if body is None:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_BATCH_REJECTED,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"issues": [], "executed": False},
+                )
+            )
+        else:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "message": {
+                            "role": "tool",
+                            "content": body,
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": body},
+                    },
+                )
+            )
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    committed = await store.load_recovery(sid)
+    reg.reset(sid).feed(
+        [e for e in committed if e.surface_op != SurfaceOp.NONE]
+    )
+    boot = (
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+        Message(role="tool", tool_call_id="call_0", name="read", content="ok"),
+    )
+    proj = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=5,
+    )
+    proj.seed(committed)
+    msgs = proj.project(turn=5, step=1).request.messages
+    out = pair_with_provenance(sid, msgs, registry=reg)
+    _validate_all_protocols(out)
+    assert out[2] is msgs[2], "bootstrap few-shot tool message was replaced"
+    bodies = [m.content for m in out if m.role == "tool"]
+    assert bodies == ["ok", "R1", "ok"]
+    assert pair_with_provenance(sid, out, registry=reg) is out
+
+
+async def test_pairing_2000_misaligned_blocks_bounded_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import nika.core.tool_provenance as tp_mod
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_2000"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    msgs: list[Message] = [Message(role="system", content="sys")]
+    evs: list[NewEvent] = []
+    n_turns = 2000
+    for t in range(1, n_turns + 1):
+        rejected = t % 7 == 0
+        body = f"res-{t}"
+        msgs.append(Message(role="user", content=f"q{t}"))
+        if not rejected:
+            msgs.append(
+                Message(
+                    role="assistant",
+                    tool_calls=(
+                        ToolCall(
+                            "call_0",
+                            "read",
+                            f'{{"t":{t}}}',
+                            operation_id=f"op_{t}",
+                        ),
+                    ),
+                )
+            )
+            msgs.append(
+                Message(
+                    role="tool",
+                    tool_call_id="call_0",
+                    name="read",
+                    content=body,
+                )
+            )
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                t,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": f'{{"t":{t}}}',
+                                "operation_id": f"op_{t}",
+                            }
+                        ],
+                    },
+                },
+            )
+        )
+        if not rejected:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "operation_id": f"op_{t}",
+                        "message": {
+                            "role": "tool",
+                            "content": body,
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": body},
+                    },
+                )
+            )
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    await store.load_surface(sid)
+    calls = {"matches": 0, "align": 0}
+    orig_matches = tp_mod._SessionToolIndex._attempt_matches.__func__
+    orig_align = tp_mod._SessionToolIndex._align
+
+    def _count_matches(cls: Any, calls_tc: Any, step: Any) -> bool:
+        calls["matches"] += 1
+        return orig_matches(cls, calls_tc, step)
+
+    def _count_align(self: Any, m: Any) -> Any:
+        calls["align"] += 1
+        return orig_align(self, m)
+
+    monkeypatch.setattr(
+        tp_mod._SessionToolIndex,
+        "_attempt_matches",
+        classmethod(_count_matches),
+    )
+    monkeypatch.setattr(tp_mod._SessionToolIndex, "_align", _count_align)
+    wire = tuple(msgs)
+    t0 = time.perf_counter()
+    out = pair_with_provenance(sid, wire, registry=reg)
+    elapsed = time.perf_counter() - t0
+    assert out is wire
+    assert calls["align"] == 1
+    assert calls["matches"] <= n_turns * 40
+    assert elapsed < 0.05, f"took {elapsed:.3f}s, matches={calls['matches']}"
+
+
+def test_storeless_casefold_tool_name_keeps_adjacent_result() -> None:
+    reg = ToolProvenanceRegistry()
+    msgs = (
+        Message(role="user", content="q1"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "Read", "{}"),),
+        ),
+        Message(role="tool", tool_call_id="call_0", name="read", content="R1"),
+        Message(role="user", content="q2"),
+        Message(
+            role="assistant",
+            tool_calls=(ToolCall("call_0", "read", "{}"),),
+        ),
+    )
+    out = pair_with_provenance("", msgs, registry=reg)
+    _validate_all_protocols(out)
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert out[asst_pos[0] + 1].content == "R1"
+    assert out[asst_pos[1] + 1].content == INTERRUPTED_TOOL_RESULT
+    assert pair_with_provenance("", out, registry=reg) is out
