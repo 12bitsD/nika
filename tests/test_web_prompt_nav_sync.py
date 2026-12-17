@@ -5105,11 +5105,21 @@ if (tid !== null && w.timers.has(tid)) {
   t.fn();
 }
 await settle();
-// In-flight request fails with 503 -> pending rerun must issue a fresh fetch.
+const afterTimer = w.pendingHist.length;
+// In-flight request fails with 503: rerun must wait for the backoff timer
+// (no immediate extra fetch), then heal once the timer fires.
 if (w.pendingHist.length > 0) w.pendingHist[0].resolveRaw({ ok: false, status: 503 });
 await settle();
 const afterFail = w.pendingHist.length;
-if (w.pendingHist.length > reqsBefore) {
+const tid2 = w.session.reconnectTimer;
+if (tid2 !== null && w.timers.has(tid2)) {
+  const t2 = w.timers.get(tid2);
+  w.timers.delete(tid2);
+  t2.fn();
+}
+await settle();
+const afterBackoff = w.pendingHist.length;
+if (w.pendingHist.length > 0) {
   w.pendingHist[w.pendingHist.length - 1].resolve({
     ...HIST, epoch: 'E2', latest_seq: 600,
     turns: [{ task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'done', prompt: 'fresh', first_seq: 595, last_seq: 600 }],
@@ -5119,13 +5129,14 @@ if (w.pendingHist.length > reqsBefore) {
 await p0;
 await settle();
 process.stdout.write(JSON.stringify({
-  reqsBefore, afterFail,
+  reqsBefore, afterTimer, afterFail, afterBackoff,
   feedEpoch: w.feed.historyMeta?.epoch || '',
   prompt: w.feed.turns.get('T1')?.promptText || '',
 }));
 """
     )
-    assert out["afterFail"] > out["reqsBefore"]
+    assert out["afterFail"] == out["reqsBefore"]
+    assert out["afterBackoff"] > out["reqsBefore"]
     assert out["feedEpoch"] == "E2"
     assert out["prompt"] == "fresh"
 
@@ -5227,3 +5238,38 @@ process.stdout.write(JSON.stringify({
     assert out["hasOlder"] is True
     assert out["pinned"] is False
     assert out["scrollTop"] == 2200
+
+
+
+def test_rewind_receipt_flushes_on_in_place_refresh_and_queues_multiple() -> None:
+    """R18-1: /rewind on in-place refresh (preserveScroll=true, no rewind)
+    must flush its receipt, and consecutive rewinds must queue not overwrite."""
+    out = _run_node(
+        _HARNESS
+        + f"""
+import {{ createComposerHooks }} from '{_STATIC}wiring.js';
+const sys = [];
+let renderedCb = null;
+const fakeApp = {{
+  session: {{ cache: {{ invalidate: () => {{}} }} }},
+  nav: {{ curThread: TK, reloadCurrent: () => Promise.resolve() }},
+  feed: {{
+    hooks: {{ set onHistoryRendered(fn) {{ renderedCb = fn; }}, get onHistoryRendered() {{ return renderedCb; }} }},
+    appendSystem: (t) => sys.push(t),
+  }},
+  agentBar: {{ activeSessionId: () => 's1', focus: 'main' }},
+  composer: {{ specialist: 'main' }},
+}};
+const hooks = createComposerHooks(fakeApp);
+hooks.onRewind({{ threadKey: TK, text: '第一条回执', active: true }});
+hooks.onRewind({{ threadKey: TK, text: '第二条回执', active: true }});
+// loadEarlier prepend must not flush.
+fakeApp.feed.hooks.onHistoryRendered(true, {{ prepend: true, preserveScroll: true }});
+const afterPrepend = sys.length;
+// In-place refresh: preserveScroll=true but prepend=false -> flush queue.
+fakeApp.feed.hooks.onHistoryRendered(true, {{ prepend: false, preserveScroll: true }});
+process.stdout.write(JSON.stringify({{ afterPrepend, sys }}));
+"""
+    )
+    assert out["afterPrepend"] == 0
+    assert out["sys"] == ["第一条回执", "第二条回执"]

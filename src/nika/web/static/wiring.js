@@ -8,16 +8,25 @@ import {
 const rewindNotices = new Map();
 const rewindWiredFeeds = new WeakSet();
 
+function queueRewindNotice(tk, text) {
+  if (!tk || !text) return;
+  const list = rewindNotices.get(tk) || [];
+  list.push(text);
+  rewindNotices.set(tk, list);
+}
+
 function flushRewindNotices(app) {
   const tk = app.nav?.curThread || '';
-  const text = tk ? rewindNotices.get(tk) : '';
-  if (!text) return;
+  const list = tk ? rewindNotices.get(tk) : null;
+  if (!list || !list.length) return;
   rewindNotices.delete(tk);
-  app.feed?.appendSystem?.(
-    text,
-    app.agentBar?.activeSessionId?.() || '',
-    'main',
-  );
+  for (const text of list) {
+    app.feed?.appendSystem?.(
+      text,
+      app.agentBar?.activeSessionId?.() || '',
+      'main',
+    );
+  }
 }
 
 function handleSent(app, label, steered, taskId, meta = {}) {
@@ -108,13 +117,18 @@ export function createComposerHooks(app) {
     onRewind: ({ threadKey, text, active = true }) => {
       const tk = threadKey || app.nav?.curThread || '';
       if (tk) app.session?.cache?.invalidate?.(tk);
-      if (tk && text) rewindNotices.set(tk, text);
+      if (tk && text) queueRewindNotice(tk, text);
       if (app.feed && !rewindWiredFeeds.has(app.feed)) {
         rewindWiredFeeds.add(app.feed);
         const hooks = app.feed.hooks || (app.feed.hooks = {});
         const prev = hooks.onHistoryRendered;
-        hooks.onHistoryRendered = (isPrepend) => {
-          prev?.(isPrepend);
+        hooks.onHistoryRendered = (flag, info) => {
+          prev?.(flag, info);
+          // info.prepend distinguishes loadEarlier prepends from in-place
+          // refreshes (which also pass preserveScroll=true).
+          const isPrepend = info && typeof info === 'object'
+            ? Boolean(info.prepend)
+            : Boolean(flag);
           if (!isPrepend) flushRewindNotices(app);
         };
       }

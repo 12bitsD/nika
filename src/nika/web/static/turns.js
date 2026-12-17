@@ -1215,7 +1215,7 @@ export class FeedView {
       this._preHistoryKeys = prevPreKeys;
       this.syncLoadMore(effectiveMeta.hasMoreTurns, effectiveMeta.onLoadEarlier);
       this.finishHistory(
-        meta.preserveScroll, meta.dispatchTasks, historicalOnly,
+        meta.preserveScroll, meta.dispatchTasks, historicalOnly, meta.prepend,
       );
       if (preserveAnchor) {
         this.scroller.restoreAnchor?.(preserveAnchor, { settle: false });
@@ -1556,6 +1556,7 @@ export class FeedView {
 
   finishHistory(
     preserveScroll = false, dispatchTasks = null, historicalOnly = false,
+    prepend = false,
   ) {
     const placed = new Set(this.turns.values());
     const cards = [];
@@ -1588,7 +1589,10 @@ export class FeedView {
     }
     try {
       this.syncRunning();
-      this.hooks.onHistoryRendered?.(Boolean(preserveScroll));
+      this.hooks.onHistoryRendered?.(Boolean(preserveScroll), {
+        prepend: Boolean(prepend),
+        preserveScroll: Boolean(preserveScroll),
+      });
       if (!preserveScroll) {
         this.domReady = true;
         this.restoreViewScroll();
@@ -1876,7 +1880,10 @@ export class FeedView {
       } else if (snap) {
         this.scroller.restoreAnchor(snap, { settle: false });
       }
-      this.hooks.onHistoryRendered?.(true);
+      this.hooks.onHistoryRendered?.(true, {
+        prepend: false,
+        preserveScroll: true,
+      });
       this.hooks.onPromptIndex?.();
     }
   }

@@ -378,8 +378,15 @@ export class ThreadSession {
       inFlightHistoryCtxs.delete(ctx);
       if (pendingHistoryReruns.has(ctx)) {
         pendingHistoryReruns.delete(ctx);
-        if (this.isCurrent(ctx)) {
-          void this.openHistory(ctx, true);
+        if (
+          this.isCurrent(ctx)
+          && this._isHistoryStale(ctx)
+          && this.reconnectTimer === null
+        ) {
+          // Respect backoff: reuse any already-armed retry timer; only arm a
+          // fresh backoff retry when none is pending. Successful refreshes
+          // (not stale) drop the coalesced rerun entirely.
+          this.revalidateHistory(ctx);
         }
       }
     }
