@@ -391,7 +391,8 @@ async def test_missing_required_returns_only_missing_fields() -> None:
     inner.register(spec, _echo_handler)
     wrapped = DisclosureToolRuntime(inner)
     res = await _run_tool(wrapped, "rich_tool", {"command": "ls"})
-    assert res.is_error is False
+    assert res.is_error is True
+    assert "TOOL_ERROR code=MISSING_REQUIRED" in res.content
     assert "cwd" in res.content
     assert "timeout_seconds" not in res.content
 
@@ -830,7 +831,8 @@ async def test_pocket_action_schema_scopes_fields_and_missing() -> None:
             "pocket",
             {"method": "event.set", "params": {"event_date": "2026-11-29"}},
         )
-        assert missing.is_error is False
+        assert missing.is_error is True
+        assert "TOOL_ERROR code=MISSING_REQUIRED" in missing.content
         assert "start_hhmm" in missing.content
         assert srv.events == {}
         listed = await _run_tool(wrapped, "pocket", {"method": "todo.list"})

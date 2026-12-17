@@ -35,7 +35,6 @@ from .tool_actions import (
     action_schema_issues,
     is_zero_arg_tool,
     missing_required_issue_message,
-    missing_required_message,
     missing_required_names,
     optional_hint,
     render_schema,
@@ -157,10 +156,16 @@ class DisclosureToolRuntime:
         if not args or "refer" in args:
             return []
         full = self._full[item.call.name]
-        if missing_required_names(
-            full, self._actions.get(item.call.name), args
-        ):
-            return []
+        actions = self._actions.get(item.call.name)
+        if missing_required_names(full, actions, args):
+            if actions is None:
+                return []
+            msg = missing_required_issue_message(full, actions, args)
+            return (
+                [ValidationIssue(item.call.call_id, item.call.name, msg)]
+                if msg
+                else []
+            )
         return self._type_issue(item.call, args)
 
     def _parse_call(
@@ -255,13 +260,9 @@ class DisclosureToolRuntime:
         actions = self._actions.get(spec.name)
         if _should_disclose(spec, actions, args, refer, pinned=pinned):
             return Completed(render_schema(spec, actions, refer))
-        missing_msg = (
-            missing_required_issue_message(spec, actions, args)
-            if pinned
-            else missing_required_message(spec, actions, args)
-        )
+        missing_msg = missing_required_issue_message(spec, actions, args)
         if missing_msg:
-            return Completed(missing_msg, is_error=pinned)
+            return Completed(missing_msg, is_error=True)
         type_error = validate_types(spec, actions, args)
         if type_error:
             return Completed(type_error, is_error=True)
