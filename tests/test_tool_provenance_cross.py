@@ -5100,3 +5100,184 @@ async def test_pending_steer_injected_at_approval_slot_is_not_mislocated() -> (
             assert tools["call_1"] == "sync_1b"
         elif ops == ["op_2"]:
             assert out[i + 1].content.startswith("[skipped]")
+
+
+# ---------------------------------------------------------------------------
+# 21. Round-18 review: pending steer before current turn's USER_MESSAGE when
+# projecting step>=2 (empty and conversational bootstrap).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("boot_mode", ["no_boot", "conv_boot"])
+@pytest.mark.parametrize("register_mode", ["unregistered", "registered"])
+async def test_pending_steer_step2_multiturn_keeps_turn_anchors(
+    boot_mode: str, register_mode: str
+) -> None:
+    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop.events.repair import repair_events
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_r18_step2_{boot_mode}_{register_mode}"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "ok"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_1a",
+                            },
+                            {
+                                "call_id": "call_1",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_1b",
+                            },
+                        ],
+                    },
+                },
+            ),
+            outcome_event(
+                ToolCall("call_1", "read", "{}", operation_id="op_1b"),
+                Completed("sync_1b"),
+                turn=1,
+                step=2,
+            ),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1a",
+                    "name": "read",
+                    "arguments": "{}",
+                    "resources": [],
+                },
+            ),
+        ]
+    )
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 2, 0, payload={"input_id": "u2"}),
+            _r15_user(2, "ok"),
+            NewEvent(EventType.STEP_START, 2, 2),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                2,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_2",
+                            }
+                        ],
+                    },
+                },
+            ),
+        ]
+    )
+    rep = repair_events(await store.load_recovery(sid))
+    await writer.commit(list(rep.events))
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 3, 0, payload={"input_id": "u3"}),
+            _r15_user(3, "continue"),
+            NewEvent(EventType.STEP_START, 3, 1),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                3,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_3",
+                            }
+                        ],
+                    },
+                },
+            ),
+            outcome_event(
+                ToolCall("call_0", "read", "{}", operation_id="op_3"),
+                Completed("r3"),
+                turn=3,
+                step=1,
+            ),
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                4,
+                0,
+                surface_op=SurfaceOp.NONE,
+                payload={"input_id": "st1", "content": "ok"},
+            ),
+        ]
+    )
+    boot: tuple[Message, ...] = ()
+    if boot_mode == "conv_boot":
+        boot = (
+            Message(role="user", content="ok"),
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", "{}"),),
+            ),
+            Message(
+                role="tool", tool_call_id="call_0", name="read", content="ok"
+            ),
+        )
+    if register_mode == "registered":
+        reg.set_bootstrap(sid, boot)
+    ps = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=3,
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=3, step=2).request.messages
+    idx = reg.get(sid)
+    assert idx is not None
+    assert idx.resolve(raw) is not None
+    out = pair_with_provenance(sid, raw, registry=reg, turn=3)
+    assert pair_with_provenance(sid, out, registry=reg, turn=3) is out
+    _validate_all_protocols(out)
+    for b_i in range(1, 1 + len(boot)):
+        assert out[b_i] is raw[b_i]
+    base = sum(1 for m in boot if m.tool_calls)
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls][base:]
+    assert len(asst_pos) == 3
+    assert out[asst_pos[0] + 1].content.startswith("[UNCERTAIN_EFFECT_HANGING]")
+    assert out[asst_pos[0] + 2].content == "sync_1b"
+    assert out[asst_pos[1] + 1].content.startswith("[skipped]")
+    assert out[asst_pos[2] + 1].content == "r3"

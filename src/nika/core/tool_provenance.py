@@ -800,7 +800,7 @@ class _SessionToolIndex:
             return [tail]
         if head_end is not None and ordinal + k < len(users):
             return [users[ordinal + k] - k, tail]
-        if users and len(self._user_turns) == 1:
+        if users and ordinal == len(self._user_turns) - 1:
             return [users[-1] - k, tail]
         return [tail]
 
