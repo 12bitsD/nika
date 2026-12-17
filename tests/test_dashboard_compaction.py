@@ -1267,3 +1267,34 @@ def test_compaction_archive_inflight_rerender_then_failure_recovers_form() -> No
         "process.stdout.write(JSON.stringify({ disabled: liveInput.disabled, value: liveInput.value, hasError: liveFormText.includes('收录失败') }));"
     )
     assert out == {"disabled": False, "value": "note", "hasError": True}
+
+
+
+def test_compaction_archive_draft_forces_details_open_and_restores_controls_on_error() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async () => ({ ok: false, status: 500, json: async () => ({}) }),\n"
+        "});\n"
+        "dash.data = { overview: {} };\n"
+        "dash.opened = true;\n"
+        "dash.tab = 'compactions';\n"
+        "const rec = { session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false };\n"
+        "dash.compactions = { kpi: {}, daily: [], specialists: [], recent: [rec] };\n"
+        "dash.compactionsLoadedDays = dash.days;\n"
+        "dash.detailState.set('comp_sess_a_7', false);\n"
+        "dash.archiveDraftKey = 'sess_a_7';\n"
+        "const row = dash.compactionRow(rec);\n"
+        "const rowOpen = Boolean(row.open);\n"
+        "const form = dash.el('div', 'dash-comp-archive-form');\n"
+        "const input = dash.el('input', 'input dash-comp-note-input');\n"
+        "const okBtn = dash.el('button', 'btn', '确认');\n"
+        "form.append(input, okBtn);\n"
+        "const status = { textContent: '' };\n"
+        "const p = dash.submitCompactionArchive(rec, input, status, () => {});\n"
+        "fakeDoc.activeElement = okBtn;\n"
+        "await p;\n"
+        "process.stdout.write(JSON.stringify({ rowOpen, inputDisabled: input.disabled, btnDisabled: okBtn.disabled }));"
+    )
+    assert out == {"rowOpen": True, "inputDisabled": False, "btnDisabled": False}

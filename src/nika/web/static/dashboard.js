@@ -3263,14 +3263,14 @@ export class DashboardController {
       this.archiveSubmitting = false;
       this.archiveError = '收录失败，请重试';
       statusEl.textContent = this.archiveError;
+      for (const ctrl of (input.parentElement || input.parentNode)?.children || []) {
+        if (ctrl && typeof ctrl.tagName === 'string') {
+          ctrl.disabled = false;
+        }
+      }
+      input.blur?.();
       if (this.tab === 'compactions' && this.archiveDraftKey) {
         this.renderBody({ quiet: true });
-      } else {
-        for (const ctrl of (input.parentElement || input.parentNode)?.children || []) {
-          if (ctrl && typeof ctrl.tagName === 'string') {
-            ctrl.disabled = false;
-          }
-        }
       }
     }
   }
@@ -3279,6 +3279,9 @@ export class DashboardController {
     const key = `${rec.session_id}_${rec.seq}`;
     const det = this.el('details', 'dash-comp-item');
     det.dataset.detailKey = `comp_${key}`;
+    if (this.archiveDraftKey === key) {
+      det.open = true;
+    }
     const summary = this.el('summary', 'dash-comp-summary');
     const av = this.el('span', 'dash-task-avatar');
     av.innerHTML = renderSpecialistAvatar(rec.specialist);
@@ -3321,6 +3324,10 @@ export class DashboardController {
       this.archiveError = '';
       if (this.archiveDraftKey) {
         this.detailState.set(`comp_${key}`, true);
+        const owner = ev.currentTarget?.closest?.('details');
+        if (owner) {
+          owner.open = true;
+        }
       }
       this.renderBody({ quiet: true });
       if (this.archiveDraftKey) {
