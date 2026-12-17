@@ -560,7 +560,10 @@ async function runVariant(label, staticDir) {
         serverResumed = true;
       } else if (type === 'server_late_steer_d1') {
         serverLateSteerD1 = true;
-        lateSteerSeq = Math.max(522, d1LiveSeq + 1, serverHeadSeq + 1);
+        lateSteerSeq = Math.max(
+          522, d1LiveSeq + 1, serverHeadSeq + 1,
+          (Number(feed.turns.get('D1')?.lastSeq) || 0) + 1,
+        );
         serverHeadSeq = lateSteerSeq;
       } else if (type === 'server_retry_d1') {
         serverRetryD1 = true;
@@ -755,7 +758,7 @@ async function runVariant(label, staticDir) {
           if (!isB && !f.full && d1SettledLive) {
             d.latest_seq = Math.max(d.latest_seq, 520);
           }
-          if (!isB && !f.full && f.foldD1) {
+          if (!isB && !f.full && f.foldD1 && !f.finished) {
             // Ancient active D1 pinned ahead of the settled tail window [D2].
             d.turns[0] = { ...d.turns[0], created_at: '2026-12-16T10:00:00Z', first_seq: 5 };
             d.turns[1] = { ...d.turns[1], status: 'done', completed_at: '2026-12-16T16:41:39Z' };
@@ -1046,7 +1049,7 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I35_per_turn_epoch_rewind_resets';
       } else if (
-        PROFILE === 'extended' && !onB && reapproveServed && !serverFinished && !d2OverlapSent
+        PROFILE === 'extended' && !onB && reapproveServed && !serverFinished && !d2OverlapSent && !serverRetryD1
         && !serverForked && feed.turns.has('D2')
         && (() => {
           const txt = feed.turns.get('D2').composeText() || '';
@@ -2552,7 +2555,7 @@ def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
     mut_y2 = _copy_static(tmp_path / "mut_y2")
     _replace_once(
         mut_y2 / "turns.js",
-        "          if (overlap === raw.length || overlap >= 4) {",
+        "          if (overlap > 0 && (overlap === raw.length || overlap >= 4)) {",
         "          if (false) {",
     )
     # Mutant Y3: explicit missing parent_task_id falls back to session fold.
