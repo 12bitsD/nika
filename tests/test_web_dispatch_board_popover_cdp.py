@@ -471,7 +471,7 @@ async def _exercise_viewport(
     )
     await _click_point(cdp, vp.outside_point)
     snap["afterOutsideClick"] = await cdp.eval(_POP_AND_SCROLL_JS)
-    return snap
+    return cast(dict[str, Any], snap)
 
 
 _POP_AND_SCROLL_JS = """(() => ({
@@ -511,7 +511,7 @@ async def _probe_tab_switch_focus(cdp: _Cdp) -> dict[str, Any]:
     await cdp.eval(
         "document.querySelector('#agentBar .agent-tab[data-agent=\"main\"]')?.click(); true"
     )
-    return out
+    return cast(dict[str, Any], out)
 
 
 async def _click_point(cdp: _Cdp, point: tuple[int, int]) -> None:
@@ -542,8 +542,10 @@ async def _check_empty_thread(cdp: _Cdp, base: str) -> dict[str, Any]:
         "&& (document.querySelector('.studio-main')?.clientHeight || 0) > 100 "
         "&& Boolean(document.querySelector('#feed .feed-inner'))",
     )
-    return await cdp.eval(
-        """(() => {
+    return cast(
+        dict[str, Any],
+        await cdp.eval(
+            """(() => {
           const strip = document.querySelector('.agent-strip');
           const bar = document.getElementById('agentBar');
           const dock = document.getElementById('dispatchBoardDock');
@@ -571,7 +573,8 @@ async def _check_empty_thread(cdp: _Cdp, base: str) -> dict[str, Any]:
             dockHidden: dock.classList.contains('hidden'),
             dockNotInsideAgentBar: !bar.contains(dock),
           };
-        })()"""
+        })()""",
+        ),
     )
 
 
