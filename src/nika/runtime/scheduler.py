@@ -3816,7 +3816,7 @@ class NikaScheduler:
             or "main"
         )
         try:
-            info = router.for_specialist(role, "fast").switch_model(
+            info = router.for_specialist(role).switch_model(
                 action.target
             )
         except ValueError as exc:

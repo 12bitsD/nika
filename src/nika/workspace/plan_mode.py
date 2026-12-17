@@ -1757,19 +1757,11 @@ def make_plan_guard(
     return _guard
 
 
-async def _submit_plan_impl(
-    runtime: NikaToolRuntime,
-    ledger: NikaLedger,
-    args: Mapping[str, Any],
-    ctx: ToolContext,
-) -> Completed:
-    identity = runtime.get_identity(ctx.session_id)
-    if identity is None or not identity.task_id:
-        return Completed("submit_plan requires an active task session", is_error=True)
+def _build_plan_document(args: Mapping[str, Any]) -> dict[str, Any] | None:
     goal = str(args.get("goal") or "").strip()
     steps = args.get("steps") or []
     if not goal or not isinstance(steps, list) or not steps:
-        return Completed("submit_plan requires non-empty goal and steps[]", is_error=True)
+        return None
     plan: dict[str, Any] = {
         "title": str(args.get("title") or "")[:120],
         "background": str(args.get("background") or "")[:4000],
@@ -1789,6 +1781,29 @@ async def _submit_plan_impl(
             "match": str(watch.get("match") or "true"),
             "until": str(watch.get("until") or "false"),
         }
+    return plan
+
+
+async def _submit_plan_impl(
+    runtime: NikaToolRuntime,
+    ledger: NikaLedger,
+    args: Mapping[str, Any],
+    ctx: ToolContext,
+) -> Completed:
+    identity = runtime.get_identity(ctx.session_id)
+    if identity is None or not identity.task_id:
+        return Completed(
+            "submit_plan requires an active task session", is_error=True
+        )
+    if not await is_session_in_plan(ledger, runtime, ctx.session_id):
+        return Completed(
+            "submit_plan is only available in plan mode", is_error=True
+        )
+    plan = _build_plan_document(args)
+    if plan is None:
+        return Completed(
+            "submit_plan requires non-empty goal and steps[]", is_error=True
+        )
     from nika.core.progress import encode_waiting_approval, plan_approval_brief
 
     snapshot = encode_waiting_approval(

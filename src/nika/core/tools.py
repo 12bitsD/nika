@@ -921,6 +921,21 @@ class OutermostToolRuntime:
             None,
         )
 
+    @staticmethod
+    def _plan_spec_visible(
+        spec: ToolSpec, *, plan_tainted: bool
+    ) -> bool:
+        if spec.name == "submit_plan":
+            return plan_tainted
+        if not plan_tainted or spec.effect == ToolEffect.READ_ONLY:
+            return True
+        return spec.name in (
+            "report_task",
+            "consult_peer",
+            "dispatch_task",
+            "message_peer",
+        )
+
     def _rebuild_routing(self) -> None:
         catalog: list[ToolSpec] = []
         specs: dict[str, ToolSpec] = {}
@@ -930,21 +945,10 @@ class OutermostToolRuntime:
             self._parent.plan_taint_for_task
             and self._parent.plan_taint_for_task(self._identity.task_id)
         )
-        plan_orchestration = (
-            "submit_plan",
-            "report_task",
-            "consult_peer",
-            "dispatch_task",
-            "message_peer",
-        )
         managed = () if plan_tainted else self._managed
         for runtime in (self._inner, *managed):
             for spec in runtime.catalog():
-                if (
-                    plan_tainted
-                    and spec.effect != ToolEffect.READ_ONLY
-                    and spec.name not in plan_orchestration
-                ):
+                if not self._plan_spec_visible(spec, plan_tainted=plan_tainted):
                     continue
                 if runtime is self._inner and spec.name == "read_tool_result":
                     spec = replace(spec, effect=ToolEffect.READ_ONLY)

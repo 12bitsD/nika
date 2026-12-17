@@ -2439,7 +2439,7 @@ async def test_model_switch_store_and_routing_provider_next_turn(
         model_alias="fast",
         route_store=store,
     )
-    coder = main.for_specialist("coder", "fast")
+    coder = main.for_specialist("coder")
 
     info = main.describe_models()
     assert info["model"] == "fast" and info["override"] is False
@@ -2801,8 +2801,9 @@ def test_load_nika_config_merges_model_catalog_overlay(tmp_path: Path) -> None:
 
     cfg = load_nika_config(cfg_path)
     assert set(cfg.models) == {"fast", "k3"}
-    assert cfg.specialists["main"].model == "k3"
-    assert configured_model_alias(cfg, "main") == "k3"
+    # main explicitly wrote model = "fast"; coder's k28 was tombstoned.
+    assert cfg.specialists["main"].model == "fast"
+    assert configured_model_alias(cfg, "main") == "fast"
     assert configured_model_alias(cfg, "coder") == "k3"
     assert configured_model_alias(cfg, "eval") == "k3"
 
@@ -2860,7 +2861,7 @@ async def test_routing_provider_live_model_crud_and_remote_fetch(
         route_store=routes,
         catalog_store=catalog,
     )
-    coder = main.for_specialist("coder", "fast")
+    coder = main.for_specialist("coder")
 
     remote = await main.fetch_remote_models()
     assert remote == ["coding-model-1201", "kimi-k3"]

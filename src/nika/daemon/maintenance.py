@@ -13,7 +13,7 @@ from nextloop import ModelProvider, SQLiteEventStore
 from nika.config import NikaConfig
 from nika.core.attachments import AttachmentStore
 from nika.memory.wiki_registry import WikiRegistry
-from nika.models.models import RoutingModelProvider, configured_model_alias
+from nika.models.models import RoutingModelProvider
 from nika.skills.trace_tools import purge_eligible_threads
 from nika.storage.db import NikaLedger
 
@@ -48,13 +48,10 @@ def _build_dreaming_engine(
     def _resolve_provider() -> ModelProvider:
         if main_routing is None:
             return fallback_provider
-        alias = (
-            "dreaming"
-            if "dreaming" in cfg.models
-            and "dreaming" not in cfg.specialists
-            else configured_model_alias(cfg, "dreaming")
-        )
-        candidate = main_routing.for_specialist("dreaming", alias)
+        # Resolve via the shared routing graph (persisted dreaming route >
+        # explicit [specialists.dreaming] > [models.dreaming] > catalog
+        # default), matching GET /api/models/dreaming rather than pinning main.
+        candidate = main_routing.for_specialist("dreaming")
         if candidate.has_usable_backend():
             return candidate
         return fallback_provider

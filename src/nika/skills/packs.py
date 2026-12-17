@@ -454,11 +454,19 @@ def load_specialist_packs(
     available_tools: Sequence[str],
     shared_skills_dir: Path | None = None,
     home_dir: Path | None = None,
+    user_available_tools: Sequence[str] | None = None,
     wiki_repos: Sequence[str] = (),
 ) -> dict[Any, SpecialistPack]:
+    """Load built-in packs against declared tools and user packs against the
+    live catalog (built-ins plus registered extension/plan tools)."""
     root = specialists_root.expanduser().resolve()
     system_prompt, compaction = _load_shared_texts(root, wiki_repos=wiki_repos)
     available = frozenset(available_tools)
+    user_available = (
+        available
+        if user_available_tools is None
+        else frozenset(user_available_tools)
+    )
     subdirs = [
         p
         for p in sorted(root.iterdir())
@@ -474,7 +482,7 @@ def load_specialist_packs(
     if home_dir is not None:
         builtin_names = frozenset(str(p.specialist) for p in packs.values())
         for name, user_pack in _load_user_packs(
-            home_dir, system_prompt, compaction, available, builtin_names
+            home_dir, system_prompt, compaction, user_available, builtin_names
         ).items():
             reg = _build_pack_skills(shared_skills_dir, user_pack)
             packs[name] = replace(user_pack, skill_registry=reg)

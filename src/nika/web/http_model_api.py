@@ -13,7 +13,11 @@ from nika.im.webhook_ingress import (
     _read_bounded_body,
     _str_field,
 )
-from nika.model_catalog import DEFAULT_CONTEXT_WINDOW, normalize_context_window
+from nika.model_catalog import (
+    DEFAULT_CONTEXT_WINDOW,
+    normalize_context_window,
+    normalize_max_output_tokens,
+)
 
 from .http_auth import _require_web_auth
 from .http_errors import ERR_INVALID_JSON
@@ -102,6 +106,19 @@ def _context_window_field(payload: dict[str, Any]) -> int:
     return normalize_context_window(raw)
 
 
+def _max_output_tokens_field(payload: dict[str, Any]) -> int | None:
+    if "max_output_tokens" not in payload:
+        return None
+    raw_cap = payload.get("max_output_tokens")
+    if isinstance(raw_cap, bool):
+        raise ValueError(
+            "max_output_tokens must be a positive integer or null"
+        )
+    if raw_cap is None or raw_cap == "" or raw_cap == 0:
+        return 0
+    return normalize_max_output_tokens(raw_cap)
+
+
 class ModelCatalogApi:
     """CRUD endpoints for ~/.nika/model_catalog.toml with live hot-apply."""
 
@@ -122,7 +139,7 @@ class ModelCatalogApi:
         if err is not None or router is None:
             return err or _unavailable()
         role = request.query_params.get("specialist", "main").strip() or "main"
-        current = router.for_specialist(role, "fast").describe_models()
+        current = router.for_specialist(role).describe_models()
         return JSONResponse(
             {"ok": True, **router.catalog_info(), "current": current}
         )
@@ -175,6 +192,7 @@ class ModelCatalogApi:
             return bad
         alias = str(request.path_params["alias"])
         try:
+            cap = _max_output_tokens_field(payload)
             info = await router.upsert_model(
                 alias,
                 model_id=_str_field(payload, "model_id"),
@@ -191,6 +209,7 @@ class ModelCatalogApi:
                     payload, "cached_input_cost_per_1m"
                 ),
                 context_window=_context_window_field(payload),
+                max_output_tokens=cap,
             )
         except ValueError as exc:
             return JSONResponse(
@@ -207,7 +226,7 @@ class ModelCatalogApi:
             if hasattr(router, "configured_alias")
             else router._graph.base_default
         )
-        role_router = router.for_specialist("dreaming", base_alias)
+        role_router = router.for_specialist("dreaming")
         info = role_router.describe_models()
         store = getattr(role_router, "_route_store", None)
         configured = (store.get("dreaming") if store is not None else "") or (
@@ -245,12 +264,7 @@ class ModelCatalogApi:
                 status_code=400,
             )
         alias = payload["alias"].strip() or "default"
-        base_alias = (
-            router.configured_alias("dreaming")
-            if hasattr(router, "configured_alias")
-            else router._graph.base_default
-        )
-        role_router = router.for_specialist("dreaming", base_alias)
+        role_router = router.for_specialist("dreaming")
         try:
             role_router.switch_model(alias)
         except ValueError as exc:

@@ -659,9 +659,7 @@ def _build_routing_provider_graph(
         cached = providers.get(specialist)
         if cached is not None:
             return cached
-        created = main.for_specialist(
-            specialist, configured_model_alias(config, specialist)
-        )
+        created = main.for_specialist(specialist)
         providers[specialist] = created
         return created
 
@@ -894,6 +892,7 @@ def _load_serve_packs(
     packs = load_specialist_packs(
         repo_root / "specialists",
         available_tools=ALL_DECLARED_TOOLS,
+        user_available_tools=tuple(available | set(ALL_DECLARED_TOOLS)),
         shared_skills_dir=shared_skills_dir,
         home_dir=cfg.runtime.home_dir if cfg is not None else None,
         wiki_repos=sorted(cfg.wikis) if cfg is not None else (),

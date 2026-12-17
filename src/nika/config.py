@@ -216,6 +216,19 @@ class SpecialistRouteConfig:
     model: str = DEFAULT_MODEL_ALIAS
     tools: tuple[str, ...] = ()
     mcp: tuple[str, ...] = ()
+    model_explicit: bool | None = None
+
+    @property
+    def has_explicit_model(self) -> bool:
+        """Whether model was explicitly set (not injected/defaulted).
+
+        ``model_explicit`` is populated from TOML field presence; ``None``
+        means the config was constructed programmatically, where a non-empty
+        ``model`` is treated as explicit.
+        """
+        if not self.model.strip():
+            return False
+        return True if self.model_explicit is None else self.model_explicit
 
 
 @dataclass(frozen=True)
@@ -255,6 +268,7 @@ class NikaConfig:
     )
     mcp_servers: Mapping[str, McpServerConfig] = field(default_factory=dict)
     device_link: DeviceLinkConfig | None = None
+    catalog_default: str = ""
 
 
 def _expand(raw: str | Path) -> Path:
@@ -513,16 +527,19 @@ def _parse_specialists(
     raw: Mapping[str, Any],
 ) -> dict[str, SpecialistRouteConfig]:
     d = SpecialistRouteConfig(name="")
-    return {
-        str(name): SpecialistRouteConfig(
+    out: dict[str, SpecialistRouteConfig] = {}
+    for name, cfg in raw.items():
+        if not isinstance(cfg, Mapping):
+            continue
+        explicit_model = _s(cfg, "model", "")
+        out[str(name)] = SpecialistRouteConfig(
             name=str(name),
-            model=_s(cfg, "model", d.model),
+            model=explicit_model or d.model,
             tools=_str_tuple(cfg.get("tools", list(d.tools))),
             mcp=_str_tuple(cfg.get("mcp", list(d.mcp))),
+            model_explicit=bool(explicit_model),
         )
-        for name, cfg in raw.items()
-        if isinstance(cfg, Mapping)
-    }
+    return out
 
 
 def _parse_mcp_servers(
@@ -707,8 +724,12 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
     base_models = dict(_section(raw, "models"))
     catalog_path = target.parent / "model_catalog.toml"
     catalog_pricing = _read_catalog_pricing_overrides(catalog_path)
-    ModelCatalogStore(catalog_path).apply_to_raw(
-        raw, base_default=DEFAULT_MODEL_ALIAS
+    catalog_store = ModelCatalogStore(catalog_path)
+    catalog = catalog_store.load()
+    catalog_store.apply_to_raw(raw, base_default=DEFAULT_MODEL_ALIAS)
+    merged_models = _section(raw, "models")
+    catalog_default = (
+        catalog.default if catalog.default in merged_models else ""
     )
     _restore_unspecified_pricing(raw, base_models, catalog_pricing)
 
@@ -755,6 +776,7 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         device_link=_parse_device_link(
             _section(raw, "device_link") if "device_link" in raw else None
         ),
+        catalog_default=catalog_default,
     )
 
 

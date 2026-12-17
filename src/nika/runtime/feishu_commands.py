@@ -198,7 +198,8 @@ async def _model_default(router: Any, rest: list[str]) -> str:
         info = router.set_default_model(rest[0])
     except ValueError as exc:
         return f"设置默认失败：{exc}"
-    return f"🧠 默认模型已设为 `{info['default']}`（所有未单独指定模型的分身跟随）。"
+    return (f"🧠 默认模型已设为 `{info['default']}`（未显式绑定模型的分身跟随；"
+                "config.toml 中显式指定模型的角色保持不变，可用 `/model <别名>` 单独切换）。")
 
 
 async def _model_remove(router: Any, rest: list[str]) -> str:
@@ -245,7 +246,7 @@ async def _cmd_model(arg: str, tk: str, scheduler: Any, ledger: Any) -> str:
     role = "main"
     if ledger is not None:
         role = (await ledger.get_focus_specialist(tk)) or "main"
-    target = router.for_specialist(role, "fast")
+    target = router.for_specialist(role)
     parts = arg.split()
     if parts:
         handled = await _model_subcommand(

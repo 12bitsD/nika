@@ -2429,7 +2429,7 @@ class ClientThreadApi:
         role = await self._focused_role(
             tk, request.query_params.get("specialist", "")
         )
-        target = router.for_specialist(role, "fast")
+        target = router.for_specialist(role)
         return JSONResponse(target.describe_models())
 
     async def get_context(self, request: Request) -> Response:
@@ -2462,7 +2462,7 @@ class ClientThreadApi:
         router = _resolve_model_router(deps)
         if router is not None:
             try:
-                info = router.for_specialist(role, "fast").describe_models()
+                info = router.for_specialist(role).describe_models()
             except Exception:  # noqa: BLE001
                 info = {}
             if isinstance(info, Mapping):
@@ -2529,7 +2529,7 @@ class ClientThreadApi:
         role = await self._focused_role(tk, _str_field(payload, "specialist"))
         alias = _str_field(payload, "model")
         try:
-            info = router.for_specialist(role, "fast").switch_model(alias)
+            info = router.for_specialist(role).switch_model(alias)
         except ValueError as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400
