@@ -1,0 +1,1305 @@
+{
+  "scope": [
+    "src",
+    "tests",
+    "scripts"
+  ],
+  "total": 259,
+  "entries": [
+    {
+      "file": "tests/test_bash_guard.py",
+      "code": "arg-type",
+      "message": "Argument 2 to \"register\" of \"NikaToolRuntime\" has incompatible type \"Callable[[dict[str, object], object], Coroutine[Any, Any, Completed]]\"; expected \"Callable[[Mapping[str, Any], ToolContext], Any]\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainHanging\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainHanging\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainSettled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_btw_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainSettled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_channels_http.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"_m1_RecordingHttpScheduler\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_comm_efficiency.py",
+      "code": "func-returns-value",
+      "message": "Function does not return a value (it only ever returns None)"
+    },
+    {
+      "file": "tests/test_comm_efficiency.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_compact_ops.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"OutputEventBus | None\" has no attribute \"subscribe\""
+    },
+    {
+      "file": "tests/test_dashboard.py",
+      "code": "arg-type",
+      "message": "Argument \"im_bridge_status\" to \"HttpDaemonDeps\" has incompatible type \"Callable[[], dict[str, Any] | None]\"; expected \"Callable[[], dict[str, Any]] | None\""
+    },
+    {
+      "file": "tests/test_dashboard.py",
+      "code": "misc",
+      "message": "Cannot infer type of lambda"
+    },
+    {
+      "file": "tests/test_dashboard.py",
+      "code": "return-value",
+      "message": "Incompatible return value type (got \"dict[str, Any] | None\", expected \"dict[str, Any]\")"
+    },
+    {
+      "file": "tests/test_dispatch_autodetach_issue72.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.scheduler\" does not explicitly export attribute \"Completed\""
+    },
+    {
+      "file": "tests/test_dispatch_autodetach_issue72.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.scheduler\" does not explicitly export attribute \"Completed\""
+    },
+    {
+      "file": "tests/test_dispatch_autodetach_issue72.py",
+      "code": "no-any-return",
+      "message": "Returning Any from function declared to return \"TaskRecord\""
+    },
+    {
+      "file": "tests/test_dispatch_board_live.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_transport\" to \"SchedulerDeps\" has incompatible type \"None\"; expected \"FeishuTransport\""
+    },
+    {
+      "file": "tests/test_dispatch_board_live.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_dispatch_board_live.py",
+      "code": "arg-type",
+      "message": "Argument 4 to \"register_specialist_orchestration\" has incompatible type \"Callable[[TaskRecord], None]\"; expected \"Callable[[TaskRecord], Awaitable[str | None]]\""
+    },
+    {
+      "file": "tests/test_dispatch_board_live.py",
+      "code": "attr-defined",
+      "message": "\"FeishuAdapter\" has no attribute \"scheduler\"; maybe \"_scheduler\"?"
+    },
+    {
+      "file": "tests/test_dispatch_board_live.py",
+      "code": "return-value",
+      "message": "Incompatible return value type (got \"None\", expected \"Awaitable[str | None]\")"
+    },
+    {
+      "file": "tests/test_foundation_config.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument \"kind\" to \"emit\" of \"OutputEventBus\" has incompatible type \"str\"; expected \"Literal['task_started', 'step', 'text_delta', 'attachment', 'need_decision', 'state_sync', 'title_updated', 'agent_report', 'final', 'error']\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument \"reply_target\" to \"IngressEnvelope\" has incompatible type \"ReplyTarget | None\"; expected \"ReplyTarget\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument 3 to \"_global_sse_event_stream\" has incompatible type \"FakeRequest\"; expected \"Request[State]\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument 3 to \"_global_sse_event_stream\" has incompatible type \"FakeRequest\"; expected \"Request[State]\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument 3 to \"_global_sse_event_stream\" has incompatible type \"FakeRequest\"; expected \"Request[State]\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument 3 to \"_global_sse_event_stream\" has incompatible type \"FakeRequest\"; expected \"Request[State]\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument 3 to \"_global_sse_event_stream\" has incompatible type \"FakeRequest\"; expected \"Request[State]\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "arg-type",
+      "message": "Argument 3 to \"_global_sse_event_stream\" has incompatible type \"httpx._models.Request\"; expected \"starlette.requests.Request[State]\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"AsyncIterator[bytes]\" has no attribute \"aclose\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"AsyncIterator[bytes]\" has no attribute \"aclose\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"AsyncIterator[bytes]\" has no attribute \"aclose\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"AsyncIterator[bytes]\" has no attribute \"aclose\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"AsyncIterator[bytes]\" has no attribute \"aclose\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"AsyncIterator[bytes]\" has no attribute \"aclose\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "\"Request\" has no attribute \"is_disconnected\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.ledger_records\" does not explicitly export attribute \"TaskStatus\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "list-item",
+      "message": "List item 0 has incompatible type \"SimpleNamespace\"; expected \"OutputEvent\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "type-arg",
+      "message": "Missing type arguments for generic type \"dict\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "type-arg",
+      "message": "Missing type arguments for generic type \"dict\""
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_issue31_backend.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_issue31_cdp.py",
+      "code": "no-any-return",
+      "message": "Returning Any from function declared to return \"dict[str, Any]\""
+    },
+    {
+      "file": "tests/test_issue31_cdp.py",
+      "code": "no-any-return",
+      "message": "Returning Any from function declared to return \"dict[str, Any]\""
+    },
+    {
+      "file": "tests/test_issue31_cdp.py",
+      "code": "no-any-return",
+      "message": "Returning Any from function declared to return \"str\""
+    },
+    {
+      "file": "tests/test_local_jobs.py",
+      "code": "call-overload",
+      "message": "No overload variant of \"int\" matches argument type \"object\""
+    },
+    {
+      "file": "tests/test_local_jobs.py",
+      "code": "index",
+      "message": "Value of type \"Any | None\" is not indexable"
+    },
+    {
+      "file": "tests/test_local_jobs.py",
+      "code": "index",
+      "message": "Value of type \"Any | None\" is not indexable"
+    },
+    {
+      "file": "tests/test_local_jobs.py",
+      "code": "index",
+      "message": "Value of type \"Any | None\" is not indexable"
+    },
+    {
+      "file": "tests/test_local_jobs.py",
+      "code": "index",
+      "message": "Value of type \"Any | None\" is not indexable"
+    },
+    {
+      "file": "tests/test_local_jobs.py",
+      "code": "misc",
+      "message": "Cannot infer type of lambda"
+    },
+    {
+      "file": "tests/test_memory_dreaming_ops.py",
+      "code": "arg-type",
+      "message": "Argument 2 to \"_update_memory_index\" has incompatible type \"Generator[str, None, None]\"; expected \"Sequence[str]\""
+    },
+    {
+      "file": "tests/test_memory_dreaming_ops.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.cli\" does not explicitly export attribute \"_build_configured_serve_runtime\""
+    },
+    {
+      "file": "tests/test_memory_rsi_v2.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_adapter\" to \"HttpDaemonDeps\" has incompatible type \"None\"; expected \"FeishuAdapter\""
+    },
+    {
+      "file": "tests/test_memory_rsi_v2.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.dreaming\" does not explicitly export attribute \"subprocess\""
+    },
+    {
+      "file": "tests/test_memory_rsi_v2.py",
+      "code": "import-not-found",
+      "message": "Cannot find implementation or library stub for module named \"migrate_memory\""
+    },
+    {
+      "file": "tests/test_model_max_tokens.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"_clients\""
+    },
+    {
+      "file": "tests/test_model_max_tokens.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"_clients\""
+    },
+    {
+      "file": "tests/test_model_max_tokens.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"_clients\""
+    },
+    {
+      "file": "tests/test_model_max_tokens.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"_clients\""
+    },
+    {
+      "file": "tests/test_model_max_tokens.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"_clients\""
+    },
+    {
+      "file": "tests/test_model_max_tokens.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"_clients\""
+    },
+    {
+      "file": "tests/test_openai_responses.py",
+      "code": "arg-type",
+      "message": "Argument 1 to \"_responses_sse\" has incompatible type \"list[tuple[str, object]]\"; expected \"list[tuple[str, dict[str, Any]]]\""
+    },
+    {
+      "file": "tests/test_openai_responses.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"default_parameters\""
+    },
+    {
+      "file": "tests/test_openai_responses.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"default_parameters\""
+    },
+    {
+      "file": "tests/test_openai_responses.py",
+      "code": "attr-defined",
+      "message": "\"ModelProvider\" has no attribute \"default_parameters\""
+    },
+    {
+      "file": "tests/test_openai_responses.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_frontend_jank.py",
+      "code": "no-any-return",
+      "message": "Returning Any from function declared to return \"dict[str, Any]\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "arg-type",
+      "message": "Argument 1 to \"parse_lark_card_action\" has incompatible type \"dict[str, Any] | None\"; expected \"Mapping[str, Any]\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.ledger_records\" does not explicitly export attribute \"SpecialistId\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "no-untyped-call",
+      "message": "Call to untyped function \"_pending\" in typed context"
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a type annotation"
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a type annotation"
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"session_id\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"session_id\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"status\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"status\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"status\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"str | None\" has no attribute \"startswith\""
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_idempotency_cancel.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_maintenance_isolation.py",
+      "code": "attr-defined",
+      "message": "Module \"support\" does not explicitly export attribute \"RecordedFeishuTransport\""
+    },
+    {
+      "file": "tests/test_p1_maintenance_isolation.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_p1_maintenance_isolation.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_p1_sse_coalesce.py",
+      "code": "arg-type",
+      "message": "Argument \"kind\" to \"emit\" of \"OutputEventBus\" has incompatible type \"str\"; expected \"Literal['task_started', 'step', 'text_delta', 'attachment', 'need_decision', 'state_sync', 'title_updated', 'agent_report', 'final', 'error']\""
+    },
+    {
+      "file": "tests/test_p1_sse_coalesce.py",
+      "code": "arg-type",
+      "message": "Argument \"payload\" to \"emit\" of \"OutputEventBus\" has incompatible type \"object\"; expected \"Mapping[str, Any]\""
+    },
+    {
+      "file": "tests/test_p1_sse_coalesce.py",
+      "code": "arg-type",
+      "message": "Argument 1 to \"append\" of \"list\" has incompatible type \"tuple[str, str, str, str, str, object]\"; expected \"tuple[str, str, str, str, dict[str, Any]]\""
+    },
+    {
+      "file": "tests/test_p1_sse_coalesce.py",
+      "code": "comparison-overlap",
+      "message": "Non-overlapping equality check (left operand type: \"list[tuple[str, str, str, str, Any]]\", right operand type: \"list[tuple[str, str, str, dict[str, Any]]]\")"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "no-any-return",
+      "message": "Returning Any from function declared to return \"bool\""
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p1_stream_coalesce.py",
+      "code": "var-annotated",
+      "message": "Need type annotation for \"received\" (hint: \"received: list[<type>] = ...\")"
+    },
+    {
+      "file": "tests/test_p1_sync_unblock.py",
+      "code": "attr-defined",
+      "message": "Module does not explicitly export attribute \"asyncio\""
+    },
+    {
+      "file": "tests/test_p1_sync_unblock.py",
+      "code": "attr-defined",
+      "message": "Module does not explicitly export attribute \"asyncio\""
+    },
+    {
+      "file": "tests/test_p1_sync_unblock.py",
+      "code": "attr-defined",
+      "message": "Module does not explicitly export attribute \"asyncio\""
+    },
+    {
+      "file": "tests/test_p1_sync_unblock.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"action\" to \"ControlAction\" has incompatible type \"str\"; expected \"ControlActionKind\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"action\" to \"ControlAction\" has incompatible type \"str\"; expected \"ControlActionKind\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"action\" to \"ControlAction\" has incompatible type \"str\"; expected \"ControlActionKind\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"action\" to \"ControlAction\" has incompatible type \"str\"; expected \"ControlActionKind\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"action\" to \"ControlAction\" has incompatible type \"str\"; expected \"ControlActionKind\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"action\" to \"ControlAction\" has incompatible type \"str\"; expected \"ControlActionKind\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument \"transport\" to \"LiveStatusCardSession\" has incompatible type \"_ChunkFlakyIdempotentTransport\"; expected \"FeishuTransport\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "arg-type",
+      "message": "Argument 4 to \"_submit_plan_impl\" has incompatible type \"SimpleNamespace\"; expected \"ToolContext\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _accepted_steer(sid: str, text: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\", variable has type \"def steer(self, session_id: str, content: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\")"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _cancel_steer(sid: str, text: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\", variable has type \"def steer(self, session_id: str, content: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\")"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _closed_steer(sid: str, text: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\", variable has type \"def steer(self, session_id: str, content: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\")"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _closed_steer(sid: str, text: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\", variable has type \"def steer(self, session_id: str, content: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\")"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _commit_then_kill(sid: str, text: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\", variable has type \"def steer(self, session_id: str, content: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\")"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _fake_steer(sid: str, text: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\", variable has type \"def steer(self, session_id: str, content: str, *, input_id: str | None = ...) -> Coroutine[Any, Any, bool]\")"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.delivery\" does not explicitly export attribute \"PocketCallbackNotice\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.delivery\" does not explicitly export attribute \"PocketCallbackNotice\""
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.api\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.api.im\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.api.im.v1\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.api.im.v1.resource\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.api.im.v1.resource.message\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.core\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.core.const\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "import-untyped",
+      "message": "Skipping analyzing \"lark_oapi.core.model\": module is installed, but missing library stubs or py.typed marker"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "method-assign",
+      "message": "Cannot assign to a method"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "method-assign",
+      "message": "Cannot assign to a method"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "method-assign",
+      "message": "Cannot assign to a method"
+    },
+    {
+      "file": "tests/test_p2_persistent_outbox.py",
+      "code": "method-assign",
+      "message": "Cannot assign to a method"
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "arg-type",
+      "message": "Argument 4 to \"_submit_plan_impl\" has incompatible type \"SimpleNamespace\"; expected \"ToolContext\""
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"Callable[[str, tuple[Any, ...]], list[Any]]\", variable has type \"Callable[[str, Sequence[object]], list[Row]]\")"
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _forbidden(*args: object, **kwargs: object) -> Coroutine[Any, Any, None]\", variable has type \"Callable[[str], Coroutine[Any, Any, Sequence[Event]]]\")"
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"def _forbidden(*args: object, **kwargs: object) -> Coroutine[Any, Any, None]\", variable has type \"Callable[[str], Coroutine[Any, Any, Sequence[Event]]]\")"
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "attr-defined",
+      "message": "Module \"nextloop.events.approval\" does not explicitly export attribute \"ApprovalItem\""
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "attr-defined",
+      "message": "Module \"nextloop.events.approval\" does not explicitly export attribute \"ApprovalRequest\""
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a type annotation for one or more parameters"
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "type-arg",
+      "message": "Missing type arguments for generic type \"list\""
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "type-arg",
+      "message": "Missing type arguments for generic type \"tuple\""
+    },
+    {
+      "file": "tests/test_p2_task_fsm.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_p2_thread_store.py",
+      "code": "arg-type",
+      "message": "Argument \"items\" to \"append_output_events_batch\" of \"NikaLedger\" has incompatible type \"list[tuple[str, dict[str, object]]]\"; expected \"Sequence[tuple[Literal['task_started', 'step', 'text_delta', 'attachment', 'need_decision', 'state_sync', 'title_updated', 'agent_report', 'final', 'error'], Mapping[str, Any]]]\""
+    },
+    {
+      "file": "tests/test_plan_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_plan_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_plan_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainHanging\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_plan_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainSettled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_rewind_ops.py",
+      "code": "arg-type",
+      "message": "Argument \"tool_calls\" to \"ModelResponse\" has incompatible type \"list[ToolCall]\"; expected \"tuple[ToolCall, ...]\""
+    },
+    {
+      "file": "tests/test_runtime_presence.py",
+      "code": "arg-type",
+      "message": "Argument 2 to \"attach_writer_checked\" of \"SQLiteEventStore\" has incompatible type \"None\"; expected \"Callable[[Sequence[Event]], None]\""
+    },
+    {
+      "file": "tests/test_scheduler_delivery.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"TaskRecord | None\", variable has type \"TaskRecord\")"
+    },
+    {
+      "file": "tests/test_scheduler_delivery.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"_TimeoutFeishuTransport\", variable has type \"FeishuTransport\")"
+    },
+    {
+      "file": "tests/test_search_messages.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_adapter\" to \"HttpDaemonDeps\" has incompatible type \"None\"; expected \"FeishuAdapter\""
+    },
+    {
+      "file": "tests/test_search_messages.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_adapter\" to \"HttpDaemonDeps\" has incompatible type \"None\"; expected \"FeishuAdapter\""
+    },
+    {
+      "file": "tests/test_search_messages.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_adapter\" to \"HttpDaemonDeps\" has incompatible type \"None\"; expected \"FeishuAdapter\""
+    },
+    {
+      "file": "tests/test_search_messages.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_adapter\" to \"HttpDaemonDeps\" has incompatible type \"None\"; expected \"FeishuAdapter\""
+    },
+    {
+      "file": "tests/test_search_messages.py",
+      "code": "arg-type",
+      "message": "Argument \"feishu_transport\" to \"SchedulerDeps\" has incompatible type \"None\"; expected \"FeishuTransport\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "arg-type",
+      "message": "Argument 1 has incompatible type \"object\"; expected \"_PinnedConnectProxy\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "attr-defined",
+      "message": "\"type\" has no attribute \"paths\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.skill_admin\" does not explicitly export attribute \"SkillRegistry\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.skill_install\" does not explicitly export attribute \"socket\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.skill_install\" does not explicitly export attribute \"socket\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.skill_install\" does not explicitly export attribute \"socket\""
+    },
+    {
+      "file": "tests/test_skill_manage.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_slash_skills.py",
+      "code": "arg-type",
+      "message": "Argument \"tool_calls\" to \"ModelResponse\" has incompatible type \"list[ToolCall]\"; expected \"tuple[ToolCall, ...]\""
+    },
+    {
+      "file": "tests/test_slash_skills.py",
+      "code": "arg-type",
+      "message": "Argument \"tool_calls\" to \"ModelResponse\" has incompatible type \"list[ToolCall]\"; expected \"tuple[ToolCall, ...]\""
+    },
+    {
+      "file": "tests/test_thread_queue.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"OutputEventBus | None\" has no attribute \"subscribe\""
+    },
+    {
+      "file": "tests/test_thread_queue.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"status\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "arg-type",
+      "message": "Argument 2 to \"register\" of \"NikaToolRuntime\" has incompatible type \"Callable[[dict[str, Any], ToolContext], Coroutine[Any, Any, Completed]]\"; expected \"Callable[[Mapping[str, Any], ToolContext], Any]\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "assignment",
+      "message": "Incompatible types in assignment (expression has type \"AttachmentRef | None\", variable has type \"AttachmentRef\")"
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"Mapping[Any, SpecialistPack]\" has no attribute \"clear\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"Mapping[Any, SpecialistPack]\" has no attribute \"update\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"ToolContext\" has no attribute \"call_id\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"ToolContext\" has no attribute \"call_id\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"ToolContext\" has no attribute \"task_id\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"ToolContext\" has no attribute \"task_id\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"ToolContext\" has no attribute \"thread_key\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "attr-defined",
+      "message": "\"ToolContext\" has no attribute \"thread_key\""
+    },
+    {
+      "file": "tests/test_turn_regenerate.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"OutputEventBus | None\" has no attribute \"emit\""
+    },
+    {
+      "file": "tests/test_watch_checks.py",
+      "code": "arg-type",
+      "message": "Argument 1 to \"get_task\" of \"NikaLedger\" has incompatible type \"str | None\"; expected \"str\""
+    },
+    {
+      "file": "tests/test_watches.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_watches.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a type annotation for one or more parameters"
+    },
+    {
+      "file": "tests/test_web_dispatch_stages_issue72.py",
+      "code": "arg-type",
+      "message": "Argument \"kind\" to \"emit\" of \"OutputEventBus\" has incompatible type \"str\"; expected \"Literal['task_started', 'step', 'text_delta', 'attachment', 'need_decision', 'state_sync', 'title_updated', 'agent_report', 'final', 'error']\""
+    },
+    {
+      "file": "tests/test_web_formal_fsm.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a type annotation for one or more parameters"
+    },
+    {
+      "file": "tests/test_web_formal_fsm.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a type annotation for one or more parameters"
+    },
+    {
+      "file": "tests/test_web_invariants_formal.py",
+      "code": "call-overload",
+      "message": "No overload variant of \"zip\" matches argument types \"object\", \"Any\", \"bool\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.daemon.lifecycle\" does not explicitly export attribute \"signal\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.proc\" does not explicitly export attribute \"os\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.proc\" does not explicitly export attribute \"subprocess\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.watches\" does not explicitly export attribute \"os\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.watches\" does not explicitly export attribute \"shutil\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.workspace_browser\" does not explicitly export attribute \"os\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "attr-defined",
+      "message": "Module \"nika.workspace_browser\" does not explicitly export attribute \"os\""
+    },
+    {
+      "file": "tests/test_windows_compat.py",
+      "code": "type-arg",
+      "message": "Missing type arguments for generic type \"CompletedProcess\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "arg-type",
+      "message": "Argument 1 to \"render_context_snapshot\" has incompatible type \"list[NewEvent]\"; expected \"Sequence[Event]\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "comparison-overlap",
+      "message": "Non-overlapping identity check (left operand type: \"ModelProvider\", right operand type: \"_ParamProvider\")"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "index",
+      "message": "Invalid index type \"str\" for \"dict[SpecialistId, SpecialistPack]\"; expected type \"SpecialistId\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Cancelled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"None\" of \"TaskRecord | None\" has no attribute \"task_id\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"content\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"Skipped\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainHanging\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainHanging\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainHanging\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainSettled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainSettled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "union-attr",
+      "message": "Item \"UncertainSettled\" of \"Completed | Skipped | Cancelled | UncertainSettled | UncertainHanging\" has no attribute \"is_error\""
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_wish_mode.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_workspace_api.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_workspace_api.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_workspace_files_api.py",
+      "code": "no-untyped-def",
+      "message": "Function is missing a return type annotation"
+    },
+    {
+      "file": "tests/test_workspace_live_panel.py",
+      "code": "arg-type",
+      "message": "Argument \"scheduler\" to \"FeishuAdapter\" has incompatible type \"None\"; expected \"StopAndIngestTarget\""
+    },
+    {
+      "file": "tests/test_workspace_live_panel.py",
+      "code": "arg-type",
+      "message": "Argument 1 to \"_format_step_tools\" has incompatible type \"list[tuple[SimpleNamespace, None]]\"; expected \"Sequence[tuple[ToolCallTrace, Mapping[str, Any] | None]]\""
+    },
+    {
+      "file": "tests/test_workspace_live_panel.py",
+      "code": "misc",
+      "message": "Cannot infer type of lambda"
+    },
+    {
+      "file": "tests/test_workspace_live_panel.py",
+      "code": "misc",
+      "message": "Cannot infer type of lambda"
+    },
+    {
+      "file": "tests/test_workspace_live_panel.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    },
+    {
+      "file": "tests/test_worktrees.py",
+      "code": "attr-defined",
+      "message": "Module \"support\" does not explicitly export attribute \"RecordedFeishuTransport\""
+    },
+    {
+      "file": "tests/test_worktrees.py",
+      "code": "unused-ignore",
+      "message": "Unused \"type: ignore\" comment"
+    }
+  ]
+}

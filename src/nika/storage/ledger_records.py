@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -22,7 +23,7 @@ from nika.contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 21
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"
@@ -123,6 +124,9 @@ class TaskRecord:
     stop_reason: str = ""
     granted_approval_scope: str = ""
     waiting_approval_json: str = ""
+    workspace: str = ""
+    device: str = ""
+    wake_retries: int = 0
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -165,6 +169,7 @@ class ThreadRecord:
     forked_from_task_id: str | None = None
     execution_mode: str = "normal"
     last_read_seq: int = 0
+    device: str = "local"
 
 
 @dataclass(frozen=True)
@@ -387,6 +392,7 @@ class IngressDecision:
 
     action: IngressAction
     task: TaskRecord | None
+    superseded_task_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -403,6 +409,8 @@ class ChildTaskSpec:
     prompt: str
     reply_target: ReplyTarget | None = None
     async_wait: bool = False
+    workspace: str | None = None
+    device: str | None = None
 
 
 _TARGET_STR_FIELDS = (
@@ -460,6 +468,10 @@ def _approval_scope_from_text(text: str) -> str:
     )
 
 
+def _row_int_default(row: sqlite3.Row, key: str) -> int:
+    return int(row[key] or 0) if key in set(row.keys()) else 0
+
+
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
     keys = set(row.keys())
     rep = row["report_status"]
@@ -502,6 +514,9 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
             if "waiting_approval_json" in keys
             else ""
         ),
+        workspace=str(row["workspace"] or "") if "workspace" in keys else "",
+        device=str(row["device"] or "") if "device" in keys else "",
+        wake_retries=_row_int_default(row, "wake_retries"),
     )
 
 
@@ -524,6 +539,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
         focus_specialist=str(row["focus_specialist"]),
         custom_title=str(row["custom_title"] or ""),
         execution_mode=str(row["execution_mode"] or "normal"),
+        device=str(row["device"] or "local") if "device" in keys else "local",
         group_id=(
             str(row["group_id"])
             if "group_id" in keys and row["group_id"]
@@ -570,6 +586,12 @@ def _row_to_thread_group(row: sqlite3.Row) -> ThreadGroupRecord:
 
 def _row_to_output(row: sqlite3.Row) -> OutputEvent:
     kind: OutputEventKind = row["kind"]
+    raw_payload = json.loads(str(row["payload_json"]))
+    payload = (
+        dict(raw_payload)
+        if isinstance(raw_payload, Mapping)
+        else {"legacy": raw_payload}
+    )
     return OutputEvent(
         seq=int(row["seq"]),
         thread_key=str(row["thread_key"]),
@@ -577,7 +599,7 @@ def _row_to_output(row: sqlite3.Row) -> OutputEvent:
         session_id=str(row["session_id"]),
         specialist=str(row["specialist"]),
         kind=kind,
-        payload=json.loads(str(row["payload_json"])),
+        payload=payload,
         created_at=str(row["created_at"]),
     )
 

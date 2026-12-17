@@ -62,7 +62,11 @@ def chromium_bin() -> str | None:
 
 
 def spawn_chromium(
-    profile: Path, *, window_size: str | None = None, timeout_sec: float = 20.0
+    profile: Path,
+    *,
+    window_size: str | None = None,
+    timeout_sec: float = 20.0,
+    extra_args: tuple[str, ...] = (),
 ) -> tuple[subprocess.Popen[str], str]:
     """Launch headless Chromium on an OS-assigned port and await DevTools readiness.
 
@@ -84,6 +88,7 @@ def spawn_chromium(
     ]
     if window_size:
         args.append(f"--window-size={window_size}")
+    args.extend(extra_args)
     args.append("about:blank")
     proc = subprocess.Popen(
         args,

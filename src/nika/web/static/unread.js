@@ -449,6 +449,7 @@ export class UnreadController {
 
   canReport(tk, feed) {
     if (
+      feed?.pendingCacheCatchUp ||
       (this.doc.visibilityState || 'visible') !== 'visible' ||
       this.getCurrentThread() !== tk ||
       !this.isPageFocused()
