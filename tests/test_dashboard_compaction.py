@@ -1331,7 +1331,7 @@ def test_compaction_archive_success_with_malformed_refresh_json_not_misreported(
 
 
 async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import asyncio
 
@@ -1362,7 +1362,7 @@ async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
         ) as client:
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
-            api._build_summary = _slow_build
+            monkeypatch.setattr(api, "_build_summary", _slow_build)
             first = asyncio.create_task(client.get("/api/dashboard/compactions?days=30"))
             await entered.wait()
             r = await client.post(
@@ -1373,7 +1373,7 @@ async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
             r1 = await first
             assert r1.status_code == 200
             assert api._cache == {}, "stale in-flight read must not refill cleared cache"
-            api._build_summary = orig_build
+            monkeypatch.setattr(api, "_build_summary", orig_build)
             r2 = await client.get("/api/dashboard/compactions?days=30")
             assert r2.json()["kpi"]["archived_cases"] == 1
     finally:
@@ -1511,10 +1511,10 @@ async def test_dashboard_reads_inprocess_v2_auto_telemetry_and_full_calendar_win
     sid1 = seeded["sids"]["v1"]
     seq1 = seeded["seqs"]["v1"]
     raw = sqlite3.connect(db_path)
-    turn1 = raw.execute(
-        "SELECT turn FROM session_events WHERE session_id = ? AND seq = ?",
+    turn1, step1 = raw.execute(
+        "SELECT turn, step FROM session_events WHERE session_id = ? AND seq = ?",
         (sid1, seq1),
-    ).fetchone()[0]
+    ).fetchone()
     raw.close()
     AUTO_COMPACTION_TELEMETRY.append(
         {
@@ -1522,6 +1522,7 @@ async def test_dashboard_reads_inprocess_v2_auto_telemetry_and_full_calendar_win
             "profile": "v2",
             "session_id": sid1,
             "turn": int(turn1),
+            "step": int(step1),
             "pre_tokens": 456789,
             "usage": {"input_tokens": 456789, "output_tokens": 1600, "cached_input_tokens": 0},
             "duration_ms": 50100.0,
@@ -1544,5 +1545,77 @@ async def test_dashboard_reads_inprocess_v2_auto_telemetry_and_full_calendar_win
             assert rec["retry_count"] == 1
             assert rec["pre_tokens"] == 456789
     finally:
+        AUTO_COMPACTION_TELEMETRY.clear()
+        await ledger.close()
+
+
+
+async def test_clear_epochs_excluded_and_auto_telemetry_matched_by_step(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime
+
+    from nika.core.compaction_v2 import AUTO_COMPACTION_TELEMETRY
+
+    db_path = tmp_path / "clear_filter.db"
+    cases_dir = tmp_path / "cases"
+    seeded = await _seed_compaction_db(db_path)
+    sid1 = seeded["sids"]["v1"]
+    seq1 = seeded["seqs"]["v1"]
+    raw = sqlite3.connect(db_path)
+    raw.execute(
+        "INSERT INTO session_events (session_id, seq, turn, step, attempt, writer_epoch, event_id, event_type, surface_op, payload_json, occurred_at, schema_version) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            sid1,
+            seq1 + 10,
+            99,
+            1,
+            0,
+            2,
+            "clear_evt_test_1",
+            "compaction",
+            "epoch",
+            json.dumps({"trigger": "clear", "summary": "", "ledger": ""}),
+            datetime.now(UTC).isoformat(),
+            "1.1",
+        ),
+    )
+    turn1, step1 = raw.execute(
+        "SELECT turn, step FROM session_events WHERE session_id = ? AND seq = ?",
+        (sid1, seq1),
+    ).fetchone()
+    raw.commit()
+    for st, toks in ((int(step1), 111111), (int(step1) + 5, 999999)):
+        AUTO_COMPACTION_TELEMETRY.append(
+            {
+                "trigger": "auto",
+                "profile": "v2",
+                "session_id": sid1,
+                "turn": int(turn1),
+                "step": st,
+                "pre_tokens": toks,
+                "usage": {"input_tokens": toks, "output_tokens": 100, "cached_input_tokens": 0},
+                "duration_ms": 1000.0,
+                "finish_reason": "stop",
+                "retry_count": 0,
+                "gate_ok": True,
+            }
+        )
+    app, ledger = _make_app(db_path, cases_dir)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            r = await client.get("/api/dashboard/compactions?days=30")
+            assert r.status_code == 200
+            recs = r.json()["recent"]
+            rec = next(x for x in recs if x["session_id"] == sid1)
+            assert rec["pre_tokens"] == 111111
+            assert len([x for x in recs if x["session_id"] == sid1]) == 1
+    finally:
+        raw.close()
         AUTO_COMPACTION_TELEMETRY.clear()
         await ledger.close()

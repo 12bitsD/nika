@@ -30,7 +30,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from nika.core.compaction_v2 import lookup_auto_compaction_telemetry
+from nika.core.compaction_v2 import AUTO_COMPACTION_TELEMETRY
 from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
 from nika.redaction import redact_secrets
 from nika.storage.compaction_cases import export_compaction_case
@@ -116,6 +116,17 @@ def _parse_ascii_int(value: Any) -> int | None:
         if text.isascii() and text.isdigit() and len(text) <= 19:
             return int(text)
     return None
+
+
+def _auto_telemetry_for(session_id: str, turn: int, step: int) -> dict[str, Any]:
+    for item in reversed(AUTO_COMPACTION_TELEMETRY):
+        if (
+            item.get("session_id") == session_id
+            and item.get("turn") == turn
+            and item.get("step") == step
+        ):
+            return dict(item)
+    return {}
 
 
 def _estimate_source_tokens(src: Any) -> int:
@@ -299,7 +310,10 @@ class CompactionDashboardApi:
             if str(row["event_type"]) != "assistant/attempt":
                 continue
             payload = _parse_json_map(row["payload_json"])
-            if payload.get("status") == "error":
+            if (
+                payload.get("status") == "error"
+                or payload.get("purpose") != "compaction"
+            ):
                 continue
             return payload
         return {}
@@ -331,7 +345,7 @@ class CompactionDashboardApi:
         seq = int(row["seq"])
         turn = int(row["turn"])
         payload = _parse_json_map(row["payload_json"])
-        auto_tel = lookup_auto_compaction_telemetry(sid, turn) or {}
+        auto_tel = _auto_telemetry_for(sid, turn, int(row["step"]))
         attempt = self._attempt_for_compaction(conn, sid, seq)
         usage = payload.get("usage") or auto_tel.get("usage")
         usage_map = usage if isinstance(usage, Mapping) else attempt.get("usage")
@@ -482,6 +496,8 @@ class CompactionDashboardApi:
                 if occurred < start_iso:
                     break
                 row_payload = _parse_json_map(row["payload_json"])
+                if row_payload.get("trigger") == "clear":
+                    continue
                 fingerprint = (
                     int(row["seq"]),
                     occurred,
