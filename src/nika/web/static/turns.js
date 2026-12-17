@@ -1851,24 +1851,28 @@ export class FeedView {
     this.restoreViewScroll();
   }
 
-  _appliedDeltaPrefix(tid, baseSeq, uptoSeq, step) {
+  _appliedDeltaPrefix(tid, baseSeq, uptoSeq, step, attempt = 0) {
     // The live tail is bounded: once events at or below baseSeq were dropped
     // the applied prefix is unknown (null) instead of a truncated suffix —
     // callers must not silently drop the merged frame in that case.
     if (baseSeq > 0 && baseSeq < (this._liveTailFloor || 0)) {
       return null;
     }
+    // A retry restarts the step at attempt+1: mixing attempts into one prefix
+    // makes it unmatchable against the new attempt's merged frame. Only
+    // explicit attempt labels are compared (legacy frames carry none).
+    const frameAttempt = Number(attempt) || 0;
     let out = '';
     for (const ev of this._liveTail || []) {
-      if (
-        ev.task_id === tid &&
-        ev.kind === 'text_delta' &&
-        Number(ev.seq) > baseSeq &&
-        Number(ev.seq) <= uptoSeq &&
-        (!step || !Number(ev.payload?.step) || Number(ev.payload.step) === step)
-      ) {
-        out += String(ev.payload?.delta || '');
+      if (ev.task_id !== tid || ev.kind !== 'text_delta') continue;
+      const seq = Number(ev.seq);
+      if (seq <= baseSeq || seq > uptoSeq) continue;
+      if (step && Number(ev.payload?.step) && Number(ev.payload.step) !== step) {
+        continue;
       }
+      const evAttempt = Number(ev.payload?.attempt) || 0;
+      if (frameAttempt && evAttempt && evAttempt !== frameAttempt) continue;
+      out += String(ev.payload?.delta || '');
     }
     return out;
   }
@@ -2058,29 +2062,30 @@ export class FeedView {
       if (vLive >= seq && vLive > 0) continue;
       if (ev.kind === 'text_delta' && vLive > baseSeq && vLive < seq) {
         const step = Number(ev.payload?.step) || 0;
+        const attempt = ev.payload?.attempt;
         const chunk = String(ev.payload?.delta || '');
-        const prefix = this._appliedDeltaPrefix(ev.task_id, baseSeq, vLive, step);
-        if (prefix === null) {
-          // Live tail trimmed past the snapshot cursor: strip the longest
-          // overlap with what this step already rendered, else keep the whole
-          // frame. Dropping it would lose the unseen tail entirely.
-          const applied = this._appliedStepText(ev.task_id, step, ev.payload?.attempt);
-          let k = Math.min(applied.length, chunk.length);
-          for (; k >= 1; k -= 1) {
-            if (applied.endsWith(chunk.slice(0, k))) break;
-          }
-          const rest = chunk.slice(k);
-          if (!rest) continue;
-          this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
-          continue;
-        }
+        const prefix = this._appliedDeltaPrefix(
+          ev.task_id, baseSeq, vLive, step, attempt,
+        );
         if (prefix && chunk.startsWith(prefix)) {
           const rest = chunk.slice(prefix.length);
           if (!rest) continue;
           this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
           continue;
         }
-        if (prefix) continue;
+        // Unknown (trimmed tail) or mismatched reconstruction — e.g. the live
+        // tail spans a retry attempt. Align the frame against this view's own
+        // per-(task, attempt, step) applied text instead of dropping it, so
+        // no delta character is ever lost.
+        const applied = this._appliedStepText(ev.task_id, step, attempt);
+        let k = Math.min(applied.length, chunk.length);
+        for (; k >= 1; k -= 1) {
+          if (applied.endsWith(chunk.slice(0, k))) break;
+        }
+        const rest = chunk.slice(k);
+        if (!rest) continue;
+        this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
+        continue;
       }
       this.applyEvent(ev);
     }

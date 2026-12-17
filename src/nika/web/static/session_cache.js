@@ -324,10 +324,19 @@ export class SessionSnapshotCache {
     return hit;
   }
 
+  // Every stored snapshot carries its own threadKey: IndexedDB uses it as the
+  // keyPath, and a cold-open /history payload has no such field.
+  _withKey(tk, snap) {
+    const key = String(tk || '');
+    if (!key || !snap || snap.threadKey) return snap;
+    return { ...snap, threadKey: key };
+  }
+
   putMemory(tk, snap) {
     if (!tk || !snap) return;
+    const record = this._withKey(tk, snap);
     if (this.mem.has(tk)) this.mem.delete(tk);
-    this.mem.set(tk, snap);
+    this.mem.set(tk, record);
     while (this.mem.size > this.maxEntries) {
       const oldest = this.mem.keys().next().value;
       this.mem.delete(oldest);
@@ -378,14 +387,27 @@ export class SessionSnapshotCache {
   }
 
   async put(tk, snap, etag = '') {
-    this.putMemory(tk, snap);
-    if (etag) this._setEtag(tk, typeof etag === 'string' ? etag : '');
+    // The ETag rides on the record itself: the 304 warm-reload fallback
+    // compares `entry.etag` against the If-None-Match hint it sent. Incremental
+    // /history/sync saves pass no ETag and must keep the last known one, or the
+    // next warm reload would re-download a body the snapshot already holds.
+    const explicit = typeof etag === 'string' && etag ? etag : '';
+    const keepEtag = explicit || this.getMemory(tk)?.etag || '';
+    const base = this._withKey(tk, snap);
+    let record = base;
+    if (base && typeof base === 'object') {
+      record = { ...base };
+      if (keepEtag) record.etag = keepEtag;
+      else delete record.etag;
+    }
+    this.putMemory(tk, record);
+    if (keepEtag) this._setEtag(tk, keepEtag);
     const db = await this._openDb();
-    if (!db || !snap) return;
+    if (!db || !record) return;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
-        tx.objectStore(STORE_NAME).put(snap);
+        tx.objectStore(STORE_NAME).put(record);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();

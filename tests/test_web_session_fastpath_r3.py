@@ -399,3 +399,309 @@ def test_fp3_app_wiring_cached_open_skips_loading_spinner() -> None:
     assert "onSnapshot" in out["calls"], out
     assert "onHistory" not in out["calls"], out
     assert "/history/sync?" in out["urls"][0], out
+
+
+def test_fp4_sync_delta_of_retry_attempt_never_drops_delta_chars() -> None:
+    """P2-5: the live-tail prefix reconstruction is not attempt-aware.
+
+    A retry attempt (attempt=2) on the same step makes the reconstructed
+    prefix span both attempts, so the merged /history/sync frame for the new
+    attempt no longer starts with it and used to be dropped entirely —
+    silently losing streaming characters (e.g. 'HelloWorld' -> 'HelloWor').
+    """
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const turn = { task_id: 't1', session_id: 's1', kind: 'ingress', specialist: 'main', status: 'running', prompt: 'q', first_seq: 1, last_seq: 5 };\n"
+        "feed.applyHistory([turn], [{ seq: 5, task_id: 't1', kind: 'task_started', payload: { kind: 'ingress', prompt: 'q', status: 'running' } }], {});\n"
+        "const view = feed.turns.get('t1');\n"
+        "let seq = 100;\n"
+        "for (const ch of 'attempt-one') {\n"
+        "  feed.applyEvent({ seq: seq++, task_id: 't1', kind: 'text_delta', payload: { step: 1, attempt: 1, delta: ch } });\n"
+        "}\n"
+        "for (const ch of 'HelloWor') {\n"
+        "  feed.applyEvent({ seq: seq++, task_id: 't1', kind: 'text_delta', payload: { step: 1, attempt: 2, delta: ch } });\n"
+        "}\n"
+        "const before = view.composeText();\n"
+        "feed.applySyncDelta({ latest_seq: seq + 5, turns: [turn], events: [\n"
+        "  { seq: seq + 5, task_id: 't1', kind: 'text_delta', payload: { step: 1, attempt: 2, delta: 'HelloWorld' } },\n"
+        "], replace_events: {} }, { baseSeq: 50, appliedFloor: 0 });\n"
+        "process.stdout.write(JSON.stringify({ before, after: view.composeText(), tail: (feed._liveTail || []).length }));"
+    )
+    assert out["before"].endswith("HelloWor"), out
+    assert out["after"] == out["before"] + "ld", out
+    assert out["tail"] == 20, out
+
+
+def test_fp4_trimmed_tail_merged_frame_with_only_new_chars() -> None:
+    """P2-6: after the 800-event live tail trims, a merged frame carrying only
+    the unseen tail must still append those characters."""
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const turn = { task_id: 't1', session_id: 's1', kind: 'ingress', specialist: 'main', status: 'running', prompt: 'q', first_seq: 1, last_seq: 5 };\n"
+        "feed.applyHistory([turn], [{ seq: 5, task_id: 't1', kind: 'task_started', payload: { kind: 'ingress', prompt: 'q', status: 'running' } }], {});\n"
+        "const view = feed.turns.get('t1');\n"
+        "let seq = 100;\n"
+        "for (let i = 0; i < 900; i += 1) {\n"
+        "  feed.applyEvent({ seq: seq++, task_id: 't1', kind: 'text_delta', payload: { step: 1, attempt: 1, delta: 'x' } });\n"
+        "}\n"
+        "for (const ch of 'HelloWor') {\n"
+        "  feed.applyEvent({ seq: seq++, task_id: 't1', kind: 'text_delta', payload: { step: 1, attempt: 1, delta: ch } });\n"
+        "}\n"
+        "const before = view.composeText();\n"
+        "feed.applySyncDelta({ latest_seq: seq + 5, turns: [turn], events: [\n"
+        "  { seq: seq + 5, task_id: 't1', kind: 'text_delta', payload: { step: 1, attempt: 1, delta: 'ld' } },\n"
+        "], replace_events: {} }, { baseSeq: 50, appliedFloor: 0 });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  beforeLen: before.length, floor: feed._liveTailFloor,\n"
+        "  after: view.composeText().slice(-12), afterLen: view.composeText().length,\n"
+        "}));"
+    )
+    assert out["beforeLen"] == 908, out
+    assert out["floor"] > 0, out
+    assert out["after"] == "xxHelloWorld", out
+    assert out["afterLen"] == 910, out
+
+
+def test_fp4_reset_for_replay_clears_applied_delta_map() -> None:
+    """P2-7: resetForReplay must drop the applied-delta bookkeeping too.
+
+    alignReplayDelta() treats text already recorded in appliedDeltaByStep as
+    rendered, so a sync replace_events replay after reset returned '' and the
+    rebuilt body stayed empty ('AAA' -> '').
+    """
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const turn = { task_id: 't1', session_id: 's1', kind: 'ingress', specialist: 'main', status: 'running', prompt: 'q', first_seq: 1, last_seq: 20 };\n"
+        "const evs = [\n"
+        "  { seq: 1, task_id: 't1', kind: 'task_started', payload: { kind: 'ingress', prompt: 'q', status: 'running' } },\n"
+        "  { seq: 10, task_id: 't1', kind: 'text_delta', payload: { step: 1, delta: 'AAA' } },\n"
+        "];\n"
+        "feed.applyHistory([turn], evs, {});\n"
+        "const view = feed.turns.get('t1');\n"
+        "const before = view.composeText();\n"
+        "// Sync delta replaces the turn body by replaying its compacted events.\n"
+        "feed.applySyncDelta({ latest_seq: 20, turns: [turn], events: [], replace_events: { t1: evs } }, { baseSeq: 0, appliedFloor: 0, snapshotEvents: evs });\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  before,\n"
+        "  after: view.composeText(),\n"
+        "  mapSize: view.appliedDeltaByStep.size,\n"
+        "}));"
+    )
+    assert out["before"] == "AAA", out
+    assert out["after"] == "AAA", out
+    assert out["mapSize"] >= 1, out
+
+
+def _fake_idb_js() -> str:
+    """A minimal IndexedDB stub that enforces the snapshots keyPath."""
+    return (
+        "function makeIdb() {\n"
+        "  const rows = new Map();\n"
+        "  const db = {\n"
+        "    objectStoreNames: { contains: () => true },\n"
+        "    createObjectStore: () => {},\n"
+        "    transaction: () => {\n"
+        "      const store = {\n"
+        "        put: (rec) => {\n"
+        "          if (!rec || !rec.threadKey) throw new Error('DataError: missing threadKey');\n"
+        "          rows.set(rec.threadKey, rec);\n"
+        "        },\n"
+        "        get: (k) => {\n"
+        "          const req = {};\n"
+        "          queueMicrotask(() => { req.result = rows.get(k) || null; req.onsuccess?.(); });\n"
+        "          return req;\n"
+        "        },\n"
+        "        delete: (k) => { rows.delete(k); },\n"
+        "        clear: () => rows.clear(),\n"
+        "      };\n"
+        "      const tx = { objectStore: () => store, oncomplete: null, onerror: null, onabort: null };\n"
+        "      queueMicrotask(() => tx.oncomplete?.());\n"
+        "      return tx;\n"
+        "    },\n"
+        "  };\n"
+        "  const factory = {\n"
+        "    open: () => {\n"
+        "      const req = {};\n"
+        "      queueMicrotask(() => { req.result = db; req.onsuccess?.(); });\n"
+        "      return req;\n"
+        "    },\n"
+        "  };\n"
+        "  return { factory, rows };\n"
+        "}\n"
+    )
+
+
+def test_fp4_cold_open_snapshot_is_persisted_with_thread_key() -> None:
+    """P2-8: the cold-open /history payload has no threadKey field, so the
+    IndexedDB put (keyPath 'threadKey') threw and nothing was persisted."""
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        f"import {{ SessionSnapshotCache }} from '{_STATIC}session_cache.js';\n"
+        + _fake_idb_js() +
+        "const { factory, rows } = makeIdb();\n"
+        "const cache = new SessionSnapshotCache({ idbFactory: factory });\n"
+        "const session = new ThreadSession({\n"
+        "  cache,\n"
+        "  fetchImpl: async () => ({ ok: true, headers: { get: () => '' }, json: async () => ({\n"
+        "    epoch: 'db-ep', thread_epoch: '1:ep1', task_rev: 1, latest_seq: 10, last_read_seq: 10,\n"
+        "    turns: [{ task_id: 't1', kind: 'ingress', specialist: 'main', status: 'done', prompt: 'q', first_seq: 1, last_seq: 10 }],\n"
+        "    events: [{ seq: 10, task_id: 't1', kind: 'final', payload: { text: 'a' } }],\n"
+        "    oldest_ordinal: 0, total_turns: 1, has_more_turns: false,\n"
+        "  }) }),\n"
+        "  eventSourceFactory: () => ({ close() {} }),\n"
+        "});\n"
+        "await session.open('web:cold', {\n"
+        "  onConnState() {}, onEvent() {}, onLoadingChange() {}, onError() {},\n"
+        "  onHistory() {}, onCacheSave() {}, onRevalidateSettled() {},\n"
+        "  onSyncDelta() {}, onSyncUnchanged() {},\n"
+        "});\n"
+        "for (let i = 0; i < 30; i += 1) await Promise.resolve();\n"
+        "const row = rows.get('web:cold') || null;\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  rows: rows.size,\n"
+        "  rowKey: row ? row.threadKey : '',\n"
+        "  rowSeq: row ? Number(row.latest_seq ?? row.latestSeq) || 0 : -1,\n"
+        "}));\n"
+    )
+    assert out["rows"] == 1, out
+    assert out["rowKey"] == "web:cold", out
+    assert out["rowSeq"] == 10, out
+
+
+def test_fp4_warm_reload_304_reuses_persisted_snapshot() -> None:
+    """P2-9: put() never stored the ETag on the snapshot record, so the 304
+    fallback (`entry.etag === hintEtag`) always failed and a warm reload paid
+    a second full /history request."""
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        f"import {{ SessionSnapshotCache }} from '{_STATIC}session_cache.js';\n"
+        + _fake_idb_js() +
+        "const { factory, rows } = makeIdb();\n"
+        "const store = new Map();\n"
+        "const storage = {\n"
+        "  getItem: (k) => (store.has(k) ? store.get(k) : null),\n"
+        "  setItem: (k, v) => { store.set(k, v); },\n"
+        "  removeItem: (k) => { store.delete(k); },\n"
+        "};\n"
+        "const cache = new SessionSnapshotCache({ idbFactory: factory, storage });\n"
+        "const payload = {\n"
+        "  epoch: 'db-ep', thread_epoch: '1:ep1', task_rev: 1, latest_seq: 10, last_read_seq: 10,\n"
+        "  turns: [{ task_id: 't1', kind: 'ingress', specialist: 'main', status: 'done', prompt: 'q', first_seq: 1, last_seq: 10 }],\n"
+        "  events: [{ seq: 10, task_id: 't1', kind: 'final', payload: { text: 'a' } }],\n"
+        "  oldest_ordinal: 0, total_turns: 1, has_more_turns: false,\n"
+        "};\n"
+        "const headers = { get: () => '' };\n"
+        "// Warm-up session: loads once and persists snapshot + ETag.\n"
+        "const first = new ThreadSession({\n"
+        "  cache,\n"
+        "  fetchImpl: async () => ({\n"
+        "    ok: true, status: 200, headers: { get: (h) => (h.toLowerCase() === 'etag' ? 'etag-1' : '') },\n"
+        "    json: async () => payload,\n"
+        "  }),\n"
+        "  eventSourceFactory: () => ({ close() {} }),\n"
+        "});\n"
+        "await first.open('web:warm', {\n"
+        "  onConnState() {}, onEvent() {}, onLoadingChange() {}, onError() {},\n"
+        "  onHistory() {}, onCacheSave() {}, onRevalidateSettled() {},\n"
+        "  onSyncDelta() {}, onSyncUnchanged() {},\n"
+        "});\n"
+        "for (let i = 0; i < 30; i += 1) await Promise.resolve();\n"
+        "// F5: fresh session + fresh cache instance over the same IDB/storage.\n"
+        "const reloadCache = new SessionSnapshotCache({ idbFactory: factory, storage });\n"
+        "const requests = [];\n"
+        "const reload = new ThreadSession({\n"
+        "  cache: reloadCache,\n"
+        "  fetchImpl: async (url, opt) => {\n"
+        "    requests.push({ url, inm: opt?.headers?.['If-None-Match'] || '' });\n"
+        "    if ((opt?.headers?.['If-None-Match'] || '') === 'etag-1') {\n"
+        "      return { ok: false, status: 304, headers };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, headers: { get: (h) => (h.toLowerCase() === 'etag' ? 'etag-1' : '') }, json: async () => payload };\n"
+        "  },\n"
+        "  eventSourceFactory: () => ({ close() {} }),\n"
+        "});\n"
+        "const calls = [];\n"
+        "await reload.open('web:warm', {\n"
+        "  onConnState() {}, onEvent() {}, onLoadingChange() {}, onError() {},\n"
+        "  onSnapshot: () => calls.push('snapshot'),\n"
+        "  onHistory: () => calls.push('history'),\n"
+        "  onCacheSave() {}, onRevalidateSettled() {}, onSyncDelta() {}, onSyncUnchanged() {},\n"
+        "});\n"
+        "for (let i = 0; i < 40; i += 1) await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  storedEtag: (rows.get('web:warm') || {}).etag || '',\n"
+        "  hint: reloadCache.getEtag('web:warm'),\n"
+        "  requests,\n"
+        "  calls,\n"
+        "}));"
+    )
+    assert out["storedEtag"] == "etag-1", out
+    assert out["hint"] == "etag-1", out
+    assert out["requests"][0]["inm"] == "etag-1", out
+    assert len(out["requests"]) == 1, out
+    assert "snapshot" in out["calls"], out
+
+
+def test_fp4_sync_delta_keeps_persisted_etag_for_warm_reload() -> None:
+    """An incremental /history/sync save passes no ETag; dropping the previous
+    one would make the next warm reload re-download the full /history body."""
+    out = _run_node(
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        f"import {{ SessionSnapshotCache }} from '{_STATIC}session_cache.js';\n"
+        + _fake_idb_js() +
+        "const { factory, rows } = makeIdb();\n"
+        "const store = new Map();\n"
+        "const storage = {\n"
+        "  getItem: (k) => (store.has(k) ? store.get(k) : null),\n"
+        "  setItem: (k, v) => { store.set(k, v); },\n"
+        "  removeItem: (k) => { store.delete(k); },\n"
+        "};\n"
+        "const cache = new SessionSnapshotCache({ idbFactory: factory, storage });\n"
+        "const payload = {\n"
+        "  epoch: 'db-ep', thread_epoch: '1:ep1', task_rev: 1, latest_seq: 10, last_read_seq: 10,\n"
+        "  turns: [{ task_id: 't1', kind: 'ingress', specialist: 'main', status: 'running', prompt: 'q', first_seq: 1, last_seq: 10 }],\n"
+        "  events: [{ seq: 10, task_id: 't1', kind: 'text_delta', payload: { step: 1, delta: 'a' } }],\n"
+        "  oldest_ordinal: 0, total_turns: 1, has_more_turns: false,\n"
+        "};\n"
+        "const session = new ThreadSession({\n"
+        "  cache,\n"
+        "  fetchImpl: async (url) => {\n"
+        "    if (url.includes('/history/sync')) {\n"
+        "      return { ok: true, json: async () => ({\n"
+        "        epoch: 'db-ep', thread_epoch: '1:ep1', task_rev: 2, latest_seq: 20, last_read_seq: 20,\n"
+        "        unchanged: false, reset: false, epoch_mismatch: false,\n"
+        "        turns: payload.turns,\n"
+        "        events: [{ seq: 20, task_id: 't1', kind: 'text_delta', payload: { step: 1, delta: 'b' } }],\n"
+        "        replace_events: {},\n"
+        "      }) };\n"
+        "    }\n"
+        "    return {\n"
+        "      ok: true, status: 200,\n"
+        "      headers: { get: (h) => (h.toLowerCase() === 'etag' ? 'etag-9' : '') },\n"
+        "      json: async () => payload,\n"
+        "    };\n"
+        "  },\n"
+        "  eventSourceFactory: () => ({ close() {} }),\n"
+        "});\n"
+        "await session.open('web:keep', {\n"
+        "  onConnState() {}, onEvent() {}, onLoadingChange() {}, onError() {},\n"
+        "  onHistory() {}, onCacheSave() {}, onRevalidateSettled() {},\n"
+        "  onSyncDelta() {}, onSyncUnchanged() {},\n"
+        "});\n"
+        "// Incremental revalidation saves the snapshot without an ETag.\n"
+        "await session.revalidate(session._ctx, new AbortController().signal, '', 0);\n"
+        "for (let i = 0; i < 40; i += 1) await Promise.resolve();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  rowEtag: (rows.get('web:keep') || {}).etag || '',\n"
+        "  memEtag: cache.getMemory('web:keep')?.etag || '',\n"
+        "  hint: cache.getEtag('web:keep'),\n"
+        "  rowSeq: Number((rows.get('web:keep') || {}).latest_seq) || 0,\n"
+        "}));"
+    )
+    assert out["rowSeq"] == 20, out
+    assert out["rowEtag"] == "etag-9", out
+    assert out["memEtag"] == "etag-9", out
+    assert out["hint"] == "etag-9", out

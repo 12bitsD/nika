@@ -999,6 +999,12 @@ export class TurnView {
     this._finalText = '';
     this._segments = [];
     this._lastStep = 0;
+    // The body is rebuilt from scratch: keeping the applied-delta map would
+    // make alignReplayDelta() treat the replayed text as already rendered and
+    // return '' for it, leaving the replayed body empty.
+    this.appliedDeltaByStep?.clear();
+    this.appliedDeltaSeqByStep?.clear();
+    this.appliedDeltaSeq = 0;
     this._pendingBodyRender = null;
     this.deferRender = false;
     this.terminal = false;
