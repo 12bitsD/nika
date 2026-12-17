@@ -526,10 +526,22 @@ export class TurnView {
     return 'stream';
   }
 
-  deltaAttemptKey(step, attempt = 0) {
+  deltaAttemptKey(step, attempt = 0, taskId = this.key) {
     const att =
       Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
-    return `${att}:${step}`;
+    return `${taskId || this.key}:${att}:${step}`;
+  }
+
+  resetDeltaPrefixesForTask(taskId) {
+    if (!this.appliedDeltaByStep || !taskId) {
+      return;
+    }
+    const prefix = `${taskId}:`;
+    for (const k of [...this.appliedDeltaByStep.keys()]) {
+      if (!k.startsWith(prefix)) {
+        this.appliedDeltaByStep.delete(k);
+      }
+    }
   }
 
   settle({
@@ -538,9 +550,9 @@ export class TurnView {
   } = {}) {
     this.stopWaiting();
     this.terminal = this.terminal || terminal;
-    if (this.terminal) {
-      // Terminal turns no longer need per-attempt delta prefixes for overlap
-      // trimming; release the extra copy of streamed text.
+    if (this.terminal || label === 'waiting') {
+      // Terminal or approval-sealed segments no longer receive live deltas for
+      // this task; a resumed turn runs under a new task_id and step numbering.
       this.appliedDeltaByStep?.clear();
     }
     this.finalized = this.finalized || finalized;

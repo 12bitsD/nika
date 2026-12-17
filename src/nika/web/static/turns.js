@@ -635,6 +635,7 @@ export class FeedView {
 
   linkResumedTurn(key, parent, specialist, sessionId) {
     const oldKey = parent.key;
+    parent.resetDeltaPrefixesForTask?.(key);
     this.turns.set(key, parent);
     if (this.activeTasks.delete(oldKey)) {
       this.activeTasks.add(key);
@@ -916,6 +917,15 @@ export class FeedView {
             this.turns.delete(tid);
           }
         }
+        oldView.resetDeltaPrefixesForTask?.(newTaskId);
+        for (const [k, v] of existingNew.appliedDeltaByStep || []) {
+          if (k.startsWith(`${newTaskId}:`)) {
+            oldView.appliedDeltaByStep?.set(k, v);
+          }
+        }
+        oldView.appliedDeltaSeq = Math.max(
+          oldView.appliedDeltaSeq || 0, existingNew.appliedDeltaSeq || 0,
+        );
         existingNew.dispose();
         existingNew.root.remove();
         this.turns.set(newTaskId, oldView);
@@ -1207,8 +1217,8 @@ export class FeedView {
           const firstSeq = Number(hasFirst ? ev.payload.first_seq : seq) || 0;
           const dKey =
             typeof view.deltaAttemptKey === 'function'
-              ? view.deltaAttemptKey(step, ev.payload?.attempt)
-              : `${Number(ev.payload?.attempt) || view.steps?.attemptByStep?.get(step) || 1}:${step}`;
+              ? view.deltaAttemptKey(step, ev.payload?.attempt, id)
+              : `${id}:${Number(ev.payload?.attempt) || view.steps?.attemptByStep?.get(step) || 1}:${step}`;
           const prefix = view.appliedDeltaByStep?.get(dKey) || '';
           if (prefix) {
             if (prefix.startsWith(delta)) {
@@ -1251,13 +1261,19 @@ export class FeedView {
         }
         const serverTerminal =
           TERMINAL.has(turn.status) || turn.status === 'blocked';
-        if (turn.status === 'need_decision' && !view.terminal) {
+        const sharedWithActive = turns.some(
+          (other) => other?.task_id
+            && other.task_id !== turn.task_id
+            && this.turns.get(other.task_id) === view
+            && (ACTIVE_STATUSES.has(other.status) || other.status === 'need_decision'),
+        );
+        if (turn.status === 'need_decision' && !view.terminal && !sharedWithActive) {
           this.advancePhase(turn.task_id, 'approval', {
             specialist: turn.specialist,
           });
           this.waitingTasks.add(turn.task_id);
         }
-        if (serverTerminal && !view.terminal) {
+        if (serverTerminal && !view.terminal && !sharedWithActive) {
           if (turn.status === 'blocked') {
             view.isBlocked = true;
           }
@@ -1408,6 +1424,7 @@ export class FeedView {
     if (DECISION_PROMPT_RE.test(prompt)) {
       const prior = this.findPriorSessionTurn(turn.session_id);
       if (prior) {
+        prior.resetDeltaPrefixesForTask?.(turn.task_id);
         this.turns.set(turn.task_id, prior);
         prior.promptRendered = false;
         return prior;
@@ -1831,8 +1848,8 @@ export class FeedView {
         const step = Number(ev.payload?.step) || 0;
         const dKey =
           typeof existing.deltaAttemptKey === 'function'
-            ? existing.deltaAttemptKey(step, ev.payload?.attempt)
-            : `${Number(ev.payload?.attempt) || existing.steps?.attemptByStep?.get(step) || 1}:${step}`;
+            ? existing.deltaAttemptKey(step, ev.payload?.attempt, ev.task_id)
+            : `${ev.task_id}:${Number(ev.payload?.attempt) || existing.steps?.attemptByStep?.get(step) || 1}:${step}`;
         const prefix = existing.appliedDeltaByStep?.get(dKey) || '';
         const raw = String(ev.payload?.delta || '');
         if (prefix && raw.startsWith(prefix)) {
@@ -2363,7 +2380,7 @@ export class FeedView {
     }
     const deltaSeq = Number(ev.seq) || 0;
     if (deltaSeq > 0 && deltaSeq >= (view.appliedDeltaSeq || 0)) {
-      const dKey = view.deltaAttemptKey(step, ev.payload?.attempt);
+      const dKey = view.deltaAttemptKey(step, ev.payload?.attempt, ev.task_id);
       const prior = view.appliedDeltaByStep?.get(dKey) || '';
       view.appliedDeltaByStep?.set(
         dKey,

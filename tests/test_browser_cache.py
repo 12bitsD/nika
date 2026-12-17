@@ -2143,8 +2143,9 @@ def test_review_r3_retry_attempt_delta_prefix_isolated_and_cleared_on_final() ->
         """
     )
     for name, res in out.items():
+        tid = "t_retry_1" if name == "withAttempt" else "t_retry_2"
         assert res["dupAfterReplay"] is False, (name, res)
-        assert res["prefixes"] == {"1:1": "Hello", "2:1": "Hello world!"}, (
+        assert res["prefixes"] == {f"{tid}:1:1": "Hello", f"{tid}:2:1": "Hello world!"}, (
             name,
             res,
         )
@@ -2367,3 +2368,91 @@ def test_reconcile_history_fills_unseen_suffix_per_step_and_attempt() -> None:
     )
     assert out["before"] == "First.\n\nabSec", out
     assert out["after"] == "First.\n\nabSecond. More.", out
+
+
+def test_need_decision_resume_reconcile_history_uses_task_scoped_delta_prefixes() -> (
+    None
+):
+    """Approval resume reuses TurnView with step=1 again; prefixes must be scoped by task_id."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, TaskKind, TaskStatus
+    from nika.runtime.events import _event_wire_dict
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, sid = "web:a", "s_resume_prefix"
+
+    def _ev(tid: str, seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq,
+            thread_key=tk,
+            task_id=tid,
+            session_id=sid,
+            specialist="main",
+            kind=kind,
+            payload=payload,
+            created_at="2026-05-06T00:00:00+00:00",
+        )
+
+    raw = [
+        _ev("t1", 10, "task_started", {"prompt": "do X", "kind": "ingress", "status": "running"}),
+        _ev("t1", 11, "text_delta", {"step": 1, "attempt": 1, "delta": "Asking..."}),
+        _ev("t1", 12, "need_decision", {"text": "Asking...", "approval_id": "t1"}),
+        _ev("t2", 13, "task_started", {"prompt": "[Decision from web: 已批准]", "kind": "ingress", "status": "running"}),
+        _ev("t2", 14, "text_delta", {"step": 1, "attempt": 1, "delta": "Ans"}),
+        _ev("t2", 15, "text_delta", {"step": 1, "attempt": 1, "delta": "wer."}),
+    ]
+    HISTORY_CACHE.clear()
+    t1 = SimpleNamespace(
+        task_id="t1", kind=TaskKind.INGRESS, status=TaskStatus.DONE,
+        updated_at="2026-05-06T00:00:05+00:00",
+    )
+    t2 = SimpleNamespace(
+        task_id="t2", kind=TaskKind.INGRESS, status=TaskStatus.RUNNING,
+        updated_at="2026-05-06T00:00:10+00:00",
+    )
+    hist_events = merge_windowed_events([t1, t2], raw)
+    HISTORY_CACHE.clear()
+    turns = [
+        {
+            "task_id": "t1", "kind": "ingress", "specialist": "main", "session_id": sid,
+            "status": "done", "prompt": "do X", "first_seq": 10, "last_seq": 12,
+        },
+        {
+            "task_id": "t2", "kind": "ingress", "specialist": "main", "session_id": sid,
+            "status": "running", "prompt": "[Decision from web: 已批准]",
+            "first_seq": 13, "last_seq": 15,
+        },
+    ]
+    live = [_event_wire_dict(e) for e in raw[:5]]
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        (async () => {{
+          const feed = makeFeedView(FeedView, {{ currentThread: () => {json.dumps(tk)} }});
+          const live = {json.dumps(live)};
+          for (const ev of live) {{
+            if (ev.task_id === 't2' && ev.kind === 'task_started') {{
+              feed.pendingResumeIds.set('t2', 't1');
+            }}
+            feed.applyEvent(ev);
+          }}
+          const before = feed.turns.get('t2').composeText();
+          feed.reconcileHistory({{
+            latest_seq: 15,
+            turns: {json.dumps(turns)},
+            events: {json.dumps(hist_events)},
+            has_more_turns: false,
+          }}, {{}});
+          const view = feed.turns.get('t2');
+          process.stdout.write(JSON.stringify({{
+            before,
+            after: view.composeText(),
+            prefixes: Object.fromEntries(view.appliedDeltaByStep.entries()),
+          }}));
+        }})();
+        """
+    )
+    assert out["before"] == "Asking...\n\n---\n\nAns", out
+    assert out["after"] == "Asking...\n\n---\n\nAnswer.", out
+    assert out["prefixes"] == {"t2:1:1": "Answer."}, out
