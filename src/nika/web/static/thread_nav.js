@@ -1337,10 +1337,14 @@ export class ThreadNavigator {
           if (!v || tSeq <= 0) continue;
           maxSeqByView.set(v, Math.max(maxSeqByView.get(v) || 0, tSeq));
         }
+        // Only trust per-turn regression when the snapshot head is at least as
+        // new as the view (a live SSE event may legitimately push a view ahead
+        // of an older in-flight /history snapshot after an epoch switch).
         let perTurnRegressed = false;
         if (epochSwitched) {
           for (const [v, tSeq] of maxSeqByView) {
-            if ((Number(v.lastSeq) || 0) > tSeq) {
+            const vSeq = Number(v.lastSeq) || 0;
+            if (vSeq > tSeq && vSeq <= latestSeq) {
               perTurnRegressed = true;
               break;
             }

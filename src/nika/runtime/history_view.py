@@ -248,6 +248,7 @@ class _EventCompactor:
                     replace(
                         last_ev,
                         payload={
+                            **first_ev.payload,
                             **last_ev.payload,
                             "delta": body,
                             "first_seq": first_ev.seq,

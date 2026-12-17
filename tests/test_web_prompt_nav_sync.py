@@ -4042,3 +4042,106 @@ process.stdout.write(JSON.stringify({ folded, text: v.composeText() }));
     assert out["folded"] is True
     assert out["text"].endswith("Hello world!")
     assert out["text"].count(" world!") == 1
+
+
+def test_lagging_epoch_snapshot_does_not_trigger_per_turn_rewind() -> None:
+    """R10-1: after an epoch switch, SSE already pushed a view to lastSeq=55
+    while an older in-flight /history returns latest_seq=52 (turn last_seq=52).
+    The stale snapshot must not be treated as a DB rewind/reset."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: 'first', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 45, last_seq: 50,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 50, turns: [t1], events: [] });
+await p0;
+await settle();
+const view = w.feed.turns.get('T1');
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+// E2 SSE replays live delta moving the view ahead of the lagging snapshot.
+w.feed.applyEvent({
+  seq: 55, thread_key: TK, kind: 'text_delta', task_id: 'T1',
+  session_id: 'S_main', specialist: 'main', payload: { step: 1, delta: ' live' },
+});
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 52, turns: [{ ...t1, last_seq: 52 }],
+  events: [{ seq: 52, thread_key: TK, kind: 'text_delta', task_id: 'T1', session_id: 'S_main', specialist: 'main', payload: { step: 1, delta: ' body' } }],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  sameView: view === w.feed.turns.get('T1'),
+  domReady: w.feed.domReady,
+  lastSeq: view.lastSeq,
+  text: view.composeText(),
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["domReady"] is True
+    assert out["lastSeq"] == 55
+    assert out["text"] == " live"
+
+
+def test_live_compaction_preserves_first_chunk_ttft() -> None:
+    """R10-2: active-task live compaction keeps ttft_ms from the first chunk."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t1", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    compacted = compact_history_events(
+        [
+            _ev(101, "text_delta", {"step": 1, "delta": "Hel", "ttft_ms": 420, "turn_ttft_ms": 380}),
+            _ev(102, "text_delta", {"step": 1, "delta": "lo"}),
+        ],
+        live_task_ids=frozenset({"t1"}),
+    )
+    deltas = [e for e in compacted if e.kind == "text_delta"]
+    assert len(deltas) == 1
+    assert deltas[0].payload["delta"] == "Hello"
+    assert deltas[0].payload.get("ttft_ms") == 420
+    assert deltas[0].payload.get("turn_ttft_ms") == 380
+
+
+def test_short_chinese_overlap_dedups_on_merged_frame_continuation() -> None:
+    """R10-3: history applied 'OK, looking' (seq 500) and live merged frame
+    (seq 505, first_seq 498) starts with a 2-char overlap 'OK'; since
+    first_seq <= appliedSeq proves continuation, overlap >= 1 must dedup."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 490, turns: [HIST.turns[1]], events: [],
+});
+await p0;
+await settle();
+w.feed.applyHistory([{ ...HIST.turns[0], status: 'running', first_seq: 495, last_seq: 500 }], [
+  { seq: 500, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, attempt: 1, delta: 'OK, looking', first_seq: 495 } },
+], { historicalOnly: true, backfillOpen: true, latestSeq: 500 });
+const before = w.feed.turns.get('task_ingress_main').composeText();
+w.feed.applyEvent({
+  seq: 505, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, attempt: 1, delta: 'OK, done', first_seq: 498 },
+});
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({ before, text: u.composeText() }));
+"""
+    )
+    assert out["before"] == "OK, looking"
+    assert out["text"] == "OK, lookingdone"

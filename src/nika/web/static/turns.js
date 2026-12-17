@@ -2651,13 +2651,24 @@ export class FeedView {
           for (const rendered of renderedCandidates) {
             const maxK = Math.min(rendered.length, raw.length);
             for (let k = maxK; k >= 1; k -= 1) {
-              if (rendered.endsWith(raw.slice(0, k))) {
+              const head = raw.slice(0, k);
+              // Either the frame continues the rendered tail ('Hello world' +
+              // ' world!') or re-sends the start of the rendered text ('好的，
+              // 我来看看' + '好的，我来处理').
+              if (rendered.endsWith(head) || rendered.startsWith(head)) {
                 overlap = Math.max(overlap, k);
                 break;
               }
             }
           }
-          if (overlap > 0 && (overlap === raw.length || overlap >= 4)) {
+          // first_seq <= appliedSeq proves this frame continues the same
+          // compacted run, so any >=1 char overlap is a real prefix match
+          // (short CJK tokens like '好的' are 2 chars, not 4 bytes/letters).
+          const continuation = hasFirst && firstSeq <= appliedSeq;
+          if (
+            overlap > 0
+            && (overlap === raw.length || overlap >= 4 || continuation)
+          ) {
             const rest = raw.slice(overlap);
             existing.historyAppliedSeq = Math.max(histSeq, evSeq);
             if (!rest) {
