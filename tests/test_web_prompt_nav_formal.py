@@ -1100,26 +1100,26 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     mut_c = _copy_static(tmp_path / "mut_c")
     _replace_once(
         mut_c / "thread_nav.js",
-        "        if (\n          merged.dropped\n",
-        "        if (merged.dropped) {\n          return;\n        }\n        if (\n          merged.dropped\n",
+        "        if (merged.dropped) {\n",
+        "        if (merged.dropped) {\n          return;\n        }\n        if (merged.dropped) {\n",
     )
     # Mutant D: re-adopting a retired epoch rolls threadStore.epoch backwards.
     mut_d = _copy_static(tmp_path / "mut_d")
     _replace_once(
         mut_d / "thread_nav.js",
-        "        if (\n          merged.dropped\n",
+        "        if (merged.dropped) {\n",
         "        if (merged.dropped && data?.epoch) {\n"
         "          threadStore.retiredEpochs.delete(data.epoch);\n"
         "          threadStore.mergeHistoryActivity(tk, data, {});\n"
         "        }\n"
-        "        if (\n          merged.dropped\n",
+        "        if (merged.dropped) {\n",
     )
     # Mutant E: synchronous reloadCurrent() inside onHistory resets the session.
     mut_e = _copy_static(tmp_path / "mut_e")
     _replace_once(
         mut_e / "thread_nav.js",
-        "          session.revalidateHistory?.(ctx);",
-        "          void this.reloadCurrent();",
+        "            session.revalidateHistory?.();",
+        "            void this.reloadCurrent();",
     )
     # Mutant F: provisional shells never adopt the snapshot's historical lifecycle.
     mut_f = _copy_static(tmp_path / "mut_f")
@@ -1134,8 +1134,8 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     mut_g = _copy_static(tmp_path / "mut_g")
     _replace_once(
         mut_g / "thread_nav.js",
-        "        if (!rewound && (hasNewerLive || feed.domReady)) {",
-        "        if (!rewound && !hasNewerLive && feed.domReady) {\n"
+        "        if (!rewound && (hasNewerLive || wasDomReady)) {",
+        "        if (!rewound && !hasNewerLive && wasDomReady) {\n"
         "          feed.reset();\n"
         "          feed.applyHistory(data.turns || [], data.events || [], { preserveScroll: true });\n"
         "          return;\n"
@@ -1307,8 +1307,8 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
     mut_t = _copy_static(tmp_path / "mut_t")
     _replace_once(
         mut_t / "thread_nav.js",
-        "    const data = await r.json();\n    if (stale()) {\n      return;\n    }",
-        "    const data = await r.json();",
+        "    if (\n      stale()\n      || (activeEpoch && respEpoch && respEpoch !== activeEpoch)",
+        "    if (\n      false\n      || (activeEpoch && respEpoch && respEpoch !== activeEpoch)",
     )
     # Note: Round 2's Mutant U (pre-advancing existing.lastSeq in loadHistoryTurn)
     # is now equivalent by construction: applyHistory snapshots preSeqs before
@@ -1416,8 +1416,8 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
     mut_z3 = _copy_static(tmp_path / "mut_z3")
     _replace_once(
         mut_z3 / "turns.js",
-        "    if (this.replaying && delta && view._rawText && step !== view._lastStep) {",
-        "    if (false) {",
+        "    if (this.replaying && rawDelta) {",
+        "    if (this.replaying && rawDelta && step === view._lastStep) {",
     )
     # Mutant Z4: handleSteerSync does not claim optimistic steer lines on replay.
     mut_z4 = _copy_static(tmp_path / "mut_z4")
@@ -1437,8 +1437,8 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
     mut_z6 = _copy_static(tmp_path / "mut_z6")
     _replace_once(
         mut_z6 / "turns.js",
-        "        && liveSeq < (existing.lastSeq || 0)\n",
-        "        && false\n",
+        "          liveSeq < (existing.lastSeq || 0)\n",
+        "          false\n",
     )
 
     results = _run_real_bfs(
@@ -1513,12 +1513,15 @@ const session = new ThreadSession({
     return s;
   },
 });
+let histEpoch = 'ep_old';
 const handlers = {
   onConnState() {},
-  onHistory(data, ctx) {
+  isHistoryStale: () => histEpoch !== threadStore.epoch,
+  onHistory(data) {
+    histEpoch = data.epoch;
     const merged = threadStore.mergeHistoryActivity('web:t', data, {});
     session.noteSeq(data.latest_seq || 0);
-    if (merged.dropped) session.revalidateHistory(ctx);
+    if (merged.dropped) session.revalidateHistory();
   },
 };
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
@@ -1597,7 +1600,7 @@ const handlers = {
   onHistory(data, ctx) {
     const merged = threadStore.mergeHistoryActivity('web:t', data, {});
     session.noteSeq(data.latest_seq || 0);
-    if (merged.dropped) session.revalidateHistory(ctx);
+    if (merged.dropped) session.revalidateHistory();
   },
 };
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
@@ -1689,7 +1692,7 @@ const handlers = {
     histEpoch = data.epoch;
     const merged = threadStore.mergeHistoryActivity('web:t', data, {});
     session.noteSeq(data.latest_seq || 0);
-    if (merged.dropped) session.revalidateHistory(ctx);
+    if (merged.dropped) session.revalidateHistory();
   },
 };
 const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
@@ -1824,8 +1827,8 @@ def test_round3_rewind_poll_and_empty_snapshot_mutants_killed(
     )
     _replace_once(
         mut_w / "thread_nav.js",
-        "        if (!rewound && (hasNewerLive || feed.domReady)) {",
-        "        if (hasNewerLive || feed.domReady) {",
+        "        if (!rewound && (hasNewerLive || wasDomReady)) {",
+        "        if (hasNewerLive || wasDomReady) {",
     )
     mut_x = _copy_static(tmp_path / "mut_x")
     _replace_once(
@@ -1909,8 +1912,9 @@ process.stdout.write(JSON.stringify({
     assert prod_w["keptOld"] is False
     assert prod_w["keptNew"] is True
     mut_out_w = run_rewind(mut_w.as_uri().rstrip("/"))
-    assert mut_out_w["lastSeq"] == 500
-    assert "after_seq=500" in mut_out_w["sseUrl"]
+    # _deliverRevalidated also resubscribes on epoch change, but without the
+    # rewound guard the old-epoch view is never reset (stale turns kept).
+    assert mut_out_w["keptOld"] is True
 
     def run_poll(static_dir: str) -> dict[str, Any]:
         return cast(

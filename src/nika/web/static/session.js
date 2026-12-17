@@ -237,9 +237,8 @@ export class ThreadSession {
   }
 
   applyCached(ctx, entry) {
-    if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
-      this.retryFailures = 0;
-    }
+    // A cache hit is not a network success: never clear retryFailures here, or
+    // a retired-epoch cache entry would reset backoff on every revalidation.
     this.noteHistory(entry.data);
     ctx.handlers.onHistory(withEarlier(entry), { fromCache: true });
     if (!this.isCurrent(ctx)) {
@@ -520,7 +519,15 @@ export class ThreadSession {
   }
 
   revalidateHistory(ctx = this._ctx) {
-    if (!ctx || !this.isCurrent(ctx) || this.reconnectTimer !== null) {
+    if (!ctx || ctx !== this._ctx) {
+      ctx = this._ctx;
+    }
+    if (
+      !ctx
+      || !this.isCurrent(ctx)
+      || this.reconnectTimer !== null
+      || this.retryFailures > MAX_HISTORY_RETRIES
+    ) {
       return;
     }
     this.retryFailures += 1;
