@@ -11,9 +11,9 @@ from typing import Any, cast
 
 import pytest
 from nextloop import (
+    EventStore,
     EventType,
     NewEvent,
-    EventStore,
     SurfaceOp,
 )
 
