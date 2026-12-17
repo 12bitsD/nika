@@ -15,10 +15,12 @@ import os
 import signal
 import socket
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
+from nika.contracts import OutputEventKind
 from tests.support import STATIC_URI, run_web_module
 from tests.support.browser import chromium_bin, spawn_chromium
 
@@ -622,7 +624,7 @@ def _formal_running_history_revalidate_sse_case(
         "last_seq": raw_events[-1].seq,
     }
     latest_seq = raw_events[-1].seq
-    out = run_web_module(
+    out: dict[Any, Any] = run_web_module(
         _TRACE_RUNNER_JS
         + f"""
 const staticBase = {str(STATIC_URI)!r};
@@ -698,7 +700,9 @@ def test_formal_running_multistep_revalidate_then_merged_sse_no_duplicate() -> (
 ):
     from nika.contracts import OutputEvent
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(
+        seq: int, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key="web:a",
@@ -731,7 +735,9 @@ def test_formal_running_retry_attempt_revalidate_then_merged_sse_no_duplicate() 
 ):
     from nika.contracts import OutputEvent
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(
+        seq: int, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key="web:a",

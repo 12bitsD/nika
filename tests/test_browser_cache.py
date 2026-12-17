@@ -7,12 +7,18 @@ import json
 import re
 import shutil
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
 
 import nika.web.web_ui as web_ui
-from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
+from nika.contracts import (
+    IngressEnvelope,
+    OutputEventKind,
+    ReplyKind,
+    ReplyTarget,
+)
 from nika.im.feishu import FeishuAdapter
 from nika.runtime.events import OutputEventBus
 from nika.storage.db import NikaLedger
@@ -2187,7 +2193,7 @@ def _running_history_and_sse(
         "first_seq": first_seq,
         "last_seq": last_seq,
     }
-    out = _run_node(
+    out: dict[Any, Any] = _run_node(
         f"""
         import {{ FeedView }} from '{_STATIC}turns.js';
         (async () => {{
@@ -2221,7 +2227,9 @@ def test_running_multistep_history_revalidate_then_merged_sse_no_duplicate() -> 
     tk, tid = "web:a", "t_multi"
     sid = f"s_{tid}"
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(
+        seq: int, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
@@ -2262,7 +2270,9 @@ def test_running_retry_attempt_history_revalidate_then_merged_sse_no_duplicate()
     tk, tid = "web:a", "t_retry_hist"
     sid = f"s_{tid}"
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(
+        seq: int, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
@@ -2300,7 +2310,9 @@ def test_reconcile_history_fills_unseen_suffix_per_step_and_attempt() -> None:
 
     tk, tid, sid = "web:a", "t_rec", "s_t_rec"
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(
+        seq: int, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
@@ -2382,7 +2394,9 @@ def test_need_decision_resume_reconcile_history_uses_task_scoped_delta_prefixes(
 
     tk, sid = "web:a", "s_resume_prefix"
 
-    def _ev(tid: str, seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(
+        tid: str, seq: int, kind: OutputEventKind, payload: dict[str, Any]
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
