@@ -523,6 +523,7 @@ def _build_serve_http(
     worktree_root: Path | None = None,
     scratch_root: Path | None = None,
     home_dir: Path | None = None,
+    config_path: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -566,6 +567,7 @@ def _build_serve_http(
             scratch_root=scratch_root,
             device_link=getattr(sched._deps.runtime, "device_link", None),
             home_dir=home_dir,
+            config_path=config_path,
         )
     )
 

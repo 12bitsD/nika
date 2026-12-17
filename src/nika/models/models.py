@@ -436,6 +436,7 @@ class _GraphState:
     remote_fetcher: RemoteModelFetcher = _default_remote_fetcher
     default_alias: str = DEFAULT_MODEL_ALIAS
     base_default: str = DEFAULT_MODEL_ALIAS
+    daily_warn_usd: float = 0.0
     configured_aliases: dict[str, str] = field(default_factory=dict)
     catalog_pricing: dict[str, dict[str, float | None]] = field(
         default_factory=dict
@@ -1034,7 +1035,7 @@ class RoutingModelProvider:
         self._model_alias = model_alias
         self._route_store = route_store
         self._usage_recorder = usage_recorder
-        self._daily_warn_usd = daily_warn_usd
+        self._graph.daily_warn_usd = float(daily_warn_usd)
         self._budget_alert = budget_alert
         self._extra_parameters = dict(extra_parameters or {})
         self._model_pinned = False
@@ -1071,6 +1072,7 @@ class RoutingModelProvider:
                 role: configured_model_alias(config, role)
                 for role in {*config.specialists, "main", "dreaming"}
             },
+            daily_warn_usd=config.budget.daily_warn_usd,
             home_dir=home_dir,
             auth_store=auth_store,
         )
@@ -1122,6 +1124,15 @@ class RoutingModelProvider:
         if self._graph.catalog_store is not None:
             return self._graph.catalog_store.path.parent
         return Path("~/.nika").expanduser()
+
+    @property
+    def _daily_warn_usd(self) -> float:
+        """Live daily budget alert line shared through the provider graph."""
+        return self._graph.daily_warn_usd
+
+    @_daily_warn_usd.setter
+    def _daily_warn_usd(self, value: float) -> None:
+        self._graph.daily_warn_usd = float(value)
 
     @property
     def auth_store(self) -> ChatGPTAuthStore:
