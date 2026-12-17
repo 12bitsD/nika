@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from nika.contracts import (
     IngressEnvelope,
@@ -955,6 +956,44 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
         await ledger.close()
 
 
+async def test_projection_materialization_reads_writer_conn_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The terminal-projection read must hold the ledger writer lock.
+
+    It reads through `_conn`, the same sqlite3 connection `_write_tx` drives
+    from another worker thread; two threads on one connection makes the
+    second `BEGIN IMMEDIATE` fail instantly with SQLITE_BUSY ("database is
+    locked") without ever consulting busy_timeout.
+    """
+    from nika.storage import turn_projection_store as tps
+
+    ledger = NikaLedger(tmp_path / "proj_lock.db")
+    seen: list[tuple[bool, bool]] = []
+
+    def _spy(conn: Any, pairs: Any) -> Any:
+        seen.append((ledger._lock.locked(), conn is ledger._conn))
+        return tps.compute_terminal_projections_sync(conn, pairs)
+
+    monkeypatch.setattr(
+        "nika.storage.db.compute_terminal_projections_sync", _spy
+    )
+    try:
+        tid = await _seed_ingress(ledger, "web:pl", "pl1", "first")
+        await ledger.mark_task_running(tid)
+        await ledger.settle_delivered(tid, "fm_pl", "done")
+        # One writer call on its own is enough: `_work` materializes the dirty
+        # terminal rows right after `fn()` returns, on this worker thread.
+        await ledger._run_write(
+            lambda conn: conn.execute("SELECT 1").fetchone()
+        )
+        assert seen, "projection materialization never ran"
+        assert all(locked for locked, _ in seen), seen
+        assert all(is_writer for _, is_writer in seen), seen
+    finally:
+        await ledger.close()
+
+
 def test_r1_new_task_id_never_inherits_specialist_latch() -> None:
     out = _run_node(
         f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
@@ -1226,27 +1265,38 @@ async def test_r1_history_agents_share_pinned_snapshot_and_read_off_loop(
 
             spied_hca.read_projected_window_sync = _spy_win
             loop_tid = threading.get_ident()
-            tick_max = 0.0
-            running = True
 
-            async def _ticker() -> None:
-                nonlocal tick_max
-                loop = asyncio.get_running_loop()
-                prev = loop.time()
-                while running:
-                    await asyncio.sleep(0.001)
-                    now = loop.time()
-                    tick_max = max(tick_max, now - prev)
-                    prev = now
+            async def _tick_max_for_request() -> float:
+                tick_max = 0.0
+                running = True
 
-            task = asyncio.create_task(_ticker())
-            r = await client.get("/api/threads/web:snap/history?turn_limit=40")
-            running = False
-            await task
-            assert r.status_code == 200
+                async def _ticker() -> None:
+                    nonlocal tick_max
+                    loop = asyncio.get_running_loop()
+                    prev = loop.time()
+                    while running:
+                        await asyncio.sleep(0.001)
+                        now = loop.time()
+                        tick_max = max(tick_max, now - prev)
+                        prev = now
+
+                task = asyncio.create_task(_ticker())
+                r = await client.get(
+                    "/api/threads/web:snap/history?turn_limit=40"
+                )
+                running = False
+                await task
+                assert r.status_code == 200
+                return tick_max
+
+            # The read must happen off the loop (checked by `loop_tid` below);
+            # best-of-3 on the tick gap so one CI pause (256ms observed) cannot
+            # fail the run while a synchronous projection (>=50ms every round)
+            # still does. Local best-of-3 ~= 8-10ms.
+            tick_runs = [await _tick_max_for_request() for _ in range(3)]
             assert loop_tid not in threads_seen
             assert threads_seen
-            assert tick_max < 0.05
+            assert min(tick_runs) < 0.05, tick_runs
             spied_hca.read_projected_window_sync = orig_win
         finally:
             await client.aclose()

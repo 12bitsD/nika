@@ -353,7 +353,8 @@ process.stdout.write(JSON.stringify({{ states, edges, hitCap, violations, traces
 
 
 def test_browser_cache_bfs_invariants() -> None:
-    out = run_web_module(_BFS_JS)
+    # Exhaustive BFS over ~2000 states: give a loaded CI runner room.
+    out = run_web_module(_BFS_JS, timeout=180)
     assert out["violations"] == {}, (out["violations"], out["traces"])
     assert out["hitCap"] is False, out
     assert out["states"] >= 28, out

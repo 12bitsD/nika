@@ -21,6 +21,10 @@ from nika.storage.ledger_records import TaskRecord
 
 logger = logging.getLogger(__name__)
 
+# Bounded sweeps when cancelling runners + turns during shutdown: unwinding may
+# spawn follow-up work (watchers, journal, indexing) that must not outlive it.
+_CLOSE_SWEEP_ROUNDS = 4
+
 TurnRunner = Callable[[TaskRecord, str | None], Awaitable[None]]
 NextTask = Callable[[], Awaitable[TaskRecord | None]]
 USER_STOP_REASON = "user_stop"
@@ -62,6 +66,11 @@ class RunQueue:
         self._executing: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self._cancelled_ids: set[str] = set()
         self._cancelled_order: deque[str] = deque()
+        # Set once close() starts: nothing may spawn new runners after that.
+        # nextloop shields tool cleanup past the turn's cancellation, so a
+        # dispatch tool can still finish its bookkeeping while we shut down;
+        # the ledger row stays QUEUED for the next boot's recovery instead.
+        self._closed = False
 
     def _on_runner_done(self, key: str, done: asyncio.Task[None]) -> None:
         self._bg_tasks.discard(done)
@@ -79,6 +88,9 @@ class RunQueue:
         return tuple(self._bg_tasks)
 
     def track(self, bg: asyncio.Task[None]) -> None:
+        if self._closed:
+            bg.cancel()
+            return
         self._bg_tasks.add(bg)
         bg.add_done_callback(self._bg_tasks.discard)
 
@@ -90,7 +102,9 @@ class RunQueue:
 
         return fetch_session
 
-    def ensure_task(self, task: TaskRecord) -> asyncio.Task[None]:
+    def ensure_task(self, task: TaskRecord) -> asyncio.Task[None] | None:
+        if self._closed:
+            return None
         key = _queue_key(task)
         existing = self._runners.get(key)
         if existing is not None and not existing.done():
@@ -321,7 +335,28 @@ class RunQueue:
             raise BaseExceptionGroup("Background task runners failed", failures)
 
     async def close(self) -> None:
-        for bg in tuple(self._bg_tasks):
-            bg.cancel()
-        if self._bg_tasks:
-            await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        self._closed = True
+        # Cancelling a runner also cancels the turn it awaits, but the runner
+        # re-raises as soon as the cancellation lands: the turn coroutine is
+        # still unwinding (delivery, journal, projections) when gather()
+        # returns, and that unwinding spawns more background work. Sweep until
+        # no runner and no turn is left, otherwise shutdown closes the store
+        # under live work.
+        for _ in range(_CLOSE_SWEEP_ROUNDS):
+            turns = [
+                task
+                for _, task in tuple(self._executing.values())
+                if not task.done()
+            ]
+            pending = [*tuple(self._bg_tasks), *turns]
+            runners = tuple(self._bg_tasks)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            self._bg_tasks.difference_update(runners)
+            if not self._bg_tasks and not any(
+                not task.done() for _, task in tuple(self._executing.values())
+            ):
+                break
+        self._executing.clear()

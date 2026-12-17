@@ -1153,17 +1153,23 @@ class NikaLedger:
             )
 
     def _materialize_dirty_terminal_on_worker(self) -> None:
-        """Compact newly terminal turns on the ledger thread (off event loop).
+        """Compact newly terminal turns on the ledger worker thread.
 
-        Runs after the triggering write tx committed, holding the SQLite write
-        lock only for the short final upsert.
+        Runs on whichever worker thread finished a `_work` item, so both the
+        read and the upsert must happen inside the writer lock: the read goes
+        through `self._conn`, and `_write_tx` drives the same connection from
+        another thread's write. Two threads on one sqlite3 connection makes the
+        second `BEGIN IMMEDIATE` fail instantly with SQLITE_BUSY (the busy
+        handler never runs) and is undefined behaviour.
         """
-        batch = sorted(self._dirty_terminal_tasks)
-        self._dirty_terminal_tasks.clear()
         try:
-            computed = compute_terminal_projections_sync(self._conn, batch)
-            if computed:
-                with self._write_tx() as conn:
+            with self._write_tx() as conn:
+                batch = sorted(self._dirty_terminal_tasks)
+                self._dirty_terminal_tasks.clear()
+                if not batch:
+                    return
+                computed = compute_terminal_projections_sync(conn, batch)
+                if computed:
                     persist_computed_projections_sync(conn, computed)
         except Exception:  # noqa: BLE001
             logger.warning("Turn projection materialization failed", exc_info=True)

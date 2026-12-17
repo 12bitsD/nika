@@ -775,14 +775,22 @@ async def test_recovery_resumes_queued_wish_followup_after_crash(
         )
     )
     await _wait_tasks(sched, [t_wish])
+    # The wish turn inserts the follow-up right after the ledger settles and
+    # kicks the session queue. Drain while main is still RUNNING so that kick
+    # sees a busy session and returns: otherwise this *live* scheduler starts
+    # the follow-up itself and close() cancels it into INTERRUPTED, so the
+    # post-crash QUEUED row this test reproduces never exists and recover()
+    # has nothing to resume.
+    await asyncio.wait_for(sched.drain(), timeout=5)
     fu = await storage.ledger.get_child_by_call_id(
         t_wish, f"wish_mission_{t_wish}"
     )
     assert fu is not None and fu.status == TaskStatus.QUEUED
+    await sched.close()
+    # Freeze the post-crash ledger only after no runner is left to observe it.
     await storage.ledger.set_task_status(
         main_decision.task.task_id, TaskStatus.INTERRUPTED
     )
-    await sched.close()
 
     live_provider = _WishFlowProvider()
     sched2 = NikaScheduler(

@@ -3944,13 +3944,21 @@ async def test_pairing_2000_misaligned_blocks_bounded_work(
     )
     monkeypatch.setattr(tp_mod._SessionToolIndex, "_align", _count_align)
     wire = tuple(msgs)
-    t0 = time.perf_counter()
-    out = pair_with_provenance(sid, wire, registry=reg)
-    elapsed = time.perf_counter() - t0
+    runs: list[float] = []
+    first_align = first_matches = 0
+    for i in range(3):
+        calls["align"] = calls["matches"] = 0
+        t0 = time.perf_counter()
+        out = pair_with_provenance(sid, wire, registry=reg)
+        runs.append(time.perf_counter() - t0)
+        if i == 0:
+            first_align, first_matches = calls["align"], calls["matches"]
+    # Best-of-3: the call is pure/idempotent (~10ms local). A quadratic
+    # re-match regression costs 100ms+, so the 50ms bound keeps its teeth.
     assert out is wire
-    assert calls["align"] == 1
-    assert calls["matches"] <= n_turns * 40
-    assert elapsed < 0.05, f"took {elapsed:.3f}s, matches={calls['matches']}"
+    assert first_align == 1
+    assert first_matches <= n_turns * 40
+    assert min(runs) < 0.05, f"took {min(runs):.3f}s, matches={first_matches}"
 
 
 def test_storeless_casefold_tool_name_keeps_adjacent_result() -> None:
@@ -4373,12 +4381,20 @@ async def test_pairing_2000_noop_half_interrupted_bounded_work(
         return orig_matches(m, p)
 
     monkeypatch.setattr(tp_mod, "_matches_event", _count_matches)
-    t0 = time.perf_counter()
-    second = pair_with_provenance(sid, first, registry=reg)
-    elapsed = time.perf_counter() - t0
+    runs: list[float] = []
+    first_matches = 0
+    for i in range(3):
+        calls["matches"] = 0
+        t0 = time.perf_counter()
+        second = pair_with_provenance(sid, first, registry=reg)
+        runs.append(time.perf_counter() - t0)
+        if i == 0:
+            first_matches = calls["matches"]
+    # Best-of-3 (~9ms local); the structural match budget above already pins
+    # the algorithm, the timing bound catches anything 5x slower.
     assert second is first
-    assert calls["matches"] <= n_turns * 20
-    assert elapsed < 0.05, f"took {elapsed:.3f}s, matches={calls['matches']}"
+    assert first_matches <= n_turns * 20
+    assert min(runs) < 0.05, f"took {min(runs):.3f}s, matches={first_matches}"
 
 
 # ---------------------------------------------------------------------------

@@ -791,7 +791,7 @@ function mockAnimationFrames() {
 """
 
 
-def run_web_module(body: str) -> Any:
+def run_web_module(body: str, *, timeout: float = 60.0) -> Any:
     proc = subprocess.run(
         [
             "node",
@@ -801,7 +801,7 @@ def run_web_module(body: str) -> Any:
         ],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=timeout,
     )
     assert proc.returncode == 0, proc.stderr
     return json.loads(proc.stdout)
