@@ -15,7 +15,7 @@ from nika.core.attachments import AttachmentStore
 from nika.memory.wiki_registry import WikiRegistry
 from nika.models.models import RoutingModelProvider, configured_model_alias
 from nika.skills.trace_tools import purge_eligible_threads
-from nika.storage.db import NikaLedger
+from nika.storage.db import WAL_TRUNCATE_THRESHOLD_BYTES, NikaLedger
 
 from .dreaming import (
     DreamingEngine,
@@ -124,6 +124,15 @@ class _ServeMaintenance:
                     retention_days=cfg.runtime.archive_purge_retention_days,
                 )
                 await self._ledger.cleanup_outbox_history()
+                await self._ledger.prune_output_events(
+                    retention_days=cfg.runtime.output_events_retention_days
+                )
+                await self._ledger.checkpoint_wal(mode="PASSIVE")
+                if (
+                    self._ledger.wal_size_bytes()
+                    > WAL_TRUNCATE_THRESHOLD_BYTES
+                ):
+                    await self._ledger.checkpoint_wal(mode="TRUNCATE")
                 self._last_housekeeping_at = current
             if self._dreaming is not None:
                 await self._poll_dreaming(current)
