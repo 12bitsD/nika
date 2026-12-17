@@ -22,7 +22,10 @@ Usage:
 Flags:
   --dry-run   count over-cap docs and the bytes before/after; never writes
   --apply     rewrite over-cap docs to the cap with truncated=1 + FTS resync
-  --verify    FTS5 integrity-check plus head/tail keyword spot checks
+  --verify    FTS5 external-content integrity-check
+              (`integrity-check, 1`, so a missing or stale index row fails)
+              plus head/tail keyword spot checks; fails when no probe token
+              can be taken (sampled=0 is never a pass)
   --incremental-vacuum  reclaim free pages in PRAGMA incremental_vacuum(256)
               chunks (only effective when PRAGMA auto_vacuum == 2); may be
               combined with --apply
@@ -48,12 +51,15 @@ from typing import Any
 from nika.storage.search_index import (
     _DOC_HEAD_CHARS,
     _DOC_TAIL_CHARS,
+    _DOC_TRUNCATION_MARKER,
     _MAX_DOC_CHARS,
     clip_doc_text,
 )
 
 _VACUUM_PAGES_PER_STEP = 256
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_]{3,64}")
+# Any UTF-8 word run (CJK included); 3-24 chars keeps trigram phrases short.
+_TOKEN_RE = re.compile(r"\w{3,24}")
+_MIN_TOKEN_CHARS = 3
 
 
 def default_db_path() -> Path:
@@ -217,6 +223,34 @@ def _apply(
 def _sample_doc_ids(
     conn: sqlite3.Connection, *, sample: int, seed: int
 ) -> list[int]:
+    """Pick `sample` distinct doc ids, preferring rows this tool clipped."""
+    bounded = conn.execute(
+        "SELECT MIN(doc_id), MAX(doc_id) FROM search_docs WHERE truncated = 1"
+    ).fetchone()
+    if bounded is not None and bounded[0] is not None and sample > 0:
+        low, high = int(bounded[0]), int(bounded[1])
+        rng = random.Random(seed)
+        probes = min(sample * 3, max(1, high - low + 1))
+        starts = sorted(rng.sample(range(low, high + 1), probes))
+        picked: list[int] = []
+        seen: set[int] = set()
+        for start in starts:
+            row = conn.execute(
+                "SELECT doc_id FROM search_docs WHERE truncated = 1 "
+                "AND doc_id >= ? ORDER BY doc_id LIMIT 1",
+                (start,),
+            ).fetchone()
+            if row is None:
+                continue
+            doc_id = int(row[0])
+            if doc_id in seen:
+                continue
+            seen.add(doc_id)
+            picked.append(doc_id)
+            if len(picked) >= sample:
+                break
+        if picked:
+            return sorted(picked)
     bounds = conn.execute(
         "SELECT MIN(doc_id), MAX(doc_id) FROM search_docs"
     ).fetchone()
@@ -224,16 +258,67 @@ def _sample_doc_ids(
         return []
     low, high = int(bounds[0]), int(bounds[1])
     if high - low + 1 <= sample:
-        ids = range(low, high + 1)
-        return list(ids)
+        return list(range(low, high + 1))
     rng = random.Random(seed)
     return sorted(rng.sample(range(low, high + 1), sample))
 
 
-def _probe_tokens(content: str) -> tuple[list[str], list[str]]:
-    head = content[:_DOC_HEAD_CHARS]
-    tail = content[-_DOC_TAIL_CHARS:]
-    return _TOKEN_RE.findall(head), _TOKEN_RE.findall(tail)
+def _probe_tokens(content: str) -> tuple[str, str]:
+    """Pick head/tail probe words from the regions clipping keeps.
+
+    The truncation marker is stripped first so its `truncated` text is never
+    mistaken for document content, and tokens are Unicode-aware so CJK
+    documents are probed too. Each side prefers a word that does **not** also
+    occur in the other side, otherwise a stale index holding only the head
+    could still satisfy the tail probe. Documents shorter than
+    head+tail (regions overlap) yield a single probe.
+    """
+    # Replace (not delete) the marker so head/tail offsets stay exact.
+    text = content.replace(
+        _DOC_TRUNCATION_MARKER, " " * len(_DOC_TRUNCATION_MARKER)
+    )
+    tokens = _TOKEN_RE.findall(text)
+    if not tokens:
+        return "", ""
+    if len(text) < _DOC_HEAD_CHARS + _DOC_TAIL_CHARS:
+        return (tokens[-1], "")
+    head_text = text[:_DOC_HEAD_CHARS]
+    tail_text = text[-_DOC_TAIL_CHARS:]
+    head_all = _TOKEN_RE.findall(head_text)
+    tail_all = _TOKEN_RE.findall(tail_text)
+    # Substring (not set) membership: FTS5 phrase matching is substring based,
+    # so a shared filler run would otherwise satisfy both probes.
+    head_token = next(
+        (t for t in reversed(head_all) if t not in tail_text), ""
+    )
+    tail_token = next((t for t in tail_all if t not in head_text), "")
+    if not head_token and not tail_token:
+        return tokens[-1], ""
+    return head_token, tail_token
+
+
+def _integrity_check(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Verify the FTS index against the external `search_docs` content table.
+
+    The second `rank` argument (1) is what makes FTS5 cross-check the index
+    against the content table; without it a missing or stale index row still
+    reports "ok".
+    """
+    try:
+        conn.execute(
+            "INSERT INTO search_fts(search_fts, rank) "
+            "VALUES ('integrity-check', 1)"
+        )
+    except sqlite3.DatabaseError as exc:
+        return {
+            "integrity_check": f"failed: {exc}",
+            "ok": False,
+            "errors": [
+                "fts integrity-check (external content): "
+                f"{exc} — search_fts is out of sync with search_docs"
+            ],
+        }
+    return {"integrity_check": "ok"}
 
 
 def _verify(
@@ -267,17 +352,13 @@ def _verify(
             report["ok"] = False
             report["errors"].append(f"{over_cap} docs still above cap")
         if not skip_integrity:
-            try:
-                conn.execute(
-                    "INSERT INTO search_fts(search_fts) "
-                    "VALUES ('integrity-check')"
-                )
-                report["integrity_check"] = "ok"
-            except sqlite3.DatabaseError as exc:
-                report["integrity_check"] = f"failed: {exc}"
+            check = _integrity_check(conn)
+            report["integrity_check"] = check["integrity_check"]
+            if not check.get("ok", True):
                 report["ok"] = False
-                report["errors"].append(f"fts integrity-check: {exc}")
+                report["errors"].extend(check["errors"])
         checked = 0
+        unprobed = 0
         head_hits = 0
         tail_hits = 0
         for doc_id in _sample_doc_ids(conn, sample=sample, seed=seed):
@@ -290,27 +371,39 @@ def _verify(
             content = str(row[0])
             if len(content) > _MAX_DOC_CHARS:
                 continue
-            head_tokens, tail_tokens = _probe_tokens(content)
-            if not head_tokens or not tail_tokens:
+            head_token, tail_token = _probe_tokens(content)
+            if not head_token and not tail_token:
+                unprobed += 1
                 continue
             checked += 1
-            if _fts_match(conn, doc_id, head_tokens[-1]):
-                head_hits += 1
-            else:
-                report["ok"] = False
-                report["errors"].append(
-                    f"doc {doc_id}: head token not searchable"
-                )
-            if _fts_match(conn, doc_id, tail_tokens[0]):
-                tail_hits += 1
-            else:
-                report["ok"] = False
-                report["errors"].append(
-                    f"doc {doc_id}: tail token not searchable"
-                )
+            if head_token:
+                if _fts_match(conn, doc_id, head_token):
+                    head_hits += 1
+                else:
+                    report["ok"] = False
+                    report["errors"].append(
+                        f"doc {doc_id}: head token {head_token!r} "
+                        "not searchable"
+                    )
+            if tail_token:
+                if _fts_match(conn, doc_id, tail_token):
+                    tail_hits += 1
+                else:
+                    report["ok"] = False
+                    report["errors"].append(
+                        f"doc {doc_id}: tail token {tail_token!r} "
+                        "not searchable"
+                    )
         report["sampled_docs"] = checked
+        report["unprobed_docs"] = unprobed
         report["head_hits"] = head_hits
         report["tail_hits"] = tail_hits
+        if checked == 0:
+            report["ok"] = False
+            report["errors"].append(
+                "no probe tokens found in sampled docs (sampled=0); "
+                "pass --sample > 0 or check search_docs content"
+            )
     finally:
         conn.close()
     report["errors"] = report["errors"][:20]
