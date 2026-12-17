@@ -320,6 +320,16 @@ def _thread_activity_wire(
     }
 
 
+def _board_activity_wire(activity: ThreadActivity | None) -> dict[str, Any]:
+    act = activity or ThreadActivity()
+    return {
+        "running": act.running,
+        "queued": act.queued,
+        "waiting": act.waiting,
+        "specs": list(act.running_specs),
+    }
+
+
 def _thread_wire_dict(
     row: Any,
     auto_title: str,
@@ -1684,9 +1694,16 @@ class ClientThreadApi:
                 _hydrate_wire_turn_attachments(
                     deps.attachments, conn, tk, [*older_turns, *win.turns]
                 )
+                act = ledger._read_thread_activity_sync(conn, tk)
                 return {
                     "reset": True,
                     "thread": thread,
+                    "thread_wire": (
+                        _thread_wire_dict(thread, "", act)
+                        if thread is not None
+                        else None
+                    ),
+                    "thread_activity_wire": _board_activity_wire(act),
                     "thread_epoch": server_epoch,
                     "latest_seq": latest_seq,
                     "task_rev": task_rev,
@@ -1746,6 +1763,8 @@ class ClientThreadApi:
                     "epoch_mismatch": True,
                     "reset": True,
                     "unchanged": False,
+                    "thread": snap["thread_wire"],
+                    "thread_activity": snap["thread_activity_wire"],
                     "turns": [*snap["older_turns"], *win.turns],
                     "events": reset_evs,
                     "total_turns": win.total_turns,
@@ -1900,6 +1919,7 @@ class ClientThreadApi:
                 _hydrate_wire_turn_attachments(
                     deps.attachments, conn, tk, [*older_turns, *win.turns]
                 )
+                thread_activity = ledger._read_thread_activity_sync(conn, tk)
                 panels_snap = (
                     self._read_panels_sync(ledger, conn, tk, hidden)
                     if include_panels
@@ -1912,6 +1932,7 @@ class ClientThreadApi:
                     "latest_seq": latest_seq,
                     "task_rev": task_rev_snap,
                     "thread": snap_thread,
+                    "thread_activity": thread_activity,
                     "win": win,
                     "older_turns": older_turns,
                     "older_evs": older_evs,
@@ -1944,7 +1965,9 @@ class ClientThreadApi:
                 "activity_seq": bundle["activity_seq"],
                 "thread_exists": snap_thread is not None or bool(turns),
                 "thread": (
-                    _thread_wire_dict(snap_thread, "")
+                    _thread_wire_dict(
+                        snap_thread, "", bundle["thread_activity"]
+                    )
                     if snap_thread is not None
                     else None
                 ),
@@ -1994,7 +2017,9 @@ class ClientThreadApi:
                 payload["agents"] = []
                 payload["queue_counts"] = {}
                 payload["dispatch_tasks"] = []
-                payload["thread_activity"] = None
+                payload["thread_activity"] = _board_activity_wire(
+                    bundle["thread_activity"]
+                )
             return JSONResponse(payload, headers=headers)
 
         def _read_raw(conn: Any, activity_seq: int) -> dict[str, Any]:

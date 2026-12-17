@@ -24,7 +24,7 @@ from nextloop import EventType, PreviewEvent, PreviewKind, ToolCallTrace
 
 from nika.contracts import OutputEvent, OutputEventKind
 from nika.core.context_meter import CONTEXT_METERS
-from nika.core.event_wire import _event_wire_dict as _event_wire_dict
+from nika.core.event_wire import _serialize_event_wire
 from nika.core.progress import PreviewProgressBridge
 from nika.error_view import redact_display_text
 from nika.workspace.workspace_browser import (
@@ -968,3 +968,7 @@ class UnifiedPreviewBridge:
                 await self._trace_task
 
 
+
+
+def _event_wire_dict(ev: Any) -> dict[str, Any]:
+    return _serialize_event_wire(ev)
