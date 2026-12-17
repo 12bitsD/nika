@@ -1177,7 +1177,7 @@ export class ThreadNavigator {
     const { api, feed } = this.deps;
     const tk = this.curThread;
     const url =
-      threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
+      threadApiUrl(tk, '/history?turn_limit=40&before_turn=') +
       encodeURIComponent(beforeTurn);
     const r = await api(url);
     if (!r.ok || tk !== this.curThread) {
@@ -1191,6 +1191,7 @@ export class ThreadNavigator {
     const prevTop = feedEl ? feedEl.scrollTop : 0;
     feed.applyHistory(data.turns || [], data.events || [], {
       hasMoreTurns: Boolean(data.has_more_turns),
+      nextBeforeTurn: String(data.next_before_turn ?? ''),
       lastReadSeq: Number(data.last_read_seq) || 0,
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
@@ -1276,6 +1277,7 @@ export class ThreadNavigator {
           }
           feed.applyHistory(data.turns || [], data.events || [], {
             hasMoreTurns: Boolean(data.has_more_turns),
+            nextBeforeTurn: String(data.next_before_turn ?? ''),
             lastReadSeq: Number(data.last_read_seq) || 0,
             onLoadEarlier: (tid) => this.loadEarlier(tid),
             // Only preserve scroll on an already-rendered view; a fresh open
@@ -1298,6 +1300,7 @@ export class ThreadNavigator {
         }
         feed.applyHistory(data.turns, data.events, {
           hasMoreTurns: Boolean(data.has_more_turns),
+          nextBeforeTurn: String(data.next_before_turn ?? ''),
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
         });

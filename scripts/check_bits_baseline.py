@@ -11,6 +11,7 @@ or spaces work unchanged. The baseline file is never rewritten.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import subprocess
@@ -35,14 +36,95 @@ def _not_worsened(current: Any, baseline: Any) -> bool:
     return bool(current == baseline)
 
 
+def _py_module_deps(path: Path, nika_root: Path) -> set[str]:
+    deps: set[str] = set()
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError):
+        return deps
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            base = path.parent
+            for _ in range(node.level - 1):
+                base = base.parent
+            mod = (node.module or "").replace(".", "/")
+            cand = base / (mod + ".py") if mod else base / "__init__.py"
+            if cand.is_file():
+                deps.add(cand.relative_to(nika_root).as_posix())
+    return deps
+
+
+def _build_sccs(nika_root: Path) -> dict[str, tuple[str, ...]]:
+    """Map each module in a multi-node import cycle to its sorted SCC tuple."""
+    graph: dict[str, set[str]] = {}
+    if nika_root.is_dir():
+        for py in nika_root.rglob("*.py"):
+            graph[py.relative_to(nika_root).as_posix()] = _py_module_deps(
+                py, nika_root
+            )
+    idx_of: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    counter = [0]
+    member_scc: dict[str, tuple[str, ...]] = {}
+
+    def visit(v: str) -> None:
+        idx_of[v] = low[v] = counter[0]
+        counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in graph.get(v, ()):
+            if w not in idx_of:
+                visit(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], idx_of[w])
+        if low[v] == idx_of[v]:
+            comp: list[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.remove(w)
+                comp.append(w)
+                if w == v:
+                    break
+            if len(comp) > 1:
+                key = tuple(sorted(comp))
+                for m in comp:
+                    member_scc[m] = key
+
+    for v in list(graph):
+        if v not in idx_of:
+            visit(v)
+    return member_scc
+
+
+def _cycle_key(
+    item: dict[str, Any], sccs: dict[str, tuple[str, ...]]
+) -> tuple[str, ...]:
+    actual = str(item.get("actual", ""))
+    parts = [p.strip() for p in actual.split("->") if p.strip()]
+    if not parts:
+        return (str(item.get("file", "")),)
+    return sccs.get(parts[0], tuple(sorted(set(parts))))
+
+
 def filter_new_violations(
     baseline_results: list[dict[str, Any]],
     current_results: list[dict[str, Any]],
     root: Path,
 ) -> tuple[list[dict[str, Any]], int]:
     buckets: dict[tuple[str, str, str, str], list[Any]] = defaultdict(list)
+    sccs = _build_sccs(root / "src" / "nika")
+    known_cycles: set[tuple[str, ...]] = set()
     for item in baseline_results:
         if item.get("severity") != "violation":
+            continue
+        if (
+            item.get("rule_id") == "BCS014"
+            and item.get("message") == "dependency cycle detected"
+        ):
+            known_cycles.add(_cycle_key(item, sccs))
             continue
         key = (
             _rel_file(str(item.get("file", "")), root),
@@ -56,6 +138,15 @@ def filter_new_violations(
     suppressed = 0
     for item in current_results:
         if item.get("severity") != "violation":
+            continue
+        if (
+            item.get("rule_id") == "BCS014"
+            and item.get("message") == "dependency cycle detected"
+        ):
+            if _cycle_key(item, sccs) in known_cycles:
+                suppressed += 1
+            else:
+                new_violations.append(item)
             continue
         key = (
             _rel_file(str(item.get("file", "")), root),

@@ -74,7 +74,9 @@ from nika.runtime.fork_ops import (
 )
 from nika.runtime.history_view import (
     HISTORY_TURN_WINDOW,
+    TurnPage,
     merge_windowed_events,
+    paginate_turn_window_sql,
     select_turn_window,
     uncached_window_task_ids,
 )
@@ -210,7 +212,6 @@ def _queue_counts(tasks: Sequence[TaskRecord]) -> dict[str, int]:
     return counts
 
 
-
 def _parse_iso_bound(raw: str) -> str | None:
     text = raw.strip()
     if not text:
@@ -325,9 +326,7 @@ def _web_envelope(
         mode = "auto"
     client_req = _str_field(payload, "client_request_id")
     event_id = (
-        f"web:{tk}:{client_req}"
-        if client_req
-        else f"web:{tk}:{time.time_ns()}"
+        f"web:{tk}:{client_req}" if client_req else f"web:{tk}:{time.time_ns()}"
     )
     return IngressEnvelope(
         event_id=event_id,
@@ -442,6 +441,7 @@ async def _card_agents_payload(
         prefetched_queues=prefetched_queues,
     )
 
+
 def _visible_turn_dicts(
     tasks: Sequence[TaskRecord],
     evs: Sequence[OutputEvent],
@@ -455,6 +455,62 @@ def _visible_turn_dicts(
         for t in tasks
         if t.kind in kinds and (visible is None or t.task_id in visible)
     ]
+
+
+def _select_turns(
+    conn: Any,
+    tk: str,
+    tasks: Sequence[TaskRecord],
+    turn_limit: int,
+    before_turn: str,
+) -> TurnPage:
+    if tasks:
+        kept, total, has_more = select_turn_window(
+            tasks, turn_limit=turn_limit, before_turn=before_turn
+        )
+        return TurnPage(list(kept), total, has_more, "")
+    return paginate_turn_window_sql(
+        conn, tk, turn_limit=turn_limit, before_turn=before_turn
+    )
+
+
+def _lookup_parent_specialist(
+    parent_id: str | None,
+    by_id: Mapping[str, Any],
+    prefetched: Mapping[str, str] | None,
+) -> str:
+    if not parent_id:
+        return ""
+    if parent_id in by_id:
+        return str(by_id[parent_id].specialist)
+    if prefetched:
+        return str(prefetched.get(parent_id, ""))
+    return ""
+
+
+def _read_parent_specs_sync(
+    conn: Any,
+    tk: str,
+    selected: Sequence[TaskRecord],
+    tasks: Sequence[TaskRecord],
+) -> dict[str, str]:
+    present = {x.task_id for x in tasks}
+    parent_ids = list(
+        dict.fromkeys(
+            str(t.parent_task_id)
+            for t in selected
+            if t.parent_task_id and t.parent_task_id not in present
+        )
+    )
+    if not parent_ids:
+        return {}
+    ph = ",".join("?" for _ in parent_ids)
+    rows = conn.execute(
+        f"SELECT task_id, specialist FROM tasks "
+        f"WHERE thread_key = ? AND task_id IN ({ph})",
+        (tk, *parent_ids),
+    ).fetchall()
+    return {str(r["task_id"]): str(r["specialist"]) for r in rows}
 
 
 class ClientThreadApi:
@@ -488,10 +544,11 @@ class ClientThreadApi:
             return JSONResponse({"threads": []})
         ledger = deps.ledger
         if request.query_params.get("fields") == "activity":
-            activity_seq, (activity_map, group_active) = (
-                await ledger.read_snapshot(
-                    lambda conn, _seq: ledger._read_open_activity_sync(conn)
-                )
+            (
+                activity_seq,
+                (activity_map, group_active),
+            ) = await ledger.read_snapshot(
+                lambda conn, _seq: ledger._read_open_activity_sync(conn)
             )
             return JSONResponse(
                 {
@@ -867,7 +924,15 @@ class ClientThreadApi:
         qp = request.query_params
         q = qp.get("q", "")
         thread_key = (qp.get("thread_key") or "").strip() or None
-        specialist = (qp.get("specialist") or "").strip() or None
+        if thread_key is not None and len(thread_key) > 256:
+            return JSONResponse(
+                {"error": "invalid_thread_key"}, status_code=400
+            )
+        specialist = (qp.get("specialist") or "").strip().lower() or None
+        if specialist is not None and not _SPECIALIST_RE.match(specialist):
+            return JSONResponse(
+                {"error": "invalid_specialist"}, status_code=400
+            )
         source = (qp.get("source") or "").strip() or None
         kind = (qp.get("kind") or "").strip() or None
         extended_kinds = {"approval", "attachment", "artifact", "error"}
@@ -1043,6 +1108,7 @@ class ClientThreadApi:
         *,
         prefetched_seq_ranges: Mapping[str, tuple[int, int]] | None = None,
         prefetched_started_map: Mapping[str, Mapping[str, Any]] | None = None,
+        prefetched_parent_specs: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         assert self._deps.ledger is not None
         seq_ranges = (
@@ -1090,10 +1156,8 @@ class ClientThreadApi:
             _turn_wire_dict(
                 t,
                 started=started_map.get(t.task_id),
-                parent_specialist=(
-                    str(by_id[t.parent_task_id].specialist)
-                    if t.parent_task_id and t.parent_task_id in by_id
-                    else ""
+                parent_specialist=_lookup_parent_specialist(
+                    t.parent_task_id, by_id, prefetched_parent_specs
                 ),
                 started_at=running_at.get(t.task_id, ""),
                 first_seq=(
@@ -1159,16 +1223,16 @@ class ClientThreadApi:
             selected = [
                 t
                 for t in tasks
-                if t.kind in kinds
-                and (visible is None or t.task_id in visible)
+                if t.kind in kinds and (visible is None or t.task_id in visible)
             ]
             total_turns = len(selected)
             has_more = False
             wire_mode = False
+            next_before_turn = ""
         else:
-            kept, total_turns, has_more = select_turn_window(
-                tasks, turn_limit=turn_limit, before_turn=before_turn
-            )
+            page = _select_turns(conn, tk, tasks, turn_limit, before_turn)
+            kept, total_turns, has_more = page.kept, page.total, page.has_more
+            next_before_turn = page.next_before_turn
             need_ids = uncached_window_task_ids(kept)
             raw_evs = ledger._read_events_for_tasks_sync(
                 conn,
@@ -1186,9 +1250,7 @@ class ClientThreadApi:
                 t.task_id for t in selected if t.kind == TaskKind.DISPATCH
             ]
         else:
-            seen = {
-                e.task_id for e in raw_evs if e.kind == "task_started"
-            }
+            seen = {e.task_id for e in raw_evs if e.kind == "task_started"}
             missing = [
                 t.task_id
                 for t in selected
@@ -1199,8 +1261,11 @@ class ClientThreadApi:
             if missing
             else {}
         )
+        parent_specs = _read_parent_specs_sync(conn, tk, selected, tasks)
         return {
             "raw_evs": raw_evs,
+            "parent_specs": parent_specs,
+            "next_before_turn": next_before_turn,
             "selected": selected,
             "total_turns": total_turns,
             "has_more": has_more,
@@ -1208,9 +1273,7 @@ class ClientThreadApi:
             "seq_ranges": seq_ranges,
             "started_map": started_map,
             "evs": (
-                merge_windowed_events(selected, raw_evs)
-                if wire_mode
-                else None
+                merge_windowed_events(selected, raw_evs) if wire_mode else None
             ),
         }
 
@@ -1221,15 +1284,12 @@ class ClientThreadApi:
         win: Mapping[str, Any],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, bool]:
         selected = win["selected"]
-        evs = (
-            win["evs"]
-            if win.get("evs") is not None
-            else (
-                merge_windowed_events(selected, win["raw_evs"])
-                if win["wire_mode"]
-                else [_event_wire_dict(e) for e in win["raw_evs"]]
-            )
-        )
+        if win.get("evs") is not None:
+            evs = win["evs"]
+        elif win["wire_mode"]:
+            evs = merge_windowed_events(selected, win["raw_evs"])
+        else:
+            evs = [_event_wire_dict(e) for e in win["raw_evs"]]
         turns = await self._turns_with_started(
             tk,
             selected,
@@ -1237,6 +1297,7 @@ class ClientThreadApi:
             evs if win["wire_mode"] else win["raw_evs"],
             prefetched_seq_ranges=win["seq_ranges"],
             prefetched_started_map=win["started_map"],
+            prefetched_parent_specs=win.get("parent_specs"),
         )
         return evs, turns, win["total_turns"], win["has_more"]
 
@@ -1295,11 +1356,26 @@ class ClientThreadApi:
             thread = snap_agents["thread"]
             card_agents = snap_agents["card_agents"]
             agent_queues = snap_agents["agent_queues"]
-            tasks = ledger._read_tasks_sync(
+            need_all_tasks = bool(after or not compact)
+            tasks = (
+                ledger._read_tasks_sync(
+                    conn,
+                    "SELECT * FROM tasks WHERE thread_key = ? "
+                    "ORDER BY created_at ASC, rowid ASC",
+                    (tk,),
+                )
+                if need_all_tasks
+                else ()
+            )
+            win = self._read_turn_window_sync(
+                ledger,
                 conn,
-                "SELECT * FROM tasks WHERE thread_key = ? "
-                "ORDER BY created_at ASC",
-                (tk,),
+                tk,
+                tasks,
+                after=after,
+                compact=compact,
+                turn_limit=turn_limit,
+                before_turn=before_turn,
             )
             open_tasks = ledger._read_tasks_sync(
                 conn,
@@ -1324,13 +1400,18 @@ class ClientThreadApi:
                 if board_specs
                 else {}
             )
-            auto_title = ""
-            for t in tasks:
-                if t.kind.value == "ingress":
-                    auto_title = auto_title_from_prompt(
-                        redact_display_text(t.prompt or "")
-                    )
-                    break
+            title_row = conn.execute(
+                "SELECT prompt FROM tasks WHERE thread_key = ? "
+                "AND kind = 'ingress' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                (tk,),
+            ).fetchone()
+            auto_title = (
+                auto_title_from_prompt(
+                    redact_display_text(str(title_row["prompt"] or ""))
+                )
+                if title_row is not None
+                else ""
+            )
             thread_wire = (
                 _thread_wire_dict(thread, auto_title)
                 if thread is not None
@@ -1349,16 +1430,7 @@ class ClientThreadApi:
                     if t_row is not None
                     else "normal"
                 ),
-                "win": self._read_turn_window_sync(
-                    ledger,
-                    conn,
-                    tk,
-                    tasks,
-                    after=after,
-                    compact=compact,
-                    turn_limit=turn_limit,
-                    before_turn=before_turn,
-                ),
+                "win": win,
             }
 
         return await ledger.read_snapshot(_read)
@@ -1401,9 +1473,7 @@ class ClientThreadApi:
 
             activity_seq, snap = await ledger.read_snapshot(_read_agents)
             thread = snap["thread"]
-            focus = (
-                thread.focus_specialist if thread is not None else "main"
-            )
+            focus = thread.focus_specialist if thread is not None else "main"
             agents = await _card_agents_payload(
                 ledger,
                 tk=tk,
@@ -1477,13 +1547,12 @@ class ClientThreadApi:
                 ),
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "next_before_turn": snap["win"].get("next_before_turn", ""),
                 "last_read_seq": (
-                    snap_thread.last_read_seq
-                    if snap_thread is not None
-                    else 0
+                    snap_thread.last_read_seq if snap_thread is not None else 0
                 ),
                 "execution_mode": snap["execution_mode"],
-                "queue_counts": _queue_counts(tasks),
+                "queue_counts": _queue_counts(snap["open_tasks"]),
                 "dispatch_tasks": board["dispatch_tasks"],
                 "thread_activity": board["thread_activity"],
             },
@@ -1524,9 +1593,7 @@ class ClientThreadApi:
             return JSONResponse({"error": "task_not_found"}, status_code=404)
         raw_summary = str(task.summary or "")
         if len(task.prompt) > 8 * 1024:
-            prompt = await asyncio.to_thread(
-                redact_display_text, task.prompt
-            )
+            prompt = await asyncio.to_thread(redact_display_text, task.prompt)
         else:
             prompt = redact_display_text(task.prompt)
         prompt_clipped = False
@@ -1582,9 +1649,7 @@ class ClientThreadApi:
         sched_deps = getattr(deps.scheduler, "_deps", None)
         packs = getattr(sched_deps, "packs", None)
         hidden = frozenset(
-            str(k)
-            for k in (packs or {})
-            if is_hidden_specialist(packs, str(k))
+            str(k) for k in (packs or {}) if is_hidden_specialist(packs, str(k))
         )
         board = await build_dispatch_board(
             deps.ledger, tk, hidden_specialists=hidden
@@ -1644,9 +1709,7 @@ class ClientThreadApi:
                 {"error": "btw_concurrency_limit"}, status_code=429
             )
         except BtwClosedError:
-            return JSONResponse(
-                {"error": "scheduler_closed"}, status_code=503
-            )
+            return JSONResponse({"error": "scheduler_closed"}, status_code=503)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return StreamingResponse(
@@ -2221,9 +2284,7 @@ class ClientThreadApi:
 
             replay_prompt = task.prompt
             cloned_refs = []
-            base_text, raw_att_block = _split_trailing_attachments(
-                task.prompt
-            )
+            base_text, raw_att_block = _split_trailing_attachments(task.prompt)
             att_ids = list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
             if att_ids:
                 refs = []
@@ -2260,9 +2321,7 @@ class ClientThreadApi:
                         att_block += f"\n- expired:{aid} (原附件已过期)"
                 if att_block:
                     replay_prompt = (
-                        "\n\n".join(
-                            p for p in (base_text, att_block) if p
-                        )
+                        "\n\n".join(p for p in (base_text, att_block) if p)
                         or "[附件]"
                     )
 
@@ -2274,9 +2333,7 @@ class ClientThreadApi:
                     prompt=replay_prompt,
                     reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                     actor_id="web_owner",
-                    speaker=SpeakerContext(
-                        actor_id="web_owner", is_owner=True
-                    ),
+                    speaker=SpeakerContext(actor_id="web_owner", is_owner=True),
                     attachments=tuple(cloned_refs),
                     requested_specialist=str(task.specialist),
                     requested_model=model or None,
@@ -2492,9 +2549,7 @@ class ClientThreadApi:
             sid in deps.scheduler._bridges
         )
         if not busy:
-            busy = (
-                await deps.ledger.get_active_session_task(sid) is not None
-            )
+            busy = await deps.ledger.get_active_session_task(sid) is not None
         archived = bool(thread and thread.archived_at)
         snap = await CONTEXT_METERS.snapshot_for(
             deps.scheduler._deps.store,
@@ -2572,14 +2627,10 @@ class ClientThreadApi:
         tk = str(request.path_params["thread_key"])
         thread = await deps.ledger.get_thread(tk)
         if thread is None:
-            return JSONResponse(
-                {"error": "thread_not_found"}, status_code=404
-            )
+            return JSONResponse({"error": "thread_not_found"}, status_code=404)
         raw_body, within_limit = await _read_bounded_body(request, 4096)
         if not within_limit:
-            return JSONResponse(
-                {"error": "payload_too_large"}, status_code=413
-            )
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
         payload, ok = _parse_json_object(raw_body)
         raw_seq = payload.get("seq") if ok else None
         if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
