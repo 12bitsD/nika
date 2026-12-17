@@ -182,29 +182,21 @@ def _block_tools(
     return tools if k and len(tools) == k else None
 
 
-def _tools_match_indices(
-    tools: Sequence[Message],
-    entries: Sequence[_ResultEntry],
-    indices: Sequence[int],
+def _is_demo_tools(
+    tools: Sequence[Message] | None,
+    entry_fps: set[tuple[str, int, int]],
+    *,
+    seen_user: bool,
 ) -> bool:
-    if len(tools) > len(indices):
-        return False
-    if len(tools) == 1 and len(indices) == 1:
-        return _matches_event(tools[0], entries[indices[0]])
-    remaining = list(indices)
-    for t in tools:
-        hit = next(
-            (
-                k
-                for k, r in enumerate(remaining)
-                if _matches_event(t, entries[r])
-            ),
-            -1,
-        )
-        if hit < 0:
-            return False
-        remaining.pop(hit)
-    return True
+    if tools is None:
+        return not seen_user
+    if not tools and seen_user:
+        return True
+    return all(
+        t.content != INTERRUPTED_TOOL_RESULT
+        and _fp_key(t.name, t.content or "") not in entry_fps
+        for t in tools
+    )
 
 
 def _entries_by_owner(
@@ -225,6 +217,24 @@ def _entries_by_owner(
     return owned
 
 
+def _fp_key(name: str | None, content: str) -> tuple[str, int, int]:
+    return (_fold_name(name), len(content), hash(content))
+
+
+def _entry_buckets(
+    entries: Sequence[_ResultEntry], indices: Sequence[int]
+) -> tuple[dict[tuple[str, int, int], list[int]], dict[str, list[int]]]:
+    by_fp: dict[tuple[str, int, int], list[int]] = {}
+    by_eid: dict[str, list[int]] = {}
+    for r in indices:
+        e = entries[r]
+        key = (_fold_name(e.name), e.char_len, e.str_hash)
+        by_fp.setdefault(key, []).append(r)
+        if e.event_id:
+            by_eid.setdefault(e.event_id, []).append(r)
+    return by_fp, by_eid
+
+
 @dataclass(slots=True)
 class _AlignCtx:
     """O(N*W) bounded-lookahead aligner for sparse surface/projection drift."""
@@ -234,7 +244,35 @@ class _AlignCtx:
     entries: Sequence[_ResultEntry]
     owned: dict[int, list[int]]
     first_user_idx: int
-    owned_entries: frozenset[int]
+    event_start: int
+    owned_fp: dict[tuple[str, int, int], list[int]] = field(
+        default_factory=dict
+    )
+    owned_eid: dict[str, list[int]] = field(default_factory=dict)
+    _bucketed: bool = False
+
+    def _owns_tool(self, t: Message) -> bool:
+        content = t.content or ""
+        if content == INTERRUPTED_TOOL_RESULT:
+            return False  # synthesized placeholders do not identify an owner
+        if not self._bucketed:
+            self.owned_fp, self.owned_eid = _entry_buckets(
+                self.entries, [r for idxs in self.owned.values() for r in idxs]
+            )
+            self._bucketed = True
+        key = _fp_key(t.name, content)
+        if any(
+            _matches_event(t, self.entries[r])
+            for r in self.owned_fp.get(key, ())
+        ):
+            return True
+        if content.startswith(_RESULT_HEADER_PREFIXES):
+            eid = _header_event_id(content)
+            return any(
+                _matches_event(t, self.entries[r])
+                for r in self.owned_eid.get(eid, ())
+            )
+        return False
 
     def can_pair(self, j: int, step: _CallStep) -> bool:
         pos = self.blocks[j]
@@ -244,25 +282,12 @@ class _AlignCtx:
             return False
         if any(c[2] for c in step.calls):
             return True
+        if pos < self.first_user_idx:
+            return False  # static _head examples are never event attempts
         tools = _leading_tools(self.messages, pos)
-        if not tools:
+        if not tools or step.seq in self.owned:
             return True
-        indices = self.owned.get(step.seq, ())
-        if indices:
-            if pos >= self.first_user_idx:
-                return True
-            return any(
-                _matches_event(t, self.entries[r])
-                for t in tools
-                for r in indices
-            )
-        # Resultless step must not claim a block whose adjacent tools belong
-        # to another live attempt.
-        return not any(
-            _matches_event(t, self.entries[r])
-            for t in tools
-            for r in self.owned_entries
-        )
+        return not any(self._owns_tool(t) for t in tools)
 
     def next_attempt(
         self, attempts: Sequence[_CallStep], i: int, j: int
@@ -292,16 +317,37 @@ class _AlignCtx:
         scarce = suffix_anchors[i + 1] >= len(self.blocks) - j
         return not (scarce and not self._is_anchor(step, self.owned))
 
+    def _prefer_sync_block(
+        self, step: _CallStep, j: int, *, rem_attempts: int
+    ) -> bool:
+        if len(self.blocks) - max(j, self.event_start) <= rem_attempts:
+            return False
+        indices = self.owned.get(step.seq)
+        if not indices or _leading_tools(self.messages, self.blocks[j]):
+            return False
+        limit = min(len(self.blocks), j + _ALIGN_WINDOW + 1)
+        for jj in range(max(j + 1, self.event_start), limit):
+            tools = _leading_tools(self.messages, self.blocks[jj])
+            if tools and _matches_event(tools[0], self.entries[indices[0]]):
+                return True
+        return False
+
     def _skip(
         self, attempts: Sequence[_CallStep], i: int, j: int
     ) -> tuple[int, int]:
+        if j < self.event_start:
+            return 0, 1  # never pull later event attempts into pre-user blocks
         di = self.next_attempt(attempts, i, j)
-        if di == 1:
-            return 1, 0
         dj = self.next_block(attempts, i, j)
-        if di and (not dj or di <= dj):
+        keep_anchor = di > 0 and attempts[i].seq in self.owned
+        if dj > 0 and (di == 0 or dj < di or (dj == di and keep_anchor)):
+            return 0, dj
+        if di > 0:
             return di, 0
-        return 0, dj
+        # Beyond the lookahead window: resynchronize locally instead of
+        # abandoning the rest of the transcript.
+        surplus_attempts = len(attempts) - i > len(self.blocks) - j
+        return (1, 0) if surplus_attempts else (0, 1)
 
     def run(self, attempts: Sequence[_CallStep], start: int) -> dict[int, int]:
         ord_map: dict[int, int] = {}
@@ -313,14 +359,15 @@ class _AlignCtx:
             )
         i, j = 0, start
         while i < n and j < len(self.blocks):
-            if self._accept(attempts[i], i, j, suffix_anchors):
-                ord_map[attempts[i].seq] = j
+            step = attempts[i]
+            if self._accept(
+                step, i, j, suffix_anchors
+            ) and not self._prefer_sync_block(step, j, rem_attempts=n - i):
+                ord_map[step.seq] = j
                 i += 1
                 j += 1
                 continue
             si, sj = self._skip(attempts, i, j)
-            if not si and not sj:
-                break  # beyond window: defer uncertain coord: to local pairing
             i += si
             j += sj
         return ord_map
@@ -565,34 +612,32 @@ class _SessionToolIndex:
         return end
 
     def _example_prefix_len(
-        self, messages: Sequence[Message], blocks: list[int]
+        self, messages: Sequence[Message], blocks: list[int], first_user: int
     ) -> int:
-        """Leading few-shot blocks whose adjacent tools do not match entries[e:].
+        """Count leading few-shot blocks before the first real event block.
 
-        Checks the aligned entry slice positionally (never the whole table),
-        so a bootstrap example sharing text with a later turn is still
-        recognized as a prefix example.
+        Blocks before the first user turn are static _head examples. Later
+        examples (e.g. a user+assistant+tool demo in bootstrap_messages) have
+        complete non-placeholder tool replies belonging to no event entry;
+        unexecuted blocks and [interrupted] placeholders are never examples.
         """
-        entries = self.results
+        has_user = first_user < len(messages)
+        entry_fps: set[tuple[str, int, int]] | None = None
         count = 0
-        seen_user = False
-        cursor = 0
         for pos in blocks:
-            m = messages[pos]
-            seen_user = seen_user or any(
-                x.role == "user" for x in messages[cursor:pos]
-            )
-            cursor = pos
-            if any(c.operation_id for c in m.tool_calls):
+            seen_user = pos >= first_user
+            if any(c.operation_id for c in messages[pos].tool_calls):
                 break
+            if not seen_user and has_user:
+                count += 1
+                continue
+            if entry_fps is None:
+                entry_fps = {
+                    (_fold_name(e.name), e.char_len, e.str_hash)
+                    for e in self.results
+                }
             tools = _block_tools(messages, pos)
-            if seen_user and tools is not None and entries:
-                k = len(tools)
-                if count + k <= len(entries) and _tools_match_indices(
-                    tools, entries, tuple(range(count, count + k))
-                ):
-                    break
-            elif seen_user:
+            if not _is_demo_tools(tools, entry_fps, seen_user=seen_user):
                 break
             count += 1
         return count
@@ -634,23 +679,23 @@ class _SessionToolIndex:
             len(messages),
         )
         owned = _entries_by_owner(self.results, attempts)
-        ctx = _AlignCtx(
-            messages,
-            blocks,
-            self.results,
-            owned,
-            first_user,
-            frozenset(r for idxs in owned.values() for r in idxs),
+        event_start = next(
+            (k for k, pos in enumerate(blocks) if pos >= first_user),
+            len(blocks),
         )
-        start = self._example_prefix_len(messages, blocks)
-        fast = self._fast_align(ctx, max(start, len(blocks) - len(attempts)))
-        if fast is not None:
-            return fast
+        ctx = _AlignCtx(
+            messages, blocks, self.results, owned, first_user, event_start
+        )
+        start = self._example_prefix_len(messages, blocks, first_user)
+        if len(blocks) - len(attempts) == start:
+            fast = self._fast_align(ctx, start)
+            if fast is not None:
+                return fast
         ord_map = ctx.run(attempts, start)
-        prefix = min(ord_map.values()) if ord_map else len(blocks)
+        prefix = min(ord_map.values()) if ord_map else start
         prefix_end = (
-            self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
-            if prefix
+            self._skip_few_shot_tools(messages, blocks[start - 1] + 1)
+            if start
             else 0
         )
         return _Alignment(prefix, prefix_end, ord_map)
