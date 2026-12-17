@@ -452,6 +452,7 @@ class NikaApp {
       archiveCurrent: () => this.actions.archiveCurrent(),
       stopCurrent: () => byId(this.doc, IDS.stopBtn).click(),
       compactContext: () => this.compactContext(),
+      clearContext: (arg) => this.clearContext(arg),
       showHelp: () => this.showHelp(),
     });
     this.slashSkills = new SlashSkillCatalog({
@@ -513,6 +514,10 @@ class NikaApp {
 
   compactContext() {
     return this.ctxHud?.compact();
+  }
+
+  clearContext(arg = '') {
+    return this.ctxHud?.clear(arg);
   }
 
   isMobile() {

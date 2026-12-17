@@ -430,4 +430,34 @@ export class ContextHudController {
       this.render(this.currentSnapshot(), true);
     }
   }
+
+  async clear(rawTarget = '') {
+    if (!this.target.threadKey) {
+      return null;
+    }
+    const target = String(rawTarget || '').trim() || this.target.specialist;
+    try {
+      const r = await this.hooks.api(
+        `/api/threads/${encodeURIComponent(this.target.threadKey)}/control`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'clear', target }),
+        },
+      );
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok && data.action === 'clear' && data.context) {
+        this.storeSnapshot(data.context);
+        return data;
+      }
+      this.hooks.notify?.(
+        '清空失败: ' + (data.error || String(r.status)),
+        this.target.sessionId,
+      );
+      return data;
+    } catch {
+      this.hooks.notify?.('清空失败：网络错误', this.target.sessionId);
+      return null;
+    }
+  }
 }
