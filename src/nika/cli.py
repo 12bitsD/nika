@@ -131,7 +131,7 @@ from nika.runtime.fork_ops import fork_thread
 from nika.skills.trace_tools import (
     purge_eligible_threads as purge_eligible_threads,
 )
-from nika.storage.db import NikaLedger
+from nika.storage.db import NEXTLOOP_STORE_SYNCHRONOUS, NikaLedger
 
 _ServeSpec = ServeSpec
 _CliHandler = Callable[[argparse.Namespace, Mapping[str, str]], int]
@@ -238,7 +238,11 @@ def _cmd_fork(ns: argparse.Namespace, env: Mapping[str, str]) -> int:
 
     async def _run() -> str:
         ledger = NikaLedger(db_path)
-        store = ProvenanceEventStore(SQLiteEventStore(str(db_path)))
+        store = ProvenanceEventStore(
+            SQLiteEventStore(
+                str(db_path), synchronous=NEXTLOOP_STORE_SYNCHRONOUS
+            )
+        )
         try:
             result = await fork_thread(
                 ledger,

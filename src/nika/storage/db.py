@@ -944,6 +944,13 @@ def _undreamed_session_refs(
     return tuple(out if limit is None else out[:limit])
 
 
+# nextloop event-store durability for Nika production paths: WAL +
+# synchronous=NORMAL keeps committed transactions durable across process
+# crashes (only unchecked tail frames can be lost on host power loss, and the
+# event stream replays), matching the ledger's own PRAGMA synchronous=NORMAL.
+# nextloop's own default stays FULL; eval/RSI throwaway stores keep it.
+NEXTLOOP_STORE_SYNCHRONOUS = "NORMAL"
+
 _READ_POOL_SIZE = 4
 # SQLite checkpoints the WAL itself every this many pages after COMMIT; we
 # only add an explicit TRUNCATE in idle housekeeping for large WAL files.
