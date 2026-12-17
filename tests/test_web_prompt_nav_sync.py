@@ -3193,13 +3193,13 @@ def test_interrupted_multi_attempt_deltas_preserve_attempt_boundary() -> None:
     deltas (with attempt metadata) so replay never duplicates attempt 1."""
     from types import SimpleNamespace
 
-    from nika.contracts import OutputEvent, TaskStatus
+    from nika.contracts import OutputEvent, OutputEventKind, TaskStatus
     from nika.runtime.events import _event_wire_dict
     from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
 
     tk, tid, sid = "web:r6_retry", "t_r6_retry", "s_r6_retry"
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq, thread_key=tk, task_id=tid, session_id=sid,
             specialist="main", kind=kind, payload=payload,
@@ -3363,12 +3363,12 @@ def test_interrupted_multistep_single_attempt_compaction_aligns_full_text() -> N
     carrying first_seq must align against the full rendered text."""
     from types import SimpleNamespace
 
-    from nika.contracts import OutputEvent, TaskStatus
+    from nika.contracts import OutputEvent, OutputEventKind, TaskStatus
     from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
 
     tk, tid, sid = "web:r7_multi", "t_r7_multi", "s_r7_multi"
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq, thread_key=tk, task_id=tid, session_id=sid,
             specialist="main", kind=kind, payload=payload,
@@ -3415,12 +3415,12 @@ def test_interleaved_step_attempts_compact_in_monotonic_seq_order() -> None:
     step 2 attempt 1 (seq 15). Compaction must not merge seq 11 & 15 ahead of 13."""
     from types import SimpleNamespace
 
-    from nika.contracts import OutputEvent, TaskStatus
+    from nika.contracts import OutputEvent, OutputEventKind, TaskStatus
     from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
 
     tk, tid, sid = "web:r7_order", "t_r7_order", "s_r7_order"
 
-    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq, thread_key=tk, task_id=tid, session_id=sid,
             specialist="main", kind=kind, payload=payload,
