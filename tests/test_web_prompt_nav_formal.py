@@ -1704,9 +1704,10 @@ def _wave_r4(tmp_path: Path) -> None:
     mut_z1 = _copy_static(tmp_path / "mut_z1")
     _replace_once(
         mut_z1 / "thread_nav.js",
-        "          (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)",
-        "          (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)\n"
-        "          || (threadStore.threadSeq(tk) > 0 && latestSeq < threadStore.threadSeq(tk))",
+        "        const rewound = !retired && (\n",
+        "        const rewound = !retired && (\n"
+        "          (threadStore.threadSeq(tk) > 0 && latestSeq < threadStore.threadSeq(tk))\n"
+        "          ||\n",
     )
     # Mutant Z2: replay drops the pre-replay watermark guard (duplicates events).
     mut_z2 = _copy_static(tmp_path / "mut_z2")
