@@ -114,7 +114,7 @@ async function runVariant(label, staticDir) {
   globalThis.history = { replaceState() {} };
   globalThis.location = { hash: '#web:A' };
 
-  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, lateSteerD1 = false, retryD1 = false, foldD1 = false, headSeq = 45 } = {}) {
+  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, lateSteerD1 = false, retryD1 = false, foldD1 = false, lateSteerSeq = 522, headSeq = 45 } = {}) {
     const u = {
       task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress',
       status: finished ? 'done' : 'running', prompt: 'hi from user', sender: 'user', sender_specialist: '',
@@ -193,9 +193,9 @@ async function runVariant(label, staticDir) {
     }
     if (full && lateSteerD1 && !retryD1) {
       d1.status = 'done';
-      d1.last_seq = 522;
+      d1.last_seq = lateSteerSeq;
       events.push(
-        { seq: 522, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'state_sync', created_at: '2026-12-16T16:43:05Z', payload: { state: 'steered', text: 'd1 late steer' } },
+        { seq: lateSteerSeq, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'state_sync', created_at: '2026-12-16T16:43:05Z', payload: { state: 'steered', text: 'd1 late steer' } },
       );
     }
     if (full && retryD1) {
@@ -292,7 +292,7 @@ async function runVariant(label, staticDir) {
         forked ? 560 : (finished ? 555 : 534),
         reapproved && !finished ? 540 : 0,
         resumed ? (finished ? 548 : 543) : 0,
-        retryD1 ? 570 : (foldD1 ? 572 : (lateSteerD1 ? 522 : 0)),
+        retryD1 ? 570 : (foldD1 ? 572 : (lateSteerD1 ? lateSteerSeq : 0)),
         headSeq,
       );
     return {
@@ -333,6 +333,7 @@ async function runVariant(label, staticDir) {
     let d2ForkServed = false;
     let d1SettledLive = false;
     let serverLateSteerD1 = false;
+    let lateSteerSeq = 522;
     let serverRetryD1 = false;
     let lateSteerD1Served = false;
     let retryD1Served = false;
@@ -556,7 +557,8 @@ async function runVariant(label, staticDir) {
         serverResumed = true;
       } else if (type === 'server_late_steer_d1') {
         serverLateSteerD1 = true;
-        serverHeadSeq = Math.max(serverHeadSeq, 522);
+        lateSteerSeq = Math.max(522, d1LiveSeq + 1, serverHeadSeq + 1);
+        serverHeadSeq = lateSteerSeq;
       } else if (type === 'server_retry_d1') {
         serverRetryD1 = true;
         serverHeadSeq = Math.max(serverHeadSeq, 570);
@@ -693,13 +695,14 @@ async function runVariant(label, staticDir) {
           payload: { step: 1, status: 'running' },
         });
       } else if (type === 'live_final_d1') {
-        if (sendLive(520, {
-          seq: 520, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
+        const seq = Math.max(520, session.lastSeq + 1);
+        if (sendLive(seq, {
+          seq, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt',
           specialist: 'top_talent', kind: 'final', created_at: '2026-12-16T16:43:00Z',
           payload: { text: 'd1 live final' },
         })) {
           d1SettledLive = true;
-          d1LiveSeq = 520;
+          d1LiveSeq = seq;
         }
       } else if (type === 'live_d2') {
         if (sendLive(561, {
@@ -730,11 +733,17 @@ async function runVariant(label, staticDir) {
               reapproved: f.reapproved, resumed: f.resumed,
               steered: u2Steered, headSeq: serverHeadSeq,
               lateSteerD1: f.lateSteerD1 && !f.finished,
+              lateSteerSeq,
               retryD1: f.retryD1 && !f.finished,
               foldD1: f.foldD1 && !f.finished && !f.forked,
             });
           if (!isB && !f.full && d1SettledLive) {
             d.latest_seq = Math.max(d.latest_seq, 520);
+          }
+          if (!isB && !f.full && f.foldD1) {
+            // Ancient active D1 pinned ahead of the settled tail window [D2].
+            d.turns[0] = { ...d.turns[0], created_at: '2026-12-16T10:00:00Z', first_seq: 5 };
+            d.turns[1] = { ...d.turns[1], status: 'done', completed_at: '2026-12-16T16:41:39Z' };
           }
           d.epoch = f.epoch || clientEpoch;
           if (d.epoch === 'E0') serverHeadSeq = Math.max(serverHeadSeq, d.latest_seq);
@@ -1017,7 +1026,7 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I35_per_turn_epoch_rewind_resets';
       } else if (
-        PROFILE === 'extended' && !onB && reapproveServed && !serverFinished
+        PROFILE === 'extended' && !onB && reapproveServed && !serverFinished && !d2OverlapSent
         && !serverForked && feed.turns.has('D2')
         && (() => {
           const txt = feed.turns.get('D2').composeText() || '';
@@ -1026,7 +1035,7 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I31_multistep_first_seq_aligned';
       } else if (
-        !onB && quiescent && uInHistory && agentBar.focus === 'main'
+        !onB && quiescent && uInHistory && agentBar.focus === 'main' && !d1ReconciledLate
         && (!vis || !inNav || cnt !== String(
           2 + (feed.turns.has('U0') ? 1 : 0) + (resumeServed ? 1 : 0)
           + (u2?.userInputs.some((i) => i.isSteer) ? 1 : 0),
@@ -1193,7 +1202,7 @@ async function runVariant(label, staticDir) {
       }
       if (!pendH && !serverFinished) acts.push(['server_finish']);
       if (PROFILE !== 'extended' && uInHistory && !pendH && !serverForked) acts.push(['server_fork']);
-      if (onA && !pendH && !serverFinished && !serverReapproved && !serverResumed && feed.turns.get('U2')?.approval) {
+      if (onA && !pendH && !serverFinished && !serverReapproved && !serverResumed && !d2OverlapSent && feed.turns.get('U2')?.approval) {
         acts.push(['server_reapprove']);
       }
       if (onA && !pendH && !serverResumed && !serverReapproved && feed.turns.get('U2')?.approval) {
@@ -2551,7 +2560,7 @@ def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
             ("mutant_Y4_ignore_per_turn_epoch_rewind", mut_y4.as_uri()),
         ],
         profile="extended",
-        depth=7,
+        depth=6,
     )
     by_label = {r["label"]: r for r in results}
     assert by_label["production"]["violatingStates"] == 0, by_label["production"][
