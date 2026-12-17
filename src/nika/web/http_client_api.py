@@ -82,6 +82,7 @@ from nika.runtime.fork_ops import (
 from nika.runtime.history_view import (
     HISTORY_TURN_WINDOW,
     merge_windowed_events,
+    select_tail_turn_ids,
     select_turn_window,
     uncached_window_task_ids,
 )
@@ -1991,6 +1992,14 @@ class ClientThreadApi:
                 "latest_seq": bundle["latest_seq"],
                 "total_turns": win.total_turns,
                 "has_more_turns": win.has_more,
+                # Window mode only (compact and no after_seq): ids of the fresh
+                # contiguous tail, excluding pinned ancient active turns, so the
+                # client anchors its window on the tail instead of the pinned rows.
+                "tail_turn_ids": select_tail_turn_ids(
+                    turns,
+                    turn_limit=turn_limit,
+                    before_turn=before_turn,
+                ),
                 "window_start_ordinal": win.window_start_ordinal,
                 "oldest_ordinal": win.window_start_ordinal,
                 "next_before_ordinal": win.next_before_ordinal,

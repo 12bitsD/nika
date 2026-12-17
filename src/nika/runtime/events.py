@@ -387,6 +387,8 @@ class UnifiedPreviewBridge:
         self._surface_task: asyncio.Task[None] | None = None
         self._meter = CONTEXT_METERS.meter_for(session_id)
         self._ttft_sent_steps: set[int] = set()
+        self._step_attempt: dict[int, int] = {}
+        self._step_turn: dict[int, int] = {}
         self._last_ctx_mono = 0.0
         self._last_ctx_sig: tuple[int, int] = (-1, -1)
         self._loop = asyncio.get_running_loop()
@@ -770,17 +772,26 @@ class UnifiedPreviewBridge:
             else:
                 tools = _format_step_tools(items)
             await self._wait_pending_deltas()
+            settled_payload: dict[str, Any] = {
+                "step": step,
+                "attempt": self._step_attempt.get(step, 0),
+                "tools": tools,
+                "context": self._context_snapshot(),
+            }
+            step_ms, turn_ms = CONTEXT_METERS.ttft_for(
+                self._session_id, self._step_turn.get(step, 0), step
+            )
+            if step_ms is not None:
+                settled_payload["ttft_ms"] = step_ms
+            if turn_ms is not None:
+                settled_payload["turn_ttft_ms"] = turn_ms
             await self._bus.emit(
                 thread_key=self._thread_key,
                 task_id=self._task_id,
                 session_id=self._session_id,
                 specialist=self._specialist,
                 kind="step",
-                payload={
-                    "step": step,
-                    "tools": tools,
-                    "context": self._context_snapshot(),
-                },
+                payload=settled_payload,
             )
         self._last_emitted_tool_step = max(
             self._last_emitted_tool_step, upto_step
@@ -790,6 +801,16 @@ class UnifiedPreviewBridge:
         """Translate nextloop token deltas and step starts into OutputEvents."""
         if self.card_bridge is not None:
             self.card_bridge.publish(event)
+        if event.step > 0:
+            self._step_turn[event.step] = event.turn
+            prev_att = self._step_attempt.get(event.step, 0)
+            if event.kind == PreviewKind.ATTEMPT_STARTED:
+                self._step_attempt[event.step] = max(prev_att, event.attempt)
+            elif event.kind == PreviewKind.ATTEMPT_ENDED:
+                will_retry = bool(event.delta.get("will_retry"))
+                self._step_attempt[event.step] = max(
+                    prev_att, event.attempt + (1 if will_retry else 0)
+                )
         if event.kind == PreviewKind.ATTEMPT_STARTED:
             self._meter.record_live_step_start(event.turn, event.step)
             if event.step == 1:
@@ -922,6 +943,7 @@ class UnifiedPreviewBridge:
                 args_delta = str(event.delta.get("arguments_delta", ""))
                 return "step", {
                     "step": event.step,
+                    "attempt": event.attempt,
                     "channel": "tool_call",
                     "index": int(event.delta.get("index", 0)),
                     "name": name,
@@ -930,7 +952,11 @@ class UnifiedPreviewBridge:
                 }
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:
-            return "step", {"step": event.step, "status": "running"}
+            return "step", {
+                "step": event.step,
+                "attempt": event.attempt,
+                "status": "running",
+            }
         is_retry = event.kind == PreviewKind.ATTEMPT_ENDED and event.delta.get(
             "will_retry"
         )
@@ -943,6 +969,7 @@ class UnifiedPreviewBridge:
         if event.snapshot is not None and event.snapshot.tool_calls:
             return "step", {
                 "step": event.step,
+                "attempt": event.attempt,
                 "tools": [
                     {
                         "index": idx,

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import threading
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from nika.contracts import (
@@ -120,6 +120,44 @@ def select_turn_window(
             keep_ids.add(t.task_id)
     kept = [t for t in visible if t.task_id in keep_ids]
     return kept, total, len(kept) < total
+
+
+def _turn_field(turn: Any, field: str) -> Any:
+    if isinstance(turn, Mapping):
+        return turn.get(field)
+    return getattr(turn, field)
+
+
+def select_tail_turn_ids(
+    turns: Sequence[Any],
+    *,
+    turn_limit: int = HISTORY_TURN_WINDOW,
+    before_turn: str = "",
+) -> list[str]:
+    """Ids of the contiguous tail window served fresh by `/history`.
+
+    Accepts task records or wire turn dicts. Pinned ancient active turns (and
+    earlier paginated pages) are excluded so the client anchors its window on
+    the fresh tail only.
+    """
+    visible = [t for t in turns if _turn_field(t, "kind") in _VISIBLE_KINDS]
+    if before_turn:
+        bounded = HISTORY_TURN_WINDOW if turn_limit <= 0 else turn_limit
+        idx = next(
+            (
+                i
+                for i, t in enumerate(visible)
+                if _turn_field(t, "task_id") == before_turn
+            ),
+            0,
+        )
+        return [
+            str(_turn_field(t, "task_id"))
+            for t in visible[max(0, idx - bounded):idx]
+        ]
+    if turn_limit <= 0 or len(visible) <= turn_limit:
+        return [str(_turn_field(t, "task_id")) for t in visible]
+    return [str(_turn_field(t, "task_id")) for t in visible[-turn_limit:]]
 
 
 def uncached_window_task_ids(kept_tasks: Sequence[Any]) -> list[str]:

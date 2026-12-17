@@ -251,9 +251,13 @@ export class PromptNavigator {
       // Index peer-originated cards by the card's own source even if the user
       // has steered that task (which adds userInputs to the same turn).
       const card = view.dispatchCard;
-      if (card?.root && entrySourceRole(view, null) === 'peer') {
+      // A rendered DispatchCard is always a peer-originated dispatch, even if
+      // a later folded [Decision ...] child changed the view's source metadata.
+      const seenPeerTexts = new Set();
+      if (card?.root) {
         const text =
           String(card.state?.goal || '').trim() || String(view.promptText || '');
+        if (text) seenPeerTexts.add(text);
         peer.push({
           view,
           input: {
@@ -264,6 +268,37 @@ export class PromptNavigator {
             source: view.source,
           },
           flashEl: card.root,
+          role: 'peer',
+        });
+      }
+      // Always scan .peer-input-line in parallel with the DispatchCard: folded
+      // children / need_decision / consult prompts can add peer lines to the
+      // same view. Skip lines already covered by the card (node/text dup).
+      const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];
+      for (const el of Array.from(peerLines)) {
+        if (card?.root && (card.root === el || card.root.contains?.(el))) {
+          continue;
+        }
+        const text = String(
+          el.querySelector?.('.peer-input-line-text')?.textContent
+          || el.textContent
+          || view.promptText
+          || '',
+        );
+        if (text && seenPeerTexts.has(text)) continue;
+        if (text) seenPeerTexts.add(text);
+        peer.push({
+          view,
+          input: {
+            el,
+            text,
+            isSteer: false,
+            source: {
+              role: 'peer',
+              senderSpecialist: el.dataset?.sender || '分身',
+            },
+          },
+          flashEl: el,
           role: 'peer',
         });
       }
@@ -382,9 +417,9 @@ export class PromptNavigator {
     this.count.textContent = user.length ? String(user.length) : '';
     const inner = feed?.inner || null;
     const prevInner = this._syncedInner;
-    const detached = this.items.some(
-      (e) => e.flashEl && e.flashEl.isConnected === false,
-    );
+    const detached =
+      this.items.some((e) => e.flashEl && e.flashEl.isConnected === false) ||
+      this.peerItems.some((e) => e.flashEl && e.flashEl.isConnected === false);
     if (sig === this.sig && inner === prevInner && !detached) {
       // restoreViewScroll() may leave scrollTop at 0 (emitting no scroll
       // event) when switching back to a thread parked at the top.

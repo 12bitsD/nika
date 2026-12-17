@@ -295,10 +295,6 @@ export class ThreadNavigator {
         return;
       }
       const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
-      session?.noteSeq?.(data.latest_seq || 0);
-      for (const ev of data.events || []) {
-        session?.noteSeq?.(ev.seq);
-      }
       if (data?.thread?.thread_key) {
         threadStore.bindRows([data.thread]);
         model?.applyHistoryThread?.(data.thread);
@@ -311,9 +307,13 @@ export class ThreadNavigator {
       ) {
         agentBar.refreshAgents(data.agents, histSeq);
       }
-      feed.reconcileHistory?.(data, {
+      const appliedSeq = Number(feed.reconcileHistory?.(data, {
         onLoadEarlier: (tid) => this.loadEarlier(tid),
-      });
+      })) || 0;
+      // Only advance the SSE cursor over events the feed actually consumed:
+      // reconcile skips task-less events (system lines), so their seq has to
+      // stay below the cursor and be replayed on the next SSE reconnect.
+      session?.noteSeq?.(appliedSeq);
       if (data?.thread_activity && merged.applied) {
         this.syncRunningUi(feed.activeTasks.size > 0, '');
         if (!this.deps.sidebar?.dragTk) {
@@ -416,6 +416,20 @@ export class ThreadNavigator {
       });
       if (merged.dropped) {
         return;
+      }
+      // Low-frequency fallback: if retired-epoch revalidation exhausted its
+      // backoff budget while SSE stayed live (e.g. slow rolling restart), open
+      // one fresh bounded window on the existing activity-poll cadence.
+      const { session, feed } = this.deps;
+      if (
+        session
+        && feed?.domReady
+        && session.reconnectTimer === null
+        && session.retryFailures > 5
+        && session.isHistoryStale?.()
+      ) {
+        session.retryFailures = 0;
+        session.revalidateHistory();
       }
       let changed = merged.changed.size > 0;
       if (merged.epochChanged) {
@@ -1182,25 +1196,26 @@ export class ThreadNavigator {
     if (!tk || !beforeTurn) {
       return;
     }
-    const sessionGen = this.deps.session?.generation;
+    // feed.inner is replaced on feed.reset() (thread switch / cold reload), but
+    // kept across in-place background refresh (reloadCurrent / revalidation).
+    const feedInner = feed.inner;
     const url =
       threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
       encodeURIComponent(beforeTurn);
+    const stale = () => tk !== this.curThread || feed.inner !== feedInner;
     const r = await api(url);
-    if (!r.ok || tk !== this.curThread) {
+    if (!r.ok || stale()) {
       return;
     }
     const data = await r.json();
     const activeEpoch = String(
-      this.renderedEpoch || this.deps.session?.epoch || '',
+      this.renderedEpoch || feed.historyMeta?.epoch || this.deps.session?.epoch || '',
     );
     const respEpoch = String(data?.epoch || '');
+    // Same-thread reloadCurrent() bumps session.generation but keeps feed.inner:
+    // only a thread switch / feed reset (or epoch flip) invalidates this page.
     if (
-      tk !== this.curThread
-      || (
-        sessionGen !== undefined
-        && this.deps.session?.generation !== sessionGen
-      )
+      stale()
       || (activeEpoch && respEpoch && respEpoch !== activeEpoch)
     ) {
       return;
@@ -1210,6 +1225,11 @@ export class ThreadNavigator {
     this.deps.session?.prependEarlier?.(tk, data, byteHint);
     const feedEl = byId(this.deps.doc, 'feed');
     const scroller = feed.scroller;
+    // Explicitly loading earlier pages while PINNED must unpin first so the
+    // prepend is anchored above the viewport instead of yanked to bottom.
+    if (scroller?.pinned) {
+      scroller.unpin?.();
+    }
     const snap = scroller?.captureAnchor?.();
     const prevHeight = feedEl ? feedEl.scrollHeight : 0;
     const prevTop = feedEl ? feedEl.scrollTop : 0;
@@ -1219,6 +1239,10 @@ export class ThreadNavigator {
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
       historicalOnly: true,
+      prepend: true,
+      epoch: data.epoch || feed.historyMeta?.epoch || '',
+      latestSeq:
+        Number(data.latest_seq) || Number(feed.historyMeta?.latestSeq) || 0,
     });
     if (snap) {
       scroller.restoreAnchor(snap);
@@ -1241,11 +1265,34 @@ export class ThreadNavigator {
     const baseSeq = threadStore.threadSeq(tk);
     const baseStamp = threadStore.threadStamp(tk);
     const startStamp = threadStore.stamp;
+    // session.open() -> begin() resets lastSeq to 0; capture the pre-open
+    // cursor/epoch here so onHistory can detect a server-side log reset.
+    const prevSessionSeq = session?.lastSeq || 0;
+    // Applied cursor at request start: a response head below this is a true
+    // server-side rollback; a response head >= this with a live view ahead is
+    // merely an in-flight lagging snapshot.
+    // Only same-thread reloads carry the previous live cursor; thread switches
+    // must not inherit the old thread's seq into the new thread's baseline.
+    const sameThreadPrevSeq = session?.threadKey === tk
+      ? Number(prevSessionSeq) || 0
+      : 0;
+    // Fallback baseline for direct handler calls: do NOT read live
+    // session.lastSeq (SSE may have advanced it after the request started).
+    const requestBaseSeq = () => Math.max(
+      Number(feed?.historyMeta?.latestSeq) || 0,
+      sameThreadPrevSeq,
+    );
     return {
+      requestBaseSeq,
       onThreadMeta: (data) => {
         this.deps.composer?.syncThreadMeta?.(this.curThread, data);
       },
-      onHistory: (data, meta = {}) => {
+      isHistoryStale: () => Boolean(
+        feed.historyMeta?.epoch
+        && threadStore.epoch
+        && feed.historyMeta.epoch !== threadStore.epoch
+      ),
+      onHistory: (data, meta = {}, baseSeqArg = null) => {
         if (meta.missing) {
           this.renderedEpoch = '';
           session.close();
@@ -1254,6 +1301,11 @@ export class ThreadNavigator {
           feed?.setConnectionNotice?.(
             '历史加载失败: ' + String(meta.status || 404),
           );
+          feed?.hooks?.onHistoryRendered?.({
+            prepend: false,
+            preserveScroll: true,
+            missing: true,
+          });
           return;
         }
         if (!meta.revalidate) {
@@ -1266,6 +1318,9 @@ export class ThreadNavigator {
             this.syncTitlebar();
           }
         }
+        const retired = Boolean(
+          data?.epoch && threadStore.retiredEpochs.has(data.epoch),
+        );
         const ep = String(data?.epoch || '');
         const viewEpochChanged = Boolean(
           ep && this.renderedEpoch && ep !== this.renderedEpoch,
@@ -1277,11 +1332,109 @@ export class ThreadNavigator {
           data?.epoch
           && threadStore.epoch
           && data.epoch !== threadStore.epoch
-          && !threadStore.retiredEpochs.has(data.epoch),
+          && !retired
         );
+        const latestSeq = Number(data.latest_seq) || 0;
+        const prevMeta = feed?.historyMeta || {};
+        const prevHistSeq = Number(prevMeta.latestSeq) || 0;
+        const feedEpoch = prevMeta.epoch || '';
+        const sameEpoch = Boolean(
+          prevHistSeq > 0 && (!data?.epoch ? !feedEpoch : data.epoch === feedEpoch),
+        );
+        const epochSwitched = Boolean(
+          data?.epoch && feedEpoch && data.epoch !== feedEpoch,
+        );
+        // `/rewind` from another tab / IM rotates the thread epoch while the
+        // DB epoch stays put; once new events push the head past the previous
+        // cursor the seq comparison cannot see it, so track it here.
+        const threadEpoch = String(data?.thread_epoch || '');
+        const prevThreadEpoch = String(prevMeta.threadEpoch || '');
+        const threadEpochSwitched = Boolean(
+          threadEpoch && prevThreadEpoch && threadEpoch !== prevThreadEpoch,
+        );
+        let maxTurnSeq = 0;
+        for (const t of data.turns || []) {
+          const ls = Number(t?.last_seq) || 0;
+          if (ls > maxTurnSeq) maxTurnSeq = ls;
+        }
+        // True server log rewind (never use global threadSeq, which can be
+        // polluted by other threads' activity cursor or lead a lagging snapshot
+        // during normal streaming): compare snapshot-to-snapshot cursors.
+        // Compare each view's watermark against the max last_seq across ALL
+        // snapshot task_ids folded into it (T1@20 + resumed T2@45 share a view).
+        const maxSeqByView = new Map();
+        for (const t of data.turns || []) {
+          const v = t?.task_id && feed?.turns?.get(t.task_id);
+          const tSeq = Number(t?.last_seq) || 0;
+          if (!v || tSeq <= 0) continue;
+          maxSeqByView.set(v, Math.max(maxSeqByView.get(v) || 0, tSeq));
+        }
+        // Only trust per-turn regression when the snapshot head is at least as
+        // new as the view (a live SSE event may legitimately push a view ahead
+        // of an older in-flight /history snapshot after an epoch switch).
+        let perTurnRegressed = false;
+        if (epochSwitched) {
+          for (const [v, tSeq] of maxSeqByView) {
+            const vSeq = Number(v.lastSeq) || 0;
+            if (vSeq > tSeq && vSeq <= latestSeq) {
+              perTurnRegressed = true;
+              break;
+            }
+          }
+        }
+        // A response head below the cursor snapshotted at fetch start (after
+        // any cache render) is a true server-side rollback; any SSE that
+        // arrived during the flight (turn or non-turn like title_updated) is
+        // excluded from baseSeqAtRequest and cannot force a reset.
+        const baseSeqAtRequest = baseSeqArg === null || baseSeqArg === undefined
+          ? Number(requestBaseSeq())
+          : Number(baseSeqArg) || 0;
+        // Same-epoch /rewind: snapshot head fell below the pre-request live
+        // cursor AND the turn set/rows actually regressed (a purely lagging
+        // snapshot only trails the live view without dropping or rewriting
+        // turns ahead of its head).
+        const snapshotIds = new Set(
+          (data.turns || []).map((t) => t?.task_id).filter(Boolean),
+        );
+        const sameEpochTurnRegression = Boolean(
+          latestSeq > 0
+          && latestSeq < baseSeqAtRequest
+          && [...new Set(feed?.turns?.values?.() || [])].some((v) => {
+            const id = v?.key || v?.taskId;
+            return Boolean(id)
+              && id !== '__sys__'
+              && !String(id).startsWith('pending:')
+              && !snapshotIds.has(id)
+              && (Number(v.lastSeq) || 0) > latestSeq;
+          }),
+        );
+        const fromCache = Boolean(meta?.fromCache);
+        const rewound = !retired && (
+          (
+            sameEpoch
+            && latestSeq > 0
+            && prevHistSeq > latestSeq
+            && latestSeq < baseSeqAtRequest
+          )
+          || (
+            !fromCache
+            && latestSeq > 0
+            && latestSeq < baseSeqAtRequest
+            && (epochSwitched || sameEpochTurnRegression)
+          )
+          || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
+          || perTurnRegressed
+          || threadEpochSwitched
+        );
+        if (rewound) {
+          session.lastSeq = latestSeq;
+        }
         const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
-        const serverLatest = Number(data?.latest_seq) || 0;
-        const hasNewerLive = !epChanged && !viewEpochChanged && (
+        const serverLatest = latestSeq;
+        const snapshotWindowMeta = {
+          tailTurnIds: data.tailTurnIds || data.tail_turn_ids || null,
+        };
+        const hasNewerLive = !rewound && !epChanged && !viewEpochChanged && (
           threadStore.localGen(tk) !== baseGen
           || threadStore.threadStamp(tk) > baseStamp
           || threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq)
@@ -1291,7 +1444,27 @@ export class ThreadNavigator {
           startStamp: hasNewerLive ? -1 : startStamp,
         });
         if (merged.dropped) {
-          return;
+          session.cache?.invalidate?.(tk);
+          if (
+            retired
+            && feedEpoch
+            && feedEpoch !== data.epoch
+            && !threadStore.retiredEpochs.has(feedEpoch)
+          ) {
+            // The view already renders a newer epoch; never backfill or reset
+            // from an older retired-epoch snapshot.
+            return;
+          }
+          if (
+            data?.epoch
+            && data.epoch !== threadStore.epoch
+            && tk === this.curThread
+          ) {
+            // Cold view (or still on the retired epoch): render the valid
+            // SQLite prefix below, then schedule a bounded backoff revalidation
+            // on the same session context (no begin(), keeping cursor intact).
+            session.revalidateHistory?.();
+          }
         }
         if (data?.thread_activity && merged.applied) {
           if (tk === this.curThread) {
@@ -1305,6 +1478,8 @@ export class ThreadNavigator {
         this.deps.onExecutionMode?.(data.execution_mode || 'normal');
         if (
           meta.revalidate
+          && !rewound
+          && !retired
           && !viewEpochChanged
           && !epChanged
           && !sessionEpochChanged
@@ -1326,14 +1501,39 @@ export class ThreadNavigator {
             }
             void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
           }
-          if (feed?.domReady && liveSeq >= serverLatest) {
-            // SSE already brought the view up to date (or nothing changed):
-            // refresh metadata only, never reset or rebuild rendered turns.
+          const hasMissingTurns = (data.turns || []).some((t) => {
+            if (!t?.task_id) return false;
+            if (typeof feed.hasMissingSnapshotPrompt === 'function') {
+              return feed.hasMissingSnapshotPrompt(t);
+            }
+            const v = feed?.turns?.get(t.task_id);
+            return !v || Boolean(t.prompt && !v.userInputs?.some((i) => !i.isSteer));
+          });
+          // The metadata-only shortcut applies no events, so it may only run
+          // when every snapshot event's effect is already on screen.
+          const snapshotPendingEvents = (
+            feed.snapshotEventsUnapplied?.(data.events) ?? false
+          );
+          if (
+            feed?.domReady && liveSeq >= serverLatest && !hasMissingTurns
+            && !snapshotPendingEvents
+          ) {
+            // SSE already brought the view up to date and every snapshot turn
+            // is on screen: refresh metadata only, never reset rendered turns.
             session.noteSeq(serverLatest);
             if (feed?.historyMeta) {
               feed.historyMeta.lastReadSeq = Number(data.last_read_seq) || 0;
+              if (ep) feed.historyMeta.epoch = ep;
+              if (threadEpoch) feed.historyMeta.threadEpoch = threadEpoch;
+              feed.historyMeta.latestSeq = Math.max(
+                Number(feed.historyMeta.latestSeq) || 0,
+                serverLatest,
+              );
             }
-            feed?.hooks?.onHistoryRendered?.(false);
+            feed?.hooks?.onHistoryRendered?.({
+              prepend: false,
+              preserveScroll: true,
+            });
             feed?.finishCacheCatchUp?.();
             return;
           }
@@ -1351,6 +1551,11 @@ export class ThreadNavigator {
               preserveScroll: true,
               historicalOnly: true,
               backfillOpen: true,
+              epoch: ep,
+              threadEpoch,
+              latestSeq,
+              baseSeq,
+              ...snapshotWindowMeta,
             });
             if (feed.pendingCacheCatchUp) {
               feed.catchUpTargetSeq = Math.max(
@@ -1370,10 +1575,12 @@ export class ThreadNavigator {
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
-        if (hasNewerLive) {
+        const wasDomReady = Boolean(feed.domReady);
+        if (!rewound && (hasNewerLive || wasDomReady)) {
           this.renderedEpoch = ep || this.renderedEpoch;
-          // Optimistic send or live SSE arrived while /history was in flight:
-          // backfill older turns without wiping optimistic/live state.
+          // Background refresh/revalidation (domReady=true) or live SSE arrived
+          // while /history was in flight: backfill in place without resetting
+          // domReady, scroller READING/PINNED mode, or PromptNavigator DOM refs.
           if (agentBar) {
             if (agentBar.threadKey !== tk) {
               if (agentBar.threadKey) {
@@ -1386,7 +1593,7 @@ export class ThreadNavigator {
             void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
           }
           feed.applyHistory(data.turns || [], data.events || [], {
-            hasMoreTurns: Boolean(data.has_more_turns),
+            hasMoreTurns: Boolean(meta.hasMoreTurns ?? data.has_more_turns),
             lastReadSeq: Number(data.last_read_seq) || 0,
             onLoadEarlier: (tid) => this.loadEarlier(tid),
             // Only preserve scroll on an already-rendered view; a fresh open
@@ -1396,8 +1603,13 @@ export class ThreadNavigator {
             preserveScroll: Boolean(feed.domReady),
             historicalOnly: true,
             backfillOpen: true,
+            epoch: data.epoch || '',
+            threadEpoch,
+            latestSeq,
+            baseSeq,
+            ...snapshotWindowMeta,
           });
-          if (meta.fromCache) {
+          if (meta.fromCache && !wasDomReady) {
             feed.beginCacheCatchUp?.();
           }
           return;
@@ -1412,9 +1624,14 @@ export class ThreadNavigator {
           void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
         }
         feed.applyHistory(data.turns, data.events, {
-          hasMoreTurns: Boolean(data.has_more_turns),
+          hasMoreTurns: Boolean(meta.hasMoreTurns ?? data.has_more_turns),
           lastReadSeq: Number(data.last_read_seq) || 0,
           onLoadEarlier: (tid) => this.loadEarlier(tid),
+          epoch: data.epoch || '',
+          threadEpoch,
+          latestSeq,
+          baseSeq,
+          ...snapshotWindowMeta,
         });
         if (meta.fromCache) {
           feed.beginCacheCatchUp?.();

@@ -307,6 +307,9 @@ def _wire(events: Sequence[OutputEvent]) -> str:
             wire.pop(key, None)
         payload = dict(wire.get("payload") or {})
         payload.pop("context", None)
+        # `first_seq` is a per-DB event position (like `seq`), not render text:
+        # merged deltas carry it so the client can trim straddling replay frames.
+        payload.pop("first_seq", None)
         wire["payload"] = payload
         out.append(wire)
     return json.dumps(out, ensure_ascii=False)

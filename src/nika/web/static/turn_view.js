@@ -126,8 +126,12 @@ export class TurnView {
     this.historyAppliedSeq = 0;
     this.appliedDeltaSeq = 0;
     this.appliedDeltaByStep = new Map();
+    this.appliedDeltaSeqByStep = new Map();
     this.placed = false;
     this.promptRendered = false;
+    // Prompt lines are per source task: a folded decision child shares this
+    // view with its parent dispatch turn and still needs its own line.
+    this.promptTaskKeys = new Set();
     this.terminal = false;
     this.finalized = false;
     this.settledAt = '';
@@ -263,10 +267,15 @@ export class TurnView {
     }
     const next = resolveTurnSource(meta);
     if (next.kind || next.sender) {
+      // Folding a user's [Decision ...] resume child into a peer dispatch turn
+      // must not reclassify the parent dispatch as user-originated.
+      const keepPeerRole =
+        (this.source?.role === 'peer' || Boolean(this.dispatchCard))
+        && next.role === 'user';
       this.source = {
         kind: next.kind || this.source.kind,
         sender: next.sender || this.source.sender,
-        role: next.role,
+        role: keepPeerRole ? 'peer' : next.role,
         senderSpecialist: next.senderSpecialist || this.source.senderSpecialist,
       };
     } else if (next.senderSpecialist && !this.source.senderSpecialist) {
@@ -538,6 +547,85 @@ export class TurnView {
     return 'stream';
   }
 
+  alignReplayDelta(delta, step = 0, attempt = 0, taskId = this.key, firstSeq = 0) {
+    const chunk = String(delta || '');
+    if (!chunk) return chunk;
+    // Align compacted /history deltas against what is already on screen.
+    // Per-(task, step, attempt) compactions (carrying first_seq) only ever
+    // contain one step's text, so a new step that happens to start with the
+    // previous step's text ("OK" -> "OK, next") must never be prefix-stripped.
+    // Whole-task multi-step compactions (no first_seq, containing '\n\n') may
+    // span steps or approval-sealed segments.
+    const raw = this._rawText || '';
+    const full = this.composeText();
+    const tid = String(taskId || this.key);
+    const curAttempt =
+      Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
+    const stepPrefix =
+      this.appliedDeltaByStep?.get(this.deltaAttemptKey(step, attempt, tid)) || '';
+    let sawOwnAttempt = Boolean(stepPrefix);
+    let sawOtherAttempt = false;
+    for (const k of this.appliedDeltaByStep?.keys?.() || []) {
+      const parts = k.split(':');
+      if (parts.length === 3 && parts[0] === tid && Number(parts[2]) === step) {
+        if (Number(parts[1]) === curAttempt) sawOwnAttempt = true;
+        else sawOtherAttempt = true;
+      }
+    }
+    if (sawOtherAttempt && !sawOwnAttempt) {
+      // First compacted chunk of a retry attempt for this step: _rawText still
+      // holds the previous attempt's text and must not swallow the new attempt.
+      return chunk;
+    }
+    const sameStep = !step || step === this._lastStep;
+    const currentStepText =
+      sameStep && raw.includes('\n\n')
+        ? raw.slice(raw.lastIndexOf('\n\n') + 2)
+        : '';
+    let candidates;
+    let crossStepWholeTurn = false;
+    let wholeTurnCandidates = [];
+    if (Number(firstSeq) > 0 && chunk.includes('\n\n')) {
+      // Multi-step merged block (e.g. uninterrupted terminal turn compacted
+      // across steps that each restart attempt=1): allow whole-turn prefix
+      // matches when the chunk genuinely spans beyond the rendered prefix.
+      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];
+      wholeTurnCandidates = [raw, full];
+    } else if (Number(firstSeq) > 0) {
+      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];
+    } else if (sameStep) {
+      const singleStepRaw = raw.includes('\n\n') ? '' : raw;
+      const sealedFull = this._segments.length ? full : '';
+      candidates = [stepPrefix, currentStepText, singleStepRaw, sealedFull];
+    } else if (chunk.includes('\n\n')) {
+      candidates = [raw, full];
+      crossStepWholeTurn = true;
+    } else {
+      candidates = [stepPrefix];
+    }
+    for (const rendered of candidates) {
+      if (!rendered) continue;
+      if (!crossStepWholeTurn && (rendered === chunk || rendered.startsWith(chunk))) {
+        if (step > 0) this._lastStep = step;
+        return '';
+      }
+      if (
+        chunk.startsWith(rendered)
+        && (!crossStepWholeTurn || chunk.length > rendered.length)
+      ) {
+        if (step > 0) this._lastStep = step;
+        return chunk.slice(rendered.length);
+      }
+    }
+    for (const rendered of wholeTurnCandidates) {
+      if (rendered && chunk.startsWith(rendered) && chunk.length > rendered.length) {
+        if (step > 0) this._lastStep = step;
+        return chunk.slice(rendered.length);
+      }
+    }
+    return chunk;
+  }
+
   deltaAttemptKey(step, attempt = 0, taskId = this.key) {
     const att =
       Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
@@ -554,6 +642,11 @@ export class TurnView {
         this.appliedDeltaByStep.delete(k);
       }
     }
+    for (const k of [...(this.appliedDeltaSeqByStep?.keys() || [])]) {
+      if (!k.startsWith(prefix)) {
+        this.appliedDeltaSeqByStep.delete(k);
+      }
+    }
   }
 
   settle({
@@ -566,6 +659,7 @@ export class TurnView {
       // Terminal or approval-sealed segments no longer receive live deltas for
       // this task; a resumed turn runs under a new task_id and step numbering.
       this.appliedDeltaByStep?.clear();
+      this.appliedDeltaSeqByStep?.clear();
     }
     this.finalized = this.finalized || finalized;
     this.streaming = false;
@@ -904,11 +998,20 @@ export class TurnView {
     return !matched;
   }
 
-  addPeerReceipt(prov, opts = {}) {
-    if (this.promptRendered) {
+  claimPromptSlot(taskId) {
+    const key = String(taskId || this.key || '');
+    if (this.promptTaskKeys.has(key)) {
       return false;
     }
+    this.promptTaskKeys.add(key);
     this.promptRendered = true;
+    return true;
+  }
+
+  addPeerReceipt(prov, opts = {}) {
+    if (!this.claimPromptSlot(opts.taskId)) {
+      return false;
+    }
     const card = this.doc.createElement('div');
     card.className = 'peer-receipt-card';
     card.dataset.status = prov.reportStatus || 'done';
@@ -965,6 +1068,7 @@ export class TurnView {
       el: card,
       text: summary,
       isSteer: false,
+      taskId: String(opts.taskId || ''),
       copyBtn: null,
       source: opts.source ? { ...opts.source } : { ...this.source },
       explicitSource: Boolean(opts.source),
@@ -976,13 +1080,15 @@ export class TurnView {
   }
 
   addPeerLine(text, opts = {}) {
-    if (this.promptRendered) {
+    if (!this.claimPromptSlot(opts.taskId)) {
       return false;
     }
-    this.promptRendered = true;
     const el = this.doc.createElement('div');
     el.className = 'peer-input-line';
     el.dataset.sender = String(opts.source?.senderSpecialist || opts.source?.sender || 'main');
+    if (opts.taskId) {
+      el.dataset.taskId = String(opts.taskId);
+    }
     const sign = this.doc.createElement('span');
     sign.className = 'prompt-sign prompt-sign-origin';
     sign.textContent = String(opts.origin || '来自分身');
@@ -1003,10 +1109,9 @@ export class TurnView {
       isSteer = false, isEcho = false, skipBalance = false, origin = '',
     } = opts;
     if (!isSteer) {
-      if (this.promptRendered) {
+      if (!this.claimPromptSlot(opts.taskId)) {
         return false;
       }
-      this.promptRendered = true;
     } else if (!skipBalance && !this.claimSteerLine(text, isEcho)) {
       return false;
     }
@@ -1032,6 +1137,7 @@ export class TurnView {
       el,
       text: String(text || ''),
       isSteer,
+      taskId: isSteer ? '' : String(opts.taskId || ''),
       copyBtn: null,
       source: opts.source ? { ...opts.source } : { ...this.source },
       explicitSource: Boolean(opts.source),
@@ -1093,12 +1199,12 @@ export class TurnView {
     return changed;
   }
 
-  recordTtft(stepNum, ms) {
+  recordTtft(stepNum, ms, attempt = 0) {
     const sn = stepNum || this.steps.lastNum;
     if (!sn) {
       return;
     }
-    this.steps.recordTtft(sn, ms);
+    this.steps.recordTtft(sn, ms, attempt);
     if (!this.steps.waitingStep()) {
       this.stopWaiting();
     }

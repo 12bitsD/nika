@@ -5,6 +5,48 @@ import {
   buildSessionPaletteItems,
 } from './palette_items.js';
 
+const rewindNotices = new Map();
+const rewindWiredFeeds = new WeakSet();
+
+function queueRewindNotice(tk, text, gen = 0) {
+  if (!tk || !text) return;
+  const list = rewindNotices.get(tk) || [];
+  list.push({ text, gen: Number(gen) || 0, rendered: false });
+  rewindNotices.set(tk, list);
+}
+
+function markRewindNoticesRendered(app) {
+  const tk = app.nav?.curThread || '';
+  const list = tk ? rewindNotices.get(tk) : null;
+  if (!list || !list.length) return;
+  const curGen = Number(app.session?.generation) || 0;
+  for (const entry of list) {
+    if (entry.gen <= curGen) entry.rendered = true;
+  }
+}
+
+function flushRewindNotices(app) {
+  const tk = app.nav?.curThread || '';
+  const list = tk ? rewindNotices.get(tk) : null;
+  if (!list || !list.length) return;
+  const curGen = Number(app.session?.generation) || 0;
+  const ready = [];
+  const rest = [];
+  for (const entry of list) {
+    if (entry.rendered && entry.gen <= curGen) ready.push(entry);
+    else rest.push(entry);
+  }
+  if (rest.length) rewindNotices.set(tk, rest);
+  else rewindNotices.delete(tk);
+  for (const entry of ready) {
+    app.feed?.appendSystem?.(
+      entry.text,
+      app.agentBar?.activeSessionId?.() || '',
+      'main',
+    );
+  }
+}
+
 function handleSent(app, label, steered, taskId, meta = {}) {
   threadStore.bumpLocal(app.nav?.curThread || '');
   const id = taskId || app.feed.lastTaskId;
@@ -89,6 +131,68 @@ export function createComposerHooks(app) {
     },
     onSent: (label, steered, taskId, meta) => {
       handleSent(app, label, steered, taskId, meta);
+    },
+    onSendStart: ({ clientRequestId }) => {
+      app.feed?.noteLocalSend?.(clientRequestId);
+    },
+    hasRunningTurn: () => {
+      const feed = app.feed;
+      if (!feed) return false;
+      return [...new Set(feed.turns.values())].some((v) => !v.terminal);
+    },
+    onDuplicate: ({ text, steered = false, queued = false }) => {
+      // The retried send already landed server-side (first attempt timed out);
+      // surface it without rendering a second user line or a ghost turn.
+      const sessionId = app.agentBar?.activeSessionId?.() || '';
+      const agent = app.composer?.specialist || app.agentBar?.focus || 'main';
+      app.feed?.appendSystem?.(
+        steered
+          ? '已送达（首次提交已注入运行中的任务，无需重试）'
+          : queued
+            ? '已送达（首次提交已入队，无需重试）'
+            : '已送达（首次提交已生效，无需重试）',
+        sessionId,
+        agent,
+      );
+      if (queued) {
+        // The first attempt's queue entry exists server-side: refresh the bar
+        // instead of leaving it stale until the next poll.
+        void app.queueBar?.refresh?.();
+      }
+      app.feed?.hooks?.onPromptIndex?.();
+    },
+    onSendFailed: ({ clientRequestId }) => {
+      app.feed?.clearLocalSend?.(clientRequestId);
+    },
+    onSendSettled: ({ clientRequestId }) => {
+      // The request is done server-side with no further echo expected to claim
+      // it, so its pending id and any echo shadow leave the feed's registries.
+      app.feed?.clearLocalSend?.(clientRequestId);
+    },
+    onRewind: ({ threadKey, text, active = true }) => {
+      const tk = threadKey || app.nav?.curThread || '';
+      if (tk) app.session?.cache?.invalidate?.(tk);
+      if (app.feed && !rewindWiredFeeds.has(app.feed)) {
+        rewindWiredFeeds.add(app.feed);
+        const hooks = app.feed.hooks || (app.feed.hooks = {});
+        const prev = hooks.onHistoryRendered;
+        hooks.onHistoryRendered = (info = {}) => {
+          prev?.(info);
+          // prepend distinguishes loadEarlier pages from in-place refreshes
+          // (which also pass preserveScroll=true). Only a completed render
+          // marks receipts ready; a reload that merely scheduled a retry does
+          // not flush prematurely.
+          if (!info || (!info.prepend && !info.missing)) {
+            markRewindNoticesRendered(app);
+            flushRewindNotices(app);
+          }
+        };
+      }
+      if (active && tk && tk === app.nav?.curThread) {
+        void app.nav?.reloadCurrent?.();
+      }
+      const gen = Number(app.session?.generation) || 0;
+      if (tk && text) queueRewindNotice(tk, text, gen);
     },
   };
 }
