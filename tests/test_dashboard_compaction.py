@@ -1615,6 +1615,15 @@ async def test_clear_epochs_excluded_and_auto_telemetry_matched_by_step(
             rec = next(x for x in recs if x["session_id"] == sid1)
             assert rec["pre_tokens"] == 111111
             assert len([x for x in recs if x["session_id"] == sid1]) == 1
+            det_clear = await client.get(
+                f"/api/dashboard/compactions/detail?session_id={sid1}&seq={seq1 + 10}"
+            )
+            assert det_clear.status_code == 404
+            arch_clear = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid1, "seq": seq1 + 10},
+            )
+            assert arch_clear.status_code in (400, 404)
     finally:
         raw.close()
         AUTO_COMPACTION_TELEMETRY.clear()

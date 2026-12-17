@@ -758,6 +758,8 @@ class CompactionDashboardApi:
             row = conn.execute(SQL_SINGLE_EPOCH, (sid, seq)).fetchone()
             if row is None:
                 return None
+            if _parse_json_map(row["payload_json"]).get("trigger") == "clear":
+                return None
             task_row = conn.execute(SQL_SESSION_TASK, (sid,)).fetchone()
             spec = str(task_row["specialist"] or "main") if task_row else "main"
             tk = str(task_row["thread_key"] or "") if task_row else ""
@@ -818,6 +820,8 @@ class CompactionDashboardApi:
             if row is None:
                 return None
             payload = _parse_json_map(row["payload_json"])
+            if payload.get("trigger") == "clear":
+                return None
             return str(payload.get("summary") or "")[:200]
 
         preview = await ledger._read_fast(_check)
