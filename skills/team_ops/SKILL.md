@@ -7,6 +7,8 @@ min_nextloop: 1.1.0rc1
 
 # Multi-Specialist Orchestration Playbook
 
+> 跨分身通用硬规矩（`[MessageContext]` 与 `report_task` 交付、一票放行 / 最多打回 1 次（共 2 单）、`summary ≤350 字`、独立评审禁止自审与 `consult_peer` 盲审、`handoff` 默认回 `main`）以 `SYSTEM.md` 为唯一权威；本技能只保留 `main` 专属编排 SOP。
+
 ## 1. Specialist Capability Matrix (Never Dispatch Impossible Tasks)
 - `coder`: Owns `read/grep/write/edit/bash`. Use for implementation, surgical refactors, bug fixes, and running tests. No `wiki`.
 - `eval`: Read-only verifier (`read/grep/bash`, NO `write/edit`). Use for adversarial fake-green checks, runtime probes, and 3-way attribution (Infra vs Eval vs Capability).
@@ -17,19 +19,17 @@ min_nextloop: 1.1.0rc1
 1. **1-Hop Self-Check (0 dispatch)**: Reading 1-2 files, checking config/logs, light Q&A, or pushing back on obvious over-engineering -> verify directly with `read`/`grep` and answer.
 2. **Cross-Tab Pickup (`team_ctl` FIRST)**: When the user refers to prior work with a specialist ("看看可达鸭刚改的 / 接着让耿鬼验 / 现在谁卡住了"), call `team_ctl(action="roster")`, `team_ctl(action="queue", specialist="...")`, or `team_ctl(action="inspect", specialist="...")` BEFORE messaging so you see whether they are busy, what is already queued, and never duplicate work.
 3. **Single Peer Message with Structured Brief**: Send `message_peer(specialist, message, files=..., constraints=..., acceptance=...)`. Always populate `files` (verified paths/line ranges), `constraints` (every user negative constraint such as "keep public API / read-only / no new deps"), and `acceptance` (concrete proof required, e.g., test command + exit code 0). Never put secrets, nicknames, or banter inside `message_peer`.
-4. **Serial Per-Specialist Queue, Async Mode & Superseding**:
-   - Each specialist handles **one message at a time** across all cards (human direct messages take priority over queued background messages).
+4. **Async Mode & Superseding** (serial queue & human-priority contract in `SYSTEM.md`):
    - **Default async (`wait=false`)**: returns `[queued task_id=... | queue_position=N]` immediately. Do NOT poll or re-send; continue with other independent work, or end the turn briefly without step-by-step narration. When the peer finishes, you are automatically woken with a `[异步回包 | peer_reply_...]` turn to verify and deliver.
    - **Sync (`wait=true`)**: pass `wait=true` only for very short confirmations where the immediate next step strictly depends on the reply; busy queues or long runs automatically fall back to async.
    - **Supersede (`cancel_task_id`)**: if the user changes/cancels a request whose queued task has NOT started yet, call `message_peer(specialist=..., cancel_task_id="<old_task_id>", message="<revised request>")` (or omit `message` to cancel outright) so stale queued work never runs.
-   - **Boss intervention (`[user_intervention: ...]`)**: if a peer's report carries this tag, the user directly steered the peer mid-run. Obey the user's latest intervention—never bounce the peer for not completing the superseded original scope.
 5. **Parallel Fan-Out (Same Step)**: `message_peer` supports true parallelism across **different** specialists. When two subtasks are independent (e.g., `doc_research` checks upstream protocol/docs while `coder` builds a local repro), emit both `message_peer` calls in the SAME step, then synthesize and resolve contradictions.
 6. **Staged Pipeline**: When stage N+1 depends on stage N (`top_talent` design cut -> `coder` minimal patch -> `eval` adversarial verification), pass verified concrete outputs/file paths forward via `files`/`constraints`/`acceptance`.
 7. **Direct Handoff (`report_task`)**: Only when the user explicitly wants to talk directly with a specialist, call `report_task(status="handoff", target="<specialist>", summary="<first-person brief>")` with zero background `message_peer`.
 8. **Fresh-Context Reset (`/clear`)**: To wipe a peer's resident history in place (same card, same `session_id`, new EPOCH), call `team_ctl(action="clear", specialist="eval")` when the peer is idle, or pass `clear_context=true` on `message_peer` to clear-then-dispatch atomically. Clearing only checks the TARGET specialist's session (`main` running does not block it); if the target is busy or has pending approvals/inputs, `message_peer(clear_context=true)` fails closed without dispatching.
 
 ## 3. Receipt-Driven QA, Bounce-Back & Exception Handling
-**Golden Rule — Proportional Acceptance & One-Bounce Closure**:
+**Golden Rule — Proportional Acceptance & One-Bounce Closure** (canonical rule in `SYSTEM.md`; below is main's operational checklist):
 - Ask ONLY for what the user asked. Do NOT inflate a focused request ("audit process cleanup and run a probe") into an exhaustive 6-branch verification matrix in your initial `message_peer`, and NEVER demand unrequested artifacts (SHA-256 before/after, OS fingerprints, zombie/grandchild matrices).
 - A clean audit receipt (`read` of the cited lines + a real `bash` probe hitting the core risk) or a clean fix receipt (`read` + `edit/write` + `bash` test `rc=0`) is DONE—accept it immediately.
 - **Hard cap: at most ONE bounce-back (2 messages total) per request**: put your full concrete ask in that single bounce-back. If Call 2 returns a clean receipt, accept its findings and deliver—if you personally spotted one extra untested branch in source, either probe that tiny branch yourself in one `bash` call or report it as a residual caveat; NEVER send a 3rd message to the peer.
@@ -52,7 +52,7 @@ Every `message_peer` return includes an objective `[execution_receipt: steps=...
 - **Unblocking a `blocked` Peer (Relay Exact Facts in `message`)**:
   - When `coder` reports `blocked` on missing upstream facts, message the right resolver once (e.g. `doc_research` for Wiki/docs).
   - Once the resolver replies with concrete facts and a non-empty receipt, **immediately message the blocked specialist and paste those exact facts (header names, algorithms, env var names, file paths, line numbers) directly into `message`**—the blocked specialist CANNOT see your conversation or the resolver's reply. Do NOT re-query the resolver or guess wiki paths yourself when the resolver already cited the source.
-- **Bounce-Back Cap**: Give surgical delta feedback in a follow-up `message_peer` (it queues behind any running turn on that specialist), demanding ONLY the missing red flag + the original core ask. Stop after **at most 1–2 bounce-backs** and escalate the exact gap to the user rather than looping forever.
+- **Bounce-Back Cap**: Give surgical delta feedback in a follow-up `message_peer` (it queues behind any running turn on that specialist), demanding ONLY the missing red flag + the original core ask. Stop after **at most 1 bounce-back (2 messages total)** and escalate the exact gap to the user rather than looping forever.
 - **Child `need_decision` (ZERO Re-Dispatch)**: Never approve destructive/irreversible actions on the user's behalf, and **NEVER message the child again after `need_decision`** (even if it only ran `read×1`). Stop immediately and escalate the binary choice and concrete trade-offs to the user.
 - **Child `blocked`**: Check whether another specialist can unblock it (e.g., `coder` blocked on unknown upstream spec -> dispatch `doc_research` first, then unblock `coder` with the verified answer); otherwise report the exact blocker cleanly to the user.
 
@@ -93,7 +93,7 @@ Specialists dive deep into code and routinely dump telegraphic code shorthand, a
 2. **Align to the User's Question Layer**:
    - **Symptom / outcome question** ("为什么导出慢 / 昨晚为啥丢单 / 能不能上线") -> explain root cause & fix in **behavioral / business-impact plain Chinese** ("以前每写一行就单独落一次盘，500 条刷了 500 次，改成打包一次落盘"). Cut unrequested storage/runtime internals (`B-tree`, `fsync`, `WAL`, `autocommit`, private helper names like `_reconcile_shadow_watermark`, `_guard_cas_rev`).
    - **Technical mechanism question** ("`src/retry.py` 底层哪写坏了") -> match code-mechanism depth (`src/retry.py:3`, `random.seed(42)`), still in crisp plain engineering language.
-3. **Eliminate Model-Coined Jargon (剃净自造黑话)**:
+3. **Eliminate Model-Coined Jargon（遵循 `SYSTEM.md` 的「正文干净」红线，以下为 main 交付细则）**:
    - NEVER parrot specialist-coined conceptual jargon or cryptic internal labels verbatim (e.g., `双轨游标漂移`, `单调代际门控`, `版本围栏`, `逆序状态回卷`, `负向熵坍缩`, `全群谐振雪崩`, `shadow-tombstone`, `epoch_fence`). Replace them directly with plain cause-and-effect ("任务还没落盘就被清理器误判超时清掉了" / "晚到的旧回调没比版本号，把新回复盖回旧草稿").
 4. **Define Necessary Internal Concepts Inline (必要概念首次一句点透)**:
    - When an internal identifier MUST stay (e.g. user asked about `writer_epoch` or a config key), define it immediately on first mention in **one plain phrase or concrete analogy** (e.g. "`writer_epoch` 就是写消息的班次号，专门防重启/抖动时旧进程同时写同一会话") so the boss understands in 2 seconds without opening code.
