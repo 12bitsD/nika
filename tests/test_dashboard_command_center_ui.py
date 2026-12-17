@@ -721,7 +721,13 @@ async def test_command_center_real_chromium_desktop_and_mobile(
                 " hasAction: Boolean(document.querySelector("
                 "'.dash-action-card')) }))()"
             )
-            assert overview["tabs"] == ["总览", "自动化", "用量与成本", "记忆"]
+            assert overview["tabs"] == [
+                "总览",
+                "自动化",
+                "用量与成本",
+                "上下文压缩",
+                "记忆",
+            ]
             assert overview["hasAction"] is True
             assert overview["overflow"] is False
 
