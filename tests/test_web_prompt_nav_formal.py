@@ -1101,8 +1101,9 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
     mut_k = _copy_static(tmp_path / "mut_k")
     _replace_once(
         mut_k / "turns.js",
-        "    if (\n      !this.backfillOpen\n      || !this._preHistoryKeys?.has(turn.task_id)",
-        "    if (\n      true\n      || !this.backfillOpen\n      || !this._preHistoryKeys?.has(turn.task_id)",
+        "    if (\n      !this.backfillOpen\n"
+        "      || !viewTurns.some((t) => this._preHistoryKeys?.has(t.task_id))",
+        "    if (\n      true\n      || !this.backfillOpen",
     )
     _replace_once(
         mut_k / "turns.js",
@@ -1123,9 +1124,9 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
     mut_m = _copy_static(tmp_path / "mut_m")
     _replace_once(
         mut_m / "session.js",
-        "        forceHistory\n        || this.lastSeq === 0\n"
+        "        || (kind === 'history-retry' && (this.lastSeq === 0 || this._isHistoryStale(ctx)))\n"
         "        || (this.retryFailures <= MAX_HISTORY_RETRIES && this._isHistoryStale(ctx));",
-        "        forceHistory\n        || this.lastSeq === 0;",
+        "        || (kind === 'history-retry' && this.lastSeq === 0);",
     )
     # Mutant N: forked-away ghost turns are never pruned on full refresh.
     mut_n = _copy_static(tmp_path / "mut_n")
@@ -1165,9 +1166,7 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
     )
     _replace_once(
         mut_p / "turns.js",
-        "      !TERMINAL.has(turn.status)\n"
-        "      && (\n"
-        "        this.hasLocalDecision(view, turn.task_id)\n",
+        "      !TERMINAL.has(turn.status)\n      && (\n        viewTurns.some((t) => this.hasLocalDecision(view, t.task_id))\n",
         "      !TERMINAL.has(turn.status)\n      && (\n        false\n",
     )
     # Mutant S: background tail refresh overwrites pagination frontier.
@@ -1260,7 +1259,11 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
             ),
             (
                 "mutant_V_skip_compact_decision_prompt",
-                ("I8_shell_approval_missing", "I19_folded_resume_converges"),
+                (
+                    "I8_shell_approval_missing",
+                    "I8_approval_turn_prompt_duplicated_or_lost",
+                    "I19_folded_resume_converges",
+                ),
             ),
         ),
     )
