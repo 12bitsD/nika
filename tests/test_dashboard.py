@@ -47,9 +47,10 @@ SPECS = ("main", "coder", "top_talent", "doc_research", "eval")
 def _seed_dashboard_db(db_path: Path) -> dict[str, int]:
     seed = NikaLedger(db_path)
     seed._executor.shutdown(wait=False)
+    seed._read_executor.shutdown(wait=False)
     seed._conn.close()
-    if seed._read_conn is not None:
-        seed._read_conn.close()
+    for conn in seed._read_conns:
+        conn.close()
     raw = sqlite3.connect(db_path)
     now = datetime.now(UTC)
     today = now.strftime("%Y-%m-%d")
@@ -254,8 +255,8 @@ async def test_dashboard_api_aggregates_redaction_and_index_plans(
             client.cookies.set("nika_session", login.cookies["nika_session"])
 
             statements: list[str] = []
-            if ledger._read_conn is not None:
-                ledger._read_conn.set_trace_callback(statements.append)
+            for conn in ledger._read_conns:
+                conn.set_trace_callback(statements.append)
             latencies: list[float] = []
             payload: dict[str, Any] = {}
             for _ in range(25):
@@ -1697,3 +1698,366 @@ def test_dashboard_inflight_target_patch_stays_locked_across_rerender() -> None:
     assert out["disabledDuringPoll"] is True
     assert out["callsWhilePending"] == 1
     assert out["disabledAfter"] is False
+
+
+def test_dashboard_poll_preserves_tabs_details_scroll_and_focus() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const dashData = {\n"
+        "  overview: { active_watches: 2, pending_decisions: 0 },\n"
+        "  usage_daily: [], specialists: [], memory: {},\n"
+        "};\n"
+        "const watches = [\n"
+        "  { watch_id: 'w1', name: 'Alpha', kind: 'watch', state: 'active',\n"
+        "    wake_count: 2, tokens_used: 100, cursor: {}, work_keys: {}, standing_notes: [] },\n"
+        "  { watch_id: 'w2', name: 'Beta', kind: 'watch', state: 'sleeping',\n"
+        "    wake_count: 3, tokens_used: 200, cursor: {}, work_keys: {}, standing_notes: [] },\n"
+        "];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async (url) => {\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, status: 200, json: async () => ({ watches }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => dashData };\n"
+        "  },\n"
+        "});\n"
+        "dash.open('watches');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const tabsBox = fakeDoc.getElementById('dashTabs');\n"
+        "const tabsBefore = [...tabsBox.children];\n"
+        "tabsBefore[1].focus();\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "body.scrollTop = 240;\n"
+        "const firstChild = body.children[0];\n"
+        "body.querySelectorAll('details')[0].open = true;\n"
+        "await dash.refresh(true);\n"
+        "const unchanged = {\n"
+        "  tabsSame: [...tabsBox.children].every((b, i) => b === tabsBefore[i]),\n"
+        "  focusKept: fakeDoc.activeElement === tabsBefore[1],\n"
+        "  detailsKept: body.querySelectorAll('details')[0].open === true\n"
+        "    && !body.querySelectorAll('details')[1].open,\n"
+        "  scrollKept: body.scrollTop === 240,\n"
+        "  bodySkipped: body.children[0] === firstChild,\n"
+        "};\n"
+        "watches[0].wake_count = 99;\n"
+        "await dash.refresh(true);\n"
+        "const changed = {\n"
+        "  tabsSame: [...tabsBox.children].every((b, i) => b === tabsBefore[i]),\n"
+        "  focusKept: fakeDoc.activeElement === tabsBefore[1],\n"
+        "  detailsKept: body.querySelectorAll('details')[0].open === true\n"
+        "    && !body.querySelectorAll('details')[1].open,\n"
+        "  scrollKept: body.scrollTop === 240,\n"
+        "  updated: body.textContent.includes('99 次'),\n"
+        "};\n"
+        "const sel = body.querySelectorAll('.dash-watch-target')[1];\n"
+        "sel.focus();\n"
+        "watches[1].wake_count = 7;\n"
+        "await dash.refresh(true);\n"
+        "const selectFocusKept = Boolean(\n"
+        "  fakeDoc.activeElement?.classList?.contains('dash-watch-target')\n"
+        "  && fakeDoc.activeElement?.dataset?.watchId === 'w2',\n"
+        ");\n"
+        "dash.close();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  unchanged, changed, selectFocusKept,\n"
+        "}));"
+    )
+    assert out["unchanged"] == {
+        "tabsSame": True,
+        "focusKept": True,
+        "detailsKept": True,
+        "scrollKept": True,
+        "bodySkipped": True,
+    }
+    assert out["changed"] == {
+        "tabsSame": True,
+        "focusKept": True,
+        "detailsKept": True,
+        "scrollKept": True,
+        "updated": True,
+    }
+    assert out["selectFocusKept"] is True
+
+
+def test_dashboard_watch_control_surfaces_error_and_locks_across_poll() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "const notices = [];\n"
+        "let controlCalls = 0;\n"
+        "let dashGets = 0;\n"
+        "let failControl = true;\n"
+        "const pendingControls = [];\n"
+        "const watches = [{\n"
+        "  watch_id: 'w1', name: 'Alpha', kind: 'watch', state: 'active',\n"
+        "  wake_count: 1, tokens_used: 100,\n"
+        "}];\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  notify: (m) => notices.push(m),\n"
+        "  api: (url, opt = {}) => {\n"
+        "    if (url === '/api/watches/w1/control') {\n"
+        "      controlCalls++;\n"
+        "      if (failControl) {\n"
+        "        return Promise.resolve({\n"
+        "          ok: false, status: 409,\n"
+        "          json: async () => ({ ok: false, error: '盯盘已在运行中' }),\n"
+        "        });\n"
+        "      }\n"
+        "      return new Promise((res) => {\n"
+        "        pendingControls.push(() => res({\n"
+        "          ok: true, status: 200, json: async () => ({ ok: true }),\n"
+        "        }));\n"
+        "      });\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return Promise.resolve({\n"
+        "        ok: true, status: 200, json: async () => ({ watches }),\n"
+        "      });\n"
+        "    }\n"
+        "    if (url.startsWith('/api/dashboard')) { dashGets++; }\n"
+        "    return Promise.resolve({\n"
+        "      ok: true, status: 200, json: async () => ({ overview: {} }),\n"
+        "    });\n"
+        "  },\n"
+        "});\n"
+        "dash.open('watches');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const runBtn = () => body.querySelectorAll('button')\n"
+        "  .find((b) => b.textContent === '立即跑一轮');\n"
+        "const getsBeforeFail = dashGets;\n"
+        "await runBtn().onclick();\n"
+        "const errEl = body.querySelector('.dash-watch-error');\n"
+        "const errText = errEl ? errEl.textContent : '';\n"
+        "const refreshedOnFail = dashGets > getsBeforeFail;\n"
+        "failControl = false;\n"
+        "const p1 = runBtn().onclick();\n"
+        "watches[0].wake_count = 50;\n"
+        "await dash.refresh(true);\n"
+        "const btnDuringPoll = runBtn();\n"
+        "const disabledDuringPoll = Boolean(btnDuringPoll?.disabled);\n"
+        "void btnDuringPoll.onclick();\n"
+        "const callsWhilePending = controlCalls;\n"
+        "while (pendingControls.length) { pendingControls.shift()(); }\n"
+        "await p1;\n"
+        "const enabledAfter = !runBtn().disabled;\n"
+        "const noDeadBadge = typeof dash.syncPendingBadge === 'undefined';\n"
+        "const noMemQuery = !('memQuery' in dash);\n"
+        "dash.close();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  notices, errText, refreshedOnFail, controlCalls, callsWhilePending,\n"
+        "  disabledDuringPoll, enabledAfter, noDeadBadge, noMemQuery,\n"
+        "}));"
+    )
+    assert any("盯盘已在运行中" in m for m in out["notices"])
+    assert "盯盘已在运行中" in out["errText"]
+    assert out["refreshedOnFail"] is False
+    assert out["callsWhilePending"] == 2
+    assert out["disabledDuringPoll"] is True
+    assert out["enabledAfter"] is True
+    assert out["noDeadBadge"] is True
+    assert out["noMemQuery"] is True
+
+
+def test_dashboard_recovers_from_manual_500_on_next_quiet_poll() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let failDash = false;\n"
+        "const watches = [{\n"
+        "  watch_id: 'w1', name: 'Alpha', kind: 'watch', state: 'active',\n"
+        "  wake_count: 1, tokens_used: 100,\n"
+        "}];\n"
+        "const dashData = { overview: { active_watches: 1 }, usage_daily: [], specialists: [], memory: {} };\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async (url) => {\n"
+        "    if (url.startsWith('/api/dashboard') && failDash) {\n"
+        "      return { ok: false, status: 500, json: async () => ({}) };\n"
+        "    }\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, status: 200, json: async () => ({ watches }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => dashData };\n"
+        "  },\n"
+        "});\n"
+        "dash.open('watches');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const initialOk = Boolean(body.querySelector('.dash-watch-card'));\n"
+        "failDash = true;\n"
+        "await dash.refresh();\n"
+        "const errorShown = body.textContent.includes('看板数据加载失败');\n"
+        "failDash = false;\n"
+        "await dash.refresh(true);\n"
+        "const recoveredCard = Boolean(body.querySelector('.dash-watch-card'));\n"
+        "const errorCleared = !body.textContent.includes('看板数据加载失败');\n"
+        "dash.close();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  initialOk, errorShown, recoveredCard, errorCleared,\n"
+        "}));"
+    )
+    assert out["initialOk"] is True
+    assert out["errorShown"] is True
+    assert out["recoveredCard"] is True
+    assert out["errorCleared"] is True
+
+
+def test_dashboard_quiet_poll_advances_wake_countdown_without_rebuild() -> None:
+    out = _run_node(
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';\n"
+        "let now = new Date('2026-12-12T02:22:00Z').getTime();\n"
+        "Date.now = () => now;\n"
+        "const watches = [{\n"
+        "  watch_id: 'w1', name: 'Alpha', kind: 'watch', state: 'active',\n"
+        "  wake_count: 1, tokens_used: 100,\n"
+        "  next_check_at: '2026-12-12T02:23:00Z',\n"
+        "}];\n"
+        "const dashData = { overview: { active_watches: 1 }, usage_daily: [], specialists: [], memory: {} };\n"
+        "const dash = new DashboardController(fakeDoc, {\n"
+        "  isMobile: () => false,\n"
+        "  api: async (url) => {\n"
+        "    if (url === '/api/watches') {\n"
+        "      return { ok: true, status: 200, json: async () => ({ watches }) };\n"
+        "    }\n"
+        "    return { ok: true, status: 200, json: async () => dashData };\n"
+        "  },\n"
+        "});\n"
+        "dash.open('watches');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "const body = fakeDoc.getElementById('dashboardBody');\n"
+        "const tabsBefore = [...fakeDoc.getElementById('dashTabs').children];\n"
+        "tabsBefore[1].focus();\n"
+        "body.scrollTop = 180;\n"
+        "body.querySelectorAll('details')[0].open = true;\n"
+        "const metaBefore = body.querySelector('.dash-watch-meta').children[2].textContent;\n"
+        "now += 70000;\n"
+        "await dash.refresh(true);\n"
+        "const metaAfter = body.querySelector('.dash-watch-meta').children[2].textContent;\n"
+        "const keptState = body.scrollTop === 180\n"
+        "  && body.querySelectorAll('details')[0].open === true\n"
+        "  && fakeDoc.activeElement === tabsBefore[1];\n"
+        "dash.switchTab('overview');\n"
+        "const compactBefore = body.querySelector('.dash-compact-sub').textContent;\n"
+        "watches[0].next_check_at = '2026-12-12T02:25:00Z';\n"
+        "now = new Date('2026-12-12T02:24:00Z').getTime();\n"
+        "await dash.refresh(true);\n"
+        "const compactMid = body.querySelector('.dash-compact-sub').textContent;\n"
+        "now += 70000;\n"
+        "await dash.refresh(true);\n"
+        "const compactAfter = body.querySelector('.dash-compact-sub').textContent;\n"
+        "dash.close();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  metaBefore, metaAfter, keptState, compactBefore, compactMid, compactAfter,\n"
+        "}));"
+    )
+    assert out["metaBefore"].startswith("1 分钟后")
+    assert out["metaAfter"] == "刚刚到点"
+    assert out["keptState"] is True
+    assert "刚刚到点" in out["compactBefore"]
+    assert "1 分钟后" in out["compactMid"]
+    assert out["compactAfter"].endswith("刚刚到点")
+
+
+@pytest.mark.skipif(chromium_bin() is None, reason="chromium missing")
+async def test_dashboard_focus_refresh_debounce_clear_real_chromium(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+
+    import websockets
+
+    base, token, serve_task, server, ledger = await _seed_visual_stack(tmp_path / "focus")
+    for name in ("Alpha", "Beta"):
+        await ledger.create_watch(owner_thread_key="web:o", name=name, goal="g", state="sleeping")
+    chrome, browser_ws = await asyncio.to_thread(spawn_chromium, tmp_path / "chrome")
+    dbg_http = "http://" + browser_ws.split("://", 1)[1].split("/", 1)[0]
+    try:
+        ws_url = ""
+        async with httpx.AsyncClient(trust_env=False) as hc:
+            targets = (await hc.get(f"{dbg_http}/json/list")).json()
+            page = next((t for t in targets if t.get("type") == "page"), None)
+            if page:
+                ws_url = page["webSocketDebuggerUrl"]
+        assert ws_url
+        host_port = base.split("://", 1)[1]
+        host = host_port.split(":")[0]
+        async with websockets.connect(ws_url, max_size=16_000_000) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd("Runtime.enable")
+            await cdp.cmd(
+                "Network.setCookie",
+                {"name": "nika_session", "value": token, "domain": host, "path": "/"},
+            )
+            await cdp.cmd(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+            )
+            await cdp.cmd("Page.navigate", {"url": base + "/"})
+            await cdp.wait_for("!document.getElementById('appView').classList.contains('hidden')")
+            await cdp.eval("document.getElementById('dashboardBtn').click()")
+            await cdp.wait_for("Boolean(document.querySelector('#dashboardBody .dash-card-link'))")
+            # 1. Focus a [data-focus-key] element and click refresh (full reload),
+            #    then quiet poll. NodeList has no .find() in real Chromium.
+            focus_probe = await cdp.eval(
+                "(async () => {"
+                "const btn = document.querySelector('#dashboardBody [data-focus-key]');"
+                "const key = btn?.dataset?.focusKey || '';"
+                "btn?.focus();"
+                "document.getElementById('dashRefreshBtn').click();"
+                "await new Promise((r) => setTimeout(r, 350));"
+                "const status = document.getElementById('dashboardBody').textContent || '';"
+                "const focusedAfterRefresh = document.activeElement?.dataset?.focusKey || '';"
+                "btn?.focus();"
+                "window.dispatchEvent(new Event('focus'));"
+                "await new Promise((r) => setTimeout(r, 100));"
+                "const focusedAfterPoll = document.activeElement?.dataset?.focusKey || '';"
+                "return { key, focusedAfterRefresh, focusedAfterPoll,"
+                "  loadFailed: status.includes('看板数据加载失败') };"
+                "})()"
+            )
+            assert focus_probe["key"], focus_probe
+            assert focus_probe["loadFailed"] is False, focus_probe
+            assert focus_probe["focusedAfterRefresh"] == focus_probe["key"], focus_probe
+            assert focus_probe["focusedAfterPoll"] == focus_probe["key"], focus_probe
+
+            # 2. Switch to watches, type into search, click clear within 200ms:
+            #    stale debounce must not resurrect the cleared query.
+            debounce_probe = await cdp.eval(
+                "(async () => {"
+                "[...document.querySelectorAll('#dashTabs .dash-tab')].find((b) => b.textContent.trim() === '自动化').click();"
+                "await new Promise((r) => setTimeout(r, 100));"
+                "const s = document.querySelector('#dashboardBody .dash-filter-search');"
+                "s.focus();"
+                "s.value = 'Alpha';"
+                "s.dispatchEvent(new Event('input', { bubbles: true }));"
+                "await new Promise((r) => setTimeout(r, 250));"
+                "const qApplied = s.value;"
+                "const activeHidden = !document.querySelector('#dashboardBody .dash-watch-grid').textContent.includes('Beta');"
+                "s.value = 'Beta';"
+                "s.dispatchEvent(new Event('input', { bubbles: true }));"
+                "document.querySelector('#dashboardBody .dash-filter-bar .hidden, #dashboardBody .dash-filter-bar button:not(.hidden)') && [...document.querySelectorAll('#dashboardBody .dash-filter-bar button')].find((b) => b.textContent.includes('清空筛选')).click();"
+                "await new Promise((r) => setTimeout(r, 300));"
+                "const sAfter = document.querySelector('#dashboardBody .dash-filter-search');"
+                "const liveClear = [...document.querySelectorAll('#dashboardBody .dash-filter-bar button')].find((b) => b.textContent.includes('清空筛选'));"
+                "return { qApplied, activeHidden, clearHidden: liveClear.classList.contains('hidden'),"
+                "  domAfterClear: sAfter.value,"
+                "  alphaShown: document.querySelector('#dashboardBody .dash-watch-grid').textContent.includes('Alpha') };"
+                "})()"
+            )
+            assert debounce_probe == {
+                "qApplied": "Alpha",
+                "activeHidden": True,
+                "clearHidden": True,
+                "domAfterClear": "",
+                "alphaShown": True,
+            }, debounce_probe
+            assert cdp.exceptions == [], cdp.exceptions
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serve_task, timeout=5)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(chrome.pid, signal.SIGKILL)
+        await asyncio.to_thread(chrome.wait, 5)
+        await ledger.close()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -439,19 +439,20 @@ async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
                 usage["series"][0]["by_specialist"]["coder"]["tokens"] == 1500
             )
 
-            # Seed a row at 01:30 UTC today: in UTC-4 it belongs to yesterday
-            # 21:30, whereas UTC day_utc / hardcoded UTC+8 day_local say today.
-            from datetime import timedelta
-
-            now_utc = datetime.now(UTC)
-            early_utc = now_utc.replace(
-                hour=1, minute=30, second=0, microsecond=0
+            # Seed a row at 01:30 UTC yesterday: in UTC-4 it belongs to the day
+            # before yesterday 21:30, whereas UTC day_utc / hardcoded UTC+8
+            # day_local say yesterday. Anchoring to yesterday keeps both local
+            # dates strictly inside the trailing 14-day summary window even when
+            # the test runs at UTC 00:00-04:00 (when UTC-4 is still yesterday).
+            seed_day = datetime.now(UTC).date() - timedelta(days=1)
+            early_utc = datetime(
+                seed_day.year, seed_day.month, seed_day.day, 1, 30, tzinfo=UTC
             )
-            ny_yesterday = (
+            seed_day_ny = (
                 (early_utc + timedelta(minutes=-240)).date().isoformat()
             )
-            utc_today = early_utc.date().isoformat()
-            assert ny_yesterday != utc_today
+            seed_day_utc = early_utc.date().isoformat()
+            assert seed_day_ny != seed_day_utc
 
             def _seed_recent(conn: sqlite3.Connection) -> None:
                 conn.execute(
@@ -459,7 +460,7 @@ async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
                     "provider_name, model_id, input_tokens, output_tokens, "
                     "cached_tokens, est_cost_usd, created_at) "
                     "VALUES (?, ?, 'main', 'prov', 'm1', 777, 0, 0, 0.0, ?)",
-                    (utc_today, utc_today, early_utc.isoformat()),
+                    (seed_day_utc, seed_day_utc, early_utc.isoformat()),
                 )
 
             await ledger._run_write(_seed_recent)
@@ -470,12 +471,30 @@ async def test_usage_bucketing_and_tasks_fields_consistent_in_non_plus8_tz(
                 )
             ).json()
             by_day = {d["day"]: d for d in summary["usage_daily"]}
-            assert by_day[ny_yesterday]["input_tokens"] == 777, summary[
+            assert by_day[seed_day_ny]["input_tokens"] == 777, summary[
                 "usage_daily"
             ]
-            assert by_day[utc_today]["input_tokens"] == 0, summary[
+            assert by_day[seed_day_utc]["input_tokens"] == 0, summary[
                 "usage_daily"
             ]
+
+            # Also pin the UTC 00:15 boundary (UTC-4 is still yesterday).
+            midnight_utc = datetime.combine(
+                datetime.now(UTC).date(), datetime.min.time(), tzinfo=UTC
+            ) + timedelta(minutes=15)
+            midnight_summary = await ledger._read_fast(
+                lambda conn: http_dashboard._build_summary_payload(
+                    conn,
+                    now_utc=midnight_utc,
+                    tz_offset_min=-240,
+                    daily_warn_usd=0.0,
+                )
+            )
+            midnight_by_day = {
+                d["day"]: d for d in midnight_summary["usage_daily"]
+            }
+            assert midnight_by_day[seed_day_ny]["input_tokens"] == 777
+            assert midnight_by_day[seed_day_utc]["input_tokens"] == 0
 
             tasks = (
                 await client.get(

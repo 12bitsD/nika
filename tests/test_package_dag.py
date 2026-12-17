@@ -31,6 +31,7 @@ ALLOWED_ROOT_PY_FILES = frozenset(
         "model_catalog.py",
         "model_routes.py",
         "im_settings.py",
+        "outbox_policy.py",
     }
 )
 

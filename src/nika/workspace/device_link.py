@@ -11,8 +11,10 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import re
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -29,11 +31,23 @@ from nextloop import (
 )
 
 from nika.config import DeviceLinkConfig
+from nika.contracts import DEVICE_NAME_RE
 from nika.core.tool_actions import ActionSchema, ActionSpec
 from nika.core.tools import NikaToolRuntime, read_only_refiner
+from nika.error_view import redact_display_text
 from nika.proc import BoundedProcessResult, run_bounded_process
 
-DEVICE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
+_URL_USERINFO_RE = re.compile(r"://[^/\s:@]+:[^@\s/]+@")
+
+
+def _redact_dl_error(text: str, *, limit: int = 200) -> str:
+    """Redact URL userinfo credentials and tokens before surfacing dl errors."""
+    scrubbed = _URL_USERINFO_RE.sub("://[REDACTED]@", text)
+    return redact_display_text(scrubbed)[:limit]
+
+
+DEVICE_CATALOG_CACHE_SECONDS = 3.0
+DEVICE_LS_TIMEOUT_SECONDS = 2.5
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 DEFAULT_TRANSFER_WAIT_SECONDS = 120.0
 MAX_TRANSFER_WAIT_SECONDS = 600.0
@@ -121,7 +135,7 @@ def _decode_dl_result(
         return Completed(f"dl {action} cancelled", is_error=True)
     if res.returncode != 0:
         detail = (res.stdout + res.stderr).strip() or f"exit {res.returncode}"
-        return Completed(detail, is_error=True)
+        return Completed(_redact_dl_error(detail, limit=4000), is_error=True)
     return Completed(res.stdout if res.stdout else f"dl {action} ok")
 
 
@@ -134,10 +148,12 @@ class DeviceLinkRunner:
         *,
         env: Mapping[str, str] | None = None,
         run_process: _ProcessRunner = run_bounded_process,
+        binary_available: bool = True,
     ) -> None:
         self._config = config
         self._env = dict(env) if env is not None else {}
         self._run = run_process
+        self._binary_available = binary_available
 
     def _controller_flags(self) -> list[str]:
         argv = ["--hub", self._config.hub_url]
@@ -170,6 +186,12 @@ class DeviceLinkRunner:
         cancel: asyncio.Event | None = None,
     ) -> BoundedProcessResult:
         """Run `dl <command> [controller-flags] <args>` with scoped token."""
+        if not self._binary_available:
+            return BoundedProcessResult(
+                returncode=127,
+                stdout="",
+                stderr=f"dl binary not found: {self._config.binary}",
+            )
         return await self._run(
             [self._config.binary, *command, *self._controller_flags(), *args],
             env=self._subprocess_env(),
@@ -195,9 +217,7 @@ class DeviceLinkRunner:
             args.extend(["--cwd", req.cwd])
         args.extend([device, "--", req.command])
         budget = 30.0 if req.detach else hub_wait + _LOCAL_GRACE_SECONDS
-        res = await self.run(
-            ["exec"], args, max_seconds=budget, cancel=cancel
-        )
+        res = await self.run(["exec"], args, max_seconds=budget, cancel=cancel)
         if res.cancelled:
             return Cancelled(
                 settled=True,
@@ -513,9 +533,7 @@ def register_device_link_tools(
 ) -> None:
     """Register the `device_link` node & job management tool."""
 
-    async def _handle(
-        args: Mapping[str, Any], ctx: ToolContext
-    ) -> ToolOutcome:
+    async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutcome:
         action = str(args["action"])
         command, rest = _device_link_argv(args)
         res = await runner.run(
@@ -536,9 +554,7 @@ def register_device_transfer_tools(
 ) -> None:
     """Register the `device_transfer` <=500MB file transfer tool."""
 
-    async def _handle(
-        args: Mapping[str, Any], ctx: ToolContext
-    ) -> ToolOutcome:
+    async def _handle(args: Mapping[str, Any], ctx: ToolContext) -> ToolOutcome:
         action = str(args["action"])
         command, rest, wait = _device_transfer_argv(args)
         budget = 30.0 if action != "cp" else wait + _LOCAL_GRACE_SECONDS
@@ -553,3 +569,126 @@ def register_device_transfer_tools(
         refiner=_read_only_refiner(_TRANSFER_READ_ACTIONS),
         actions=DEVICE_TRANSFER_ACTION_SCHEMA,
     )
+
+
+class DeviceDirectory:
+    """Singleflight, short-TTL Device Link catalog for HTTP and ingress."""
+
+    def __init__(self, runner: DeviceLinkRunner | None) -> None:
+        self._runner = runner
+        self._lock = asyncio.Lock()
+        self._cached: dict[str, Any] | None = None
+        self._cached_at = 0.0
+
+    async def list_devices(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if self._cached is not None and (
+            now - self._cached_at < DEVICE_CATALOG_CACHE_SECONDS
+        ):
+            return self._cached
+        async with self._lock:
+            now = time.monotonic()
+            if self._cached is not None and (
+                now - self._cached_at < DEVICE_CATALOG_CACHE_SECONDS
+            ):
+                return self._cached
+            payload = await self._fetch()
+            self._cached = payload
+            self._cached_at = now
+            return payload
+
+    async def _fetch(self) -> dict[str, Any]:
+        local: dict[str, Any] = {
+            "name": "local",
+            "label": "本机",
+            "online": True,
+            "status": "alive",
+        }
+        if self._runner is None:
+            return {
+                "available": False,
+                "degraded": True,
+                "error": "device_link_not_configured",
+                "devices": [local],
+            }
+        try:
+            res = await asyncio.wait_for(
+                self._runner.run(
+                    ("ls",), ("--json",), max_seconds=DEVICE_LS_TIMEOUT_SECONDS
+                ),
+                timeout=DEVICE_LS_TIMEOUT_SECONDS + 0.2,
+            )
+        except Exception as exc:
+            return {
+                "available": False,
+                "degraded": True,
+                "error": _redact_dl_error(f"{type(exc).__name__}: {exc}"),
+                "devices": [local],
+            }
+        if res.timed_out or res.cancelled or res.returncode != 0:
+            reason = (
+                "dl ls timed out"
+                if res.timed_out
+                else (res.stderr.strip() or f"dl ls exited {res.returncode}")
+            )
+            return {
+                "available": False,
+                "degraded": True,
+                "error": _redact_dl_error(reason),
+                "devices": [local],
+            }
+        try:
+            parsed: Any = json.loads(res.stdout)
+        except (json.JSONDecodeError, ValueError):
+            return {
+                "available": False,
+                "degraded": True,
+                "error": "dl ls returned invalid JSON",
+                "devices": [local],
+            }
+        if isinstance(parsed, Mapping):
+            parsed = parsed.get("devices")
+        if not isinstance(parsed, list):
+            return {
+                "available": False,
+                "degraded": True,
+                "error": "dl ls returned unexpected payload",
+                "devices": [local],
+            }
+        devices: list[dict[str, Any]] = [local]
+        seen = {"local"}
+        for item in parsed:
+            if not isinstance(item, Mapping):
+                continue
+            name = str(item.get("name") or "").strip()
+            if (
+                name in seen
+                or not DEVICE_NAME_RE.fullmatch(name)
+                or name.startswith("-")
+            ):
+                continue
+            seen.add(name)
+            status = str(item.get("status") or "unknown")
+            entry: dict[str, Any] = {
+                "name": name,
+                "label": str(item.get("label") or name),
+                "online": status == "alive",
+                "status": status,
+            }
+            for key in ("os", "arch", "last_seen"):
+                if item.get(key) is not None:
+                    entry[key] = item[key]
+            devices.append(entry)
+        return {"available": True, "degraded": False, "devices": devices}
+
+    async def check_remote(self, device: str) -> str | None:
+        """Return an error code when a remote device cannot accept work."""
+        if device == "local":
+            return None
+        payload = await self.list_devices()
+        if not payload.get("available"):
+            return "device_unavailable"
+        for entry in payload.get("devices", ()):
+            if entry.get("name") == device:
+                return None if entry.get("online") else "device_offline"
+        return "unknown_device"
