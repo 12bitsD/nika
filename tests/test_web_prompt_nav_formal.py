@@ -1727,8 +1727,8 @@ def _wave_r4(tmp_path: Path) -> None:
     mut_z4 = _copy_static(tmp_path / "mut_z4")
     _replace_once(
         mut_z4 / "turns.js",
-        "    if (this.replaying && view && !view.claimSteerLine(p.text, true)) {",
-        "    if (false) {",
+        "    if (this.replaying && view) {\n      const pendingSteer = Number(view.steerBalance?.get(p.text)) || 0;",
+        "    if (false) {\n      const pendingSteer = Number(view.steerBalance?.get(p.text)) || 0;",
     )
     # Mutant Z5: loadTurns ignores view.lastSeq when applying snapshot turn status.
     mut_z5 = _copy_static(tmp_path / "mut_z5")
