@@ -129,7 +129,7 @@ class _TestHarness:
 
     async def close(self) -> None:
         await self.scheduler.close()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -204,9 +204,7 @@ class _RoutingTestProvider:
             return ModelResponse(
                 content="coder done", finish_reason=FinishReason.STOP
             )
-        if any(
-            "[coder report:" in (m.content or "") for m in request.messages
-        ):
+        if any("[coder report:" in (m.content or "") for m in request.messages):
             return ModelResponse(
                 content="all done", finish_reason=FinishReason.STOP
             )
@@ -920,7 +918,7 @@ class _PocketTestHarness:
     async def close(self) -> None:
         await self.sched.close()
         await self.client.aclose()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -1241,9 +1239,7 @@ async def test_pocket_webhook_silent_boundary_and_409_expiry(
         assert len(h.tx.created_cards) == 0
         await _send_pocket_webhook(h, "del_exp", "cbk_2", "整理昨日待办")
         assert len(h.tx.created_cards) == 0
-        await _send_pocket_webhook(
-            h, "del_alert", "cbk_3", "LOCK_ERR check"
-        )
+        await _send_pocket_webhook(h, "del_alert", "cbk_3", "LOCK_ERR check")
         assert len(h.tx.created_cards) == 1
     finally:
         await h.close()
@@ -1778,9 +1774,7 @@ async def test_production_runtime_covers_packs_skills_and_invokes_tools(
             "work": WikiRepoConfig(name="work", root_path=work),
             "personal": WikiRepoConfig(name="personal", root_path=personal),
         },
-        workspace=WorkspaceConfig(
-            roots=(workspace,), scratch_root=scratch
-        ),
+        workspace=WorkspaceConfig(roots=(workspace,), scratch_root=scratch),
     )
     ledger = NikaLedger(cfg.runtime.db_path)
     store = SQLiteEventStore(str(cfg.runtime.db_path))
@@ -2003,9 +1997,7 @@ async def test_single_or_custom_wiki_root_registers_wiki_tool(
                 store=store,
                 ledger=ledger,
                 wiki_registry=WikiRegistry(cfg.wikis),
-                extension_engine=FilesystemExtensionEngine(
-                    tmp_path / "ext"
-                ),
+                extension_engine=FilesystemExtensionEngine(tmp_path / "ext"),
                 env={},
                 callback_http=client,
                 lark_cli_available=False,
@@ -2203,4 +2195,3 @@ async def test_wiki_and_feishu_doc_emit_soft_doc_lint_notice(
     )
     assert clean_doc.is_error is False
     assert "[doc_lint:" not in clean_doc.content
-

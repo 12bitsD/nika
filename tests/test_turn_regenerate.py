@@ -75,7 +75,7 @@ class _Stack:
 
     async def close(self) -> None:
         await self.sched.close()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -1615,9 +1615,7 @@ async def test_task_detail_returns_full_redacted_prompt_beyond_64kb(
 
             # History list preview remains bounded for performance.
             hist = await client.get(f"/api/threads/{tk}/history?compact=0")
-            turn = next(
-                t for t in hist.json()["turns"] if t["task_id"] == t1
-            )
+            turn = next(t for t in hist.json()["turns"] if t["task_id"] == t1)
             assert turn["prompt_truncated"] is True
             assert len(turn["prompt"]) < 3000
     finally:
@@ -1787,7 +1785,6 @@ async def test_commit_regenerate_rejects_source_events_appended_after_snapshot(
         await stack.close()
 
 
-
 async def test_regenerate_idempotent_replay_allowed_when_source_later_busy(
     tmp_path: Path,
 ) -> None:
@@ -1807,7 +1804,10 @@ async def test_regenerate_idempotent_replay_allowed_when_source_later_busy(
             ]
             first = await client.post(
                 f"/api/threads/{tk}/regenerate",
-                json={"task_id": top[0].task_id, "idempotency_key": "replay-b1"},
+                json={
+                    "task_id": top[0].task_id,
+                    "idempotency_key": "replay-b1",
+                },
             )
             assert first.status_code == 200
             await stack.sched.drain()
@@ -1838,12 +1838,13 @@ async def test_regenerate_idempotent_replay_allowed_when_source_later_busy(
             assert later
             replay = await client.post(
                 f"/api/threads/{tk}/regenerate",
-                json={"task_id": top[0].task_id, "idempotency_key": "replay-b1"},
+                json={
+                    "task_id": top[0].task_id,
+                    "idempotency_key": "replay-b1",
+                },
             )
             assert replay.status_code == 200
-            assert (
-                replay.json()["thread_key"] == first.json()["thread_key"]
-            )
+            assert replay.json()["thread_key"] == first.json()["thread_key"]
     finally:
         await stack.close()
 

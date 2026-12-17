@@ -3105,3 +3105,105 @@ async def test_inflight_snapshot_does_not_miss_committed_batch_rejection(
     finally:
         resume.set()
         await store.close()
+
+
+# 13. Round-10 final review: unowned orphan whose content is itself
+# INTERRUPTED_TOOL_RESULT must not permanently break strict idempotency.
+@pytest.mark.parametrize("op_mode", ["with_op", "raw_origin"])
+async def test_compacted_orphan_interrupted_body_is_strictly_idempotent(
+    tmp_path: Path, op_mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_orphan_interrupt_{op_mode}"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / f"orphan_{op_mode}.db")), reg
+    )
+    try:
+        orphan_meta: dict[str, Any] = (
+            {"operation_id": "op_1_0"}
+            if op_mode == "with_op"
+            else {"origin_turn": 1, "origin_step": 2}
+        )
+        evs = [
+            NewEvent(
+                EventType.COMPACTION,
+                1,
+                1,
+                surface_op=SurfaceOp.EPOCH,
+                payload={"summary": "turn 1 compacted"},
+            ),
+            NewEvent(
+                EventType.USER_MESSAGE,
+                2,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": "in_2",
+                    "message": {"role": "user", "content": "q2"},
+                },
+            ),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                2,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_2_0",
+                            }
+                        ],
+                    },
+                },
+            ),
+            NewEvent(
+                EventType.TOOL_RESULT,
+                2,
+                3,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "call_0",
+                    **orphan_meta,
+                    "message": {
+                        "role": "tool",
+                        "content": INTERRUPTED_TOOL_RESULT,
+                        "name": "read",
+                        "tool_call_id": "call_0",
+                    },
+                    "outcome": {"kind": "skipped", "reason": "late"},
+                },
+            ),
+        ]
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        caplog.set_level(logging.WARNING)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        assert [m.content for m in out if m.role == "tool"] == [
+            INTERRUPTED_TOOL_RESULT
+        ]
+        caplog.clear()
+        out2 = pair_with_provenance(sid, out, registry=reg)
+        assert out2 is out
+        req = CandidateRequest(
+            session_id=sid, turn=3, step=1, messages=out, tools=()
+        )
+        import nika.core.tool_provenance as tp_mod
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(tp_mod, "TOOL_PROVENANCE", reg)
+            adapted = models_mod._with_paired_tool_responses(req)
+        assert adapted is req
+        assert caplog.records == []
+    finally:
+        await store.close()

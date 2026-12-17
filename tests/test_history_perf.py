@@ -127,9 +127,7 @@ async def test_history_compacts_losslessly_and_windows_recent_turns(
     ledger = NikaLedger(tmp_path / "hist_perf.db")
     bus = OutputEventBus(ledger)
     try:
-        raw_count = await _seed_busy_thread(
-            ledger, bus, turns=50, steps=60
-        )
+        raw_count = await _seed_busy_thread(ledger, bus, turns=50, steps=60)
         app = _make_app(ledger, bus)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -149,9 +147,7 @@ async def test_history_compacts_losslessly_and_windows_recent_turns(
                     "/api/threads/web:perf/history?turn_limit=0&compact=0"
                 )
             ).json()
-            win = (
-                await client.get("/api/threads/web:perf/history")
-            ).json()
+            win = (await client.get("/api/threads/web:perf/history")).json()
 
             assert win["total_turns"] == 50
             assert win["has_more_turns"] is True
@@ -316,7 +312,7 @@ async def test_session_ctl_recent_loads_only_requested_sessions(
         assert "web:r_24" in out.content
         assert counter["calls"] <= 5
     finally:
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -366,8 +362,7 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
             await ledger.set_task_status(tid, TaskStatus.DONE)
             third = (await client.get("/api/threads/web:perf/history")).json()
             assert any(
-                e["task_id"] == tid
-                and e["payload"].get("step") == 99
+                e["task_id"] == tid and e["payload"].get("step") == 99
                 for e in third["events"]
             )
     finally:

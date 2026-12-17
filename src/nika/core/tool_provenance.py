@@ -923,10 +923,14 @@ class _Pairing:
             not m.name or m.name == slot.name
         )
 
-    def _bind_indexed(self, provenance: dict[int, str]) -> None:
+    def _bind_provenance(self, provenance: dict[int, str]) -> set[int]:
+        unslotted: set[int] = set()
         for j, key in provenance.items():
             slot = self.slots.get(key)
-            if slot is None or slot.result_idx is not None:
+            if slot is None:
+                unslotted.add(j)
+                continue
+            if slot.result_idx is not None:
                 continue
             if key.startswith("coord:") and not self._coord_compatible(
                 self.messages[j], slot
@@ -934,16 +938,29 @@ class _Pairing:
                 continue
             slot.result_idx = j
             self.bound.add(j)
-        # Only exact op: keys or proven-compacted raw: origins are treated as
-        # orphans/duplicates when unbound; coord: fallbacks and store-unmatched
-        # messages fall back to local pairing rather than dropping real output.
+        return unslotted
+
+    @staticmethod
+    def _skip_orphan(
+        j: int, m: Message, provenance: dict[int, str], unslotted: set[int]
+    ) -> bool:
+        # A synthesized [interrupted] placeholder can share its fingerprint
+        # with a compacted orphan entry; let it claim its own adjacent slot
+        # (never _bind_late) so f(f(M)) stays identical.
+        if j in unslotted and m.content == INTERRUPTED_TOOL_RESULT:
+            return False
+        return provenance.get(j, "").startswith(("op:", "raw:"))
+
+    def _bind_indexed(self, provenance: dict[int, str]) -> None:
+        unslotted = self._bind_provenance(provenance)
         adj_keys: list[str] | None = None
         for j, m in enumerate(self.messages):
             if m.role != _ROLE_TOOL:
                 adj_keys = self.asst_keys.get(j)
                 continue
-            key = provenance.get(j, "")
-            if j in self.bound or key.startswith(("op:", "raw:")):
+            if j in self.bound or self._skip_orphan(
+                j, m, provenance, unslotted
+            ):
                 continue
             self._bind_unindexed(m, j, adj_keys)
 

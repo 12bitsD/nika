@@ -255,9 +255,7 @@ async def test_r05_idle_or_stale_card_action_surfaces_notice(
             {
                 "event": {
                     "operator": {"open_id": "ou_owner"},
-                    "action": {
-                        "value": {"action": "stop", "thread_key": tk}
-                    },
+                    "action": {"value": {"action": "stop", "thread_key": tk}},
                 }
             }
         )
@@ -604,9 +602,7 @@ def test_r17_r18_r19_step_tracker_traces_pacing_and_snapshot() -> None:
     from nika.core.progress import StepTracker, summarize_tool_args
 
     cmd = "pytest tests/test_im_ux_spec.py -q"
-    assert (
-        summarize_tool_args("bash", f'{{"command": "{cmd}"}}') == f"`{cmd}`"
-    )
+    assert summarize_tool_args("bash", f'{{"command": "{cmd}"}}') == f"`{cmd}`"
     tracker = StepTracker()
     tracker.feed(
         _preview(
@@ -838,9 +834,7 @@ async def test_r25_r26_shared_card_board_keeps_parent_and_child_steps() -> None:
     card = LiveStatusCardSession(
         transport=tx, channel_id="oc_r25", thread_key="feishu:dm:oc_r25"
     )
-    main_bridge = PreviewProgressBridge(
-        card, label="main", session_id="s_main"
-    )
+    main_bridge = PreviewProgressBridge(card, label="main", session_id="s_main")
     main_bridge.publish(
         _preview(
             PreviewKind.DELTA,
@@ -902,9 +896,7 @@ async def test_r31_web_attachments_are_formatted_into_prompt(
 
     store = AttachmentStore(tmp_path / "atts")
     ref = store.save_bytes("web:t1", "error.log", "text/plain", b"boom")
-    env = _web_envelope(
-        tk="web:t1", text="分析下报错", refs=(ref,), payload={}
-    )
+    env = _web_envelope(tk="web:t1", text="分析下报错", refs=(ref,), payload={})
     assert "[Attachments]" in env.prompt
     assert "error.log" in env.prompt
     assert f"path={ref.local_path}" in env.prompt
@@ -1473,7 +1465,9 @@ def test_r61_r62_r63_r64_feishu_markdown_adapter_and_chunking() -> None:
     assert "| --- |" not in adapted.body
     assert "方案" in adapted.body and "延迟" in adapted.body
 
-    html_in = "第一行<br>第二行<details><summary>更多细节</summary>里面的话</details>"
+    html_in = (
+        "第一行<br>第二行<details><summary>更多细节</summary>里面的话</details>"
+    )
     cleaned = adapt_feishu_markdown(html_in).body
     assert "<br>" not in cleaned and "<details>" not in cleaned
     assert "第一行\n第二行" in cleaned
@@ -1653,7 +1647,9 @@ def test_r81_r82_error_humanization_and_secret_redaction() -> None:
     from nika.error_view import humanize_error, redact_error_text
 
     fake_key = "sk-" + "FAKEKEY123456789"
-    raw = f"ProviderError: HTTP 401 invalid api_key={fake_key} Bearer tok_xyz123"
+    raw = (
+        f"ProviderError: HTTP 401 invalid api_key={fake_key} Bearer tok_xyz123"
+    )
     msg, detail = humanize_error(raw)
     assert "凭证" in msg
     assert fake_key not in detail and "tok_xyz" not in detail
@@ -1668,7 +1664,8 @@ def test_r81_r82_error_humanization_and_secret_redaction() -> None:
 
 
 async def test_r83_r89_stop_is_not_error_and_failure_has_retry(
-    tmp_path: Path, monkeypatch: Any,
+    tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """R83/R89: 主动停止不再发 ERROR 卡；失败卡片人话化并带「重试」按钮。"""
     from nextloop import TurnOutcome, TurnStatus
@@ -1934,7 +1931,9 @@ async def test_final_c1_vision_preserves_tools_history_and_tool_response(
                 tool_call_id="call_1",
                 name="read",
             ),
-            Message(role="user", content=f"修一下\n\n[Attachments]\n{att_line}"),
+            Message(
+                role="user", content=f"修一下\n\n[Attachments]\n{att_line}"
+            ),
         ),
         tools=(spec,),
     )
@@ -1990,7 +1989,9 @@ async def test_final_c2_cli_real_schema_text_post_media_and_reply(
     class _RawTx(RecordedFeishuTransport):
         async def get_message_raw(self, message_id: str) -> dict[str, Any]:
             if message_id == "om_post":
-                post_body = {"content": [[{"tag": "text", "text": "富文本正文"}]]}
+                post_body = {
+                    "content": [[{"tag": "text", "text": "富文本正文"}]]
+                }
                 return {
                     "message_id": "om_post",
                     "chat_id": "oc_1",
@@ -2073,7 +2074,9 @@ def test_final_c3_card2_form_names_caption_footer_and_utf8_budget() -> None:
 
     cjk_card = build_cardkit2_payload(
         "正文",
-        steps=["步骤：读取配置文件并检查缓存前缀稳定性……" * 12 for _ in range(40)],
+        steps=[
+            "步骤：读取配置文件并检查缓存前缀稳定性……" * 12 for _ in range(40)
+        ],
         panels=[("长代码", "中文注释行\n" * 4000)],
         thread_key="tk",
     )
@@ -2130,9 +2133,7 @@ async def test_final_i1_sync_keeps_steps_footer_clears_notes() -> None:
     )
     assert tx.last_footer == "🐾 1.0s"
 
-    await listener.handle_event(
-        _sync_event(tk, "stopped", source="web", seq=2)
-    )
+    await listener.handle_event(_sync_event(tk, "stopped", source="web", seq=2))
     count_after_stop = len(tx.patched_cards)
     card.last_patch_at = -999.0
     await card.emit_progress("迟到的 running")
@@ -2537,8 +2538,7 @@ async def test_feishu_model_slash_command_and_http_api(
             )
         )
         assert any(
-            "kimi-k3.1-pro" in t and "k28" in t
-            for _, _, t in tx.created_cards
+            "kimi-k3.1-pro" in t and "k28" in t for _, _, t in tx.created_cards
         )
 
         await adapter.handle_event(
@@ -3357,9 +3357,7 @@ async def test_feishu_picker_cards_for_model_and_agent(tmp_path: Path) -> None:
 
     router = RoutingModelProvider(
         models={
-            "fast": ModelEntry(
-                alias="fast", provider="p", model_id="m-fast"
-            ),
+            "fast": ModelEntry(alias="fast", provider="p", model_id="m-fast"),
             "k28": ModelEntry(alias="k28", provider="p", model_id="m-k28"),
         },
         backends={
@@ -3620,7 +3618,7 @@ async def test_control_switch_state_sync_does_not_bind_foreign_task(
     finally:
         release.set()
         await sched.close()
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -3679,9 +3677,7 @@ async def test_model_context_window_roundtrip_and_loop_config_passthrough(
         provider="free_tokens",
         context_window=512_000,
     )
-    catalog_models = {
-        m["alias"]: m for m in router.catalog_info()["models"]
-    }
+    catalog_models = {m["alias"]: m for m in router.catalog_info()["models"]}
     assert catalog_models["big"]["context_window"] == 512_000
 
     child = router.for_specialist("main", "big")
@@ -3711,7 +3707,7 @@ async def test_model_context_window_roundtrip_and_loop_config_passthrough(
         assert loop_cfg.context_window == 512_000
     finally:
         await sched.close()
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -3774,7 +3770,7 @@ async def test_dreaming_digests_memory_without_archiving_idle_threads(
         visible = await bundle.ledger.list_threads()
         assert "web:dream_keep" in {t.thread_key for t in visible}
     finally:
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -3826,7 +3822,7 @@ async def test_unarchive_control_restores_thread_to_default_list(
         assert [t.thread_key for t in restored] == ["web:unarch"]
     finally:
         await sched.close()
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -3909,8 +3905,7 @@ async def test_consult_and_ingress_emit_live_prompt_and_report_events(
         )
         started = [e for e in evs if e.kind == "task_started"]
         assert any(
-            e.specialist == "main"
-            and e.payload.get("prompt") == "帮我看看这篇"
+            e.specialist == "main" and e.payload.get("prompt") == "帮我看看这篇"
             for e in started
         )
         consult_started = [
@@ -3942,7 +3937,7 @@ async def test_consult_and_ingress_emit_live_prompt_and_report_events(
         assert len(consult_turns[0]["prompt"]) <= 1000
     finally:
         await sched.close()
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -4024,7 +4019,7 @@ async def test_dispatch_emits_task_started_with_goal(tmp_path: Path) -> None:
         assert child_started[0].payload["prompt"] == "Review the API contract"
     finally:
         await sched.close()
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -4172,7 +4167,7 @@ async def test_session_ctl_find_inspect_and_rename_by_title(
         )
         assert "上线复盘" in recent.content
     finally:
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -4211,7 +4206,7 @@ async def test_feishu_rename_slash_command(tmp_path: Path) -> None:
         assert empty is not None and "飞书改名" in empty
     finally:
         await sched.close()
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -4221,9 +4216,7 @@ def test_cardkit2_payload_avoids_v1_action_containers() -> None:
 
     def _walk(node: Any) -> list[dict[str, Any]]:
         if isinstance(node, dict):
-            return [node] + [
-                item for v in node.values() for item in _walk(v)
-            ]
+            return [node] + [item for v in node.values() for item in _walk(v)]
         if isinstance(node, list):
             return [item for v in node for item in _walk(v)]
         return []
@@ -4276,7 +4269,9 @@ def test_cardkit2_payload_avoids_v1_action_containers() -> None:
         assert seen == expected_actions
 
 
-async def test_feishu_card_streams_only_final_reply_not_step_narration() -> None:
+async def test_feishu_card_streams_only_final_reply_not_step_narration() -> (
+    None
+):
     """Intermediate assistant deltas between tools must never hit Feishu."""
     from nextloop import PreviewKind
 
@@ -4362,7 +4357,9 @@ async def test_real_card2_callback_envelope_e2e_decide_and_cli(
                 source="feishu_dm",
                 thread_key=tk,
                 prompt="deploy?",
-                reply_target=ReplyTarget(ReplyKind.FEISHU_CARD, "oc_card2_real"),
+                reply_target=ReplyTarget(
+                    ReplyKind.FEISHU_CARD, "oc_card2_real"
+                ),
             )
         )
         assert dec.task is not None

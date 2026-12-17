@@ -1575,3 +1575,100 @@ async def test_all_identical_ok_three_turn_exhaustive(tmp_path: Path) -> None:
         assert all(out[pos + 1].content == "ok" for pos in asst_pos), sid
         reg.evict(sid)
     assert cases == 28
+
+
+async def test_post_epoch_orphan_placeholder_low_entropy_differential(
+    tmp_path: Path,
+) -> None:
+    """Pre-EPOCH orphan recovery markers vs retained turn sharing call_0."""
+    reg = ToolProvenanceRegistry(max_sessions=256)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    hanging = (
+        "[UNCERTAIN_EFFECT_HANGING]\nProcess recovery found a Tool Call "
+        "without a committed result; effects are unknown"
+    )
+    combos = itertools.product(
+        (hanging, INTERRUPTED_TOOL_RESULT, "[skipped]\nInterrupted"),
+        ("with_op", "raw_origin"),
+        ("missing", "sync_ok", "late_ok"),
+    )
+    cases = 0
+    for orphan_body, op_mode, t2_fate in combos:
+        cases += 1
+        sid = f"s_pe_orphan_{cases}"
+        orphan_meta: dict[str, Any] = (
+            {"operation_id": "op_1_0"}
+            if op_mode == "with_op"
+            else {"origin_turn": 1, "origin_step": 2}
+        )
+        evs: list[NewEvent] = [
+            NewEvent(
+                EventType.COMPACTION,
+                1,
+                1,
+                surface_op=SurfaceOp.EPOCH,
+                payload={"summary": "folded t1"},
+            ),
+            _ab_user(2, "q2"),
+            _ab_asst(2, 0, "t2", _ab_op("2", "with_op")),
+            _ab_user(3, "q3"),
+            NewEvent(
+                EventType.TOOL_RESULT,
+                3,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "call_0",
+                    **orphan_meta,
+                    "message": {
+                        "role": "tool",
+                        "content": orphan_body,
+                        "name": "read",
+                        "tool_call_id": "call_0",
+                    },
+                    "outcome": {"kind": "skipped", "content": orphan_body},
+                },
+            ),
+        ]
+        if t2_fate != "missing":
+            commit_turn = 2 if t2_fate == "sync_ok" else 3
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    commit_turn,
+                    3,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "operation_id": "op_2",
+                        "origin_turn": 2,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": "ok",
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": "ok"},
+                    },
+                )
+            )
+        ep, sq, _ = await mem.attach_writer(sid, force=True)
+        await mem.append(sid, ep, sq + 1, evs)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=4,
+        )
+        proj.seed(await mem.load_surface(sid))
+        raw = proj.project(turn=4, step=1).request.messages
+        out = pair_with_provenance(sid, raw, registry=reg)
+        assert pair_with_provenance(sid, out, registry=reg) is out, sid
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 1
+        want = INTERRUPTED_TOOL_RESULT if t2_fate == "missing" else "ok"
+        assert out[asst_pos[0] + 1].content == want, sid
+        reg.evict(sid)
+    assert cases == 18
