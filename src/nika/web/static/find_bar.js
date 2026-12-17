@@ -379,6 +379,81 @@ export class FindBar {
     }
   }
 
+  findDomAnchor(hit) {
+    const feedEl = this.doc.getElementById?.('feed');
+    if (!feedEl?.querySelector) {
+      return null;
+    }
+    const seq = Number(hit?.event_seq);
+    if (Number.isFinite(seq) && seq > 0) {
+      const bySeq = feedEl.querySelector(`[data-event-seq="${seq}"]`);
+      if (bySeq) {
+        return bySeq;
+      }
+    }
+    if (hit?.task_id) {
+      const safeId = String(hit.task_id).replace(/"/g, '\\"');
+      const byTask = feedEl.querySelector(`[data-task-id="${safeId}"]`);
+      if (byTask) {
+        return byTask;
+      }
+    }
+    const turn = Number(hit?.turn);
+    if (Number.isFinite(turn) && turn > 0) {
+      return feedEl.querySelector(`[data-turn="${turn}"]`);
+    }
+    return null;
+  }
+
+  async revealAnchor(hit, query = '') {
+    const q = String(query || '').trim();
+    if (q && hit?.doc_id) {
+      await this.reveal(hit, q);
+      return;
+    }
+    const jseq = ++this.jumpSeq;
+    this.clearHighlights();
+    const view = await this.ensureTurnLoaded(hit, jseq);
+    if (jseq !== this.jumpSeq) {
+      return;
+    }
+    const feed = this.hooks.getFeed();
+    if (feed?.scroller) {
+      feed.scroller.pinned = false;
+    }
+    let target = this.findDomAnchor(hit);
+    if (!target && view) {
+      view.ensureBody?.();
+      target =
+        hit.kind === 'user'
+          ? view.userInputs?.[0]?.el || view.root
+          : view.body || view.root;
+    }
+    if (!target) {
+      return;
+    }
+    this.flash(target);
+    if (typeof target.scrollIntoView === 'function') {
+      const center = () => {
+        if (jseq === this.jumpSeq && target.isConnected !== false) {
+          target.scrollIntoView({ behavior: 'instant', block: 'center' });
+        }
+      };
+      if (feed?.scroller?.runProgrammatic) {
+        feed.scroller.runProgrammatic(center);
+      } else {
+        center();
+      }
+      const raf =
+        this.win?.requestAnimationFrame || globalThis.requestAnimationFrame;
+      raf?.(() => {
+        if (jseq === this.jumpSeq) {
+          center();
+        }
+      });
+    }
+  }
+
   clearHighlights() {
     const marks = this.doc.querySelectorAll('#feed mark.find-hit');
     const parents = new Set();
@@ -444,9 +519,17 @@ export class FindBar {
         return null;
       }
     }
+    if (!hit.task_id) {
+      return this.findDomAnchor(hit)
+        ? { root: this.findDomAnchor(hit) }
+        : null;
+    }
     for (let i = 0; i < MAX_LOAD_EARLIER_PAGES; i += 1) {
       if (feed.turns.has(hit.task_id)) {
         return feed.turns.get(hit.task_id);
+      }
+      if (this.findDomAnchor(hit)) {
+        return { root: this.findDomAnchor(hit) };
       }
       const oldest = feed.oldestTurnId?.();
       if (!oldest || !feed.loadMoreBtn || !nav?.loadEarlier) {

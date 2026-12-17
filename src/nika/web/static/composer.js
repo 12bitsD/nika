@@ -1,10 +1,12 @@
 import {
   canApplySlashOutcome,
   captureSubmitSnapshot,
+  describeSendUi,
   planSlashOutcome,
   shouldClearDraft,
   shouldDedupSubmit,
 } from './composer_state.js';
+import { resolveTargetSendContext } from './controls.js';
 import { ComposerDrafts } from './drafts.js';
 import { icon, setIconText } from './icons.js';
 import { MentionController } from './mentions.js';
@@ -86,18 +88,35 @@ export class ComposerController {
   }
 
   syncSendModeUi() {
+    const target = resolveTargetSendContext(this.doc, {}, this.specialist);
+    const ui = describeSendUi({
+      sendMode: this.sendMode,
+      isRunning: target.isRunning,
+      targetSpecialist: target.targetSpecialist,
+      targetStatus: target.targetStatus,
+    });
     const btn = this.modeToggle;
-    if (!btn) {
-      return;
+    if (btn) {
+      if (btn.textContent !== ui.modeLabel) btn.textContent = ui.modeLabel;
+      if (btn.dataset && btn.dataset.mode !== ui.sendMode) btn.dataset.mode = ui.sendMode;
+      if (btn.getAttribute('aria-pressed') !== ui.modeAriaPressed) {
+        btn.setAttribute('aria-pressed', ui.modeAriaPressed);
+      }
+      btn.classList.toggle('is-queue', ui.isQueue);
+      if (btn.title !== ui.modeTitle) btn.title = ui.modeTitle;
     }
-    const isQueue = this.sendMode === 'queue';
-    btn.textContent = isQueue ? '排队' : '插话';
-    btn.dataset.mode = this.sendMode;
-    btn.setAttribute('aria-pressed', isQueue ? 'true' : 'false');
-    btn.classList.toggle('is-queue', isQueue);
-    const other = isQueue ? '插话' : '排队';
-    btn.title = '当前：' + (isQueue ? '排队（等当前任务收尾执行）' : '插话（立即注入）')
-      + ' · Enter 发送，Cmd/Ctrl+Enter 切换为' + other + '发送';
+    const sendBtn = this.doc.getElementById('sendBtn');
+    if (sendBtn) {
+      if (sendBtn.title !== ui.sendTitle) sendBtn.title = ui.sendTitle;
+      if (sendBtn.getAttribute('aria-label') !== ui.sendAriaLabel) {
+        sendBtn.setAttribute('aria-label', ui.sendAriaLabel);
+      }
+    }
+    const hint = this.doc.getElementById('sendStatusHint');
+    if (hint) {
+      if (hint.textContent !== ui.statusHint) hint.textContent = ui.statusHint;
+      hint.classList.toggle('hidden', !ui.statusHint);
+    }
   }
 
   get specialist() {
@@ -108,6 +127,7 @@ export class ComposerController {
     const role = spec || 'main';
     this.specSel.value = role;
     this.mSpecSel.value = role;
+    this.syncSendModeUi();
   }
 
   _setSelectOptions(sel, items, currentValue) {

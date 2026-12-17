@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
@@ -125,6 +126,7 @@ class TaskRecord:
     waiting_approval_json: str = ""
     workspace: str = ""
     device: str = ""
+    wake_retries: int = 0
 
 
 _CONSULT_Q_PREFIX = "[Peer Review Question]\n"
@@ -466,6 +468,10 @@ def _approval_scope_from_text(text: str) -> str:
     )
 
 
+def _row_int_default(row: sqlite3.Row, key: str) -> int:
+    return int(row[key] or 0) if key in set(row.keys()) else 0
+
+
 def _row_to_task(row: sqlite3.Row) -> TaskRecord:
     keys = set(row.keys())
     rep = row["report_status"]
@@ -510,6 +516,7 @@ def _row_to_task(row: sqlite3.Row) -> TaskRecord:
         ),
         workspace=str(row["workspace"] or "") if "workspace" in keys else "",
         device=str(row["device"] or "") if "device" in keys else "",
+        wake_retries=_row_int_default(row, "wake_retries"),
     )
 
 
@@ -579,6 +586,12 @@ def _row_to_thread_group(row: sqlite3.Row) -> ThreadGroupRecord:
 
 def _row_to_output(row: sqlite3.Row) -> OutputEvent:
     kind: OutputEventKind = row["kind"]
+    raw_payload = json.loads(str(row["payload_json"]))
+    payload = (
+        dict(raw_payload)
+        if isinstance(raw_payload, Mapping)
+        else {"legacy": raw_payload}
+    )
     return OutputEvent(
         seq=int(row["seq"]),
         thread_key=str(row["thread_key"]),
@@ -586,7 +599,7 @@ def _row_to_output(row: sqlite3.Row) -> OutputEvent:
         session_id=str(row["session_id"]),
         specialist=str(row["specialist"]),
         kind=kind,
-        payload=json.loads(str(row["payload_json"])),
+        payload=payload,
         created_at=str(row["created_at"]),
     )
 
@@ -626,6 +639,17 @@ def _row_to_watch(row: sqlite3.Row) -> WatchRecord:
     )
 
 
+def _schedule_pending(watch: WatchRecord) -> bool:
+    if watch.state in ("paused", "done", "failed"):
+        return False
+    once_fired = (
+        watch.wake_spec.get("kind") == "once"
+        and watch.wake_count > 0
+        and not watch.next_check_at
+    )
+    return not once_fired
+
+
 def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
     """Project a schedule-backed Watch row to the legacy ScheduleRecord."""
     spec = watch.wake_spec
@@ -635,7 +659,7 @@ def _watch_to_schedule(watch: WatchRecord) -> ScheduleRecord:
         expr=str(spec.get("expr") or ""),
         prompt=watch.step_prompt,
         target_source=watch.target_source or "feishu_dm",
-        enabled=watch.state not in ("paused", "done", "failed"),
+        enabled=_schedule_pending(watch),
         last_run_at=watch.last_run_at,
         next_run_at=watch.next_check_at or "",
         created_at=watch.created_at,

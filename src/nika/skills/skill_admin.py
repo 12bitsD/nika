@@ -324,7 +324,6 @@ class SkillAdmin:
         self._registry_error = ""
         self._scan_error = ""
         self._store: SkillConfigStore | None = None
-        self._skill_doc_cache: dict[str, tuple[tuple[int, int], Any]] = {}
         self._configure_paths(
             repo_root=repo_root,
             home_dir=home_dir,
@@ -768,47 +767,6 @@ class SkillAdmin:
                     for s in specs
                 ],
             }
-
-    def skill_docs(self) -> tuple[Any, ...]:
-        """Return SkillDoc metadata for all active skills (mtime-cached)."""
-        from .scene_routing import SkillDoc, parse_skill_metadata
-
-        with self._lock:
-            out: list[SkillDoc] = []
-            for name, entry in sorted(self._catalog.items()):
-                if entry.status != "ok":
-                    continue
-                md = entry.path / "SKILL.md"
-                try:
-                    st = md.stat()
-                except OSError:
-                    continue
-                sig = (st.st_mtime_ns, st.st_size)
-                cached = self._skill_doc_cache.get(name)
-                if cached is not None and cached[0] == sig:
-                    parsed = cached[1]
-                else:
-                    try:
-                        text = md.read_text(encoding="utf-8")
-                    except OSError:
-                        continue
-                    parsed = parse_skill_metadata(text, fallback_name=name)
-                    if len(self._skill_doc_cache) >= 512:
-                        self._skill_doc_cache.clear()
-                    self._skill_doc_cache[name] = (sig, parsed)
-                is_core = entry.origin == "builtin" and bool(entry.default_roles)
-                out.append(
-                    replace(
-                        parsed,
-                        name=name,
-                        description=entry.description or parsed.description,
-                        core=parsed.core or is_core,
-                        roles=tuple(entry.active_roles),
-                        origin=entry.origin,
-                        disabled_roles=entry.disabled_roles,
-                    )
-                )
-            return tuple(out)
 
     def skill_paths(
         self, names: Sequence[str], *, role: str = ""

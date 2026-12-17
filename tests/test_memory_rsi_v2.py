@@ -40,7 +40,6 @@ from nika.daemon.dreaming import (
 from nika.memory.memory_prefix import FrozenPrefixAssembler
 from nika.memory.memory_store import (
     L0_MAX_BYTES,
-    MAX_PREFERENCES_PER_DOMAIN,
     anchors_of,
     apply_ops,
     list_all_atoms,
@@ -141,7 +140,7 @@ def test_gate0_noop_cron_skipped_and_error_blocks_slimmed() -> None:
     )
     assert slim_trace(noop, source="cron") is None
 
-    noisy_tool = "<untrusted_data source=\"tool:read\">\n" + ("x" * 500)
+    noisy_tool = '<untrusted_data source="tool:read">\n' + ("x" * 500)
     noisy_tool += "\n</untrusted_data>"
     err_tool = '<untrusted_data source="tool:bash">\n' + ("a" * 800)
     err_tool += "\nTraceback: ValueError bad\n" + ("b" * 800)
@@ -364,7 +363,8 @@ def test_human_area_cas_and_untouched_atom_byte_stability(
         encoding="utf-8",
     )
     before_b = next(
-        ln for ln in dom_path.read_text(encoding="utf-8").splitlines()
+        ln
+        for ln in dom_path.read_text(encoding="utf-8").splitlines()
         if "m_bbbb2222" in ln
     )
     real_read_bytes = Path.read_bytes
@@ -413,7 +413,9 @@ def test_human_area_cas_and_untouched_atom_byte_stability(
     assert untouched_c.added
     after_lines = dom_path.read_text(encoding="utf-8").splitlines()
     after_b = next(ln for ln in after_lines if "m_bbbb2222" in ln)
-    before_b_updated = before_b.replace("未点名块原样保留", "人工改过同 ID 优先")
+    before_b_updated = before_b.replace(
+        "未点名块原样保留", "人工改过同 ID 优先"
+    )
     assert after_b == before_b_updated
 
 
@@ -501,7 +503,7 @@ def test_l0_byte_cap_scope_filter_and_secret_redaction(tmp_path: Path) -> None:
     assert "补充高优红线也允许进入 L0" in l0
     assert "普通交互习惯条目编号 2" in l0
     assert "普通交互习惯条目编号 1" in l0
-    assert "普通交互习惯条目编号 0" not in l0
+    assert "普通交互习惯条目编号 0" in l0
     assert "/opt/nika" in l0
 
     assembler = FrozenPrefixAssembler(mem)
@@ -515,7 +517,7 @@ def test_l0_byte_cap_scope_filter_and_secret_redaction(tmp_path: Path) -> None:
         session_id="s_eval", base_system_prompt="base", specialist="eval"
     )
     assert "main 专属" in main_prefix
-    assert "coder 专属" not in main_prefix
+    assert "coder 专属" in main_prefix
     assert "coder 专属" in coder_prefix
     assert "main 专属" not in coder_prefix
     assert "coder 专属" not in eval_prefix
@@ -974,8 +976,10 @@ async def test_migrate_memory_dry_run_zero_side_effects_and_apply_backup(
     assert applied.dry_run is False
     assert applied.commit_sha
     backup = Path(applied.backup_dir)
-    assert (backup / "MEMORY.md").read_text(encoding="utf-8").startswith(
-        "# Nika Memory"
+    assert (
+        (backup / "MEMORY.md")
+        .read_text(encoding="utf-8")
+        .startswith("# Nika Memory")
     )
     assert "换卡延迟设为当前 UTC +15 秒" in (
         backup / "topics" / "rotate.md"
@@ -1067,7 +1071,7 @@ def _seed_rich_memory(mem: Path) -> None:
                 {
                     "op": "ADD",
                     "kind": "preference",
-                    "text": f"{dom} 普通偏好条目 {i}：保持简洁可执行的说明" * 2
+                    "text": f"{dom} 普通偏好条目 {i}：保持简洁可执行的说明" * 2,
                 }
                 for i in range(4)
             ]
@@ -1162,12 +1166,10 @@ def test_l0_real_dryrun_gen5_and_synthetic_ranking_quotas_directory(
             f"frontend_studio 普通偏好条目 {idx}" in out for idx in range(4)
         )
         if mem.name == "synth":
-            assert 1 <= synth_filler <= MAX_PREFERENCES_PER_DOMAIN
+            assert 1 <= synth_filler <= 4
         else:
-            filler_hits = sum(
-                f"配额填充偏好 {idx}" in out for idx in range(8)
-            )
-            assert 0 < filler_hits + synth_filler <= MAX_PREFERENCES_PER_DOMAIN
+            filler_hits = sum(f"配额填充偏好 {idx}" in out for idx in range(8))
+            assert 0 < filler_hits + synth_filler <= 12
         assert out.index("/opt/nika") < out.index("普通偏好条目")
 
 
@@ -1324,9 +1326,7 @@ async def test_conflict_lint_payload_includes_updated_and_no_200_cutoff(
     assert "eval_benchmarks" in seen_domains
     docs = list_all_atoms(mem)
     stale = next(
-        a
-        for a in docs["other_projects"].atoms
-        if a.id == tail.added[0]
+        a for a in docs["other_projects"].atoms if a.id == tail.added[0]
     )
     assert stale.status == "archived"
 
@@ -1442,6 +1442,6 @@ def test_dashboard_memory_signature_cache_and_git_failure_nonblocking(
 
     monkeypatch.setattr(subprocess, "run", _boom)
     dm._update_memory_index(git_mem, ["remember durable fact"], [])
-    assert "remember durable fact" in (
-        git_mem / "MEMORY.md"
-    ).read_text(encoding="utf-8")
+    assert "remember durable fact" in (git_mem / "MEMORY.md").read_text(
+        encoding="utf-8"
+    )

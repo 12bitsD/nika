@@ -1331,6 +1331,32 @@ async def test_snippet_utf16_offsets_unicode_in_session_and_purged_filter(
         await ledger.close()
 
 
+async def test_watermark_advances_when_only_framework_events_exist(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "wm_framework_only.db"
+    ledger = NikaLedger(db_path)
+    store = SQLiteEventStore(str(db_path))
+    try:
+        await record_session_turn(
+            store,
+            "sess_framework_only",
+            1,
+            [
+                (
+                    EventType.ASSISTANT_ATTEMPT,
+                    1,
+                    {"kind": "framework_only"},
+                )
+            ],
+        )
+        assert await ledger.index_search_backlog() >= 0
+        assert await ledger.search_backlog_size() == 0
+    finally:
+        store.close()
+        await ledger.close()
+
+
 async def test_watermark_advances_past_non_searchable_events(
     tmp_path: Path,
 ) -> None:
