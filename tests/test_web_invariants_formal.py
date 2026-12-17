@@ -1006,3 +1006,45 @@ def test_formal_bfs_dispatch_card_real_js_invariants() -> None:
     assert "受阻" in out["states"][2]
     assert "失败" in out["states"][3]
     assert "已完成" in out["states"][4]
+
+
+def test_formal_math_stream_all_chunk_partitions_match_batch() -> None:
+    """Enumerate all 2^(n-1) chunk partitions of math/currency/code snippets
+    and prove streaming output equals batch output."""
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "const samples = [\n"
+        "  '价 $5 与 $N$',\n"
+        "  'a $x+y$ b',\n"
+        "  '$$\\na=1\\n\\nb=2\\n$$',\n"
+        "  '\\\\(x\\\\) `$y$`',\n"
+        "  '\\\\[z\\\\] \\\\$8',\n"
+        "];\n"
+        "let checked = 0;\n"
+        "const bad = [];\n"
+        "for (const s of samples) {\n"
+        "  const want = renderMarkdown(s);\n"
+        "  const total = 1 << (s.length - 1);\n"
+        "  for (let mask = 0; mask < total; mask++) {\n"
+        "    const host = new FakeEl('div');\n"
+        "    const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "    let prev = 0;\n"
+        "    for (let i = 0; i < s.length - 1; i++) {\n"
+        "      if (mask & (1 << i)) {\n"
+        "        view.update(s.slice(0, i + 1), true);\n"
+        "        prev = i + 1;\n"
+        "      }\n"
+        "    }\n"
+        "    view.update(s, true);\n"
+        "    view.finish(s);\n"
+        "    const got = host.children.map((c) => c.innerHTML).join('');\n"
+        "    if (got !== want) { bad.push({ s, mask, got, want }); }\n"
+        "    view.dispose();\n"
+        "    checked++;\n"
+        "  }\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({ checked, bad: bad.slice(0, 3) }));"
+    )
+    assert out["checked"] > 9000
+    assert out["bad"] == []

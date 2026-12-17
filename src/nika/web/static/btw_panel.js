@@ -123,6 +123,7 @@ export class BtwPanel {
     this.answer = '';
     this.questionEl.textContent = question;
     this.root.classList.remove('hidden');
+    this.md?.dispose?.();
     while (this.bodyEl.firstChild) {
       this.bodyEl.removeChild(this.bodyEl.firstChild);
     }
