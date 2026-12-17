@@ -391,9 +391,11 @@ export class FeedView {
     this.pendingCacheCatchUp = false;
     this.catchUpTargetSeq = 0;
     if (wasHolding) {
-      // Release the catch-up scroll hold so auto-follow and the new-message
-      // pill work again (no stale READING + hidden pill state).
-      this.scroller.applyAction?.({ type: 'unpin' });
+      // Release the catch-up hold without wiping user gesture/settle state:
+      // 'restore' keeps lastGesture and makes the new-message pill visible
+      // (whereas 'unpin' resets lastGesture to NONE).
+      const mode = this.scroller?.state?.mode || 'READING';
+      this.scroller.applyAction?.({ type: 'restore', mode });
     }
   }
 
@@ -401,8 +403,9 @@ export class FeedView {
     if (!this.pendingCacheCatchUp) {
       return;
     }
+    const gesture = this.scroller.state?.lastGesture || 'NONE';
     this.cancelCacheCatchUp();
-    if (this.scroller.state?.lastGesture !== 'NONE') {
+    if (gesture !== 'NONE') {
       return;
     }
     if (this.hooks.hasUnreadHistory?.()) {
@@ -1663,6 +1666,16 @@ export class FeedView {
           continue;
         }
         if (this.turns.has(turn.task_id)) {
+          const existing = this.turns.get(turn.task_id);
+          if (
+            existing
+            && String(turn.prompt || '')
+            && !this.hasRenderedTaskPrompt(existing, turn.task_id)
+          ) {
+            // Hydrate a missing prompt on an existing shell view without
+            // touching its lifecycle/watermark.
+            this.hydrateTurnPrompt(existing, turn, { refreshDispatch: true });
+          }
           continue;
         }
         const view = this.loadHistoryTurn(turn);

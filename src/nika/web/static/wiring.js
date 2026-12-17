@@ -145,7 +145,7 @@ export function createComposerHooks(app) {
           // (which also pass preserveScroll=true). Only a completed render
           // marks receipts ready; a reload that merely scheduled a retry does
           // not flush prematurely.
-          if (!info || !info.prepend) {
+          if (!info || (!info.prepend && !info.missing)) {
             markRewindNoticesRendered(app);
             flushRewindNotices(app);
           }

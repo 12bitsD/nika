@@ -1304,6 +1304,7 @@ export class ThreadNavigator {
           feed?.hooks?.onHistoryRendered?.({
             prepend: false,
             preserveScroll: true,
+            missing: true,
           });
           return;
         }

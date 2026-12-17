@@ -5408,3 +5408,118 @@ process.stdout.write(JSON.stringify({ count: keys.length, keys }));
 """
     )
     assert out["count"] == 2
+
+
+def test_finish_cache_catch_up_respects_user_upward_gesture() -> None:
+    """R21-1: while catch-up hold is active, a user wheel-up sets lastGesture
+    UP; finishCacheCatchUp must not scroll back to bottom or hide the pill."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const feedEl = w.feed.feedEl;
+feedEl.clientHeight = 400;
+feedEl.scrollHeight = 2000;
+feedEl.scrollTop = 1600;
+w.feed.scroller.pinned = true;
+w.feed.beginCacheCatchUp();
+const during = w.feed.scroller.state.mode;
+// User wheels up and scrolls into reading position.
+w.feed.scroller.applyAction({ type: 'wheel-up', canScrollUp: true });
+feedEl.scrollTop = 1000;
+let scrolledBottom = 0;
+const orig = w.feed.scroller.scrollToBottom.bind(w.feed.scroller);
+w.feed.scroller.scrollToBottom = (...a) => { scrolledBottom += 1; return orig(...a); };
+w.feed.finishCacheCatchUp();
+process.stdout.write(JSON.stringify({
+  during,
+  scrolledBottom,
+  pinned: w.feed.scroller.pinned,
+  mode: w.feed.scroller.state.mode,
+  pill: w.feed.scroller.state.pillVisible,
+  scrollTop: feedEl.scrollTop,
+}));
+"""
+    )
+    assert out["during"] == "READING"
+    assert out["scrolledBottom"] == 0
+    assert out["pinned"] is False
+    assert out["mode"] == "READING"
+    assert out["pill"] is True
+    assert out["scrollTop"] == 1000
+
+
+def test_missing_history_render_does_not_flush_rewind_receipt() -> None:
+    """R21-2: a synthesized missing:true render must not consume the queued
+    /rewind receipt; only a real completed render flushes it."""
+    out = _run_node(
+        _HARNESS
+        + f"""
+import {{ createComposerHooks }} from '{_STATIC}wiring.js';
+const sys = [];
+let renderedCb = null;
+const fakeApp = {{
+  session: {{
+    generation: 2,
+    isHistoryStale: () => false,
+    cache: {{ invalidate: () => {{}} }},
+  }},
+  nav: {{ curThread: TK, reloadCurrent: () => Promise.resolve() }},
+  feed: {{
+    hooks: {{ set onHistoryRendered(fn) {{ renderedCb = fn; }}, get onHistoryRendered() {{ return renderedCb; }} }},
+    appendSystem: (t) => sys.push(t),
+  }},
+  agentBar: {{ activeSessionId: () => 's1', focus: 'main' }},
+  composer: {{ specialist: 'main' }},
+}};
+const hooks = createComposerHooks(fakeApp);
+hooks.onRewind({{ threadKey: TK, text: '已回退', active: true }});
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: false, preserveScroll: true, missing: true }});
+const afterMissing = sys.length;
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: false, preserveScroll: true }});
+process.stdout.write(JSON.stringify({{ afterMissing, sys }}));
+"""
+    )
+    assert out["afterMissing"] == 0
+    assert out["sys"] == ["已回退"]
+
+
+def test_reconcile_history_hydrates_prompt_for_existing_shell_view() -> None:
+    """R21-3: existing shell view with no userInputs must get its prompt
+    hydrated from a reconcileHistory snapshot even when its lastSeq is ahead."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, latest_seq: 140, turns: [HIST.turns[1]], events: [] });
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 150, thread_key: TK, kind: 'task_started', task_id: 'T_SHELL',
+  session_id: 'sess_shell', specialist: 'main', created_at: '2026-12-16T16:45:00Z',
+  payload: { kind: 'ingress', status: 'running', prompt: '' },
+});
+w.feed.applyEvent({
+  seq: 152, thread_key: TK, kind: 'text_delta', task_id: 'T_SHELL',
+  session_id: 'sess_shell', specialist: 'main',
+  payload: { step: 1, delta: 'partial' },
+});
+w.feed.reconcileHistory({
+  latest_seq: 160,
+  turns: [{
+    task_id: 'T_SHELL', session_id: 'sess_shell', specialist: 'main', kind: 'ingress',
+    status: 'running', prompt: '用户真正的问题', sender: 'user', sender_specialist: '',
+    created_at: '2026-12-16T16:45:00Z', first_seq: 149, last_seq: 152,
+  }],
+  events: [], has_more_turns: false,
+}, {});
+const v = w.feed.turns.get('T_SHELL');
+process.stdout.write(JSON.stringify({
+  prompts: v.userInputs.filter((i) => !i.isSteer).map((i) => i.text),
+  text: v.composeText(),
+}));
+"""
+    )
+    assert out["prompts"] == ["用户真正的问题"]
+    assert out["text"] == "partial"
