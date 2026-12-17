@@ -10,6 +10,8 @@ tools = [
   "device_link",
   "device_transfer",
   "feishu_doc",
+  "lark_read",
+  "lark_full",
   "consult_peer",
   "report_task",
 ]

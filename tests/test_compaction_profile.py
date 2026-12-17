@@ -546,18 +546,25 @@ async def test_openai_400_on_thinking_param_retries_without_reasoning_params() -
             model_alias="m",
         )
         try:
-            res = await router.complete(
-                _compaction_request(), attempt=1, cancel=asyncio.Event()
-            )
+            from nika.core.request_scope import compaction_request_scope
+
+            with compaction_request_scope():
+                res = await router.complete(
+                    _compaction_request(), attempt=1, cancel=asyncio.Event()
+                )
             assert "ok" in res.content
         finally:
             await router.close()
             await client.aclose()
             await asyncio.sleep(0)
 
-    assert len(bodies) == 2
+    # Staged peel (inside compaction_request_scope): first strip only
+    # `thinking` (keeping reasoning_effort), then strip `reasoning_effort` too.
+    assert len(bodies) == 3
     assert bodies[0]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in bodies[1]
+    assert bodies[1]["reasoning_effort"] == "low"
     assert all(
-        key not in bodies[1]
+        key not in bodies[2]
         for key in ("thinking", "reasoning_effort", "reasoning")
     )

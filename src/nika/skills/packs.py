@@ -11,7 +11,6 @@ Spec / Ownership:
 from __future__ import annotations
 
 import logging
-import os
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -27,6 +26,12 @@ from nika.contracts import (
     EXPECTED_NEXTLOOP_API,
     SpecialistId,
     parse_specialist,
+)
+from nika.core.compaction_v2 import (
+    COMPACTION_V2_PROFILE,
+    COMPACTION_V2_SYSTEM_PROMPT,
+    compaction_v2_parameters,
+    resolve_compaction_profile,
 )
 from nika.core.wish_mode import WISH_SPECIALIST
 from nika.model_catalog import DEFAULT_CONTEXT_WINDOW
@@ -58,7 +63,6 @@ _LEGACY_COMPACTION_PROMPT = (
     "按中文短句输出：1. 目标与硬约束；2. 已验证进展与关键坐标；"
     "3. 待决事项与下一步；4. 按需恢复入口（空节省略）。"
 )
-_COMPACTION_PROFILE_ENV = "NIKA_COMPACTION_PROFILE"
 _IMPROVED_COMPACTION_DEFAULTS: dict[str, Any] = {
     "compaction_soft_ratio": 0.60,
     "compaction_soft_min_tokens": 96_000,
@@ -179,8 +183,11 @@ def _load_shared_texts(
     system_path = root / "SYSTEM.md"
     if not system_path.is_file():
         raise HarnessError(f"Missing shared system prompt: {system_path}")
-    if _compaction_profile() == "legacy":
+    profile = _compaction_profile()
+    if profile == "legacy":
         compaction = _LEGACY_COMPACTION_PROMPT
+    elif profile == COMPACTION_V2_PROFILE:
+        compaction = COMPACTION_V2_SYSTEM_PROMPT
     else:
         compaction_path = root / "_shared" / "COMPACTION.md"
         compaction = (
@@ -219,16 +226,7 @@ def _loop_ratio(value: Any, name: str) -> float:
 
 
 def _compaction_profile() -> str:
-    profile = (
-        os.environ.get(_COMPACTION_PROFILE_ENV, "improved").strip().lower()
-    )
-    if profile in ("", "improved"):
-        return "improved"
-    if profile == "legacy":
-        return "legacy"
-    raise HarnessError(
-        f"{_COMPACTION_PROFILE_ENV} must be 'improved' or 'legacy'"
-    )
+    return resolve_compaction_profile()
 
 
 def _compaction_profile_defaults() -> dict[str, Any]:
@@ -239,7 +237,10 @@ def _compaction_profile_defaults() -> dict[str, Any]:
 
 def _align_compaction_prompt(prompt: str, *, ledger_enabled: bool) -> str:
     """Match [Constraint ledger] instructions to the effective ledger flag."""
-    if _LEDGER_HEADING_MARK not in prompt:
+    if (
+        _compaction_profile() == COMPACTION_V2_PROFILE
+        or _LEDGER_HEADING_MARK not in prompt
+    ):
         return prompt
     head, _, rest = prompt.partition(_LEDGER_HEADING_MARK)
     _, _, summary_body = rest.partition(_TASK_SUMMARY_MARK)
@@ -303,6 +304,14 @@ def _build_loop_config(
         compaction_prompt,
         ledger_enabled=compaction_values["compaction_ledger_enabled"],
     )
+    compaction_params = (
+        compaction_v2_parameters()
+        if _compaction_profile() == COMPACTION_V2_PROFILE
+        else {
+            "thinking": {"type": "disabled"},
+            "reasoning_effort": "low",
+        }
+    )
     return LoopConfig(
         system_prompt=full_prompt,
         compaction_prompt=effective_prompt,
@@ -313,10 +322,8 @@ def _build_loop_config(
         # reasoning instead of [Task summary]. `thinking.type=disabled` turns
         # thinking off on coding-model-pro / kimi-k3.1 (OpenAI-compatible);
         # `reasoning_effort=low` caps reasoning on models that ignore `thinking`.
-        compaction_parameters={
-            "thinking": {"type": "disabled"},
-            "reasoning_effort": "low",
-        },
+        # v2 additionally sets an explicit 16K output budget for long ledgers.
+        compaction_parameters=compaction_params,
         **compaction_values,
     )
 

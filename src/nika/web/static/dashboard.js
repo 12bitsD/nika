@@ -5,6 +5,7 @@ import {
   formatMetricValue,
   formatUsd,
   renderCommitGraph,
+  renderCompactionDailyChart,
   renderCompletionRing,
   renderSparkline,
   renderSpecialistAvatar,
@@ -23,6 +24,7 @@ const TABS = [
   { id: 'overview', label: '总览' },
   { id: 'watches', label: '自动化' },
   { id: 'specialists', label: '用量与成本' },
+  { id: 'compactions', label: '上下文压缩' },
   { id: 'memory', label: '记忆' },
 ];
 
@@ -238,6 +240,15 @@ export class DashboardController {
     this.hooks = hooks;
     this.tab = 'overview';
     this.days = 14;
+    this.compactions = null;
+    this.compactionCases = [];
+    this.compactionCli = '';
+    this.compactionsLoadedDays = 0;
+    this.compactionsLoading = false;
+    this.compactionsLoadingDays = 0;
+    this.compactionsPendingReload = false;
+    this.compactionDetailCache = new Map();
+    this.archiveDraftKey = '';
     this.automationFilters = this._loadAutomationFilters();
     this.filterSearchTimer = null;
     this.filterComposing = false;
@@ -648,6 +659,12 @@ export class DashboardController {
         void this.loadUsageData();
       } else if (this.tab === 'overview' && !this.dreaming) {
         void this.ensureDreamingLoaded({ quiet: true });
+      } else if (
+        this.tab === 'compactions' &&
+        this.compactions &&
+        this.compactionsLoadedDays === this.days
+      ) {
+        void this.ensureCompactionsLoaded({ force: true });
       }
     } catch (err) {
       if (err?.name === 'AbortError' || seq !== this.refreshSeq || quiet) {
@@ -854,6 +871,17 @@ export class DashboardController {
       this.refreshRelativeTimes();
       return;
     }
+    if (
+      quiet &&
+      this.tab === 'compactions' &&
+      this.archiveDraftKey &&
+      (this.archiveSubmitting ||
+        (focused &&
+          (focused.closest?.('.dash-comp-archive-form') ||
+            focused.classList?.contains('dash-comp-note-input'))))
+    ) {
+      return;
+    }
     const prevScrollTop = sameView ? body.scrollTop : 0;
     const detailsState = sameView ? this.snapshotDetails(body) : null;
     const bodyFocusKey =
@@ -906,6 +934,8 @@ export class DashboardController {
       this.renderWatchesTab(body);
     } else if (this.tab === 'specialists') {
       this.renderSpecialistsTab(body);
+    } else if (this.tab === 'compactions') {
+      this.renderCompactionsTab(body);
     } else if (this.tab === 'memory') {
       this.renderMemoryTab(body);
     } else {
@@ -913,7 +943,9 @@ export class DashboardController {
     }
     for (const det of body.querySelectorAll('details[data-detail-key]') || []) {
       const key = det.dataset?.detailKey;
-      if (key && this.detailState.has(key)) {
+      if (this.archiveDraftKey && key === `comp_${this.archiveDraftKey}`) {
+        det.open = true;
+      } else if (key && this.detailState.has(key)) {
         det.open = this.detailState.get(key);
       }
     }
@@ -941,12 +973,87 @@ export class DashboardController {
     if (this.tab === 'memory' && !this.data?.memory) {
       void this.ensureMemoryLoaded();
     }
+    if (
+      this.tab === 'compactions' &&
+      (!this.compactions || this.compactionsLoadedDays !== this.days)
+    ) {
+      void this.ensureCompactionsLoaded();
+    }
+  }
+
+  async ensureCompactionsLoaded({ force = false } = {}) {
+    if (this.compactionsLoading) {
+      if (force) {
+        this.compactionsPendingReload = true;
+      }
+      return;
+    }
+    if (!force && this.compactions && this.compactionsLoadedDays === this.days) {
+      return;
+    }
+    this.compactionsLoading = true;
+    this.compactionsPendingReload = false;
+    const reqSeq = (this.compactionsReqSeq = (this.compactionsReqSeq || 0) + 1);
+    const requestedDays = this.days;
+    this.compactionsLoadingDays = requestedDays;
+    let succeeded = false;
+    try {
+      const [compRes, casesRes] = await Promise.all([
+        this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`),
+        this.hooks.api('/api/dashboard/compactions/cases'),
+      ]);
+      if (!compRes || !compRes.ok) {
+        throw new Error(`HTTP ${compRes ? compRes.status : 0}`);
+      }
+      const [compPayload, casesPayload] = await Promise.all([
+        compRes.json(),
+        casesRes && casesRes.ok ? casesRes.json().catch(() => null) : null,
+      ]);
+      if (reqSeq < (this.compactionsAppliedSeq || 0)) {
+        return;
+      }
+      this.compactionsAppliedSeq = reqSeq;
+      succeeded = true;
+      if (requestedDays === this.days) {
+        this.compactions = compPayload || {};
+        this.compactionsLoadedDays = requestedDays;
+        if (casesPayload && Array.isArray(casesPayload.cases)) {
+          this.compactionCases = casesPayload.cases;
+          this.compactionCli = casesPayload.cli_command || '';
+        }
+      } else {
+        this.compactionsPendingReload = true;
+      }
+      if (this.tab === 'compactions') {
+        this.renderBody({ quiet: true });
+      }
+    } catch {
+      if (requestedDays === this.days && this.tab === 'compactions' && !this.compactions) {
+        const body = this.bodyEl();
+        body?.replaceChildren(
+          this.el('div', 'dash-empty', '压缩统计加载失败，请稍后点击刷新重试。'),
+        );
+      }
+    } finally {
+      this.compactionsLoading = false;
+      if (
+        (succeeded || requestedDays !== this.days) &&
+        this.opened &&
+        (this.compactionsPendingReload || this.compactionsLoadedDays !== this.days) &&
+        this.tab === 'compactions'
+      ) {
+        this.compactionsPendingReload = false;
+        void this.ensureCompactionsLoaded({ force: true });
+      }
+    }
   }
 
   snapshotDetails(root) {
     const state = new Map();
     root?.querySelectorAll?.('details')?.forEach((d, i) => {
-      state.set(d.dataset?.dashKey || `idx:${i}`, Boolean(d.open));
+      const forceOpen =
+        this.archiveDraftKey && d.dataset?.detailKey === `comp_${this.archiveDraftKey}`;
+      state.set(d.dataset?.dashKey || `idx:${i}`, forceOpen ? true : Boolean(d.open));
     });
     return state;
   }
@@ -3529,6 +3636,359 @@ export class DashboardController {
     }
     card.appendChild(actions);
     return card;
+  }
+
+  async loadCompactionDetail(rec, container) {
+    const key = `${rec.session_id}_${rec.seq}`;
+    let entry;
+    if (!this.compactionDetailCache.has(key)) {
+      container.replaceChildren(this.el('div', 'dash-empty sm', '加载压缩详情…'));
+      try {
+        const res = await this.hooks.api(
+          `/api/dashboard/compactions/detail?session_id=${encodeURIComponent(rec.session_id)}&seq=${encodeURIComponent(rec.seq)}`,
+        );
+        if (!res || !res.ok) {
+          throw new Error(`HTTP ${res ? res.status : 0}`);
+        }
+        entry = await res.json();
+      } catch {
+        entry = { error: true };
+      }
+      if (entry && !entry.error) {
+        // Bound in-memory detail cache to 30 entries to avoid unbounded growth.
+        if (this.compactionDetailCache.size >= 30) {
+          const oldest = this.compactionDetailCache.keys().next().value;
+          if (oldest !== undefined) {
+            this.compactionDetailCache.delete(oldest);
+          }
+        }
+        this.compactionDetailCache.set(key, entry);
+      }
+    }
+    const detail = this.compactionDetailCache.get(key) || entry || {};
+    container.replaceChildren();
+    if (detail.error) {
+      const owner = container.closest?.('details');
+      if (owner?.dataset) {
+        delete owner.dataset.loaded;
+      }
+      container.appendChild(this.el('div', 'dash-empty sm', '详情加载失败，请稍后重试。'));
+      return;
+    }
+    const meta = this.el(
+      'div',
+      'dash-comp-meta',
+      `输入 ${formatCompactTokens(detail.input_tokens)} · 输出 ${formatCompactTokens(detail.output_tokens)} · 缓存 ${formatCompactTokens(detail.cached_input_tokens)} · 台账 ${detail.ledger_item_count || 0} 条`,
+    );
+    container.appendChild(meta);
+    if (detail.ledger) {
+      container.appendChild(this.el('div', 'dash-comp-subhead', 'Constraint ledger'));
+      container.appendChild(this.el('pre', 'dash-comp-pre', detail.ledger));
+    }
+    container.appendChild(this.el('div', 'dash-comp-subhead', 'Task summary'));
+    container.appendChild(this.el('pre', 'dash-comp-pre', detail.summary || '（空）'));
+    const actions = this.el('div', 'dash-comp-actions');
+    if (detail.thread_key) {
+      const jump = this.el('button', 'btn subtle sm', '跳转到会话');
+      jump.type = 'button';
+      jump.onclick = () => {
+        this.close();
+        this.hooks.onNavigateThread?.(detail.thread_key);
+      };
+      actions.appendChild(jump);
+    }
+    container.appendChild(actions);
+  }
+
+  async submitCompactionArchive(rec, input, statusEl, onDone) {
+    if (this.archiveSubmitting) {
+      return;
+    }
+    const notes = String(input.value || '').trim();
+    this.archiveSubmitting = true;
+    this.archiveError = '';
+    for (const ctrl of (input.parentElement || input.parentNode)?.children || []) {
+      if (ctrl && typeof ctrl.tagName === 'string') {
+        ctrl.disabled = true;
+      }
+    }
+    statusEl.textContent = '收录中…';
+    try {
+      const res = await this.hooks.api('/api/dashboard/compactions/archive', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: rec.session_id, seq: rec.seq, notes }),
+      });
+      const data = res && res.ok ? await res.json() : null;
+      if (!data || !data.ok) {
+        throw new Error('archive failed');
+      }
+      this.compactionsAppliedSeq = (this.compactionsReqSeq || 0) + 1;
+      const requestedDays = this.days;
+      const [compRes, casesRes] = await Promise.all([
+        this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`).catch(() => null),
+        this.hooks.api('/api/dashboard/compactions/cases').catch(() => null),
+      ]);
+      if (compRes && compRes.ok && requestedDays === this.days) {
+        const fresh = await compRes.json().catch(() => null);
+        if (fresh) {
+          this.compactions = fresh;
+          this.compactionsLoadedDays = requestedDays;
+        }
+      }
+      if (casesRes && casesRes.ok && requestedDays === this.days) {
+        const cp = await casesRes.json().catch(() => null);
+        if (cp) {
+          this.compactionCases = cp.cases || [];
+          this.compactionCli = cp.cli_command || '';
+        }
+      }
+      this.archiveDraftKey = '';
+      this.archiveDraftText = '';
+      this.archiveError = '';
+      this.archiveSubmitting = false;
+      input.blur?.();
+      onDone?.();
+      this.renderBody({ quiet: true });
+    } catch {
+      this.archiveSubmitting = false;
+      this.archiveError = '收录失败，请重试';
+      statusEl.textContent = this.archiveError;
+      for (const ctrl of (input.parentElement || input.parentNode)?.children || []) {
+        if (ctrl && typeof ctrl.tagName === 'string') {
+          ctrl.disabled = false;
+        }
+      }
+      input.blur?.();
+      if (this.tab === 'compactions' && this.archiveDraftKey) {
+        this.renderBody({ quiet: true });
+      }
+    }
+  }
+
+  compactionRow(rec) {
+    const key = `${rec.session_id}_${rec.seq}`;
+    const det = this.el('details', 'dash-comp-item');
+    det.dataset.detailKey = `comp_${key}`;
+    if (this.archiveDraftKey === key) {
+      det.open = true;
+    }
+    const summary = this.el('summary', 'dash-comp-summary');
+    const av = this.el('span', 'dash-task-avatar');
+    av.innerHTML = renderSpecialistAvatar(rec.specialist);
+    const main = this.el('div', 'dash-compact-main');
+    const title = this.el('div', 'dash-compact-title');
+    title.append(
+      this.el('span', '', `${rec.specialist} · ${formatTaskTime(rec.occurred_at)}`),
+      this.el('span', `dash-comp-badge ${rec.trigger === 'manual' ? 'manual' : ''}`, rec.trigger === 'manual' ? '手动' : '自动'),
+    );
+    if (rec.profile === 'v2') {
+      title.appendChild(this.el('span', 'dash-comp-badge v2', 'v2'));
+    }
+    const secs = (Number(rec.duration_ms || 0) / 1000).toFixed(1);
+    const subText = rec.summary_preview
+      ? String(rec.summary_preview).replace(/\s+/g, ' ').slice(0, 96)
+      : `台账 ${rec.ledger_item_count || 0} 条`;
+    main.append(title, this.el('div', 'dash-compact-sub', subText));
+    const delta = this.el('div', 'dash-comp-delta');
+    delta.append(
+      this.el('span', 'dash-comp-tokens', `${formatCompactTokens(rec.pre_tokens)} → ${formatCompactTokens(rec.post_tokens)}`),
+      this.el('span', 'dash-comp-sub muted', `耗时 ${secs}s · 压缩 ${(Number(rec.compression_ratio || 0) * 100).toFixed(0)}%`),
+    );
+    const archiveBtn = this.el(
+      'button',
+      `btn subtle sm dash-comp-archive${rec.archived ? ' archived' : ''}`,
+      rec.archived ? '已收录' : '收录为 Eval Case',
+    );
+    archiveBtn.type = 'button';
+    archiveBtn.onclick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (rec.archived) {
+        const casesCard = this.doc.getElementById('dashArchivedCases');
+        casesCard?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      if (this.archiveDraftKey !== key) {
+        this.archiveDraftKey = key;
+        this.archiveDraftText = '';
+        this.archiveError = '';
+      }
+      this.detailState.set(`comp_${key}`, true);
+      const owner = ev.currentTarget?.closest?.('details');
+      if (owner) {
+        owner.open = true;
+      }
+      this.renderBody({ quiet: true });
+      this.bodyEl()?.querySelector('.dash-comp-note-input')?.focus?.();
+    };
+    summary.append(av, main, delta, archiveBtn);
+    det.appendChild(summary);
+
+    if (this.archiveDraftKey === key && !rec.archived) {
+      const form = this.el('div', 'dash-comp-archive-form');
+      const input = this.el('input', 'input dash-comp-note-input');
+      input.type = 'text';
+      input.placeholder = '简短备注（可选，例如：漏记在途 task_id / 旧工作树禁令冲突）';
+      input.maxLength = 500;
+      input.value = this.archiveDraftText || '';
+      input.oninput = () => {
+        this.archiveDraftText = input.value;
+      };
+      const status = this.el('span', 'dash-comp-sub muted', this.archiveError || '');
+      const okBtn = this.el('button', 'btn primary sm', '确认收录');
+      okBtn.type = 'button';
+      okBtn.onclick = () => {
+        void this.submitCompactionArchive(rec, input, status, () => {
+          rec.archived = true;
+        });
+      };
+      const cancelBtn = this.el('button', 'btn subtle sm', '取消');
+      cancelBtn.type = 'button';
+      cancelBtn.onclick = () => {
+        this.archiveDraftKey = '';
+        this.archiveDraftText = '';
+        this.archiveError = '';
+        input.blur?.();
+        this.renderBody({ quiet: true });
+      };
+      input.disabled = Boolean(this.archiveSubmitting);
+      okBtn.disabled = Boolean(this.archiveSubmitting);
+      cancelBtn.disabled = Boolean(this.archiveSubmitting);
+      form.append(input, okBtn, cancelBtn, status);
+      det.appendChild(form);
+    }
+
+    const detailBox = this.el('div', 'dash-comp-detail');
+    det.appendChild(detailBox);
+    det.addEventListener('toggle', () => {
+      if (det.open && !det.dataset.loaded) {
+        det.dataset.loaded = '1';
+        void this.loadCompactionDetail(rec, detailBox);
+      }
+    });
+    return det;
+  }
+
+  renderCompactionsTab(body) {
+    const data = this.compactions || {};
+    const kpi = data.kpi || {};
+    const kpis = this.el('div', 'dash-kpi-grid');
+    kpis.append(
+      this.kpiCard(
+        '压缩总次数',
+        String(kpi.total_count || 0),
+        `自动 ${kpi.auto_count || 0} · 手动 ${kpi.manual_count || 0}`,
+        renderWatchStateIcon('active'),
+      ),
+      this.kpiCard(
+        '累计输入 Tokens',
+        formatCompactTokens(kpi.input_tokens || 0),
+        `输出 ${formatCompactTokens(kpi.output_tokens || 0)}`,
+      ),
+      this.kpiCard(
+        '缓存命中率',
+        `${(Number(kpi.cache_hit_rate || 0) * 100).toFixed(1)}%`,
+        `缓存 ${formatCompactTokens(kpi.cached_input_tokens || 0)}`,
+      ),
+      this.kpiCard(
+        '平均压缩比',
+        `${(Number(kpi.avg_compression_ratio || 0) * 100).toFixed(1)}%`,
+        `平均耗时 ${(Number(kpi.avg_duration_ms || 0) / 1000).toFixed(1)}s · 已收录 ${kpi.archived_cases || 0}`,
+      ),
+    );
+    body.appendChild(kpis);
+
+    const chartsRow = this.el('div', 'dash-grid-2-1');
+    const trendCard = this.sectionCard(
+      `近 ${this.days} 天压缩 Token 用量`,
+      '柱：输入 / 输出 Tokens',
+    );
+    const chartWrap = this.el('div', 'dash-chart-wrap');
+    chartWrap.innerHTML = renderCompactionDailyChart(data.daily || []);
+    const tooltip = this.el('div', 'dash-tooltip hidden');
+    chartWrap.appendChild(tooltip);
+    this.bindChartHover(chartWrap, tooltip);
+    trendCard.appendChild(chartWrap);
+    chartsRow.appendChild(trendCard);
+
+    const specCard = this.sectionCard('按分身统计', `近 ${this.days} 天`);
+    const specs = data.specialists || [];
+    if (!specs.length) {
+      specCard.appendChild(this.el('div', 'dash-empty sm', '暂无压缩记录'));
+    } else {
+      const list = this.el('div', 'dash-compact-list');
+      specs.forEach((s) => {
+        const row = this.el('div', 'dash-compact-row');
+        row.append(
+          this.el('div', 'dash-compact-title', `${s.specialist} · ${s.count} 次`),
+          this.el('div', 'dash-compact-sub', `输入 ${formatCompactTokens(s.input_tokens)} · 输出 ${formatCompactTokens(s.output_tokens)}`),
+        );
+        list.appendChild(row);
+      });
+      specCard.appendChild(list);
+    }
+    chartsRow.appendChild(specCard);
+    body.appendChild(chartsRow);
+
+    const recentCard = this.sectionCard(
+      '最近压缩记录',
+      '点击展开 Summary 与 Ledger',
+    );
+    const recent = data.recent || [];
+    if (!recent.length) {
+      recentCard.appendChild(this.el('div', 'dash-empty sm', '该时间范围内暂无压缩记录'));
+    } else {
+      const list = this.el('div', 'dash-comp-list');
+      recent.forEach((r) => list.appendChild(this.compactionRow(r)));
+      recentCard.appendChild(list);
+    }
+    body.appendChild(recentCard);
+
+    const casesCard = this.sectionCard('已收录评测案例', `${this.compactionCases.length} 个`);
+    casesCard.id = 'dashArchivedCases';
+    const toolbar = this.el('div', 'dash-comp-toolbar');
+    if (this.compactionCli) {
+      const cmd = this.el('code', 'dash-comp-cmd', this.compactionCli);
+      const copyBtn = this.el('button', 'btn subtle sm', '复制评测命令');
+      copyBtn.type = 'button';
+      copyBtn.onclick = async () => {
+        try {
+          await globalThis.navigator?.clipboard?.writeText?.(this.compactionCli);
+          copyBtn.textContent = '已复制';
+        } catch {
+          copyBtn.textContent = '请手动复制';
+        }
+      };
+      toolbar.append(cmd, copyBtn);
+      casesCard.appendChild(toolbar);
+    }
+    if (!this.compactionCases.length) {
+      casesCard.appendChild(this.el('div', 'dash-empty sm', '尚未收录 Case；在上方压缩记录右侧点击「收录为 Eval Case」即可沉淀离线回归样本。'));
+    } else {
+      const list = this.el('div', 'dash-compact-list');
+      this.compactionCases.forEach((c) => {
+        const row = this.el('div', 'dash-comp-case-row');
+        const main = this.el('div', 'dash-compact-main');
+        const title = this.el('div', 'dash-compact-title', `${c.case_id} · ${formatTaskTime(c.archived_at)}`);
+        const preview = c.notes
+          ? `备注：${c.notes}`
+          : (c.summary_preview || '').replace(/\s+/g, ' ').slice(0, 100);
+        const sizeMb = (Number(c.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+        main.append(
+          title,
+          this.el('div', 'dash-compact-sub', preview || '（无备注）'),
+          this.el('div', 'dash-comp-sub muted', `${(c.tags || []).map((t) => `#${t}`).join(' ')} ${sizeMb} MB`),
+        );
+        const dl = this.el('a', 'btn subtle sm', '下载 JSON');
+        dl.href = `/api/dashboard/compactions/cases/download?case_id=${encodeURIComponent(c.case_id)}`;
+        dl.setAttribute('download', `${c.case_id}.json`);
+        row.append(main, dl);
+        list.appendChild(row);
+      });
+      casesCard.appendChild(list);
+    }
+    body.appendChild(casesCard);
   }
 
   renderMemoryLibrary(body) {

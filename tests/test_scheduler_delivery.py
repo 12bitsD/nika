@@ -1222,7 +1222,7 @@ async def test_post_commit_chmod_failure_does_not_fail_committed_write(
         await ledger.close()
 
 
-async def test_sqlite_full_synchronous_and_private_file_modes(
+async def test_sqlite_wal_normal_synchronous_and_private_file_modes(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "private.db"
@@ -1232,7 +1232,7 @@ async def test_sqlite_full_synchronous_and_private_file_modes(
         del st
     ledger = NikaLedger(path)
     try:
-        assert ledger._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+        assert ledger._conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # WAL + NORMAL
         assert (
             ledger._conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         )

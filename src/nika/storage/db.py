@@ -11,6 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import queue
@@ -20,12 +21,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 from uuid import uuid4
 
 from nextloop import new_id, utc_now
@@ -944,6 +945,24 @@ def _undreamed_session_refs(
 
 
 _READ_POOL_SIZE = 4
+# SQLite checkpoints the WAL itself every this many pages after COMMIT; we
+# only add an explicit TRUNCATE in idle housekeeping for large WAL files.
+WAL_AUTOCHECKPOINT_PAGES = 256
+# Hourly housekeeping only pays for a blocking TRUNCATE above this size.
+WAL_TRUNCATE_THRESHOLD_BYTES = 64 * 1024 * 1024
+_TERMINAL_TASK_STATUSES = ("done", "failed", "interrupted", "blocked")
+
+
+@dataclass(frozen=True)
+class OutputEventsPruneReport:
+    """Outcome of one ``prune_output_events`` run."""
+
+    deleted: int = 0
+    archived: int = 0
+    threads: tuple[str, ...] = ()
+    cutoff: str = ""
+    dry_run: bool = False
+    truncated: bool = False
 
 
 class NikaLedger:
@@ -982,7 +1001,15 @@ class NikaLedger:
         try:
             with self._lock:
                 self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute("PRAGMA synchronous=FULL")
+                # WAL + synchronous=NORMAL: every COMMIT is durable across a
+                # process crash (frames are written to the WAL before COMMIT
+                # returns). Only an OS/power loss can drop the tail frames
+                # that were not yet checkpointed, and Nika's event capture is
+                # replayable from the WAL on next open.
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+                self._conn.execute(
+                    f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}"
+                )
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._conn.execute("PRAGMA busy_timeout=5000")
                 self._init_or_migrate_locked()
@@ -1027,6 +1054,39 @@ class NikaLedger:
             conn.close()
             raise
         return conn
+
+    def wal_size_bytes(self) -> int:
+        """Current size of the -wal sidecar in bytes (0 for :memory:)."""
+        if str(self.path) == ":memory:":
+            return 0
+        with suppress(OSError):
+            return Path(f"{self.path}-wal").stat().st_size
+        return 0
+
+    def _wal_checkpoint_locked(self, mode: str) -> tuple[int, int, int]:
+        """Run PRAGMA wal_checkpoint(mode); returns (busy, log, checkpointed)."""
+        if str(self.path) == ":memory:":
+            return (0, 0, 0)
+        row = self._conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    async def checkpoint_wal(
+        self, *, mode: str = "PASSIVE"
+    ) -> tuple[int, int, int]:
+        """Checkpoint the WAL on the writer connection.
+
+        PASSIVE never blocks readers/writers and is safe to run inline;
+        TRUNCATE (idle maintenance only) also shrinks the -wal file once every
+        reader has released its snapshot.
+        """
+        normalized = mode.upper()
+        if normalized not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"invalid wal_checkpoint mode: {mode}")
+        return await self._locked(
+            lambda: self._wal_checkpoint_locked(normalized)
+        )
 
     def _secure_db_files(self) -> None:
         if str(self.path) == ":memory:":
@@ -4416,6 +4476,182 @@ class NikaLedger:
             items=((kind, payload),),
         )
         return batch[0]
+
+    async def _output_events_prune_candidates(
+        self, cutoff: str
+    ) -> tuple[str, ...]:
+        """Thread keys whose events predate cutoff and are not live sessions."""
+
+        def _select(conn: sqlite3.Connection) -> tuple[str, ...]:
+            placeholders = ", ".join("?" for _ in _TERMINAL_TASK_STATUSES)
+            rows = conn.execute(
+                "SELECT th.thread_key FROM threads th "
+                "WHERE th.updated_at < ? "
+                "AND COALESCE(th.active_task_id, '') = '' "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM tasks t WHERE t.thread_key = th.thread_key "
+                f"  AND t.status NOT IN ({placeholders})"
+                ") "
+                "AND EXISTS ("
+                "  SELECT 1 FROM output_events oe "
+                "  WHERE oe.thread_key = th.thread_key AND oe.created_at < ?"
+                ") ORDER BY th.thread_key",
+                (cutoff, *_TERMINAL_TASK_STATUSES, cutoff),
+            ).fetchall()
+            return tuple(str(r[0]) for r in rows)
+
+        return await self._locked(lambda: _select(self._conn))
+
+    async def prune_output_events(
+        self,
+        *,
+        retention_days: int,
+        batch_size: int = 5_000,
+        max_batches: int = 200,
+        dry_run: bool = False,
+        archive_path: Path | None = None,
+    ) -> OutputEventsPruneReport:
+        """Delete expired ``output_events`` rows of inactive threads.
+
+        Safety: rows are only touched for threads with no active task, no
+        non-terminal task, and ``threads.updated_at`` older than the cutoff
+        (which every appended event bumps), so active sessions never lose
+        history. Work is batched per thread (existing thread_key index) to
+        keep write transactions short; ``archive_path`` streams the deleted
+        rows as gzip JSONL before removal.
+        """
+        if retention_days <= 0:
+            return OutputEventsPruneReport(
+                cutoff="", dry_run=dry_run
+            )
+        cutoff = (
+            datetime.now(UTC) - timedelta(days=retention_days)
+        ).isoformat()
+        candidates = await self._output_events_prune_candidates(cutoff)
+        if not candidates:
+            return OutputEventsPruneReport(
+                cutoff=cutoff, dry_run=dry_run
+            )
+        threads: list[str] = []
+        deleted = 0
+        archived = 0
+        truncated = False
+        if dry_run:
+            for key in candidates:
+                count = await self._locked(
+                    partial(
+                        self._count_expired_thread_events, key, cutoff
+                    )
+                )
+                if count:
+                    threads.append(key)
+                    deleted += count
+            return OutputEventsPruneReport(
+                deleted=deleted,
+                threads=tuple(threads),
+                cutoff=cutoff,
+                dry_run=True,
+            )
+
+        with ExitStack() as archive_stack:
+            archive_fp: IO[str] | None = None
+            if archive_path is not None:
+                archive_path.parent.mkdir(parents=True, exist_ok=True)
+                archive_fp = archive_stack.enter_context(
+                    gzip.open(archive_path, "at", encoding="utf-8")
+                )
+            for key in candidates:
+                key_deleted, key_archived, key_truncated = (
+                    await self._prune_thread_events(
+                        key,
+                        cutoff=cutoff,
+                        batch_size=batch_size,
+                        max_batches=max_batches,
+                        archive_fp=archive_fp,
+                    )
+                )
+                truncated = truncated or key_truncated
+                if key_deleted:
+                    threads.append(key)
+                    deleted += key_deleted
+                    archived += key_archived
+        return OutputEventsPruneReport(
+            deleted=deleted,
+            archived=archived,
+            threads=tuple(threads),
+            cutoff=cutoff,
+            truncated=truncated,
+        )
+
+    def _count_expired_thread_events(
+        self, thread_key: str, cutoff: str
+    ) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM output_events "
+            "WHERE thread_key = ? AND created_at < ?",
+            (thread_key, cutoff),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    async def _prune_thread_events(
+        self,
+        thread_key: str,
+        *,
+        cutoff: str,
+        batch_size: int,
+        max_batches: int,
+        archive_fp: IO[str] | None,
+    ) -> tuple[int, int, bool]:
+        deleted = 0
+        archived = 0
+        for _ in range(max_batches):
+            batch_deleted, batch_archived = await self._run_write(
+                lambda conn: self._prune_thread_batch(
+                    conn,
+                    thread_key,
+                    cutoff=cutoff,
+                    batch_size=batch_size,
+                    archive_fp=archive_fp,
+                )
+            )
+            deleted += batch_deleted
+            archived += batch_archived
+            if batch_deleted < batch_size:
+                return deleted, archived, False
+        return deleted, archived, deleted > 0
+
+    @staticmethod
+    def _prune_thread_batch(
+        conn: sqlite3.Connection,
+        thread_key: str,
+        *,
+        cutoff: str,
+        batch_size: int,
+        archive_fp: IO[str] | None,
+    ) -> tuple[int, int]:
+        rows = conn.execute(
+            "SELECT seq, thread_key, task_id, session_id, specialist, kind, "
+            "payload_json, created_at FROM output_events "
+            "WHERE thread_key = ? AND created_at < ? ORDER BY seq LIMIT ?",
+            (thread_key, cutoff, batch_size),
+        ).fetchall()
+        if not rows:
+            return 0, 0
+        archived = 0
+        if archive_fp is not None:
+            for row in rows:
+                archive_fp.write(
+                    json.dumps(dict(row), ensure_ascii=False) + "\n"
+                )
+            archive_fp.flush()
+            archived = len(rows)
+        seqs = [int(row["seq"]) for row in rows]
+        placeholders = ", ".join("?" for _ in seqs)
+        cur = conn.execute(
+            f"DELETE FROM output_events WHERE seq IN ({placeholders})",
+            seqs,
+        )
+        return int(cur.rowcount), archived
 
     async def list_output_events(
         self, thread_key: str, *, after_seq: int = 0, limit: int = 200

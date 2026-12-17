@@ -706,7 +706,17 @@ def _register_configured_wiki_tools(
                 cache_dir=cfg.runtime.home_dir / "cache" / "kb_search",
             ),
         )
-    if wiki_registry is not None:
+    explicit_tools = {
+        tool for route in cfg.specialists.values() for tool in route.tools
+    }
+    wiki_legacy_tools = {
+        "wiki_locate",
+        "wiki_read",
+        "wiki_propose_or_write",
+    }
+    if wiki_registry is not None and (
+        cfg.dreaming.runtime_ops or bool(explicit_tools & wiki_legacy_tools)
+    ):
         register_wiki_registry_tools(runtime, wiki_registry)
 
 
@@ -796,7 +806,13 @@ def _assemble_serve_tool_runtime(
     spec_dirs = specialist_dirs or (cfg.runtime.home_dir / "specialists",)
     register_bash_guard(runtime, specialist_dirs=spec_dirs)
     register_watch_tools(runtime, ledger)
-    register_lark_cli_tools(runtime)
+    lark_ok = (
+        _lark_cli_available()
+        if lark_cli_available is None
+        else lark_cli_available
+    )
+    if lark_ok:
+        register_lark_cli_tools(runtime)
     register_host_git_tools(
         runtime,
         workspace_roots=cfg.workspace.roots,
@@ -809,10 +825,12 @@ def _assemble_serve_tool_runtime(
     jobs = local_jobs or LocalJobManager(
         cfg.runtime.home_dir, ledger, base_env=env
     )
+    wiki_repos = {name: repo.root_path for name, repo in cfg.wikis.items()}
     mount = WorkspaceMount(
         roots=cfg.workspace.roots,
         scratch_roots=scratch_roots,
         denied_write_roots=(cfg.runtime.home_dir / "specialists",),
+        wiki_repos=wiki_repos,
     )
     register_workspace_tools(
         runtime,
@@ -852,7 +870,7 @@ def _assemble_serve_tool_runtime(
         runtime,
         read_roots=(*cfg.workspace.roots, *scratch_roots),
         scratch_roots=scratch_roots,
-        wiki_repos={name: repo.root_path for name, repo in cfg.wikis.items()},
+        wiki_repos=wiki_repos,
     )
     _register_configured_wiki_tools(
         runtime, cfg, wiki_registry, skill_admin=skill_admin
@@ -966,6 +984,8 @@ def _tool_backend_hint(tool: str) -> str:
         return "configure at least one [wiki.<name>] repository"
     if tool == "feishu_doc":
         return "install and authenticate lark-cli"
+    if tool in {"lark_read", "lark_full"}:
+        return "install lark-cli to enable Lark doc tools"
     if tool == "pocket":
         return "set both NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN"
     if tool in {"device_link", "device_transfer"}:
