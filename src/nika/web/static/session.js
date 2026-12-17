@@ -108,7 +108,7 @@ export class ThreadSession {
     );
   }
 
-  _scheduleRetry(ctx, delay, forceHistory = false) {
+  _scheduleRetry(ctx, delay, kind = 'sse') {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
@@ -117,16 +117,17 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      // Re-fetch /history on cold-open/retired-epoch retries OR while the last
-      // applied /history epoch is still behind threadStore.epoch (even if a
-      // plain SSE reconnect grabbed this timer slot while openHistory flew).
+      // Re-fetch /history on explicit revalidation, cold-open history retries,
+      // or while the last applied /history epoch is behind threadStore.epoch
+      // (even if a plain SSE reconnect grabbed this slot while openHistory flew).
       const needHistory =
-        forceHistory
-        || this.lastSeq === 0
+        kind === 'revalidate'
+        || (kind === 'history-retry' && (this.lastSeq === 0 || this._isHistoryStale(ctx)))
         || (this.retryFailures <= MAX_HISTORY_RETRIES && this._isHistoryStale(ctx));
       if (needHistory) {
         void this.openHistory(ctx, true);
       } else if (!this.source) {
+        this._endLoading(ctx);
         ctx.handlers.onConnState('connecting…');
         this.connect(ctx);
       }
@@ -155,7 +156,7 @@ export class ThreadSession {
     }
     const backoff = Math.min(Math.max(this.retryFailures - 1, 0), 5);
     const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
-    this._scheduleRetry(ctx, delay, this._isHistoryStale(ctx));
+    this._scheduleRetry(ctx, delay, 'history-retry');
   }
 
   open(threadKey, handlers) {
@@ -238,7 +239,7 @@ export class ThreadSession {
     if (this.retryFailures > MAX_HISTORY_RETRIES) {
       return;
     }
-    this._scheduleRetry(ctx, this._backoffDelay(), true);
+    this._scheduleRetry(ctx, this._backoffDelay(), 'revalidate');
   }
 
   connect(ctx) {
