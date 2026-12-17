@@ -1312,17 +1312,23 @@ def test_workspace_grep_prunes_heavy_dirs_and_stops_at_60_hits(
     orig_single = w._grep_single_file
 
     def _spy_single(
-        file_path: Path, rx: re.Pattern[str], max_hits: int = 60
-    ) -> list[str]:
+        file_path: Path,
+        rx: re.Pattern[str],
+        max_hits: int = 60,
+        *,
+        context: int = 0,
+    ) -> list[Any]:
         opened.append(file_path.name)
-        return orig_single(file_path, rx, max_hits)
+        return orig_single(file_path, rx, max_hits, context=context)
 
     w._grep_single_file = _spy_single
     try:
-        res = w._run_grep_sync(repo, "needle_")
+        res = w._run_grep_sync(repo, "needle_", limit=60)
     finally:
         w._grep_single_file = orig_single
-    assert len(res.content.splitlines()) == 60
+    hit_lines = [ln for ln in res.content.splitlines() if ":L" in ln]
+    assert len(hit_lines) == 60
+    assert "next_offset=60" in res.content
     assert opened == ["blob.bin", "a.py"], f"kept scanning: {opened}"
     assert "decoy" not in res.content and "bin" not in res.content
 
