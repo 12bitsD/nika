@@ -347,7 +347,8 @@ export class ThreadSession {
     const hintEtag = this.cache?.getEtag?.(ctx.threadKey) || '';
     const netReq = this._requestTimeout(signal);
     const netPromise = this.fetchHistory(ctx.threadKey, netReq.signal, hintEtag);
-    const idbPromise = this.cache?.get && this.cache._getIdb?.()
+    const idbReady = typeof this.cache?._getIdb !== 'function' || Boolean(this.cache._getIdb());
+    const idbPromise = this.cache?.get && idbReady
       ? Promise.resolve(this.cache.get(ctx.threadKey)).catch(() => null)
       : Promise.resolve(null);
     void idbPromise.then((entry) => {
