@@ -750,15 +750,32 @@ export class ComposerController {
 
   async postMessage(threadKey, body) {
     const timeout = globalThis.AbortSignal?.timeout?.(30000);
-    const r = await this.hooks.api(threadApiUrl(threadKey, '/messages'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      ...(timeout ? { signal: timeout } : {}),
-    });
+    // Register the request id before the POST: a steer echo can race ahead of
+    // the response and must still be recognised as this page's own send.
+    const reqId = String(body?.client_request_id || '').trim();
+    if (reqId) {
+      this.hooks.onSendStart?.({ threadKey, clientRequestId: reqId });
+    }
+    let r;
+    try {
+      r = await this.hooks.api(threadApiUrl(threadKey, '/messages'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(timeout ? { signal: timeout } : {}),
+      });
+    } catch (err) {
+      if (reqId) {
+        this.hooks.onSendFailed?.({ threadKey, clientRequestId: reqId });
+      }
+      throw err;
+    }
     const data =
       typeof r.json === 'function' ? await r.json().catch(() => null) : null;
     const accepted = r.ok && Boolean(data) && data.ok !== false;
+    if (reqId && !accepted) {
+      this.hooks.onSendFailed?.({ threadKey, clientRequestId: reqId });
+    }
     return { accepted, status: r.status, data };
   }
 

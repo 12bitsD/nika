@@ -132,6 +132,12 @@ export function createComposerHooks(app) {
     onSent: (label, steered, taskId, meta) => {
       handleSent(app, label, steered, taskId, meta);
     },
+    onSendStart: ({ clientRequestId }) => {
+      app.feed?.noteLocalSend?.(clientRequestId);
+    },
+    onSendFailed: ({ clientRequestId }) => {
+      app.feed?.clearLocalSend?.(clientRequestId);
+    },
     onRewind: ({ threadKey, text, active = true }) => {
       const tk = threadKey || app.nav?.curThread || '';
       if (tk) app.session?.cache?.invalidate?.(tk);

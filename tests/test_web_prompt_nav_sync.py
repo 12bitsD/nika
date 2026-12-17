@@ -5825,3 +5825,49 @@ process.stdout.write(JSON.stringify({ afterReplay, balanceAfterReplay, afterUser
     assert out["afterReplay"] == 1
     assert out["balanceAfterReplay"] == 0
     assert out["afterUserSteer"] == 2
+
+
+def test_live_steer_echo_does_not_poison_steer_balance_for_future_steer() -> None:
+    """R25-1: a live (non-replay) steer echo from another tab / IM has no local
+    optimistic line to claim. It must render without decrementing steerBalance,
+    otherwise the next local steer with the same text is swallowed and never
+    reaches the feed or PromptNavigator."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 120 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 120, activity_seq: 120, turns: [running], events: [],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+w.feed.applyEvent({
+  seq: 300, thread_key: TK, kind: 'state_sync',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+  created_at: '2026-12-16T16:45:00Z',
+  payload: {
+    state: 'steered', text: '继续',
+    origin_event_id: 'web:' + TK + ':other-tab-request',
+  },
+});
+await settle();
+const afterEcho = v.userInputs.filter((i) => i.isSteer && i.text === '继续').length;
+const balanceAfterEcho = v.steerBalance?.get('继续') || 0;
+w.feed.appendUserMessage('继续', 'task_ingress_main', { isSteer: true });
+await settle();
+const afterLocal = v.userInputs.filter((i) => i.isSteer && i.text === '继续').length;
+process.stdout.write(JSON.stringify({
+  afterEcho,
+  balanceAfterEcho,
+  afterLocal,
+  prompts: w.promptNav.items.map((e) => e.input.text),
+}));
+"""
+    )
+    assert out["afterEcho"] == 1
+    assert out["balanceAfterEcho"] == 0, out
+    assert out["afterLocal"] == 2, out
+    assert out["prompts"].count("继续") == 2, out

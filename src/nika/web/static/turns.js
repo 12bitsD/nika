@@ -132,6 +132,9 @@ export class FeedView {
     this.feedEl = feedEl;
     this.hooks = hooks;
     this.turns = new Map();
+    // Client request ids of steers this page posted, so a racing SSE echo can
+    // be told apart from another client's steer of the same text.
+    this.pendingLocalSends = new Set();
     this.sysLines = [];
     this._sysSeqs?.clear();
     this.lastTaskId = '';
@@ -3554,13 +3557,51 @@ export class FeedView {
     }
   }
 
-  onSteerEcho(id, specialist, sessionId, text, meta = {}) {
+  noteLocalSend(clientRequestId) {
+    const req = String(clientRequestId || '').trim();
+    if (!req) {
+      return;
+    }
+    this.pendingLocalSends.delete(req);
+    this.pendingLocalSends.add(req);
+    while (this.pendingLocalSends.size > 16) {
+      const oldest = this.pendingLocalSends.values().next().value;
+      this.pendingLocalSends.delete(oldest);
+    }
+  }
+
+  clearLocalSend(clientRequestId) {
+    const req = String(clientRequestId || '').trim();
+    if (req) {
+      this.pendingLocalSends.delete(req);
+    }
+  }
+
+  isOwnSteerEcho(p) {
+    // The server stamps a steer echo with the ingress event id
+    // (`web:<thread>:<client_request_id>`). Frames without it are legacy /
+    // replayed and keep the shadow behaviour; with it, only a steer this page
+    // still has in flight counts as our own.
+    const originId = String(p?.origin_event_id || '');
+    if (!originId) {
+      return true;
+    }
+    for (const req of Array.from(this.pendingLocalSends)) {
+      if (originId === req || originId.endsWith(':' + req)) {
+        this.pendingLocalSends.delete(req);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  onSteerEcho(id, specialist, sessionId, text, meta = {}, opts = {}) {
     const view = this.ensureTurn(id, specialist, sessionId);
     this.consumeTaskResumeActivity(id);
     const added = view.addUserLine(text, {
       isSteer: true,
       isEcho: true,
-      skipBalance: this.replaying,
+      skipBalance: this.replaying || Boolean(opts.keepBalance),
       source: resolveSteerSource(meta),
     });
     if (added) {
@@ -3775,6 +3816,7 @@ export class FeedView {
     // duplicates it. Only decrement the balance when a local optimistic line
     // is actually pending; otherwise render the server echo without ever
     // driving steerBalance negative.
+    const own = this.isOwnSteerEcho(p);
     if (this.replaying && view) {
       const pendingSteer = Number(view.steerBalance?.get(p.text)) || 0;
       if (pendingSteer > 0 && !view.claimSteerLine(p.text, true)) {
@@ -3786,7 +3828,11 @@ export class FeedView {
       this.waitingTasks.delete(id);
       this.markActive(id, ev.specialist);
     }
-    this.onSteerEcho(id, ev.specialist, sessionId, p.text, p);
+    // Another tab / IM / watch steered: render the echo without touching
+    // steerBalance, so a later local steer with the same text is not swallowed.
+    this.onSteerEcho(id, ev.specialist, sessionId, p.text, p, {
+      keepBalance: !this.replaying && !own,
+    });
     return true;
   }
 
