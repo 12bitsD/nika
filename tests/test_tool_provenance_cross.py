@@ -349,7 +349,16 @@ async def test_missing_op_duplicate_call_id_out_of_order_names_match_slots(
         assistants = [m for m in out if m.tool_calls]
         a_idx = out.index(assistants[0])
         block = [(m.name, m.content) for m in out[a_idx + 1 : a_idx + 3]]
-        assert block == [("read", "read body"), ("bash", "bash body")]
+        # Relocated results keep commit order (bash then read) at minimum indel.
+        assert block == [("bash", "bash body"), ("read", "read body")]
+        from tests.test_tool_provenance_formal import (
+            _exact_min_indel_dp,
+            _indel,
+        )
+
+        tool_idxs = [j for j, m in enumerate(raw) if m.role == "tool"]
+        owners = dict.fromkeys(tool_idxs, a_idx)
+        assert _indel(raw, out) == _exact_min_indel_dp(raw, owners) == 4
         assert pair_with_provenance(sid, out, registry=reg) is out
     finally:
         await store.close()
@@ -4851,4 +4860,243 @@ async def test_pending_steer_same_text_as_history_keeps_turn_anchors(
             assert out[i + 2].content == "sync r1b"
         else:
             assert out[i + 1].tool_call_id == "call_0"
+            assert out[i + 1].content.startswith("[skipped]")
+
+
+# ---------------------------------------------------------------------------
+# 20. Round-17 review: I6 anchor+result_idx emission and deterministic
+# approval-slot pending steer injection.
+# ---------------------------------------------------------------------------
+
+
+async def test_multiple_late_results_preserve_commit_order_lcs() -> None:
+    from nextloop.events.outcome import (
+        Completed,
+        UncertainSettled,
+        outcome_event,
+    )
+
+    from tests.test_tool_provenance_formal import _exact_min_indel_dp, _indel
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_r17_i6"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+    calls = [
+        ToolCall(f"c{k}", "read", "{}", operation_id=f"op_{k}")
+        for k in range(4)
+    ]
+    call_dicts = [
+        {
+            "call_id": c.call_id,
+            "name": c.name,
+            "arguments": c.arguments,
+            "operation_id": c.operation_id,
+        }
+        for c in calls
+    ]
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "q1"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": call_dicts,
+                    },
+                },
+            ),
+            outcome_event(calls[3], Completed("sync_r3"), turn=1, step=2),
+            NewEvent(EventType.TURN_END, 1, 2, payload={"status": "succeeded"}),
+            NewEvent(EventType.TURN_START, 2, 0, payload={"input_id": "u2"}),
+            _r15_user(2, "q2"),
+            NewEvent(EventType.TURN_END, 2, 1, payload={"status": "succeeded"}),
+        ]
+    )
+    for k in (1, 0, 2):
+        await writer.commit(
+            [
+                outcome_event(
+                    calls[k], UncertainSettled(f"late_r{k}", ()), turn=1, step=2
+                )
+            ]
+        )
+    ps = ProjectionState(
+        session_id=sid, config=LoopConfig(system_prompt="sys"), tools=(), turn=3
+    )
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=3, step=1).request.messages
+    out = pair_with_provenance(sid, raw, registry=reg)
+    assert pair_with_provenance(sid, out, registry=reg) is out
+    _validate_all_protocols(out)
+    block_ids = [out[j].tool_call_id for j in range(3, 7)]
+    assert block_ids == ["c3", "c1", "c0", "c2"]
+    idx = reg.get(sid)
+    assert idx is not None
+    tool_idxs = [j for j, m in enumerate(raw) if m.role == "tool"]
+    owners_a = {
+        j: 2 for j, e in zip(tool_idxs, idx.results, strict=True) if e.owner_key
+    }
+    assert _indel(raw, out) == _exact_min_indel_dp(raw, owners_a) == 2
+
+
+async def test_pending_steer_injected_at_approval_slot_is_not_mislocated() -> (
+    None
+):
+    from nextloop.events.codec import with_origin
+    from nextloop.events.outcome import (
+        Completed,
+        Skipped,
+        UncertainSettled,
+        outcome_event,
+    )
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_r17_pending_approval"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+
+    def asst_ops(turn: int, step: int, ops: list[tuple[str, str]]) -> NewEvent:
+        return NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            turn,
+            step,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "call_id": cid,
+                            "name": "read",
+                            "arguments": "{}",
+                            "operation_id": op,
+                        }
+                        for cid, op in ops
+                    ],
+                },
+            },
+        )
+
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "start"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            asst_ops(1, 2, [("call_0", "op_1a"), ("call_1", "op_1b")]),
+            outcome_event(
+                ToolCall("call_1", "read", "{}", operation_id="op_1b"),
+                Completed("sync_1b"),
+                turn=1,
+                step=2,
+            ),
+            NewEvent(EventType.STEP_START, 1, 3),
+            asst_ops(1, 3, [("call_0", "op_1c")]),
+            NewEvent(
+                EventType.TOOL_BATCH_REJECTED,
+                1,
+                3,
+                surface_op=SurfaceOp.NONE,
+                payload={"issues": [], "executed": False},
+            ),
+            NewEvent(
+                EventType.TURN_END, 1, 3, payload={"status": "approval_pending"}
+            ),
+        ]
+    )
+    appr = outcome_event(
+        ToolCall("call_0", "read", "{}", operation_id="op_1c"),
+        Completed("approved_1c"),
+        turn=2,
+        step=1,
+    )
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 2, 0, payload={}),
+            with_origin(appr, 1, 3, "approval"),
+            NewEvent(EventType.STEP_START, 2, 2),
+            asst_ops(2, 2, [("call_0", "op_2")]),
+            NewEvent(EventType.TURN_END, 2, 2, payload={"status": "failed"}),
+        ]
+    )
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 3, 0, payload={"input_id": "u3"}),
+            _r15_user(3, "mid"),
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                3,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": "ack",
+                        "tool_calls": [],
+                    },
+                },
+            ),
+            NewEvent(EventType.TURN_END, 3, 1, payload={"status": "succeeded"}),
+        ]
+    )
+    await writer.commit(
+        [
+            outcome_event(
+                ToolCall("call_0", "read", "{}", operation_id="op_1a"),
+                UncertainSettled("settled_1a", ()),
+                turn=1,
+                step=2,
+            ),
+            outcome_event(
+                ToolCall("call_0", "read", "{}", operation_id="op_2"),
+                Skipped("Interrupted before Runtime dispatch"),
+                turn=2,
+                step=2,
+            ),
+            NewEvent(EventType.TURN_START, 4, 0, payload={"input_id": "u4"}),
+            _r15_user(4, "start"),
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                5,
+                0,
+                surface_op=SurfaceOp.NONE,
+                payload={"input_id": "st1", "content": "start"},
+            ),
+        ]
+    )
+    cfg = LoopConfig(
+        system_prompt="sys",
+        bootstrap_messages=(Message(role="user", content="demo"),),
+    )
+    ps = ProjectionState(session_id=sid, config=cfg, tools=(), turn=4)
+    ps.seed(await store.load_surface(sid))
+    raw = ps.project(turn=4, step=1).request.messages
+    idx = reg.get(sid)
+    assert idx is not None and idx.resolve(raw) is not None
+    out = pair_with_provenance(sid, raw, registry=reg, turn=4)
+    assert pair_with_provenance(sid, out, registry=reg, turn=4) is out
+    _validate_all_protocols(out)
+    for i, m in enumerate(out):
+        ops = [c.operation_id for c in m.tool_calls]
+        if ops == ["op_1a", "op_1b"]:
+            tools = {
+                out[j].tool_call_id: out[j].content or ""
+                for j in (i + 1, i + 2)
+            }
+            assert "settled_1a" in tools["call_0"]
+            assert tools["call_1"] == "sync_1b"
+        elif ops == ["op_2"]:
             assert out[i + 1].content.startswith("[skipped]")

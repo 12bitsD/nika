@@ -213,28 +213,55 @@ def _is_plain_user(m: Message) -> bool:
     return m.role == "user" and not _is_summary_user(m)
 
 
+def _matches_pending_run(
+    messages: Sequence[Message], s: int, pendings: list[str], start: int
+) -> bool:
+    k = len(pendings)
+    if s < start or s + k > len(messages):
+        return False
+    return all(
+        _is_plain_user(m) and (m.content or "") == want
+        for m, want in zip(messages[s : s + k], pendings, strict=True)
+    )
+
+
+def _pending_at_slots(
+    messages: Sequence[Message],
+    pendings: list[str],
+    start: int,
+    slots: Sequence[int],
+) -> set[int]:
+    for s in slots:
+        if _matches_pending_run(messages, s, pendings, start):
+            return set(range(s, s + len(pendings)))
+    return set()
+
+
 def _pending_user_indices(
     messages: Sequence[Message],
     pending_inputs: Mapping[str, str],
     head_end: int | None,
+    inject_positions: Sequence[int] = (),
 ) -> set[int]:
     """Locate the contiguous run of unconsumed INPUT_ACCEPTED user injections.
 
-    ProjectionState injects pending inputs as one contiguous block immediately
-    before the current turn's first USER_MESSAGE (or at the log tail).
+    When ProjectionState's deterministic injection slots are supplied, only
+    those slots are checked (no global text scan). Otherwise prefers runs
+    anchored at the tail or immediately before a user message.
     """
     if not pending_inputs:
         return set()
     pendings = list(pending_inputs.values())
     k = len(pendings)
+    start = head_end or 0
+    if inject_positions:
+        return _pending_at_slots(messages, pendings, start, inject_positions)
     best: tuple[int, int] | None = None
-    for s in range(head_end or 0, len(messages) - k + 1):
-        chunk = messages[s : s + k]
-        if all(
-            _is_plain_user(m) and (m.content or "") == want
-            for m, want in zip(chunk, pendings, strict=True)
-        ):
-            rank = int(s + k == len(messages) or messages[s + k].role == "user")
+    for s in range(start, len(messages) - k + 1):
+        if not _matches_pending_run(messages, s, pendings, start):
+            continue
+        rank = int(s + k == len(messages) or messages[s + k].role == "user")
+        if best is None or (rank, s) > best:
             best = (rank, s)
     if best is None:
         return set()
@@ -486,6 +513,7 @@ class _SessionToolIndex:
         self._rejected: dict[tuple[int, int], int] = {}
         self._user_turns: list[tuple[int, int, str]] = []
         self._pending_inputs: OrderedDict[str, str] = OrderedDict()
+        self._approval_tools: list[tuple[int, str]] = []
 
     def _rebuild_attempts(self) -> None:
         self._ord_by_seq = {s.seq: i for i, s in enumerate(self._attempts)}
@@ -523,6 +551,7 @@ class _SessionToolIndex:
         }
         self._user_turns = [u for u in self._user_turns if u[0] >= cut]
         self._pending_inputs.clear()
+        self._approval_tools = [a for a in self._approval_tools if a[0] >= cut]
         # Surface snapshots list EPOCH(seq=N) before the retained tail
         # [cut, N). Lower the cursor to accept that tail on a fresh rebuild,
         # without re-accepting retained events already indexed live.
@@ -648,6 +677,11 @@ class _SessionToolIndex:
                 content[:96],
             )
         )
+        if (
+            e.event_type == EventType.TOOL_RESULT
+            and e.payload.get("origin_kind") == "approval"
+        ):
+            self._approval_tools.append((e.seq, content))
 
     def _feed_surface(self, e: Event) -> None:
         msg = e.payload.get("message")
@@ -726,11 +760,79 @@ class _SessionToolIndex:
             end += 1
         return end
 
+    def _approval_inject_pos(
+        self, messages: Sequence[Message], head_end: int | None
+    ) -> int | None:
+        if not self._approval_tools:
+            return None
+        appr_seq, appr_content = self._approval_tools[-1]
+        start = head_end or 0
+        tool_pos = [
+            i
+            for i in range(start, len(messages))
+            if messages[i].role == _ROLE_TOOL
+        ]
+        if len(tool_pos) == len(self.results):
+            for r in range(len(self.results) - 1, -1, -1):
+                if self.results[r].seq == appr_seq:
+                    return tool_pos[r] + 1
+        for t in range(len(messages) - 1, start - 1, -1):
+            if (
+                messages[t].role == _ROLE_TOOL
+                and (messages[t].content or "") == appr_content
+            ):
+                return t + 1
+        return None
+
+    def _turn_inject_positions(
+        self,
+        users: list[int],
+        k: int,
+        turn: int,
+        head_end: int | None,
+        tail: int,
+    ) -> list[int]:
+        ordinal = next(
+            (u for u, ev in enumerate(self._user_turns) if ev[1] == turn),
+            None,
+        )
+        if ordinal is None:
+            return [tail]
+        if head_end is not None and ordinal + k < len(users):
+            return [users[ordinal + k] - k, tail]
+        if users and len(self._user_turns) == 1:
+            return [users[-1] - k, tail]
+        return [tail]
+
+    def _pending_inject_positions(
+        self,
+        messages: Sequence[Message],
+        head_end: int | None,
+        turn: int | None,
+    ) -> list[int]:
+        """Mirror ProjectionState.project's pending-input injection slots."""
+        if not self._pending_inputs:
+            return []
+        appr_pos = self._approval_inject_pos(messages, head_end)
+        if appr_pos is not None:
+            return [appr_pos]
+        k = len(self._pending_inputs)
+        tail = len(messages) - k
+        users = [
+            i
+            for i in range(head_end or 0, len(messages))
+            if _is_plain_user(messages[i])
+        ]
+        if turn is None:
+            return [(users[-1] - k) if users else -1, tail]
+        return self._turn_inject_positions(users, k, turn, head_end, tail)
+
     def _event_layout(
         self,
         messages: Sequence[Message],
         blocks: list[int],
         bootstrap: Sequence[Message] | None,
+        turn: int | None = None,
     ) -> tuple[int, list[int | None]]:
         """Locate the first event block and each event block's committed turn.
 
@@ -740,8 +842,9 @@ class _SessionToolIndex:
         are never mistaken for event turns.
         """
         head_end = _head_end(messages, bootstrap)
+        inject = self._pending_inject_positions(messages, head_end, turn)
         pending = _pending_user_indices(
-            messages, self._pending_inputs, head_end
+            messages, self._pending_inputs, head_end, inject
         )
         matched = _match_user_turns(
             messages, self._user_turns, head_end, pending
@@ -783,6 +886,7 @@ class _SessionToolIndex:
         self,
         messages: Sequence[Message],
         bootstrap: Sequence[Message] | None = None,
+        turn: int | None = None,
     ) -> _Alignment:
         attempts = self._attempts
         blocks = [
@@ -797,7 +901,9 @@ class _SessionToolIndex:
                 else 0
             )
             return _Alignment(len(blocks), end)
-        start, block_turns = self._event_layout(messages, blocks, bootstrap)
+        start, block_turns = self._event_layout(
+            messages, blocks, bootstrap, turn
+        )
         owned = _entries_by_owner(self.results, attempts)
         ctx = _AlignCtx(
             messages, blocks, self.results, owned, start, block_turns
@@ -871,8 +977,9 @@ class _SessionToolIndex:
         self,
         messages: Sequence[Message],
         bootstrap: Sequence[Message] | None = None,
+        turn: int | None = None,
     ) -> _Alignment | None:
-        align = self._align(messages, bootstrap)
+        align = self._align(messages, bootstrap, turn)
         if not self.results and any(
             m.role == _ROLE_TOOL for m in messages[align.prefix_end :]
         ):
@@ -1348,6 +1455,7 @@ class _Pairing:
         self.fifo_any: dict[str, deque[str]] = {}
         self.bound: set[int] = set()
         self.total_tools = 0
+        self.indexed = False
         asst_ord = 0
         for i, m in enumerate(messages):
             if m.role == _ROLE_TOOL:
@@ -1519,6 +1627,7 @@ class _Pairing:
                 self._bind_late(m, j)
 
     def bind(self, provenance: dict[int, str] | None) -> None:
+        self.indexed = provenance is not None
         if provenance is None:
             self._bind_local()
         else:
@@ -1562,26 +1671,44 @@ class _Pairing:
                 emitted.add(anchor.key)
         return emitted
 
-    def _emit_leading_relocated(
+    def _emit_remaining(
+        self, keys: list[str], emitted: set[str], out: _Out
+    ) -> None:
+        late = sorted(
+            (r_idx, key)
+            for key in keys
+            if key not in emitted
+            and (r_idx := self.slots[key].result_idx) is not None
+        )
+        for r_idx, key in late:
+            out.push_tool(self.messages, r_idx, self.slots[key].call_id)
+            emitted.add(key)
+
+    def _emit_leading_single(
         self, i: int, keys: list[str], end: int, out: _Out
     ) -> set[str]:
-        # Real results relocated from beyond this block's adjacent run already
-        # cross a non-tool message (out of the LCS); emitting leading ones in
-        # slot order before the adjacent anchors preserves every anchor's LCS.
-        anchor_slots = [
-            k
+        # A single relocated real result placed before the anchors can always be
+        # replaced by the separating non-tool message in any LCS, so emitting
+        # it in slot order before the anchors preserves the exact minimum indel.
+        relocated = [
+            (k, r_idx)
             for k, key in enumerate(keys)
             if (r_idx := self.slots[key].result_idx) is not None
-            and i < r_idx < end
+            and r_idx >= end
         ]
-        emitted: set[str] = set()
-        for k in range(min(anchor_slots, default=0)):
-            key = keys[k]
-            r_idx = self.slots[key].result_idx
-            if r_idx is not None and r_idx >= end:
-                out.push_tool(self.messages, r_idx, self.slots[key].call_id)
-                emitted.add(key)
-        return emitted
+        if len(relocated) != 1:
+            return set()
+        k, r_idx = relocated[0]
+        anchors = [
+            s
+            for s, key in enumerate(keys)
+            if (idx := self.slots[key].result_idx) is not None and i < idx < end
+        ]
+        if not anchors or k > min(anchors):
+            return set()
+        key = keys[k]
+        out.push_tool(self.messages, r_idx, self.slots[key].call_id)
+        return {key}
 
     def _emit_assistant(self, i: int, out: _Out) -> None:
         m = self.messages[i]
@@ -1599,11 +1726,17 @@ class _Pairing:
         )
         out.push(norm_m, i, m)
         end = self._adjacent_end(i)
-        emitted = self._emit_leading_relocated(i, keys, end, out)
+        emitted = self._emit_leading_single(i, keys, end, out)
         emitted |= self._emit_anchors(i, keys, out)
+        if self.indexed or emitted:
+            # Adjacent anchors in original relative order, then relocated real
+            # results in commit (result_idx) order, then placeholders.
+            self._emit_remaining(keys, emitted, out)
+            for key, nc in zip(keys, norm_calls, strict=True):
+                if key not in emitted:
+                    out.push_placeholder(nc)
+            return
         for key, nc in zip(keys, norm_calls, strict=True):
-            if key in emitted:
-                continue
             r_idx = self.slots[key].result_idx
             if r_idx is not None:
                 out.push_tool(self.messages, r_idx, self.slots[key].call_id)
@@ -1662,10 +1795,11 @@ def _indexed_resolution(
     idx: _SessionToolIndex | None,
     messages: tuple[Message, ...],
     bootstrap: Sequence[Message] | None = None,
+    turn: int | None = None,
 ) -> tuple[_Resolution | None, _Alignment | None]:
     if idx is None:
         return None, None
-    align = idx._resolve_alignment(messages, bootstrap)
+    align = idx._resolve_alignment(messages, bootstrap, turn)
     if align is None:
         return None, None
     return idx.resolve(messages, align=align), align
@@ -1689,6 +1823,7 @@ def pair_with_provenance(
     *,
     registry: ToolProvenanceRegistry | None = None,
     bootstrap: Sequence[Message] | None = None,
+    turn: int | None = None,
 ) -> tuple[Message, ...]:
     """Pair assistant tool_calls with owned results (F*); identity if healthy."""
     if not any(m.tool_calls for m in messages):
@@ -1700,7 +1835,7 @@ def pair_with_provenance(
         bootstrap if bootstrap is not None else prov.bootstrap_for(session_id)
     )
     idx = prov.get(session_id)
-    resolved, align = _indexed_resolution(idx, messages, boot)
+    resolved, align = _indexed_resolution(idx, messages, boot, turn)
     pairing = _Pairing(
         messages, prefix_end=resolved.prefix_end if resolved else 0
     )
