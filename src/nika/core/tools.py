@@ -14,7 +14,6 @@ import asyncio
 import json
 import logging
 import os
-from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import replace
@@ -281,62 +280,24 @@ class NikaToolRuntime:
         self._bash_guard_registered: bool = False
         self._session_successors: dict[str, NikaToolRuntime] = {}
         self._task_routes: dict[str, tuple[str | None, str | None]] = {}
-        self._recent_task_routes: OrderedDict[
-            str, tuple[str | None, str | None]
-        ] = OrderedDict()
-        self._staged_task_routes: dict[str, tuple[str | None, str | None]] = {}
         self.write_journal = FileWriteJournal()
-
-    def stage_task_route(
-        self, task_id: str, *, workspace: str | None, device: str | None
-    ) -> None:
-        """Hold a queued task's requested route until it starts or is cancelled."""
-        if not task_id or (workspace is None and device is None):
-            return
-        self._staged_task_routes[task_id] = (workspace, device)
 
     def bind_task_route(
         self, task_id: str, *, workspace: str | None, device: str | None
     ) -> None:
-        """Pin the effective (workspace, device) for one live task."""
+        """Cache the persisted (workspace, device) for one live task."""
         if not task_id:
             return
         self._task_routes[task_id] = (workspace, device)
 
     def task_route(self, task_id: str) -> tuple[str | None, str | None] | None:
-        if not task_id:
-            return None
-        route = self._task_routes.get(task_id)
-        if route is not None:
-            return route
-        return self._staged_task_routes.get(task_id)
-
-    def recent_task_route(
-        self, task_id: str
-    ) -> tuple[str | None, str | None] | None:
-        """Last pinned route of a recently settled task (for child inheritance)."""
-        return self._recent_task_routes.get(task_id) if task_id else None
-
-    def pop_staged_task_route(
-        self, task_id: str
-    ) -> tuple[str | None, str | None] | None:
-        return self._staged_task_routes.pop(task_id, None)
+        return self._task_routes.get(task_id) if task_id else None
 
     def clear_task_route(self, task_id: str) -> None:
-        """Retire a settled task's live pin into the bounded recent cache."""
-        route = self._task_routes.pop(task_id, None)
-        self._staged_task_routes.pop(task_id, None)
-        if route is not None:
-            self._recent_task_routes[task_id] = route
-            self._recent_task_routes.move_to_end(task_id)
-            while len(self._recent_task_routes) > 256:
-                self._recent_task_routes.popitem(last=False)
+        self._task_routes.pop(task_id, None)
 
     def drop_task_route(self, task_id: str) -> None:
-        """Forget a cancelled, rejected, or deleted task's route completely."""
         self._task_routes.pop(task_id, None)
-        self._staged_task_routes.pop(task_id, None)
-        self._recent_task_routes.pop(task_id, None)
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""

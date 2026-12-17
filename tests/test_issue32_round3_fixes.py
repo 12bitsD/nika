@@ -439,10 +439,9 @@ async def test_children_and_turn_prompt_share_pinned_parent_route(
         consult_tasks = [t for t in children if t.kind.value == "consult"]
         assert consult_tasks
         for ct in consult_tasks:
-            route = runtime.task_route(ct.task_id) or runtime.recent_task_route(
-                ct.task_id
-            )
-            assert route == ("alpha", "node1")
+            row = await ledger.get_task(ct.task_id)
+            assert row is not None
+            assert (row.workspace, row.device) == ("alpha", "node1")
             assert ct.task_id not in runtime._task_routes
     finally:
         release_t1.set()
@@ -488,6 +487,15 @@ async def test_approval_resume_inherits_waiting_task_route(
         tmp_path, _Provider(), extra_main=("probe_env",)
     )
     alpha = str((roots / "alpha").resolve())
+    bound_views: dict[str, tuple[str | None, str | None]] = {}
+    orig_bind = sched._bind_task_route_snapshot
+
+    async def _spy_bind(task: Any) -> Any:
+        view = await orig_bind(task)
+        bound_views[task.task_id] = (view.workspace, view.device)
+        return view
+
+    sched._bind_task_route_snapshot = _spy_bind  # type: ignore[method-assign]
 
     async def _probe_env(args: dict[str, Any], ctx: ToolContext) -> Any:
         del args
@@ -562,9 +570,9 @@ async def test_approval_resume_inherits_waiting_task_route(
             await asyncio.sleep(0.005)
 
         assert any("exec" in c and "node1" in c and "pwd" in c for c in dl.calls), (dl.calls, alpha)
-        if resume_prompts:
-            assert "workspace=alpha" in resume_prompts[0]
-            assert "device=node1" in resume_prompts[0]
+        assert rt is not None
+        assert (rt.workspace, rt.device) == ("alpha", "node1")
+        assert bound_views.get(resume_id) == ("alpha", "node1")
         assert waiting.task_id not in runtime._task_routes
     finally:
         release_probe.set()
@@ -621,7 +629,9 @@ async def test_active_routes_survive_churn_and_deleted_queue_routes_are_cleaned(
             ),
             grant_scope=None,
         )
-        assert runtime.task_route(r2.task_id) == ("alpha", "node1")
+        queued_row = await storage.ledger.get_task(r2.task_id)
+        assert queued_row is not None
+        assert (queued_row.workspace, queued_row.device) == ("alpha", "node1")
 
         # 600 other tasks run concurrently while r1 is in flight.
         for i in range(600):
@@ -642,10 +652,17 @@ async def test_active_routes_survive_churn_and_deleted_queue_routes_are_cleaned(
         )
         assert deleted.get("ok") is True, deleted
         assert runtime.task_route(r2.task_id) is None
-        assert r2.task_id not in runtime._staged_task_routes
 
         block.set()
         await asyncio.wait_for(sched.drain(), timeout=3)
+        for i in range(300):
+            tid = f"settled_{i}"
+            runtime.bind_task_route(tid, workspace="beta", device="local")
+            runtime.clear_task_route(tid)
+        assert r1.task_id not in runtime._task_routes
+        settled_row = await storage.ledger.get_task(r1.task_id)
+        assert settled_row is not None
+        assert (settled_row.workspace, settled_row.device) == ("alpha", "node1")
     finally:
         block.set()
         await sched.close()

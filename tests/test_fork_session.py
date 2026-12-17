@@ -1167,7 +1167,7 @@ async def test_session_ctl_fork_mid_turn_uses_latest_settled_anchor(
 def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> None:
     from nika.storage.ledger_records import SCHEMA_VERSION
 
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION >= 20
     db_path = tmp_path / "legacy_v8.db"
     conn = sqlite3.connect(db_path)
     conn.executescript(

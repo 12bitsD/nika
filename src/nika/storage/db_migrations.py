@@ -203,7 +203,9 @@ _TASKS_TABLE_BODY = """(
     plan_json       TEXT NOT NULL DEFAULT '',
     stop_reason     TEXT NOT NULL DEFAULT '',
     granted_approval_scope TEXT NOT NULL DEFAULT '',
-    waiting_approval_json TEXT NOT NULL DEFAULT ''
+    waiting_approval_json TEXT NOT NULL DEFAULT '',
+    workspace       TEXT NOT NULL DEFAULT '',
+    device          TEXT NOT NULL DEFAULT 'local'
 )"""
 
 
@@ -659,6 +661,28 @@ def migrate_v20(
         )
 
 
+def migrate_v21(conn: sqlite3.Connection) -> None:
+    """Persist per-task (workspace, device) route snapshots on tasks."""
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
+    if not cols:
+        return
+    if "workspace" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN workspace TEXT NOT NULL DEFAULT ''"
+        )
+    if "device" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN device TEXT NOT NULL DEFAULT 'local'"
+        )
+    conn.execute(
+        "UPDATE tasks SET "
+        "workspace = COALESCE((SELECT t.workspace FROM threads t "
+        "WHERE t.thread_key = tasks.thread_key), ''), "
+        "device = COALESCE((SELECT t.device FROM threads t "
+        "WHERE t.thread_key = tasks.thread_key), 'local')"
+    )
+
+
 def _dedupe_peer_reply_wakes(
     conn: sqlite3.Connection,
 ) -> None:
@@ -789,5 +813,7 @@ def init_or_migrate(
         migrate_v18(conn)
     if version < 20:
         migrate_v20(conn)
+    if version < 21:
+        migrate_v21(conn)
     if version < schema_version:
         conn.execute(f"PRAGMA user_version = {schema_version}")
