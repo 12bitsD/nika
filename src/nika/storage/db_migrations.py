@@ -206,7 +206,8 @@ _TASKS_TABLE_BODY = """(
     waiting_approval_json TEXT NOT NULL DEFAULT '',
     wake_retries   INTEGER NOT NULL DEFAULT 0,
     workspace       TEXT NOT NULL DEFAULT '',
-    device          TEXT NOT NULL DEFAULT 'local'
+    device          TEXT NOT NULL DEFAULT 'local',
+    rev INTEGER NOT NULL DEFAULT 0
 )"""
 
 
@@ -761,6 +762,65 @@ def migrate_v19(
     conn.executescript(_V19_OBSERVABILITY_TABLES_SQL)
 
 
+THREAD_EPOCH_ROTATE_EXPR = (
+    "((CASE WHEN instr(epoch, ':') > 0 "
+    "THEN CAST(substr(epoch, 1, instr(epoch, ':') - 1) AS INTEGER) "
+    "ELSE 0 END) + 1) || ':' || lower(hex(randomblob(16)))"
+)
+
+
+def migrate_v22(conn: sqlite3.Connection) -> None:
+    """Persist versioned thread epochs, task revisions, and turn projections.
+
+    Idempotent across v19, draft v20/v21, and main v21 layouts.
+    """
+    migrate_v21(conn)
+    thread_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(threads)")
+    }
+    if thread_cols and "epoch" not in thread_cols:
+        conn.execute(
+            "ALTER TABLE threads ADD COLUMN epoch TEXT NOT NULL DEFAULT ''"
+        )
+    if thread_cols:
+        conn.execute(
+            "UPDATE threads SET epoch = '1:' || lower(hex(randomblob(16))) "
+            "WHERE epoch = ''"
+        )
+        conn.execute(
+            "UPDATE threads SET epoch = '1:' || epoch "
+            "WHERE instr(epoch, ':') = 0"
+        )
+    task_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(tasks)")
+    }
+    if task_cols and "rev" not in task_cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS thread_task_watermarks (\n"
+        "    thread_key TEXT PRIMARY KEY,\n"
+        "    rev INTEGER NOT NULL DEFAULT 0\n"
+        ")"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS _projection_dirty_tasks (\n"
+        "    thread_key TEXT NOT NULL,\n"
+        "    task_id TEXT NOT NULL,\n"
+        "    PRIMARY KEY (thread_key, task_id)\n"
+        ")"
+    )
+    conn.execute(
+        "INSERT INTO thread_task_watermarks(thread_key, rev) "
+        "SELECT thread_key, COUNT(*) FROM tasks GROUP BY thread_key "
+        "ON CONFLICT(thread_key) DO UPDATE SET rev = MAX(rev, excluded.rev)"
+    )
+    conn.execute(
+        "UPDATE tasks SET rev = COALESCE((SELECT w.rev FROM thread_task_watermarks w "
+        "WHERE w.thread_key = tasks.thread_key), 1) WHERE rev = 0"
+    )
+
 def _copy_orphan_outbox_v20(conn: sqlite3.Connection) -> None:
     """Recover rows from delivery_outbox_v19 left by an interrupted copy."""
     cols = [
@@ -842,6 +902,7 @@ def migrate_v21(conn: sqlite3.Connection) -> None:
         "WHERE t.thread_key = tasks.thread_key), ''), "
         "device = COALESCE((SELECT t.device FROM threads t "
         "WHERE t.thread_key = tasks.thread_key), 'local')"
+
     )
 
 
@@ -918,6 +979,12 @@ def _run_legacy_migrations(conn: sqlite3.Connection, version: int) -> None:
         migrate_v18(conn)
     if version < 19:
         migrate_v19(conn)
+    if version < 20:
+        migrate_v20(conn)
+    if version < 21:
+        migrate_v21(conn)
+    if version < 22:
+        migrate_v22(conn)
 
 
 def init_or_migrate(
@@ -997,6 +1064,8 @@ def init_or_migrate(
             migrate_v20(conn)
         if version < 21:
             migrate_v21(conn)
+        if version < 22:
+            migrate_v22(conn)
         if version < schema_version:
             conn.execute(f"PRAGMA user_version = {schema_version}")
         if owns_tx:
@@ -1005,3 +1074,4 @@ def init_or_migrate(
         if owns_tx and conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+
