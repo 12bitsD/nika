@@ -4346,7 +4346,7 @@ def test_tail_turn_ids_excludes_pinned_ancient_active_turn() -> None:
 
     from nika.runtime.history_view import select_tail_turn_ids
 
-    def task(tid, created, fs, status="done"):
+    def task(tid: str, created: str, fs: int, status: str = "done") -> SimpleNamespace:
         return SimpleNamespace(
             task_id=tid, kind="ingress", status=status,
             created_at=created, first_seq=fs,

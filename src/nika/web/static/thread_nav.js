@@ -1266,11 +1266,12 @@ export class ThreadNavigator {
     // Applied cursor at request start: a response head below this is a true
     // server-side rollback; a response head >= this with a live view ahead is
     // merely an in-flight lagging snapshot.
-    const requestBaseSeq = Math.max(
+    const requestBaseSeq = () => Math.max(
       Number(feed?.historyMeta?.latestSeq) || 0,
-      Number(prevSessionSeq) || 0,
+      Number(session?.lastSeq) || 0,
     );
     return {
+      requestBaseSeq,
       onThreadMeta: (data) => {
         this.deps.composer?.syncThreadMeta?.(this.curThread, data);
       },
@@ -1279,7 +1280,7 @@ export class ThreadNavigator {
         && threadStore.epoch
         && feed.historyMeta.epoch !== threadStore.epoch
       ),
-      onHistory: (data, meta = {}) => {
+      onHistory: (data, meta = {}, baseSeqArg = 0) => {
         if (meta.missing) {
           this.renderedEpoch = '';
           session.close();
@@ -1361,9 +1362,10 @@ export class ThreadNavigator {
         // request start, while live SSE pushed some view ahead of that head,
         // is a lagging in-flight snapshot (not a DB rollback). A response head
         // below requestBaseSeq is always a true rewind and must reset.
+        const baseSeqAtRequest = Number(baseSeqArg) || Number(requestBaseSeq());
         const inFlightAdvanced = Boolean(
           epochSwitched
-          && latestSeq >= requestBaseSeq
+          && latestSeq >= baseSeqAtRequest
           && [...new Set(feed?.turns?.values?.() || [])].some(
             (v) => (Number(v.lastSeq) || 0) > latestSeq,
           ),
@@ -1372,7 +1374,7 @@ export class ThreadNavigator {
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
           || (
             epochSwitched
-            && latestSeq < requestBaseSeq
+            && latestSeq < baseSeqAtRequest
             && latestSeq < knownCursor
             && maxTurnSeq < knownCursor
           )

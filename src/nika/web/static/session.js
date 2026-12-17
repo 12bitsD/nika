@@ -236,11 +236,11 @@ export class ThreadSession {
     return this.fetchImpl(threadApiUrl(threadKey, '/history'), opt);
   }
 
-  applyCached(ctx, entry) {
+  applyCached(ctx, entry, requestBaseSeq = 0) {
     // A cache hit is not a network success: never clear retryFailures here, or
     // a retired-epoch cache entry would reset backoff on every revalidation.
     this.noteHistory(entry.data);
-    ctx.handlers.onHistory(withEarlier(entry), { fromCache: true });
+    ctx.handlers.onHistory(withEarlier(entry), { fromCache: true }, requestBaseSeq);
     if (!this.isCurrent(ctx)) {
       return false;
     }
@@ -265,7 +265,7 @@ export class ThreadSession {
     }
   }
 
-  _deliverRevalidated(ctx, data) {
+  _deliverRevalidated(ctx, data, requestBaseSeq = 0) {
     const prevEpoch = this.epoch;
     const entry = this.cache?.getMemory?.(ctx.threadKey) || null;
     const sameEpoch = Boolean(
@@ -278,7 +278,7 @@ export class ThreadSession {
       hasMoreTurns: entry
         ? entry.hasMoreTurns
         : Boolean(data?.has_more_turns),
-    });
+    }, requestBaseSeq);
     if (!this.isCurrent(ctx)) {
       return;
     }
@@ -295,7 +295,7 @@ export class ThreadSession {
     }
   }
 
-  async revalidate(ctx, signal, etag) {
+  async revalidate(ctx, signal, etag, requestBaseSeq = 0) {
     try {
       let resp;
       const req = this._requestTimeout(signal);
@@ -340,7 +340,7 @@ export class ThreadSession {
       const byteHint = Number(resp.headers?.get?.('content-length')) || 0;
       this.cache.put(ctx.threadKey, data, nextEtag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
-      this._deliverRevalidated(ctx, data);
+      this._deliverRevalidated(ctx, data, requestBaseSeq);
     } finally {
       if (this.isCurrent(ctx)) {
         ctx.handlers.onRevalidateSettled?.();
@@ -363,14 +363,16 @@ export class ThreadSession {
   }
 
   async openHistory(ctx, isRetry) {
+    const requestBaseSeq = Number(ctx.handlers.requestBaseSeq?.())
+      || Number(this.lastSeq) || 0;
     if (!this.source) {
       ctx.handlers.onConnState('connecting…');
     }
     const signal = this.abortController.signal;
     const mem = this.cache?.getMemory?.(ctx.threadKey) || null;
     if (mem) {
-      if (this.applyCached(ctx, mem)) {
-        await this.revalidate(ctx, signal, mem.etag);
+      if (this.applyCached(ctx, mem, requestBaseSeq)) {
+        await this.revalidate(ctx, signal, mem.etag, requestBaseSeq);
       }
       return;
     }
@@ -394,7 +396,7 @@ export class ThreadSession {
       if (netSettled || usedCache || !entry || !this.isCurrent(ctx)) {
         return;
       }
-      usedCache = this.applyCached(ctx, entry);
+      usedCache = this.applyCached(ctx, entry, requestBaseSeq);
     });
 
     const settleCatchUp = () => {
@@ -416,7 +418,7 @@ export class ThreadSession {
         return false;
       }
       if (entry && this.isCurrent(ctx)) {
-        usedCache = this.applyCached(ctx, entry);
+        usedCache = this.applyCached(ctx, entry, requestBaseSeq);
       }
       return usedCache;
     };
@@ -431,11 +433,11 @@ export class ThreadSession {
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
-        this._deliverRevalidated(ctx, data);
+        this._deliverRevalidated(ctx, data, requestBaseSeq);
         return;
       }
       this.noteHistory(data);
-      ctx.handlers.onHistory(data);
+      ctx.handlers.onHistory(data, undefined, requestBaseSeq);
       this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
         return;
