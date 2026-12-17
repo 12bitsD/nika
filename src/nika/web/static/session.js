@@ -347,7 +347,7 @@ export class ThreadSession {
     const hintEtag = this.cache?.getEtag?.(ctx.threadKey) || '';
     const netReq = this._requestTimeout(signal);
     const netPromise = this.fetchHistory(ctx.threadKey, netReq.signal, hintEtag);
-    const idbPromise = this.cache?.get
+    const idbPromise = this.cache?.get && this.cache._getIdb?.()
       ? Promise.resolve(this.cache.get(ctx.threadKey)).catch(() => null)
       : Promise.resolve(null);
     void idbPromise.then((entry) => {
@@ -365,6 +365,11 @@ export class ThreadSession {
       }
     };
     const fallbackToCache = async (expectedEtag = '') => {
+      if (this.lastSeq > 0 && !expectedEtag && !this.cache?.getMemory?.(ctx.threadKey)) {
+        // An active session with a known SSE watermark reconnects via
+        // scheduleHistoryRetry -> connect() directly; don't stall on IDB.
+        return false;
+      }
       if (usedCache) {
         return !expectedEtag || idbEntry?.etag === expectedEtag;
       }
