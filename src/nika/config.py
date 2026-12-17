@@ -73,6 +73,7 @@ RESERVED_CONFIG_FIELDS: Mapping[str, str] = MappingProxyType(
 
 DEFAULT_ATTACHMENT_TTL_DAYS = 14
 DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS = 30
+DEFAULT_OUTPUT_EVENTS_RETENTION_DAYS = 14
 DEFAULT_ASR_MODEL_ID = "whisper-1"
 DEFAULT_DREAMING_CATCHUP_MAX_AGE_HOURS = 24
 # Fixed output budget for standalone eval runners; daemon providers scale
@@ -115,6 +116,7 @@ class RuntimePathsConfig:
     logs_dir: Path
     attachments_ttl_days: int = DEFAULT_ATTACHMENT_TTL_DAYS
     archive_purge_retention_days: int = DEFAULT_ARCHIVE_PURGE_RETENTION_DAYS
+    output_events_retention_days: int = DEFAULT_OUTPUT_EVENTS_RETENTION_DAYS
     tool_disclosure: str = "auto"
     host: str = "127.0.0.1"
     port: int = 8787
@@ -393,6 +395,12 @@ def _parse_runtime(raw: Mapping[str, Any]) -> RuntimePathsConfig:
             raw.get(
                 "archive_purge_retention_days",
                 d.archive_purge_retention_days,
+            )
+        ),
+        output_events_retention_days=int(
+            raw.get(
+                "output_events_retention_days",
+                d.output_events_retention_days,
             )
         ),
         tool_disclosure=normalize_disclosure_mode(
