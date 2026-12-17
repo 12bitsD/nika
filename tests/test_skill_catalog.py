@@ -304,16 +304,16 @@ def test_comparison_and_pipe_prefixes_are_preserved() -> None:
 
 def test_multi_sentence_truncation_marks_elided_middle() -> None:
     raw = (
-        "Analyze chatlet trace records for a conversation. "
-        "It pages through message history and resolves trace identifiers. "
+        "Analyze build trace records for a release pipeline. "
+        "It pages through job history and resolves run identifiers. "
         "It also supports exporting structured debug bundles for offline inspection. "
-        "Use when the user asks to fetch or analyze Chatlet V2 chat/message data."
+        "Use when the user asks to fetch or analyze pipeline run data."
     )
     out = compact_skill_description(raw, 140)
     assert len(out) <= 140
-    assert out.startswith("Analyze chatlet trace records for a conversation.")
+    assert out.startswith("Analyze build trace records for a release pipeline.")
     assert " … " in out
-    assert "Use when the user asks to fetch or analyze Chatlet" in out
+    assert "Use when the user asks to fetch or analyze pipeline" in out
 
 
 def test_tiny_budget_below_skeleton_still_keeps_every_skill_name() -> None:
