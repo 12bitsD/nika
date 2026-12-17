@@ -23,7 +23,7 @@ from nika.contracts import (
     parse_specialist,
 )
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 STOP_REASON_USER = "user_stop"
 STOP_REASON_REJECT = "approval_reject"
 STOP_REASON_PARENT_CANCEL = "parent_cancel"
@@ -170,6 +170,7 @@ class ThreadRecord:
     execution_mode: str = "normal"
     last_read_seq: int = 0
     device: str = "local"
+    epoch: str = ""
 
 
 @dataclass(frozen=True)
@@ -561,6 +562,7 @@ def _row_to_thread(row: sqlite3.Row) -> ThreadRecord:
             if "last_read_seq" in keys
             else 0
         ),
+        epoch=(str(row["epoch"] or "") if "epoch" in keys else ""),
     )
 
 

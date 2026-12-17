@@ -453,7 +453,7 @@ async def test_queue_mutations_reject_non_ingress_and_non_queued_and_idor(
             assert items[0]["position"] == 1
             assert r_main.json()["running_task_id"] == t1_id
 
-            hist = (await client.get("/api/threads/web:ida/history")).json()
+            hist = (await client.get("/api/threads/web:ida/history?include_panels=1")).json()
             assert hist["queue_counts"] == {"main": 1, "coder": 1}
     finally:
         provider.gate.set()

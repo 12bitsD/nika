@@ -338,10 +338,18 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
             first = (await client.get("/api/threads/web:perf/history")).json()
-            hits_before = HISTORY_CACHE.hits
-            second = (await client.get("/api/threads/web:perf/history")).json()
+            await ledger.drain_projection_tasks()
+            orig_read = ledger._read_events_for_tasks_sync
+
+            def _no_raw(*a: Any, **k: Any) -> Any:
+                raise AssertionError("materialized terminal turns must not rescan raw events")
+
+            ledger._read_events_for_tasks_sync = _no_raw  # type: ignore[method-assign]
+            try:
+                second = (await client.get("/api/threads/web:perf/history")).json()
+            finally:
+                ledger._read_events_for_tasks_sync = orig_read  # type: ignore[method-assign]
             assert first["events"] == second["events"]
-            assert HISTORY_CACHE.hits > hits_before
 
             fresh = await ledger.accept_ingress(
                 IngressEnvelope(

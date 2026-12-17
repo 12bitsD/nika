@@ -737,10 +737,10 @@ def test_v16_to_v17_migration_creates_outbox_and_peer_reply_idx(
         for _ in range(2):
             upgraded = NikaLedger(db_file)
             try:
-                ver = upgraded._conn.execute("PRAGMA user_version").fetchone()[
-                    0
-                ]
-                assert SCHEMA_VERSION >= 20 and ver == SCHEMA_VERSION
+                ver = upgraded._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                assert SCHEMA_VERSION == 22 and ver == SCHEMA_VERSION
                 names = {
                     r[0]
                     for r in upgraded._conn.execute(

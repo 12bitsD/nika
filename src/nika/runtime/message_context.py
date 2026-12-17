@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
+from typing import TYPE_CHECKING
 
-from nika.contracts import SpecialistId, TaskKind
-from nika.core.wish_mode import WISH_SPECIALIST, is_wish_mission_call
-from nika.storage.db import NikaLedger, QueueRowSnapshot
+from nika.contracts import SpecialistId
+from nika.core.sender_kind import SenderKind as SenderKind
+from nika.core.sender_kind import sender_kind as sender_kind
+from nika.core.wish_mode import WISH_SPECIALIST
 from nika.storage.ledger_records import (
     TaskRecord,
     ThreadRecord,
     task_prompt_preview,
 )
+
+if TYPE_CHECKING:
+    from nika.storage.db import NikaLedger, QueueRowSnapshot
 
 USER_STEER_PREFIX = "[来自 牢大（本人插话，优先响应）]"
 _QUEUE_PREVIEW_LIMIT = 3
@@ -43,15 +47,6 @@ _QUEUE_REMINDER = (
 )
 
 
-class SenderKind(StrEnum):
-    USER = "user"
-    AGENT = "agent"
-    HANDOFF = "handoff"
-    CONSULT = "consult"
-    PEER_REPLY = "peer_reply"
-    WISH = "wish"
-
-
 @dataclass(frozen=True)
 class QueuedMessage:
     """One active or waiting message on a specialist session's work queue."""
@@ -60,21 +55,6 @@ class QueuedMessage:
     task: TaskRecord
     sender: str
     preview: str
-
-
-def sender_kind(task: TaskRecord) -> SenderKind:
-    if task.kind == TaskKind.CONSULT:
-        return SenderKind.CONSULT
-    if task.kind == TaskKind.DISPATCH:
-        call_id = str(task.origin_call_id or "")
-        if is_wish_mission_call(call_id):
-            return SenderKind.WISH
-        if call_id.startswith("peer_reply_"):
-            return SenderKind.PEER_REPLY
-        if call_id == f"handoff_{task.parent_task_id}":
-            return SenderKind.HANDOFF
-        return SenderKind.AGENT
-    return SenderKind.USER
 
 
 def format_thread_ref(thread: ThreadRecord | None, thread_key: str) -> str:
