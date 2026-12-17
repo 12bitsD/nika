@@ -21,7 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol
 
-import jsonschema  # type: ignore[import-untyped]
+import jsonschema
 from nextloop import (
     Completed,
     ToolCall,
@@ -275,10 +275,29 @@ class NikaToolRuntime:
         self.workspace_mount: Any | None = None
         self.worktree_manager: Any | None = None
         self.session_worktree: Any = None
+        self.device_link: Any | None = None
         self._btw_guard_registered: bool = False
         self._bash_guard_registered: bool = False
         self._session_successors: dict[str, NikaToolRuntime] = {}
+        self._task_routes: dict[str, tuple[str | None, str | None]] = {}
         self.write_journal = FileWriteJournal()
+
+    def bind_task_route(
+        self, task_id: str, *, workspace: str | None, device: str | None
+    ) -> None:
+        """Cache the persisted (workspace, device) for one live task."""
+        if not task_id:
+            return
+        self._task_routes[task_id] = (workspace, device)
+
+    def task_route(self, task_id: str) -> tuple[str | None, str | None] | None:
+        return self._task_routes.get(task_id) if task_id else None
+
+    def clear_task_route(self, task_id: str) -> None:
+        self._task_routes.pop(task_id, None)
+
+    def drop_task_route(self, task_id: str) -> None:
+        self._task_routes.pop(task_id, None)
 
     def set_pre_tool_hook(self, hook: PreToolHook | None) -> None:
         """Attach an async pre_tool_use hook (returns (allowed, reason))."""
@@ -527,7 +546,11 @@ class NikaToolRuntime:
             return raw_cwd or (str(roots[0]) if roots else os.getcwd())
         target = Path(raw_path).expanduser()
         base = roots[0] if roots else Path(os.getcwd())
-        resolved = target.resolve() if target.is_absolute() else (base / target).resolve()
+        resolved = (
+            target.resolve()
+            if target.is_absolute()
+            else (base / target).resolve()
+        )
         matching = [r for r in roots if resolved == r or r in resolved.parents]
         if matching:
             return str(max(matching, key=lambda r: len(r.parts)))
@@ -657,16 +680,16 @@ class NikaToolRuntime:
                     target[scope] = target.get(scope, 0) + uses
             pending = previous._unconsumed_task_grants.pop(session_id, [])
             if pending:
-                self._unconsumed_task_grants.setdefault(
-                    session_id, []
-                ).extend(pending)
+                self._unconsumed_task_grants.setdefault(session_id, []).extend(
+                    pending
+                )
             previous._session_successors[session_id] = self
 
     def bind_session(self, identity: SessionIdentity) -> None:
         """Bind a SessionIdentity for handler role/kind/depth lookups."""
-        self._target_for(identity.session_id)._sessions[
-            identity.session_id
-        ] = identity
+        self._target_for(identity.session_id)._sessions[identity.session_id] = (
+            identity
+        )
 
     def get_identity(self, session_id: str) -> SessionIdentity | None:
         """Look up the active SessionIdentity for a running session."""

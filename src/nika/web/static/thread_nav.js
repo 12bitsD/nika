@@ -15,6 +15,9 @@ import { threadStore } from './thread_store.js';
 const ACTIVITY_ACTIVE_MS = 4000;
 const ACTIVITY_IDLE_MS = 15000;
 const ACTIVITY_SSE_DEBOUNCE_MS = 350;
+const RECONCILE_DEBOUNCE_MS = 250;
+const RECONCILE_MIN_INTERVAL_MS = 5000;
+const WAKE_RECONCILE_MS = 15000;
 
 export class ThreadNavigator {
   constructor(initialThread, deps) {
@@ -34,7 +37,16 @@ export class ThreadNavigator {
     this.activityDirty = false;
     this.sseActivitySeq = 0;
     this.sseWasRetry = false;
+    this.connLive = false;
+    this.hiddenAt = 0;
+    this.reconcileTimer = null;
+    this.reconcileInFlight = false;
+    this.reconcileDirty = false;
+    this.reconcileOnLive = false;
+    this.lastReconcileAt = 0;
+    this.reconcileSeq = 0;
     this.threadSseStamp = new Map();
+    this.renderedEpoch = '';
     this.deps.model.select(initialThread);
   }
 
@@ -122,6 +134,8 @@ export class ThreadNavigator {
         { resetOrder, prependFresh: !scrolled },
       );
       this.syncTitlebar();
+      const curRow = model.byKey.get(this.curThread);
+      if (curRow) this.deps.composer?.syncThreadMeta?.(this.curThread, curRow);
       if (palette?.isOpen?.()) {
         palette.render();
       }
@@ -182,6 +196,7 @@ export class ThreadNavigator {
 
   handleVisibility() {
     if (this.isDocHidden()) {
+      this.hiddenAt = Date.now();
       if (this.activityTimer !== null) {
         clearTimeout(this.activityTimer);
         this.activityTimer = null;
@@ -190,9 +205,131 @@ export class ThreadNavigator {
         clearTimeout(this.activityDebounce);
         this.activityDebounce = null;
       }
+      if (this.reconcileTimer !== null) {
+        clearTimeout(this.reconcileTimer);
+        this.reconcileTimer = null;
+      }
       return;
     }
+    const awayMs = this.hiddenAt ? Math.max(0, Date.now() - this.hiddenAt) : 0;
+    this.hiddenAt = 0;
     void this.refreshActivity();
+    if (!this.connLive) {
+      this.reconcileOnLive = true;
+    } else if (awayMs >= WAKE_RECONCILE_MS) {
+      this.scheduleReconcile();
+    }
+  }
+
+  scheduleReconcile() {
+    const { api, feed } = this.deps;
+    if (typeof api !== 'function' || !feed?.domReady || this.isDocHidden()) {
+      return;
+    }
+    if (!this.connLive) {
+      this.reconcileOnLive = true;
+      return;
+    }
+    if (this.reconcileInFlight) {
+      this.reconcileDirty = true;
+      return;
+    }
+    if (this.reconcileTimer !== null) {
+      return;
+    }
+    const elapsed = Date.now() - this.lastReconcileAt;
+    const wait = Math.max(
+      RECONCILE_DEBOUNCE_MS,
+      RECONCILE_MIN_INTERVAL_MS - elapsed,
+    );
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      void this.reconcileHistory();
+    }, wait);
+    this.reconcileTimer?.unref?.();
+  }
+
+  async reconcileHistory() {
+    const { api, feed, session, agentBar, model } = this.deps;
+    const tk = this.curThread;
+    if (
+      !tk ||
+      typeof api !== 'function' ||
+      !feed?.domReady ||
+      this.isDocHidden() ||
+      !this.connLive
+    ) {
+      return;
+    }
+    if (this.reconcileInFlight) {
+      this.reconcileDirty = true;
+      return;
+    }
+    this.reconcileInFlight = true;
+    this.lastReconcileAt = Date.now();
+    const reqSeq = this.reconcileSeq;
+    const startStamp = threadStore.stamp;
+    const baseLifecycleSeq = agentBar?.lifecycleSeq || 0;
+    try {
+      const r = await api(threadApiUrl(tk, '/history'), {
+        headers: { 'Cache-Control': 'no-cache' },
+      });
+      if (!r?.ok || reqSeq !== this.reconcileSeq || tk !== this.curThread || this.isDocHidden()) {
+        return;
+      }
+      const data = await r.json();
+      if (reqSeq !== this.reconcileSeq || tk !== this.curThread || this.isDocHidden()) {
+        return;
+      }
+      const merged = threadStore.mergeHistoryActivity(tk, data, {
+        row: model?.byKey?.get?.(tk),
+        startStamp,
+      });
+      if (merged.dropped) {
+        return;
+      }
+      if (merged.epochChanged) {
+        // mergeHistoryActivity adopted the new epoch; route through the
+        // existing full reload so session/feed/agentBar reset cleanly.
+        void this.refresh();
+        void this.reloadCurrent();
+        return;
+      }
+      const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
+      session?.noteSeq?.(data.latest_seq || 0);
+      for (const ev of data.events || []) {
+        session?.noteSeq?.(ev.seq);
+      }
+      if (data?.thread?.thread_key) {
+        threadStore.bindRows([data.thread]);
+        model?.applyHistoryThread?.(data.thread);
+      }
+      if (
+        agentBar &&
+        agentBar.threadKey === tk &&
+        Array.isArray(data.agents) &&
+        (agentBar.lifecycleSeq || 0) === baseLifecycleSeq
+      ) {
+        agentBar.refreshAgents(data.agents, histSeq);
+      }
+      feed.reconcileHistory?.(data, {
+        onLoadEarlier: (tid) => this.loadEarlier(tid),
+      });
+      if (data?.thread_activity && merged.applied) {
+        this.syncRunningUi(feed.activeTasks.size > 0, '');
+        if (!this.deps.sidebar?.dragTk) {
+          this.renderLists();
+        }
+      }
+    } catch {
+      // Keep current state on transient reconcile errors; SSE remains live.
+    } finally {
+      this.reconcileInFlight = false;
+      if (this.reconcileDirty) {
+        this.reconcileDirty = false;
+        this.scheduleReconcile();
+      }
+    }
   }
 
   applySseActivity(tk, detail, seq = 0) {
@@ -1054,6 +1191,10 @@ export class ThreadNavigator {
   async loadEarlier(beforeTurn) {
     const { api, feed } = this.deps;
     const tk = this.curThread;
+    if (!tk) {
+      return;
+    }
+    const sessionGen = this.deps.session?.generation;
     const oldestOrd = Number(feed?.historyMeta?.oldest_ordinal);
     const query = Number.isFinite(oldestOrd) && oldestOrd > 0
       ? '/history?turn_limit=40&before_ordinal=' + String(oldestOrd)
@@ -1063,35 +1204,39 @@ export class ThreadNavigator {
       return;
     }
     const data = await r.json();
-    if (tk !== this.curThread) {
+    const activeEpoch = String(
+      this.renderedEpoch || this.deps.session?.threadEpoch || '',
+    );
+    const respEpoch = String(data?.thread_epoch || '');
+    if (
+      tk !== this.curThread
+      || (
+        sessionGen !== undefined
+        && this.deps.session?.generation !== sessionGen
+      )
+      || (activeEpoch && respEpoch && respEpoch !== activeEpoch)
+    ) {
       return;
     }
+    feed.cancelCacheCatchUp?.();
+    const byteHint = Number(r.headers?.get?.('content-length')) || 0;
+    this.deps.session?.prependEarlier?.(tk, data, byteHint);
     const feedEl = byId(this.deps.doc, 'feed');
     const scroller = feed.scroller;
     const snap = scroller?.captureAnchor?.();
     const prevHeight = feedEl ? feedEl.scrollHeight : 0;
     const prevTop = feedEl ? feedEl.scrollTop : 0;
+    const resolvedOldest = Number(data.oldest_ordinal ?? data.window_start_ordinal ?? oldestOrd) || 0;
     feed.applyHistory(data.turns || [], data.events || [], {
       hasMoreTurns: Boolean(data.has_more_turns),
       lastReadSeq: Number(data.last_read_seq) || 0,
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
       historicalOnly: true,
-      oldest_ordinal: Number(data.oldest_ordinal ?? data.window_start_ordinal ?? oldestOrd) || 0,
+      oldest_ordinal: resolvedOldest,
     });
     if (Number.isFinite(Number(data.oldest_ordinal))) {
       feed.historyMeta = { ...(feed.historyMeta || {}), oldest_ordinal: Number(data.oldest_ordinal) };
-    }
-    const cached = this.deps.session?.cache?.getMemory?.(tk);
-    if (cached) {
-      this.deps.session.cache.putMemory(tk, {
-        ...cached,
-        oldestOrdinal: Number.isFinite(Number(data.oldest_ordinal))
-          ? Number(data.oldest_ordinal)
-          : cached.oldestOrdinal,
-        nextBeforeOrdinal: data.next_before_ordinal ?? cached.nextBeforeOrdinal ?? null,
-        hasMoreTurns: Boolean(data.has_more_turns),
-      });
     }
     if (snap) {
       scroller.restoreAnchor(snap);
@@ -1113,9 +1258,20 @@ export class ThreadNavigator {
     const baseGen = threadStore.localGen(tk);
     const baseSeq = threadStore.threadSeq(tk);
     const baseStamp = threadStore.threadStamp(tk);
-    const startStamp = threadStore.stamp;
-    const applyFull = (data, { fromSnapshot = false } = {}) => {
-        this.deps.onHistory?.(data);
+    const applyFull = (data, { fromSnapshot = false, meta = {} } = {}) => {
+        if (meta.missing) {
+          this.renderedEpoch = '';
+          session.close();
+          feed?.reset?.();
+          agentBar?.reset?.(tk);
+          feed?.setConnectionNotice?.(
+            '历史加载失败: ' + String(meta.status || 404),
+          );
+          return;
+        }
+        if (!meta.revalidate) {
+          this.deps.onHistory?.(data);
+        }
         if (data?.thread?.thread_key) {
           threadStore.bindRows([data.thread]);
           this.deps.model.applyHistoryThread?.(data.thread);
@@ -1127,6 +1283,10 @@ export class ThreadNavigator {
         // /history also carries a per-thread epoch for snapshot SWR. Never feed
         // the per-thread UUID into the global store or it wipes sidebar state.
         const globalEpoch = data?.epoch;
+        const ep = String(data?.thread_epoch || data?.threadEpoch || '');
+        const viewEpochChanged = Boolean(
+          ep && this.renderedEpoch && ep !== this.renderedEpoch,
+        );
         const epChanged = Boolean(
           globalEpoch
           && threadStore.epoch
@@ -1134,33 +1294,17 @@ export class ThreadNavigator {
           && !threadStore.retiredEpochs.has(globalEpoch),
         );
         const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
-        const hasNewerLive = !epChanged && (
-          threadStore.localGen(tk) !== baseGen
-          || threadStore.threadStamp(tk) > baseStamp
-          || threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq)
+        const serverLatest = Number(data?.latest_seq ?? data?.latestSeq) || 0;
+        const coldStartEmpty = !feed.domReady && !(feed.turns?.size > 0);
+        const optimisticSend = threadStore.localGen(tk) !== baseGen;
+        const liveChatSeqAdvanced = threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq);
+        const sidebarStampMoved = threadStore.threadStamp(tk) > baseStamp;
+        const hasNewerLive = !epChanged && !viewEpochChanged && (
+          optimisticSend
+          || liveChatSeqAdvanced
+          || (!coldStartEmpty && sidebarStampMoved)
         );
-        const merged = threadStore.mergeHistoryActivity(
-          tk,
-          { ...data, epoch: globalEpoch },
-          {
-            row: this.deps.model.byKey?.get?.(tk),
-            startStamp: hasNewerLive ? -1 : startStamp,
-          },
-        );
-        if (merged.dropped) {
-          return;
-        }
-        if (data?.thread_activity && merged.applied) {
-          if (tk === this.curThread) {
-            this.syncRunningUi(this.deps.feed.activeTasks.size > 0, '');
-          }
-          if (!this.deps.sidebar?.dragTk) {
-            this.renderLists();
-          }
-        }
-        feed?.setConnectionNotice?.('');
-        this.deps.onExecutionMode?.(data.execution_mode || 'normal');
-        session.noteSeq(data.latest_seq || 0);
+        session.noteSeq(serverLatest);
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
@@ -1169,6 +1313,7 @@ export class ThreadNavigator {
         ) || 0;
         const lastRead = Number(data.last_read_seq ?? data.lastReadSeq) || 0;
         if (hasNewerLive && !fromSnapshot) {
+          this.renderedEpoch = ep || this.renderedEpoch;
           // Optimistic send or live SSE arrived while /history was in flight:
           // backfill older turns without wiping optimistic/live state.
           if (agentBar) {
@@ -1182,7 +1327,7 @@ export class ThreadNavigator {
             }
           }
           feed.applyHistory(data.turns || [], data.events || [], {
-            hasMoreTurns: Boolean(data.has_more_turns),
+            hasMoreTurns: Boolean(data.has_more_turns ?? data.hasMoreTurns),
             lastReadSeq: lastRead,
             oldest_ordinal: oldestOrd,
             onLoadEarlier: (tid) => this.loadEarlier(tid),
@@ -1190,8 +1335,12 @@ export class ThreadNavigator {
             historicalOnly: true,
             backfillOpen: true,
           });
+          if (meta.fromCache || fromSnapshot) {
+            feed.beginCacheCatchUp?.();
+          }
           return;
         }
+        this.renderedEpoch = ep;
         // Single reset per open: skip if open() already cleared an empty feed.
         if (feed.domReady || feed.turns?.size > 0) {
           feed.reset();
@@ -1228,14 +1377,21 @@ export class ThreadNavigator {
           feed.domReady = true;
           feed.restoreSnapshotScroll?.(data, Number(data.scrollTop) || 0);
         }
+        if (meta.fromCache || fromSnapshot) {
+          feed.beginCacheCatchUp?.();
+        }
     };
     return {
-      onHistory: (data) => applyFull(data),
-      onSnapshot: (snap) => applyFull(snap, { fromSnapshot: true }),
-      onSyncDelta: (data, meta) => {
+      onThreadMeta: (data) => {
+        this.deps.composer?.syncThreadMeta?.(this.curThread, data);
+      },
+      onHistory: (data, meta = {}) => applyFull(data, { meta }),
+      onSnapshot: (snap) => applyFull(snap, { fromSnapshot: true, meta: { fromCache: true } }),
+      onSyncReset: (data) => applyFull(data, { meta: { revalidate: true } }),
+      onSyncDelta: (data, deltaMeta) => {
         if (tk !== this.curThread) return;
         session.noteSeq(data.latest_seq || 0);
-        feed.applySyncDelta?.(data, meta);
+        feed.applySyncDelta?.(data, deltaMeta);
       },
       onSyncUnchanged: (data) => {
         if (tk !== this.curThread) return;
@@ -1258,7 +1414,17 @@ export class ThreadNavigator {
           }
         }
       },
+      onRevalidateSettled: () => {
+        feed?.finishCacheCatchUp?.();
+      },
       onEvent: (ev) => {
+        if (
+          feed?.pendingCacheCatchUp
+          && feed.catchUpTargetSeq
+          && (Number(session?.lastSeq) || 0) >= feed.catchUpTargetSeq
+        ) {
+          feed.finishCacheCatchUp?.();
+        }
         const evTk = ev.thread_key || this.curThread;
         threadStore.applySseEvent(evTk, ev, {
           row: this.deps.model.byKey?.get?.(evTk),
@@ -1302,17 +1468,25 @@ export class ThreadNavigator {
         this.deps.onUnreadEvent?.(this.curThread, ev, feed);
       },
       onConnState: (text) => {
-        if (text === 'live') {
+        const isLive = text === 'live';
+        this.connLive = isLive;
+        feed?.setConnectionState?.(text);
+        if (isLive) {
           feed?.setConnectionNotice?.('');
         }
-        if (text === 'retry…') {
+        if (text === 'retry…' || text === '连接失败') {
           this.sseWasRetry = true;
-        } else if (text === 'live' && this.sseWasRetry) {
+        } else if (isLive && (this.sseWasRetry || this.reconcileOnLive)) {
+          const needReconcile = this.sseWasRetry || this.reconcileOnLive;
           this.sseWasRetry = false;
+          this.reconcileOnLive = false;
           if (agentBar) {
             void this.refreshAgents(this.curThread, agentBar.lifecycleSeq || 0);
           }
           this.scheduleActivityRefreshSoon();
+          if (needReconcile) {
+            this.scheduleReconcile();
+          }
         }
         if (this.deps.onConnState) {
           this.deps.onConnState(text);
@@ -1393,6 +1567,12 @@ export class ThreadNavigator {
         scrollAnchor: meta.scrollAnchor || prevSnap.scrollAnchor,
       });
     }
+    this.renderedEpoch = '';
+    this.reconcileSeq += 1;
+    if (this.reconcileTimer !== null) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
     const hasSnapshot = Boolean(session?.cache?.getMemory(tk)?.threadEpoch);
     if (!hasSnapshot) {
       feed.reset();
@@ -1416,6 +1596,7 @@ export class ThreadNavigator {
       return Promise.resolve();
     }
     this.reqGen += 1;
+    this.renderedEpoch = '';
     return this.deps.session.open(tk, this.sessionHandlers());
   }
 

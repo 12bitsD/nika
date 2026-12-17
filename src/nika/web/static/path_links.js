@@ -131,7 +131,11 @@ function linkifyTextNode(node, doc) {
       if (parsed.endLine) {
         btn.setAttribute('data-ws-end-line', String(parsed.endLine));
       }
-      btn.title = '在侧栏打开 ' + parsed.path;
+      const preview = isPreviewablePath(parsed.path);
+      if (preview) {
+        btn.setAttribute('data-ws-preview', '1');
+      }
+      btn.title = (preview ? '在工作区预览打开 ' : '在侧栏打开 ') + parsed.path;
       btn.textContent = token;
       pieces.push(btn);
       cursor = end;

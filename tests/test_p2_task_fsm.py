@@ -222,9 +222,7 @@ async def test_blocked_is_terminal_across_card_subtree_and_cas(
         await ledger.mark_task_running(child.task_id)
         await ledger.set_task_status(child.task_id, TaskStatus.BLOCKED)
 
-        open_ids = {
-            t.task_id for t in await ledger.list_open_card_tasks(tk)
-        }
+        open_ids = {t.task_id for t in await ledger.list_open_card_tasks(tk)}
         assert root.task_id not in open_ids
         assert child.task_id not in open_ids
 
@@ -242,9 +240,10 @@ async def test_blocked_is_terminal_across_card_subtree_and_cas(
             TaskStatus.NEED_DECISION,
         ):
             assert await ledger.set_task_status(root.task_id, target) is False
-        assert await ledger.record_report(
-            root.task_id, ReportStatus.DONE, "late"
-        ) is False
+        assert (
+            await ledger.record_report(root.task_id, ReportStatus.DONE, "late")
+            is False
+        )
 
         for tid in (root.task_id, child.task_id):
             row = await ledger.get_task(tid)
@@ -415,9 +414,7 @@ async def test_settled_excludes_need_decision_and_detached_wake_kept(
         await ledger.promote_dispatch_async(child_nd.task_id)
         await ledger.promote_dispatch_async(child_blk.task_id)
         await ledger.mark_task_running(child_nd.task_id)
-        await ledger.set_task_status(
-            child_nd.task_id, TaskStatus.NEED_DECISION
-        )
+        await ledger.set_task_status(child_nd.task_id, TaskStatus.NEED_DECISION)
         await ledger.mark_task_running(child_blk.task_id)
         await ledger.set_task_status(child_blk.task_id, TaskStatus.BLOCKED)
         await ledger.settle_delivered(parent.task_id, "fm_parent", "done")
@@ -485,6 +482,7 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
     storage = build_ledger_store(tmp_path / "plan.db")
     ledger, store = storage.ledger, storage.store
     try:
+        await ledger.set_thread_execution_mode("feishu:dm:oc_plan", "plan")
         t = await _new_task(ledger, "feishu:dm:oc_plan", "ev_plan")
         await ledger.mark_task_running(t.task_id)
         runtime = NikaToolRuntime()
@@ -891,16 +889,14 @@ async def test_30_way_concurrent_decision_and_stop_race_is_clean(
             assert row.waiting_approval_json == ""
             assert row.pending_approval_scope == ""
             assert row.report_status is None
-            assert approval_brief_from_snapshot(
-                row.waiting_approval_json
-            ) is None
+            assert (
+                approval_brief_from_snapshot(row.waiting_approval_json) is None
+            )
             # Consume or clear any grant left by an approve-then-stop race.
             leftover = await ledger.consume_task_grant_on_close(t.task_id)
             assert leftover == ""
             open_rows = await ledger.list_open_card_tasks(tk)
-            assert all(
-                r.task_id != t.task_id for r in open_rows
-            )
+            assert all(r.task_id != t.task_id for r in open_rows)
     finally:
         await storage.close()
 
@@ -984,7 +980,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 21 and ver == SCHEMA_VERSION
+        assert SCHEMA_VERSION == 22 and ver == SCHEMA_VERSION
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")
@@ -1043,9 +1039,10 @@ async def test_write_lock_never_performs_store_io(
                 )
             row = await ledger.get_task(t.task_id)
             assert row is not None
-            assert approval_brief_from_snapshot(
-                row.waiting_approval_json
-            ) is not None
+            assert (
+                approval_brief_from_snapshot(row.waiting_approval_json)
+                is not None
+            )
         assert violations == []
     finally:
         await storage.close()
@@ -1220,8 +1217,7 @@ async def test_rereport_need_decision_invalidates_stale_snapshot(
         updated = await ledger.get_task(t.task_id)
         assert updated is not None
         assert (
-            updated.pending_approval_scope
-            == ApprovalScope.GIT_HOST_PUSH.value
+            updated.pending_approval_scope == ApprovalScope.GIT_HOST_PUSH.value
         )
         assert updated.waiting_approval_json == ""
         rebuilt = await build_approval_brief(updated, store)
@@ -1264,9 +1260,10 @@ async def test_native_approval_expiry_without_snapshot_expiry_uses_store(
         assert await ledger.set_task_status(t.task_id, TaskStatus.NEED_DECISION)
         latest = await ledger.get_task(t.task_id)
         assert latest is not None and latest.waiting_approval_json
-        assert native_approval_expired_from_snapshot(
-            latest.waiting_approval_json
-        ) is None
+        assert (
+            native_approval_expired_from_snapshot(latest.waiting_approval_json)
+            is None
+        )
         deps = make_scheduler_deps(
             storage, StaticModelProvider(), NikaToolRuntime()
         )
@@ -1379,9 +1376,7 @@ async def test_purge_thread_also_deletes_delivery_outbox_rows(
             (old, old, tk),
         )
         ledger._conn.commit()
-        purged = await purge_eligible_threads(
-            ledger, store, retention_days=30
-        )
+        purged = await purge_eligible_threads(ledger, store, retention_days=30)
         assert purged == [tk]
         left = ledger._conn.execute(
             "SELECT 1 FROM delivery_outbox WHERE thread_key = ?", (tk,)

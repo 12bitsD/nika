@@ -141,11 +141,30 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
 export function appendLiveEventToSnapshot(prev, ev) {
   if (!prev || !ev || !(Number(ev.seq) > 0)) return prev;
   const seq = Number(ev.seq);
-  if (prev.latestSeq >= seq && (prev.events || []).some((e) => Number(e?.seq) === seq)) {
-    return prev;
+  const prevEvents = prev.events || [];
+  const lastEv = prevEvents[prevEvents.length - 1];
+  const lastEvSeq = Number(lastEv?.seq) || 0;
+  if (seq === lastEvSeq) return prev;
+  let nextEvents;
+  if (seq >= lastEvSeq) {
+    // Monotonic fast path: O(1) tail append without sorting or rescanning.
+    nextEvents = prevEvents.length >= MAX_CACHED_EVENTS
+      ? [...prevEvents.slice(-(MAX_CACHED_EVENTS - 1)), ev]
+      : [...prevEvents, ev];
+  } else {
+    // Rare out-of-order / coalesced frame: binary-insert into sorted order.
+    nextEvents = prevEvents.slice();
+    let lo = 0;
+    let hi = nextEvents.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if ((Number(nextEvents[mid]?.seq) || 0) < seq) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0 && Number(nextEvents[lo - 1]?.seq) === seq) return prev;
+    nextEvents.splice(lo, 0, ev);
+    if (nextEvents.length > MAX_CACHED_EVENTS) nextEvents.shift();
   }
-  const nextEvents = [...(prev.events || []), ev]
-    .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
   const nextTurns = (prev.turns || []).slice();
   const tid = String(ev.task_id || '');
   if (tid) {
@@ -182,13 +201,16 @@ export function appendLiveEventToSnapshot(prev, ev) {
       nextTurns.sort((a, b) => (Number(a.first_seq) || 0) - (Number(b.first_seq) || 0));
     }
   }
-  return boundWindow({
+  const next = {
     ...prev,
     latestSeq: Math.max(prev.latestSeq || 0, seq),
     turns: nextTurns,
     events: nextEvents,
     totalTurns: Math.max(prev.totalTurns || 0, nextTurns.length),
-  });
+  };
+  // Avoid re-filtering thousands of events on every streaming delta; prune the
+  // turn window only when a new turn pushes past the bound.
+  return nextTurns.length > MAX_CACHED_TURNS ? boundWindow(next) : next;
 }
 
 export class SessionSnapshotCache {
@@ -285,6 +307,23 @@ export class SessionSnapshotCache {
       try {
         const tx = db.transaction(STORE_NAME, 'readwrite');
         tx.objectStore(STORE_NAME).delete(tk);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async clear() {
+    this.mem.clear();
+    const db = await this._openDb();
+    if (!db) return;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).clear();
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
         tx.onabort = () => resolve();

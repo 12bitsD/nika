@@ -279,7 +279,11 @@ export class SmartScrollController {
     if (!this._resizeObs) {
       return;
     }
-    const next = new Set(Array.from(this.feedEl.children || []));
+    const next = new Set(
+      Array.from(this.feedEl.children || []).filter(
+        (child) => !child.classList?.contains?.('dispatch-board'),
+      ),
+    );
     for (const el of this._observedChildren) {
       if (!next.has(el)) {
         this._resizeObs.unobserve?.(el);
@@ -373,6 +377,10 @@ export class SmartScrollController {
     if (this.state !== prev) {
       this.syncPill();
     }
+  }
+
+  beginCatchUpHold() {
+    this.applyAction({ type: 'catch-up-hold' });
   }
 
   syncPill() {

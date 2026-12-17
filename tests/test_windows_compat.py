@@ -284,8 +284,10 @@ async def test_windows_taskkill_failure_falls_back_to_proc_kill(
         async def wait(self) -> int:
             return 0
 
-    async def _done_comm() -> tuple[bytes, bytes, int]:
-        return b"", b"", 0
+    async def _done_comm() -> (
+        tuple[proc_module._CapturedPipe, proc_module._CapturedPipe, int]
+    ):
+        return proc_module._CapturedPipe(b"", 0), proc_module._CapturedPipe(b"", 0), 0
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
     comm = asyncio.create_task(_done_comm())

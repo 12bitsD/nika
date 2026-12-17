@@ -153,7 +153,29 @@ class SpecialistPack:
     hidden: bool = False
 
 
-def _load_shared_texts(root: Path) -> tuple[str, str]:
+def _render_wiki_notes(text: str, wiki_repos: Sequence[str]) -> str:
+    repos = tuple(dict.fromkeys(r.strip() for r in wiki_repos if r.strip()))
+    if repos:
+        mounted = "、".join(f"`{r}`" for r in repos)
+        lookup = (
+            f"项目文档和决策原文在本机挂载的 Git Wiki（当前挂载：{mounted}）；"
+            "需要出处或细节时，用本轮可用的 Wiki 工具先定位页面，再读相关章节。"
+        )
+        receipt = "写 Wiki 有 `wiki_rev`、只读查 Wiki 有 `wiki/read`+出处行号"
+    else:
+        lookup = (
+            "项目文档和决策原文请使用本轮实际可用的检索/读取工具"
+            "（如 read/grep 等）查阅；当前未挂载 Git Wiki。"
+        )
+        receipt = "文档查证有 `read`/`grep` 工具回执与出处行号"
+    return text.replace("{{WIKI_LOOKUP_NOTE}}", lookup).replace(
+        "{{WIKI_RECEIPT_NOTE}}", receipt
+    )
+
+
+def _load_shared_texts(
+    root: Path, *, wiki_repos: Sequence[str] = ()
+) -> tuple[str, str]:
     system_path = root / "SYSTEM.md"
     if not system_path.is_file():
         raise HarnessError(f"Missing shared system prompt: {system_path}")
@@ -166,7 +188,10 @@ def _load_shared_texts(root: Path) -> tuple[str, str]:
             if compaction_path.is_file()
             else ""
         ) or DEFAULT_COMPACTION_PROMPT
-    return system_path.read_text(encoding="utf-8").strip(), compaction
+    system_prompt = _render_wiki_notes(
+        system_path.read_text(encoding="utf-8").strip(), wiki_repos
+    )
+    return system_prompt, compaction
 
 
 def _loop_int(value: Any, name: str, minimum: int) -> int:
@@ -220,8 +245,11 @@ def _align_compaction_prompt(prompt: str, *, ledger_enabled: bool) -> str:
     _, _, summary_body = rest.partition(_TASK_SUMMARY_MARK)
     summary_body = summary_body.strip()
     if ledger_enabled:
-        return head.rstrip() + "\n\n" + _LEDGER_PROMPT_BLOCK + (
-            f"{_TASK_SUMMARY_MARK}\n{summary_body}"
+        return (
+            head.rstrip()
+            + "\n\n"
+            + _LEDGER_PROMPT_BLOCK
+            + (f"{_TASK_SUMMARY_MARK}\n{summary_body}")
         )
     return head.rstrip() + "\n\n" + _SUMMARY_ONLY_HEADER + summary_body
 
@@ -238,9 +266,7 @@ def _build_loop_config(
     loop_raw.pop("max_steps", None)  # Legacy unbounded-loop key: ignored.
     unknown = sorted(set(loop_raw) - _ALLOWED_LOOP_KEYS)
     if unknown:
-        raise HarnessError(
-            f"Unknown [loop] config keys: {', '.join(unknown)}"
-        )
+        raise HarnessError(f"Unknown [loop] config keys: {', '.join(unknown)}")
     context_window = _loop_int(
         loop_raw.get("context_window", DEFAULT_CONTEXT_WINDOW),
         "context_window",
@@ -410,13 +436,13 @@ def _load_user_packs(
                 entry, system_prompt, compaction_prompt, available
             )
         except (HarnessError, OSError, ValueError) as exc:
-            logger.warning(
-                "Skipping invalid user specialist %s: %s", name, exc
-            )
+            logger.warning("Skipping invalid user specialist %s: %s", name, exc)
             continue
         cleaned = replace(
             parsed,
-            tools=strip_custom_specialist_tools(parsed.specialist, parsed.tools),
+            tools=strip_custom_specialist_tools(
+                parsed.specialist, parsed.tools
+            ),
         )
         found[str(cleaned.specialist)] = cleaned
     return found
@@ -428,9 +454,10 @@ def load_specialist_packs(
     available_tools: Sequence[str],
     shared_skills_dir: Path | None = None,
     home_dir: Path | None = None,
+    wiki_repos: Sequence[str] = (),
 ) -> dict[Any, SpecialistPack]:
     root = specialists_root.expanduser().resolve()
-    system_prompt, compaction = _load_shared_texts(root)
+    system_prompt, compaction = _load_shared_texts(root, wiki_repos=wiki_repos)
     available = frozenset(available_tools)
     subdirs = [
         p

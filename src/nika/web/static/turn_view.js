@@ -1,11 +1,15 @@
 import { copyText } from './controls.js';
 import { DispatchCard } from './dispatch_card.js';
+import { mountChatImages, renderUserMessageText } from './ref_render.js';
 import { TurnSteps } from './steps.js';
 import { MarkdownStreamView } from './stream_markdown.js';
 import { shouldAutoCollapse } from './scroll_state.js';
 
 const LONG_REPLY_CHARS = 1500;
 const LONG_REPLY_BLOCKS = 16;
+const INLINE_IMAGE_MIMES = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp',
+]);
 
 export function normalizeTurnArtifact(item) {
   const raw = typeof item === 'string' ? { path: item } : item || {};
@@ -119,6 +123,9 @@ export class TurnView {
     this.steps = new TurnSteps(doc);
     this.firstSeq = Number.POSITIVE_INFINITY;
     this.lastSeq = 0;
+    this.historyAppliedSeq = 0;
+    this.appliedDeltaSeq = 0;
+    this.appliedDeltaByStep = new Map();
     this.placed = false;
     this.promptRendered = false;
     this.terminal = false;
@@ -148,6 +155,10 @@ export class TurnView {
     this.waitTimer = null;
     this.waitTick = null;
     this.onWaitingTick = null;
+    this.connLive = true;
+    this.attMap = new Map();
+    this.userLines = [];
+    this.chatImageOpts = null;
 
     this.root = doc.createElement('section');
     this.root.className = 'turn';
@@ -320,6 +331,11 @@ export class TurnView {
         }
       },
     });
+    this.md.onBlockMounted = (el) => {
+      if (this.chatImageOpts) {
+        mountChatImages(el, this.doc, this.chatImageOpts());
+      }
+    };
     this.slot.insertBefore(this.head, this.slot.children[0] ?? null);
     this.slot.insertBefore(this.body, this.slot.children[1] ?? null);
     return this.body;
@@ -531,12 +547,35 @@ export class TurnView {
     return 'stream';
   }
 
+  deltaAttemptKey(step, attempt = 0, taskId = this.key) {
+    const att =
+      Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
+    return `${taskId || this.key}:${att}:${step}`;
+  }
+
+  resetDeltaPrefixesForTask(taskId) {
+    if (!this.appliedDeltaByStep || !taskId) {
+      return;
+    }
+    const prefix = `${taskId}:`;
+    for (const k of [...this.appliedDeltaByStep.keys()]) {
+      if (!k.startsWith(prefix)) {
+        this.appliedDeltaByStep.delete(k);
+      }
+    }
+  }
+
   settle({
     text = '', label = 'done', terminal = false, finalized = false,
     telemetry = '',
   } = {}) {
     this.stopWaiting();
     this.terminal = this.terminal || terminal;
+    if (this.terminal || label === 'waiting') {
+      // Terminal or approval-sealed segments no longer receive live deltas for
+      // this task; a resumed turn runs under a new task_id and step numbering.
+      this.appliedDeltaByStep?.clear();
+    }
     this.finalized = this.finalized || finalized;
     this.streaming = false;
     this.syncLiveFlag();
@@ -1047,7 +1086,9 @@ export class TurnView {
     }
     const content = this.doc.createElement('span');
     content.className = 'user-line-text';
-    content.textContent = text;
+    renderUserMessageText(content, text, this.doc, {
+      onSelectThread: (tk) => this.onSelectThread?.(tk),
+    });
     el.append(sign, content);
     const entry = {
       el,
@@ -1057,6 +1098,24 @@ export class TurnView {
       source: opts.source ? { ...opts.source } : { ...this.source },
       explicitSource: Boolean(opts.source),
     };
+    this.userLines.push({ el, raw: entry.text, copyBtn: null });
+    el.addEventListener?.('copy', (ev) => {
+      const sel = this.doc.getSelection?.();
+      if (sel && sel.isCollapsed) {
+        return;
+      }
+      if (
+        sel &&
+        ((sel.anchorNode && !nodeContains(el, sel.anchorNode)) ||
+          (sel.focusNode && !nodeContains(el, sel.focusNode)))
+      ) {
+        return;
+      }
+      if (ev?.clipboardData?.setData) {
+        ev.preventDefault?.();
+        ev.clipboardData.setData('text/plain', entry.text);
+      }
+    });
     if (!isSteer && this.isTopLevel) {
       const copyBtn = this.doc.createElement('button');
       copyBtn.type = 'button';
@@ -1071,6 +1130,7 @@ export class TurnView {
       };
       el.appendChild(copyBtn);
       entry.copyBtn = copyBtn;
+      this.userLines[this.userLines.length - 1].copyBtn = copyBtn;
     }
     this.root.insertBefore(el, this.steps.box);
     this.userInputs.push(entry);
@@ -1120,10 +1180,25 @@ export class TurnView {
     }
   }
 
+  setConnectionLive(live) {
+    const next = Boolean(live);
+    if (this.connLive === next) {
+      return;
+    }
+    this.connLive = next;
+    this.steps.setSyncPending(!next);
+    if (!next) {
+      this.stopWaiting();
+    } else if (!this.terminal && this.steps.waitingStep()) {
+      this.startWaiting();
+    }
+  }
+
   startWaiting() {
     if (
       this.waitTimer !== null ||
       this.terminal ||
+      !this.connLive ||
       !this.steps.waitingStep() ||
       this.doc.visibilityState === 'hidden'
     ) {
@@ -1131,7 +1206,7 @@ export class TurnView {
     }
     const tick = () => {
       const sn = this.steps.waitingStep();
-      if (!sn || this.terminal) {
+      if (!sn || this.terminal || !this.connLive) {
         this.stopWaiting();
         return;
       }
@@ -1162,9 +1237,20 @@ export class TurnView {
   }
 
   attach(payload) {
+    const url = String(payload?.url || '').trim();
+    if (!url || !this.slot) {
+      return false;
+    }
+    const key = String(payload.attachment_id || payload.id || url);
+    if (this.attMap.has(key)) {
+      return false;
+    }
+    const mime = String(payload.mime_type || '').toLowerCase().trim();
+    const filename = String(payload.filename || '附件');
     const wrap = this.doc.createElement('div');
     wrap.className = 'att-out';
-    if ((payload.mime_type || '').startsWith('image/')) {
+    wrap.dataset.attachmentId = key;
+    if (INLINE_IMAGE_MIMES.has(mime)) {
       const img = this.doc.createElement('img');
       const w = Number(payload.width) || 0;
       const h = Number(payload.height) || 0;
@@ -1172,27 +1258,39 @@ export class TurnView {
       if (w > 0 && h > 0) {
         img.width = w;
         img.height = h;
+        img.style.aspectRatio = `${w} / ${h}`;
       } else {
         img.style.aspectRatio = '16 / 10';
       }
+      img.setAttribute('loading', 'lazy');
       img.decoding = 'async';
       img.dataset.scrollHandled = '1';
-      img.src = payload.url;
-      img.alt = payload.filename || 'attachment';
+      img.dataset.lazySrc = url;
+      img.alt = filename;
       img.addEventListener('load', () => {
         if (!w || !h) {
           img.style.aspectRatio = '';
         }
         this.onMediaLoad?.(img, prevH);
       });
+      img.addEventListener('error', () => {
+        img.classList.add('hidden');
+        if (!wrap.querySelector?.('.chat-img-error')) {
+          const note = this.doc.createElement('span');
+          note.className = 'chat-img-note chat-img-error';
+          note.setAttribute('role', 'note');
+          note.textContent = '图片无法加载：' + filename;
+          wrap.appendChild(note);
+        }
+      }, { once: true });
       img.setAttribute('referrerpolicy', 'no-referrer');
       img.setAttribute('tabindex', '0');
       img.setAttribute('role', 'button');
       img.title = '点击放大预览';
       const open = () => this.onOpenAttachment?.({
-        url: payload.url,
-        name: payload.filename || 'image.png',
-        mime: payload.mime_type || 'image/png',
+        url,
+        name: filename || 'image.png',
+        mime: mime || 'image/png',
       });
       img.addEventListener('click', open);
       img.addEventListener('keydown', (ev) => {
@@ -1202,17 +1300,24 @@ export class TurnView {
         }
       });
       wrap.appendChild(img);
+      if (this.onObserveImage) {
+        this.onObserveImage(img);
+      } else {
+        img.src = url;
+      }
       if (img.isConnected && typeof img.getBoundingClientRect === 'function') {
         prevH = img.getBoundingClientRect().height;
       }
     } else {
       const a = this.doc.createElement('a');
-      a.href = payload.url;
+      a.href = url;
       a.target = '_blank';
       a.rel = 'noopener';
-      a.textContent = payload.filename || '附件';
+      a.textContent = filename;
       wrap.appendChild(a);
     }
+    this.attMap.set(key, wrap);
     this.slot.appendChild(wrap);
+    return true;
   }
 }

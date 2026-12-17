@@ -69,7 +69,9 @@ async def _http_env(tmp_path: Path):
             transport=transport, base_url="http://test.local"
         ) as authed,
     ):
-        login = await authed.post("/auth/login", json={"password": "pw-test-31"})
+        login = await authed.post(
+            "/auth/login", json={"password": "pw-test-31"}
+        )
         assert login.status_code == 200
         yield anon, authed, ledger, bus, store
     store.close()
@@ -121,35 +123,43 @@ async def _record_clean_turn(
     fm = f"fm_{iid}"
     evs = [
         NewEvent(
-            EventType.INPUT_ACCEPTED, turn, 0,
+            EventType.INPUT_ACCEPTED,
+            turn,
+            0,
             payload={"input_id": iid, "content": text},
         ),
         NewEvent(EventType.TURN_START, turn, 0),
         NewEvent(EventType.STEP_START, turn, 1),
         NewEvent(
-            EventType.USER_MESSAGE, turn, 1, surface_op=SurfaceOp.APPEND,
+            EventType.USER_MESSAGE,
+            turn,
+            1,
+            surface_op=SurfaceOp.APPEND,
             payload={
                 "input_id": iid,
                 "message": {"role": "user", "content": text},
             },
         ),
-        NewEvent(
-            EventType.STEP_END, turn, 1, payload={"status": "next_step"}
-        ),
+        NewEvent(EventType.STEP_END, turn, 1, payload={"status": "next_step"}),
         NewEvent(EventType.STEP_START, turn, 2),
         NewEvent(
-            EventType.ASSISTANT_MESSAGE, turn, 2, surface_op=SurfaceOp.APPEND,
+            EventType.ASSISTANT_MESSAGE,
+            turn,
+            2,
+            surface_op=SurfaceOp.APPEND,
             payload={"message": {"role": "assistant", "content": text}},
         ),
         NewEvent(
-            EventType.FINAL_MESSAGE, turn, 2,
+            EventType.FINAL_MESSAGE,
+            turn,
+            2,
             payload={"final_message_id": fm, "content": text},
         ),
+        NewEvent(EventType.STEP_END, turn, 2, payload={"status": "finalize"}),
         NewEvent(
-            EventType.STEP_END, turn, 2, payload={"status": "finalize"}
-        ),
-        NewEvent(
-            EventType.TURN_END, turn, 2,
+            EventType.TURN_END,
+            turn,
+            2,
             payload={"status": "succeeded", "final_message_id": fm},
         ),
     ]
@@ -164,7 +174,7 @@ async def _settle_done(ledger: NikaLedger, task: TaskRecord) -> None:
 async def test_p01_schema_v14_migration_idempotent_default_zero(
     tmp_path: Path,
 ) -> None:
-    assert SCHEMA_VERSION == 21
+    assert SCHEMA_VERSION == 22
     fresh = tmp_path / "fresh.db"
     ledger = NikaLedger(fresh)
     try:
@@ -200,7 +210,7 @@ async def test_p01_schema_v14_migration_idempotent_default_zero(
         migrated = NikaLedger(legacy)
         try:
             ver = migrated._conn.execute("PRAGMA user_version").fetchone()[0]
-            assert int(ver) == SCHEMA_VERSION == 21
+            assert int(ver) == SCHEMA_VERSION == 22
             th = await migrated.get_thread("web:legacy")
             assert th is not None
             assert th.last_read_seq == 0
@@ -215,17 +225,13 @@ async def test_p02_forked_thread_read_seq_isolated(tmp_path: Path) -> None:
         t1 = await _seed_ingress(ledger, tk, "web:p1", "first")
         await _emit(bus, tk, t1.task_id, "task_started", {"prompt": "first"})
         await _emit(bus, tk, t1.task_id, "final", {"text": "ans1"})
-        await _record_clean_turn(
-            store, t1.session_id, 1, "web:p1", "ans"
-        )
+        await _record_clean_turn(store, t1.session_id, 1, "web:p1", "ans")
         await _settle_done(ledger, t1)
 
         t2 = await _seed_ingress(ledger, tk, "web:p2", "second")
         await _emit(bus, tk, t2.task_id, "task_started", {"prompt": "second"})
         fin2 = await _emit(bus, tk, t2.task_id, "final", {"text": "ans2"})
-        await _record_clean_turn(
-            store, t2.session_id, 2, "web:p2", "ans"
-        )
+        await _record_clean_turn(store, t2.session_id, 2, "web:p2", "ans")
         await _settle_done(ledger, t2)
         await ledger.mark_thread_read(tk, 999999)
 
@@ -257,16 +263,16 @@ async def test_p02_forked_thread_read_seq_isolated(tmp_path: Path) -> None:
         fin3 = await _emit(bus, child_tk, t3.task_id, "final", {"text": "ans3"})
         await _settle_done(ledger, t3)
 
-        hist = (
-            await authed.get(f"/api/threads/{child_tk}/history")
-        ).json()
+        hist = (await authed.get(f"/api/threads/{child_tk}/history")).json()
         assert hist["last_read_seq"] == prefix_max
         turns = {t["task_id"]: t for t in hist["turns"]}
         assert turns[t3.task_id]["first_seq"] > prefix_max
         assert turns[t3.task_id]["last_seq"] == fin3.seq
-        old_turns = [t for tid, t in turns.items() if tid in {
-            x.task_id for x in child_tasks
-        }]
+        old_turns = [
+            t
+            for tid, t in turns.items()
+            if tid in {x.task_id for x in child_tasks}
+        ]
         assert all(t["last_seq"] <= prefix_max for t in old_turns)
 
 
@@ -288,16 +294,12 @@ async def test_p03_concurrent_read_monotonic_clamped_no_side_effects(
         rng = list(reversed(seqs[::3])) + seqs
         results = await asyncio.gather(
             *(
-                authed.post(
-                    f"/api/threads/{tk}/read", json={"seq": s}
-                )
+                authed.post(f"/api/threads/{tk}/read", json={"seq": s})
                 for s in rng
             )
         )
         assert all(r.status_code == 200 for r in results)
-        assert all(
-            0 <= r.json()["last_read_seq"] <= max_seq for r in results
-        )
+        assert all(0 <= r.json()["last_read_seq"] <= max_seq for r in results)
         after = await ledger.get_thread(tk)
         assert after is not None
         assert after.last_read_seq == max_seq
@@ -472,7 +474,8 @@ async def test_p05_feishu_ingress_and_delivery_watermark(
         t3_rec = await ledger.get_task(t3.task_id)
         assert t3_rec is not None
         fail_owner = TaskDeliveryOwner(
-            t3_rec, deps  # type: ignore[arg-type]
+            t3_rec,
+            deps,  # type: ignore[arg-type]
         )
         msg3 = FinalMessage("fm_3", t3_rec.session_id, 1, 1, "boom")
         with suppress(RuntimeError):
@@ -558,7 +561,11 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             # Use direct generator to inspect snapshot + live stream cleanly.
             req = FakeRequest()
             gen = _global_sse_event_stream(
-                bus, ledger, req, after_seq=0, max_events=3  # type: ignore[arg-type]
+                bus,
+                ledger,
+                req,
+                after_seq=0,
+                max_events=3,
             )
             assert (await anext(gen)).startswith(b": ping")
             snap_raw = (await anext(gen)).decode()
@@ -593,7 +600,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             gen2 = _global_sse_event_stream(
                 bus,
                 ledger,
-                FakeRequest(),  # type: ignore[arg-type]
+                FakeRequest(),
                 after_seq=live_final.seq,
                 max_events=3,
             )
@@ -647,7 +654,11 @@ async def test_p07_global_sse_256_overflow_exactly_once(
         tk = "web:ov31"
         t = await _seed_ingress(ledger, tk, "web:o1")
         gen = _global_sse_event_stream(
-            bus, ledger, FakeRequest(), after_seq=0, max_events=2  # type: ignore[arg-type]
+            bus,
+            ledger,
+            FakeRequest(),
+            after_seq=0,
+            max_events=2,
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot; generator now parked on queue.get()
@@ -677,9 +688,15 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
     bus = OutputEventBus(ledger)
     try:
         tk = "web:ooo31"
-        t = await _seed_ingress(ledger, tk, "web:ooo1", prompt="TOP_SECRET_PROMPT")
+        t = await _seed_ingress(
+            ledger, tk, "web:ooo1", prompt="TOP_SECRET_PROMPT"
+        )
         gen = _global_sse_event_stream(
-            bus, ledger, FakeRequest(), after_seq=0, max_events=1  # type: ignore[arg-type]
+            bus,
+            ledger,
+            FakeRequest(),
+            after_seq=0,
+            max_events=1,
         )
         await anext(gen)  # ping
         await anext(gen)  # snapshot
@@ -706,17 +723,27 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         raw = (await anext(gen)).decode()
         frames = _parse_sse_frames(raw)
         assert [f[1] for f in frames] == [ev_fin.seq]
-        for secret in ("TOP_SECRET_PROMPT", "TOP_SECRET_FINAL_BODY", "TOP_SECRET_DELTA"):
+        for secret in (
+            "TOP_SECRET_PROMPT",
+            "TOP_SECRET_FINAL_BODY",
+            "TOP_SECRET_DELTA",
+        ):
             assert secret not in raw
         await gen.aclose()
 
         # Overflow triggered while only the higher delta was broadcast must
         # still recover the lower final from SQLite.
         gen2 = _global_sse_event_stream(
-            bus, ledger, FakeRequest(), after_seq=ev_fin.seq, max_events=1  # type: ignore[arg-type]
+            bus,
+            ledger,
+            FakeRequest(),
+            after_seq=ev_fin.seq,
+            max_events=1,
         )
         await anext(gen2)
-        await anext(gen2)  # snapshot at ev_delta.seq? cursor=max(after_seq, snap)
+        await anext(
+            gen2
+        )  # snapshot at ev_delta.seq? cursor=max(after_seq, snap)
         fin2 = await ledger.append_output_event(
             thread_key=tk,
             task_id=t.task_id,
@@ -762,9 +789,7 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
             t = await _seed_ingress(ledger, tk, f"web:w{idx}", f"q{idx}")
             start = await _emit(bus, tk, t.task_id, "task_started", {})
             for s in range(12):
-                await _emit(
-                    bus, tk, t.task_id, "text_delta", {"text": f"d{s}"}
-                )
+                await _emit(bus, tk, t.task_id, "text_delta", {"text": f"d{s}"})
             fin = await _emit(bus, tk, t.task_id, "final", {"text": "ok"})
             await _settle_done(ledger, t)
             if idx == 0:
@@ -772,7 +797,8 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
 
         deps = HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=None, allowlist=frozenset()  # type: ignore[arg-type]
+                scheduler=None,  # type: ignore[arg-type]
+                allowlist=frozenset(),
             ),
             event_bus=bus,
             auth=_fast_auth(),
@@ -875,11 +901,23 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
                 )
             )
             from types import SimpleNamespace
-            HISTORY_CACHE.put("ep-task-1", "t1", [SimpleNamespace(  # type: ignore[list-item]
-                seq=1, thread_key="web:epoch", task_id="ep-task-1",
-                session_id="s1", specialist="main", kind="final",
-                payload={}, created_at="t1",
-            )])
+
+            HISTORY_CACHE.put(
+                "ep-task-1",
+                "t1",
+                [
+                    SimpleNamespace(  # type: ignore[list-item]
+                        seq=1,
+                        thread_key="web:epoch",
+                        task_id="ep-task-1",
+                        session_id="s1",
+                        specialist="main",
+                        kind="final",
+                        payload={},
+                        created_at="t1",
+                    )
+                ],
+            )
             r = await authed.post(
                 "/api/threads/web:epoch/read", json={"seq": 1}
             )
@@ -888,13 +926,18 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
 
             max_seq = await ledger.max_global_output_seq()
             # Client cursor far ahead of server (DB reset/restore).
-            req = httpx.Request("GET", "http://test.local/api/events")
+            req: Any = httpx.Request("GET", "http://test.local/api/events")
+
             async def _not_disconnected() -> bool:
                 return False
 
-            req.is_disconnected = _not_disconnected  # type: ignore[attr-defined]
+            req.is_disconnected = _not_disconnected
             gen = _global_sse_event_stream(
-                bus, ledger, req, after_seq=max_seq + 500, max_events=2  # type: ignore[arg-type]
+                bus,
+                ledger,
+                req,
+                after_seq=max_seq + 500,
+                max_events=2,
             )
             first = await anext(gen)
             assert first == b": ping\n\n"
@@ -922,7 +965,6 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
             store.close()
 
     asyncio.run(_run())
-
 
 
 def test_r2_backend_blocked_ingress_preserved_on_new_reply(
