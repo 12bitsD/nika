@@ -38,6 +38,7 @@ HELP_TEXT = (
     "- `/<技能名> [参数]`：调用技能（如 `/wiki 部署手册`、`/feishu_doc 总结这篇`）\n"
     "- `/archive`：归档当前话题\n"
     "- `/compact`：整理当前分身上下文（空闲时生效）\n"
+    "- `/clear [角色]`：清空当前或指定分身上下文（空闲时生效，如 `/clear coder`）\n"
     "- `/help`：查看本帮助"
 )
 _FILE_PATH_RE = re.compile(r"^/[^/\s]+\.[A-Za-z0-9]+$")
@@ -445,6 +446,39 @@ async def _cmd_compact(tk: str, actor: str, target: SlashControlTarget) -> str:
     return f"🗜️ 已整理上下文（{before:.1f}k → {after:.1f}k tokens）"
 
 
+async def _cmd_clear(
+    arg: str,
+    tk: str,
+    actor: str,
+    target: SlashControlTarget,
+    packs: Mapping[Any, Any] | None,
+) -> str:
+    role = arg.strip()
+    if role:
+        known = set(_visible_pack_roles(packs))
+        if role not in known:
+            options = " / ".join(f"`{r}`" for r in sorted(known))
+            return f"未知分身 `{role}`，可选：{options}"
+    res = await target.apply_control(
+        ControlAction(
+            action=ControlActionKind.CLEAR,
+            thread_key=tk,
+            source="feishu_text",
+            actor_id=actor,
+            target=role,
+        )
+    )
+    if not res.get("ok"):
+        return str(res.get("error") or "清空上下文失败")
+    before = int(res.get("before_tokens") or 0) / 1000
+    after = int(res.get("after_tokens") or 0) / 1000
+    cleared_role = str(res.get("specialist") or "main")
+    return (
+        f"🧹 已清空 {specialist_label(cleared_role)} (`{cleared_role}`) 上下文"
+        f"（{before:.1f}k → {after:.1f}k tokens）"
+    )
+
+
 def _passthrough_slash(name: str, arg: str) -> bool:
     return is_path_like(name) or (name.lower() == "/wish" and bool(arg))
 
@@ -498,6 +532,8 @@ async def handle_feishu_slash_command(
         )
     if name == "/compact":
         return await _cmd_compact(thread_key, actor_id, scheduler)
+    if name == "/clear":
+        return await _cmd_clear(arg, thread_key, actor_id, scheduler, packs)
     if name == "/rewind":
         if ledger is None:
             return "当前环境不支持 /rewind。"
