@@ -2955,3 +2955,153 @@ async def test_concurrent_partial_epoch_attach_checked_never_double_feeds(
     finally:
         resume.set()
         await store.close()
+
+
+# 12. Round-8 review: cold-session EPOCH during load_surface, and non-surface
+# TOOL_BATCH_REJECTED committed while a surface-only snapshot is in flight.
+async def test_cold_session_load_surface_during_epoch_keeps_snapshot(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_cold_epoch"
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    class _PauseLoad(EventStoreWrapper):
+        pause_next = True
+
+        async def load_surface(self, session_id: str) -> Any:
+            if self.pause_next:
+                self.pause_next = False
+                entered.set()
+                await resume.wait()
+            return await super().load_surface(session_id)
+
+    raw = _PauseLoad(SQLiteEventStore(str(tmp_path / "cold_epoch.db")))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events(
+                [
+                    (1, [("c1", "read", None, "old")]),
+                    (2, [("call_0", "read", None, "retained r2")]),
+                ]
+            ),
+        )
+        all_evs = await store.load_recovery(sid)
+        retain_from = next(
+            e.seq
+            for e in all_evs
+            if e.turn == 2 and e.surface_op != SurfaceOp.NONE
+        )
+        # Session is cold (never loaded into the registry).
+        assert reg.get(sid) is None
+        load_task = asyncio.create_task(store.load_surface(sid))
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        await store.attach_writer_checked(
+            sid,
+            lambda h: None,
+            initial_events=[
+                NewEvent(
+                    EventType.COMPACTION,
+                    3,
+                    1,
+                    surface_op=SurfaceOp.EPOCH,
+                    payload={
+                        "summary": "folded t1",
+                        "retained_from_seq": retain_from,
+                    },
+                )
+            ],
+        )
+        resume.set()
+        await asyncio.wait_for(load_task, timeout=5.0)
+        idx = reg.get(sid)
+        assert idx is not None, "post-EPOCH snapshot was discarded"
+        assert len(idx._attempts) == 1
+        assert len(idx.results) == 1 and idx.results[0].head == "retained r2"
+        msgs = _project(sid, await store.load_surface(sid), turn=4)
+        assert pair_with_provenance(sid, msgs, registry=reg) is msgs
+    finally:
+        resume.set()
+        await store.close()
+
+
+async def test_inflight_snapshot_does_not_miss_committed_batch_rejection(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_inflight_reject"
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    class _AppendOnlySurfaceStore(EventStoreWrapper):
+        pause_next = True
+
+        async def load_surface(self, session_id: str) -> Any:
+            if self.pause_next:
+                self.pause_next = False
+                entered.set()
+                await resume.wait()
+            evs = await super().load_surface(session_id)
+            return tuple(e for e in evs if e.surface_op != SurfaceOp.NONE)
+
+    raw = _AppendOnlySurfaceStore(SQLiteEventStore(str(tmp_path / "rej.db")))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid, ep, sq + 1, _seed_events([(1, [("c1", "read", None, "r1")])])
+        )
+        load_task = asyncio.create_task(store.load_surface(sid))
+        await asyncio.wait_for(entered.wait(), timeout=5.0)
+        t2 = _seed_events([(2, [("call_0", "read", None, None)])])[:-1]
+        rejected = [
+            NewEvent(
+                EventType.TOOL_BATCH_REJECTED,
+                2,
+                2,
+                surface_op=SurfaceOp.NONE,
+                payload={"issues": [], "executed": False},
+            ),
+            NewEvent(
+                EventType.USER_MESSAGE,
+                2,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={"message": {"role": "user", "content": "corrected"}},
+            ),
+        ]
+        last_seq = (await store.load_recovery(sid))[-1].seq
+        await store.append(sid, ep, last_seq + 1, [*t2, *rejected])
+        resume.set()
+        await asyncio.wait_for(load_task, timeout=5.0)
+        idx = reg.get(sid)
+        assert idx is not None
+        assert [s.origin for s in idx._attempts] == [(1, 2)]
+        # Real ProjectionState (which sees TOOL_BATCH_REJECTED) strips the
+        # rejected attempt's tool_calls; provenance resolve must stay aligned.
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys"),
+            tools=(),
+            turn=3,
+        )
+        proj.seed(
+            [
+                e
+                for e in await store.load_recovery(sid)
+                if e.surface_op != SurfaceOp.NONE
+                or e.event_type == EventType.TOOL_BATCH_REJECTED
+            ]
+        )
+        msgs = proj.project(turn=3, step=1).request.messages
+        assert idx.resolve(msgs) is not None
+        assert pair_with_provenance(sid, msgs, registry=reg) is msgs
+    finally:
+        resume.set()
+        await store.close()

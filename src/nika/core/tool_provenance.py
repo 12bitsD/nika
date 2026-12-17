@@ -581,12 +581,10 @@ class ToolProvenanceRegistry:
         stale = guard.generation != gen
         if stale and epoch_ev is None:
             return  # evicted/deleted during the read with no EPOCH to replay
+        cut = _epoch_cut(epoch_ev) if epoch_ev is not None else 0
+        base = _merge_inflight(events, guard.pending, cut)
         idx = self.reset(session_id)
-        idx.feed(
-            [e for e in events if e.seq >= _epoch_cut(epoch_ev)]
-            if epoch_ev is not None
-            else events
-        )
+        idx.feed(base)
         if tail:
             idx.feed(tail)
         if high_water is not None:
@@ -614,13 +612,45 @@ class ToolProvenanceRegistry:
     ) -> None:
         """Single broadcast path for append / attach_writer_checked commits."""
         self._seeded.pop(session_id, None)
-        if any(e.surface_op == SurfaceOp.EPOCH for e in events):
+        idx = self._by_session.get(session_id)
+        # Only invalidate in-flight loads when a live index needs protection;
+        # cold sessions have no stale cache, and their pending queue replays
+        # pre-EPOCH snapshots through epoch_ev while post-EPOCH snapshots are
+        # already complete.
+        if idx is not None and any(
+            e.surface_op == SurfaceOp.EPOCH for e in events
+        ):
             self._bump(session_id)
         for guard in self._loads.get(session_id, ()):
             guard.pending.extend(events)
-        idx = self._by_session.get(session_id)
         if idx is not None:
             idx.feed(events)
+
+
+def _merge_inflight(
+    events: Sequence[Event], pending: Sequence[Event], cut: int
+) -> list[Event]:
+    base = [e for e in events if e.seq >= cut]
+    if not pending:
+        return base
+    snapshot_seq = max((e.seq for e in events), default=0)
+    present = {e.seq for e in events}
+    missing = [
+        e
+        for e in pending
+        if cut <= e.seq <= snapshot_seq
+        and e.seq not in present
+        and e.surface_op != SurfaceOp.EPOCH
+    ]
+    if not missing:
+        return base
+    # Splice non-surface commits (e.g. TOOL_BATCH_REJECTED) that landed while
+    # the snapshot was in flight into seq order, keeping EPOCH markers ahead
+    # of their retained tail.
+    return sorted(
+        (*base, *missing),
+        key=lambda e: (e.surface_op != SurfaceOp.EPOCH, e.seq),
+    )
 
 
 TOOL_PROVENANCE = ToolProvenanceRegistry()
