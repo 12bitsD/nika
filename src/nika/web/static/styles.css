@@ -1051,7 +1051,24 @@ a:hover { border-bottom-color: var(--accent); }
 }
 .att-out { margin: 10px 0; font-size: 13px; }
 .turn-slot > img { display: block; max-width: 100%; }
-.att-out img { display: block; max-width: min(380px, 100%); border: 1px solid var(--line); border-radius: var(--radius-md); margin-top: 8px; cursor: zoom-in; }
+.att-out img { display: block; max-width: min(380px, 100%); max-height: 360px; width: auto; height: auto; object-fit: contain; border: 1px solid var(--line); border-radius: var(--radius-md); margin-top: 8px; cursor: zoom-in; background: var(--surface); }
+.agent-body img.chat-img { display: block; max-width: min(520px, 100%); height: auto; border: 1px solid var(--line); border-radius: var(--radius-md); margin: 8px 0; cursor: zoom-in; }
+.agent-body p > img.chat-img:only-child { display: block; }
+.chat-img-external {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+.chat-img-external:hover { border-color: var(--accent); color: var(--fg); }
+.chat-img-note { display: inline-block; margin: 4px 0; font-size: 12px; color: var(--muted); }
 
 /* Decision card & Composer */
 .studio-bottom { flex-shrink: 0; background: var(--bg); padding: 0 28px 14px; }
@@ -1279,6 +1296,18 @@ button.status-chip:hover, label.status-chip:hover { background: var(--surface); 
 .ref-chip .ref-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); unicode-bidi: isolate; }
 .ref-chip.ref-agent .ref-text { color: var(--accent); font-family: var(--font-mono); font-weight: 600; }
 .ref-chip button.ref-rm { width: 20px; height: 20px; font-size: 14px; line-height: 1; cursor: pointer; }
+button.ref-chip.ref-msg-chip {
+  margin: 0 2px;
+  padding: 0 6px 0 4px;
+  vertical-align: baseline;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  animation: none;
+}
+button.ref-chip.ref-msg-chip:hover { border-color: var(--accent); background: var(--accent-soft); }
+span.ref-chip.ref-msg-chip { margin: 0 2px; padding: 0 6px 0 4px; vertical-align: baseline; font-size: 12px; line-height: 1.6; animation: none; cursor: default; }
 .palette-overlay {
   position: fixed;
   inset: 0;
@@ -4829,11 +4858,27 @@ mark.find-hit.active,
 .ap-toc-d2 { padding-left: 14px; font-weight: 600; }
 .ap-toc-d3 { padding-left: 24px; }
 .ap-toc-d4 { padding-left: 34px; opacity: .85; }
-.md-math-display { display: block; overflow-x: auto; margin: 10px 0; text-align: center; }
+.md-math { padding: 0 1px; vertical-align: baseline; }
+.md-math .katex { font-size: 1.08em; color: inherit; }
+/* Clip smashed/negative-offset TeX boxes (\smash, \rule[-500em]) without
+   changing inline baseline metrics (clip-path is paint-only, unlike overflow). */
+.md-math .katex-html { clip-path: inset(-1em); }
+.md-math-display {
+  display: block; max-width: 100%; overflow-x: auto; margin: 10px 0;
+  padding: 4px 0; text-align: center;
+}
+.md-math-display > .katex-display { margin: 0; }
+.md-math-display > .katex-display > .katex { display: inline-block; text-align: left; }
+[data-md-math="block"] { display: block; max-width: 100%; overflow-x: auto; margin: 10px 0; text-align: center; }
 .md-math-error, .md-mermaid-error {
-  display: block; padding: 8px 10px; margin: 8px 0; border-radius: 6px;
+  padding: 6px 10px; margin: 4px 0; border-radius: 6px;
   border: 1px solid var(--line); background: var(--surface-1);
   color: var(--fg); font-size: 12px;
+}
+.md-mermaid-error { display: block; margin: 8px 0; }
+.md-math-error {
+  display: inline-block; max-width: 100%; overflow-wrap: anywhere;
+  line-height: 1.5; vertical-align: middle;
 }
 .md-math-error code { margin-left: 4px; }
 .md-mermaid-host { margin: 12px 0; overflow-x: auto; }

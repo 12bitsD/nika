@@ -337,3 +337,110 @@ async def test_static_gzip_cache_avoids_recompressing_unchanged_assets(
     finally:
         mp.undo()
     assert counter["calls"] <= 1
+
+
+def test_chat_math_lazy_loads_once_and_reuses_settled_blocks() -> None:
+    out = _run_node(
+        f"import {{ createMarkdownRenderer }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ isKatexLoaded, loadKatex }} from '{_STATIC}math_render.js';\n"
+        "let lexedChars = 0;\n"
+        "let sanitizeCalls = 0;\n"
+        "const render = createMarkdownRenderer({\n"
+        "  sanitize: (h) => { sanitizeCalls++; return h; },\n"
+        "  onLex: (n) => { lexedChars += n; },\n"
+        "});\n"
+        "const plainHost = new FakeEl('div');\n"
+        "const plainView = new MarkdownStreamView(fakeDoc, plainHost, { render });\n"
+        "plainView.finish('普通长消息 **加粗** `code`，价格 $100 和 $200。');\n"
+        "const loadedAfterPlain = isKatexLoaded();\n"
+        "plainView.dispose();\n"
+        "const parts = [];\n"
+        "for (let i = 0; i < 40; i++) {\n"
+        "  parts.push('## 第 ' + i + ' 节 $x_' + i + '$\\n\\n$$y_' + i + ' = ' + i + '$$\\n\\n');\n"
+        "}\n"
+        "const full = parts.join('') + '尾部持续追加文本。';\n"
+        "const host = new FakeEl('div');\n"
+        "const view = new MarkdownStreamView(fakeDoc, host, { render });\n"
+        "for (let pos = 0; pos < full.length; pos += 83) {\n"
+        "  view.update(full.slice(0, pos + 83), true);\n"
+        "}\n"
+        "const p1 = loadKatex();\n"
+        "const p2 = loadKatex();\n"
+        "const samePromise = p1 === p2;\n"
+        "await p1;\n"
+        "view.finish(full);\n"
+        "const firstEl = host.children[0];\n"
+        "const callsAtFinish = sanitizeCalls;\n"
+        "view.update(full + '再追加一段 $z$。', true);\n"
+        "const keptSettledDom = host.children[0] === firstEl;\n"
+        "const extraSettledSanitize = sanitizeCalls - callsAtFinish;\n"
+        "view.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  loadedAfterPlain, loadedAfterMath: isKatexLoaded(), samePromise,\n"
+        "  fullLen: full.length, lexedChars, keptSettledDom, extraSettledSanitize,\n"
+        "}));"
+    )
+    assert out["loadedAfterPlain"] is False
+    assert out["loadedAfterMath"] is True
+    assert out["samePromise"] is True
+    assert out["lexedChars"] < out["fullLen"] * 8
+    assert out["keptSettledDom"] is True
+    assert out["extraSettledSanitize"] <= 2
+
+
+def test_chat_math_unclosed_delimiters_scale_linearly() -> None:
+    for name in ("math_render.js", "markdown.js", "stream_markdown.js"):
+        src = (
+            REPO_ROOT / "src/nika/web/static" / name
+        ).read_text(encoding="utf-8")
+        for line in src.splitlines():
+            if line.strip().startswith("import "):
+                msg = f"eager KaTeX import in {name}: {line}"
+                assert "katex" not in line, msg
+    out = _run_node(
+        f"import {{ performance }} from 'node:perf_hooks';\n"
+        f"import {{ cpuUsage }} from 'node:process';\n"
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        f"import {{ stepDisplayMathFence }} from '{_STATIC}math_render.js';\n"
+        "const timeIt = (fn) => {\n"
+        "  const t0 = performance.now(); fn(); return performance.now() - t0;\n"
+        "};\n"
+        "const cpuMs = (fn) => {\n"
+        "  const t0 = cpuUsage(); fn(); const d = cpuUsage(t0);\n"
+        "  return (d.user + d.system) / 1000;\n"
+        "};\n"
+        "renderMarkdown('warmup $x$ \\\\(y\\\\)');\n"
+        "const bench = (s) => Math.min(\n"
+        "  cpuMs(() => renderMarkdown(s)),\n"
+        "  cpuMs(() => renderMarkdown(s)),\n"
+        "  cpuMs(() => renderMarkdown(s)),\n"
+        ");\n"
+        "const paren = [2000, 6000, 12000, 24000].map((n) => bench('\\\\(x'.repeat(n)));\n"
+        "const bracket = [12000, 24000].map((n) => bench('\\\\[x'.repeat(n)));\n"
+        "let fenceError = '';\n"
+        "let longLineMs = 0;\n"
+        "try {\n"
+        "  const longDollars = '$'.repeat(100000);\n"
+        "  longLineMs = timeIt(() => {\n"
+        "    stepDisplayMathFence({}, longDollars);\n"
+        "    const host = new FakeEl('div');\n"
+        "    const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "    view.update(longDollars.slice(0, 50000), true);\n"
+        "    view.finish(longDollars);\n"
+        "    view.dispose();\n"
+        "  });\n"
+        "} catch (e) { fenceError = String(e && e.message || e); }\n"
+        "process.stdout.write(JSON.stringify({ paren, bracket, fenceError, longLineMs }));"
+    )
+    assert out["fenceError"] == "", out
+    p2000, p6000, p12000, p24000 = out["paren"]
+    b12000, b24000 = out["bracket"]
+    assert p6000 < 300, out
+    assert p6000 < p2000 * 5 + 40, out
+    assert p24000 < 500, out
+    assert p24000 < p12000 * 3.5 + 20, out
+    assert b24000 < 500, out
+    assert b24000 < b12000 * 3.5 + 20, out
+    assert out["longLineMs"] < 1500, out
