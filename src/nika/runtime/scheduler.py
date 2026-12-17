@@ -3026,7 +3026,9 @@ class NikaScheduler:
                     session_id,
                 )
                 return
-            self._active_turn_skips.add(session_id)
+            # Pre-turn repair runs on the session that is about to take over;
+            # the live turn owns it, so just skip without recording a marker
+            # (unlike startup sweeps, there is no retry bookkeeping here).
             logger.warning(
                 "Skipping pre-turn repair for session %s: a turn is "
                 "already active",
@@ -3079,6 +3081,7 @@ class NikaScheduler:
                 continue
             try:
                 if not await self._session_has_open_turns(sid):
+                    self._active_turn_skips.discard(sid)
                     continue
                 latest = await self._deps.ledger.get_task_by_session(sid)
                 delivery: Any = (
