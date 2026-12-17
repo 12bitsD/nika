@@ -63,7 +63,7 @@ from nika.models.models import (
 )
 from nika.runtime.scheduler import NikaScheduler, SchedulerDeps
 from nika.skills.packs import load_specialist_packs
-from nika.storage.db import NikaLedger
+from nika.storage.db import NEXTLOOP_STORE_SYNCHRONOUS, NikaLedger
 from nika.web.auth import write_auth_hash
 from nika.workspace.extensions import FilesystemExtensionEngine
 
@@ -96,7 +96,9 @@ async def _check_serve_assembly(
         **dict(env),
     }
     ledger = NikaLedger(db_path)
-    store = SQLiteEventStore(str(db_path))
+    store = SQLiteEventStore(
+        str(db_path), synchronous=NEXTLOOP_STORE_SYNCHRONOUS
+    )
     callback_http = httpx.AsyncClient(timeout=15.0)
     configured: ConfiguredServeRuntime | None = None
     provider: ModelProvider | None = None
@@ -384,7 +386,9 @@ async def _recover_offline_async(
         shared_skills_dir=repo_root / "skills",
     )
     ledger = NikaLedger(db_path)
-    store = SQLiteEventStore(str(db_path))
+    store = SQLiteEventStore(
+        str(db_path), synchronous=NEXTLOOP_STORE_SYNCHRONOUS
+    )
     sched: NikaScheduler | None = None
     try:
         tx: FeishuTransport = _FailClosedTransport()

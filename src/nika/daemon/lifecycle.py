@@ -47,7 +47,7 @@ from nika.models.models import (
 from nika.runtime.delivery import SchedulerDeps
 from nika.runtime.events import OutputEventBus
 from nika.runtime.scheduler import NikaScheduler
-from nika.storage.db import NikaLedger
+from nika.storage.db import NEXTLOOP_STORE_SYNCHRONOUS, NikaLedger
 from nika.watch.schedules import ScheduleRunner
 from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, NikaHttpServer
@@ -477,7 +477,12 @@ async def serve_async(
         watch_settle_task: asyncio.Task[None] | None = None
         hup_registered = False
         try:
-            store = ProvenanceEventStore(SQLiteEventStore(str(spec.db_path)))
+            store = ProvenanceEventStore(
+                SQLiteEventStore(
+                    str(spec.db_path),
+                    synchronous=NEXTLOOP_STORE_SYNCHRONOUS,
+                )
+            )
             bus = OutputEventBus(ledger)
             atts = AttachmentStore(
                 cfg.runtime.attachments_dir,
