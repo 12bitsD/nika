@@ -1188,17 +1188,10 @@ class NikaScheduler:
                 depth=0,
                 prompt=envelope.prompt,
                 reply_target=envelope.reply_target,
-            )
-        )
-        if (
-            envelope.requested_workspace is not None
-            or envelope.requested_device is not None
-        ):
-            self._deps.runtime.stage_task_route(
-                followup.task_id,
                 workspace=envelope.requested_workspace,
                 device=envelope.requested_device,
             )
+        )
         await self._emit_task_started(followup)
         if str(followup.specialist) != SpecialistId.MAIN.value:
             await self._emit_dispatch_boards_for_specialist(
@@ -1262,18 +1255,8 @@ class NikaScheduler:
                 f"Ledger returned {decision.action.value} without task record"
             )
         task = decision.task
-        if decision.action in (
-            IngressAction.START_NEW,
-            IngressAction.RESUME_DECISION,
-        ) and (
-            envelope.requested_workspace is not None
-            or envelope.requested_device is not None
-        ):
-            self._deps.runtime.stage_task_route(
-                task.task_id,
-                workspace=envelope.requested_workspace,
-                device=envelope.requested_device,
-            )
+        if decision.superseded_task_id:
+            self._deps.runtime.drop_task_route(decision.superseded_task_id)
         if (
             envelope.requested_model
             and decision.action != IngressAction.STEER_ACTIVE
@@ -1853,45 +1836,29 @@ class NikaScheduler:
         return replace(loop_cfg, system_prompt="\n\n".join(sections))
 
     async def _bind_task_route_snapshot(self, task: TaskRecord) -> ThreadRecord:
-        """Pin (workspace, device) for this task run and return its thread view.
-
-        Explicit user requests (staged at ingress) win; subtasks without an
-        explicit route inherit their parent's pinned snapshot; otherwise fall
-        back to the thread's current default route.
-        """
+        """Pin this task's persisted (workspace, device) in the runtime cache."""
         runtime = self._deps.runtime
-        staged = runtime.pop_staged_task_route(task.task_id)
-        inherited = (
-            (
-                runtime.task_route(task.parent_task_id)
-                or runtime.recent_task_route(task.parent_task_id)
-            )
-            if staged is None and task.parent_task_id
-            else None
-        )
-        req_ws, req_dev = (
-            staged
-            if staged is not None
-            else (inherited if inherited is not None else (None, None))
-        )
+        latest = await self._deps.ledger.get_task(task.task_id)
         thread = await self._deps.ledger.get_thread(task.thread_key)
+        persisted_dev = (
+            latest.device if latest is not None else task.device
+        )
+        persisted_ws = (
+            latest.workspace if latest is not None else task.workspace
+        )
         eff_ws = (
-            req_ws
-            if req_ws is not None
+            persisted_ws
+            if persisted_dev
             else (thread.workspace if thread is not None else None)
         )
         eff_dev = (
-            req_dev
-            if req_dev is not None
+            persisted_dev
+            if persisted_dev
             else ((thread.device or "local") if thread is not None else "local")
         )
         runtime.bind_task_route(
             task.task_id, workspace=eff_ws, device=eff_dev
         )
-        if staged is not None:
-            await self._deps.ledger.set_thread_route(
-                task.thread_key, workspace=req_ws, device=req_dev
-            )
         if thread is None:
             return ThreadRecord(
                 thread_key=task.thread_key,
@@ -3316,6 +3283,10 @@ class NikaScheduler:
         thread = await self._deps.ledger.get_thread(action.thread_key)
         archived = await self._deps.ledger.archive_thread(action.thread_key)
         if archived:
+            for open_task in await self._deps.ledger.list_open_card_tasks(
+                action.thread_key
+            ):
+                self._deps.runtime.drop_task_route(open_task.task_id)
             if thread is not None and thread.last_session_id:
                 self._release_prefix(thread.last_session_id)
             await self._emit_state_sync(
@@ -3449,15 +3420,6 @@ class NikaScheduler:
                 exc_info=True,
             )
 
-    def _inherit_task_route(self, src_task_id: str, dst_task_id: str) -> None:
-        """Carry a waiting task's pinned route to its approved/revised resume task."""
-        route = self._deps.runtime.task_route(src_task_id)
-        if route is not None:
-            self._deps.runtime.stage_task_route(
-                dst_task_id, workspace=route[0], device=route[1]
-            )
-        self._deps.runtime.clear_task_route(src_task_id)
-
     async def _reject_decision(self, ctx: DecisionContext) -> dict[str, Any]:
         result, _, duplicate = await self._deps.ledger.decide_approval_task(
             thread_key=ctx.action.thread_key,
@@ -3523,7 +3485,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
-        self._inherit_task_route(task.task_id, created.task_id)
+        self._deps.runtime.clear_task_route(task.task_id)
         if scope:
             self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
             self._deps.runtime.bind_task_grant(created.session_id, scope)
@@ -3658,7 +3620,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
-        self._inherit_task_route(ctx.task.task_id, created.task_id)
+        self._deps.runtime.clear_task_route(ctx.task.task_id)
         self._deps.runtime.grant_approval(created.session_id, scope, uses=1)
         self._deps.runtime.bind_task_grant(created.session_id, scope)
         invalidate_plan_cache()
@@ -3709,7 +3671,7 @@ class NikaScheduler:
                 return {**result, "duplicate": True}
             return result
         assert created is not None
-        self._inherit_task_route(ctx.task.task_id, created.task_id)
+        self._deps.runtime.clear_task_route(ctx.task.task_id)
         if self.watch_runner is not None:
             await self.watch_runner.notify_human_decision(
                 ctx.action.thread_key, created.task_id
@@ -4084,11 +4046,6 @@ class NikaScheduler:
             granted_approval_scope=claimed.granted_approval_scope,
         )
         if restored is not None:
-            staged = self._deps.runtime.pop_staged_task_route(claimed.task_id)
-            if staged is not None:
-                self._deps.runtime.stage_task_route(
-                    restored.task_id, workspace=staged[0], device=staged[1]
-                )
             await self._emit_queue_updated(
                 action,
                 str(claimed.specialist),

@@ -390,7 +390,7 @@ async def test_t32_6_switch_preserves_order_etag_and_coalesces_device(
     from nika.runtime.scheduler import NikaScheduler
     from tests.support import AckModelProvider, make_scheduler_deps
 
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION >= 20
     ws_a = tmp_path / "repo-a"
     ws_a.mkdir()
     storage = build_ledger_store(tmp_path / "ord32.db")
@@ -487,7 +487,7 @@ def test_t32_6b_migrates_v13_threads_with_default_local(tmp_path: Path) -> None:
         }
         assert "device" in cols
         ver = migrated._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 20
+        assert ver == SCHEMA_VERSION
         row = migrated._conn.execute(
             "SELECT device, updated_at FROM threads WHERE thread_key='web:old'"
         ).fetchone()

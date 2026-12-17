@@ -504,9 +504,10 @@ _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
     "prompt, reply_target_json, summary, final_message_id, created_at, "
-    "updated_at, async_wait, watch_id, plan_taint, granted_approval_scope) "
+    "updated_at, async_wait, watch_id, plan_taint, granted_approval_scope, "
+    "workspace, device) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, "
-    "?, ?, ?, ?, ?, ?) RETURNING *"
+    "?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
 )
 
 
@@ -989,6 +990,59 @@ class NikaLedger:
                 lambda: self._pin_snapshot(self._conn, fn)
             )
 
+    def _resolve_task_route_locked(
+        self,
+        spec: ChildTaskSpec,
+        *,
+        inherit_from_task_id: str = "",
+        snapshot_thread: bool = False,
+    ) -> tuple[str, str]:
+        """Resolve the persisted (workspace, device) inside the insert tx."""
+        from nika.contracts import normalize_requested_device
+
+        eff_ws = (spec.workspace or "").strip()
+        eff_dev = normalize_requested_device(spec.device) or ""
+        src_id = inherit_from_task_id or (spec.parent_task_id or "")
+        inherited_predecessor = False
+        if src_id:
+            row = self._conn.execute(
+                "SELECT workspace, device FROM tasks WHERE task_id = ?",
+                (src_id,),
+            ).fetchone()
+            if row is not None:
+                cols = set(row.keys())
+                p_ws = (
+                    str(row["workspace"] or "") if "workspace" in cols else ""
+                )
+                p_dev = str(row["device"] or "") if "device" in cols else ""
+                if inherit_from_task_id:
+                    inherited_predecessor = True
+                    if spec.workspace is None:
+                        eff_ws = p_ws
+                    if spec.device is None:
+                        eff_dev = p_dev
+                else:
+                    if not eff_ws:
+                        eff_ws = p_ws
+                    if not eff_dev:
+                        eff_dev = p_dev
+        if snapshot_thread and not inherited_predecessor:
+            th = self._conn.execute(
+                "SELECT workspace, device FROM threads WHERE thread_key = ?",
+                (spec.thread_key,),
+            ).fetchone()
+            if th is not None:
+                cols = set(th.keys())
+                if (
+                    not eff_ws
+                    and spec.workspace is None
+                    and "workspace" in cols
+                ):
+                    eff_ws = str(th["workspace"] or "")
+                if not eff_dev and "device" in cols:
+                    eff_dev = str(th["device"] or "local")
+        return eff_ws, eff_dev
+
     def _insert_task_locked(
         self,
         spec: ChildTaskSpec,
@@ -996,6 +1050,8 @@ class NikaLedger:
         *,
         session_id: str | None = None,
         granted_approval_scope: str = "",
+        inherit_from_task_id: str = "",
+        snapshot_thread: bool = False,
     ) -> TaskRecord:
         task_id = new_id("task")
         plan_taint = 0
@@ -1010,6 +1066,11 @@ class NikaLedger:
                 watch_id = (
                     str(parent["watch_id"]) if parent["watch_id"] else None
                 )
+        eff_ws, eff_dev = self._resolve_task_route_locked(
+            spec,
+            inherit_from_task_id=inherit_from_task_id,
+            snapshot_thread=snapshot_thread,
+        )
         row = self._conn.execute(
             _INSERT_TASK_SQL,
             (
@@ -1031,6 +1092,8 @@ class NikaLedger:
                 watch_id,
                 plan_taint,
                 granted_approval_scope,
+                eff_ws,
+                eff_dev,
             ),
         ).fetchone()
         if row is None:
@@ -1779,6 +1842,7 @@ class NikaLedger:
                     src=normalize_source(source),
                     session_id=str(row["session_id"]),
                     granted_approval_scope=granted_scope,
+                    inherit_from_task_id=approval_task_id,
                 )
                 result = {"ok": True, "action": action}
                 if decision == "revise":
@@ -1887,6 +1951,7 @@ class NikaLedger:
         session_id: str | None = None,
         bind_active: bool = True,
         granted_approval_scope: str = "",
+        inherit_from_task_id: str = "",
     ) -> TaskRecord:
         created = self._insert_task_locked(
             ChildTaskSpec(
@@ -1899,10 +1964,13 @@ class NikaLedger:
                 depth=0,
                 prompt=envelope.prompt,
                 reply_target=envelope.reply_target,
+                workspace=envelope.requested_workspace,
+                device=envelope.requested_device,
             ),
             now,
             session_id=session_id,
             granted_approval_scope=granted_approval_scope,
+            inherit_from_task_id=inherit_from_task_id,
         )
         if not created.plan_taint and str(specialist) != WISH_SPECIALIST:
             mode_row = self._conn.execute(
@@ -2030,6 +2098,9 @@ class NikaLedger:
                 # device out from under in-flight tool calls.
                 return IngressDecision(IngressAction.STEER_ACTIVE, active)
         status = str(agent_row["status"])
+        superseded_tid = (
+            str(agent_row["task_id"]) if status == "need_decision" else ""
+        )
         if status == "need_decision":
             self._conn.execute(
                 "UPDATE tasks SET status = ?, report_status = NULL, "
@@ -2050,7 +2121,9 @@ class NikaLedger:
             if status == "need_decision"
             else IngressAction.START_NEW
         )
-        return IngressDecision(action, created)
+        return IngressDecision(
+            action, created, superseded_task_id=superseded_tid
+        )
 
     async def create_child_task(self, spec: ChildTaskSpec) -> TaskRecord:
         """Insert a dispatch or idempotent consult child task atomically."""
@@ -3084,7 +3157,8 @@ class NikaLedger:
             if cur.rowcount <= 0:
                 return False, ""
             grant_row = conn.execute(
-                "SELECT granted_approval_scope FROM tasks WHERE task_id = ?",
+                "SELECT thread_key, kind, granted_approval_scope, workspace, "
+                "device FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             granted = (
@@ -3092,6 +3166,50 @@ class NikaLedger:
                 if grant_row is not None
                 else ""
             )
+            if grant_row is not None:
+                cols = set(grant_row.keys())
+                t_ws = (
+                    str(grant_row["workspace"] or "")
+                    if "workspace" in cols
+                    else ""
+                )
+                t_dev = (
+                    str(grant_row["device"] or "")
+                    if "device" in cols
+                    else ""
+                )
+                tk_row = str(grant_row["thread_key"])
+                is_ingress = str(grant_row["kind"]) == TaskKind.INGRESS.value
+                eff_ws, eff_dev = t_ws, t_dev
+                if not eff_dev:
+                    # Queued ingress without an explicit route: snapshot the
+                    # thread's current route at execution start.
+                    th = conn.execute(
+                        "SELECT workspace, device FROM threads "
+                        "WHERE thread_key = ?",
+                        (tk_row,),
+                    ).fetchone()
+                    th_cols = set(th.keys()) if th is not None else set()
+                    eff_ws = (
+                        str(th["workspace"] or "")
+                        if th is not None and "workspace" in th_cols
+                        else ""
+                    )
+                    eff_dev = (
+                        str(th["device"] or "local")
+                        if th is not None and "device" in th_cols
+                        else "local"
+                    )
+                conn.execute(
+                    "UPDATE tasks SET workspace = ?, device = ? WHERE task_id = ?",
+                    (eff_ws, eff_dev, task_id),
+                )
+                if is_ingress:
+                    conn.execute(
+                        "UPDATE threads SET workspace = ?, device = ? "
+                        "WHERE thread_key = ?",
+                        (eff_ws or None, eff_dev, tk_row),
+                    )
             conn.execute(
                 "UPDATE threads SET active_task_id = ?, updated_at = ? "
                 "WHERE thread_key = ("

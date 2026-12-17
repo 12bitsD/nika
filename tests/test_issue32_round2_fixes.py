@@ -436,7 +436,7 @@ def test_r2_6_v18_and_v19_databases_migrate_to_v20_with_device_column(
             cur_ver = migrated._conn.execute("PRAGMA user_version").fetchone()[
                 0
             ]
-            assert cur_ver == SCHEMA_VERSION == 20
+            assert cur_ver == SCHEMA_VERSION >= 20
             cols = {
                 r[1]
                 for r in migrated._conn.execute("PRAGMA table_info(threads)")
