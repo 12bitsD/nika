@@ -356,3 +356,34 @@ def test_pagination_cursor_preserved_when_backfill_turn_aliases_cursor() -> None
     )
     assert out["afterResumeBackfill"] == "t81", out
     assert out["afterEventlessBackfill"] == "t83", out
+
+
+def test_reconcile_history_does_not_resurrect_load_earlier_at_top() -> None:
+    """Background reconcileHistory after paging to the top must not flash the load-earlier button."""
+    turns_json = [_turn(f"t{i}", i) for i in (1, 2, 81, 82)]
+    out = _run_node(
+        f"""
+        import {{ FeedView }} from '{_STATIC}turns.js';
+        (async () => {{
+          const all = {json.dumps(turns_json)};
+          const byId = (id) => all.find((t) => t.task_id === id);
+          const feed = makeFeedView(FeedView, {{ currentThread: () => 'web:rec' }});
+          const noop = () => {{}};
+          feed.applyHistory([byId('t81'), byId('t82')], [], {{
+            hasMoreTurns: true, nextBeforeTurn: 't81', onLoadEarlier: noop,
+          }});
+          feed.applyHistory([byId('t1'), byId('t2')], [], {{
+            hasMoreTurns: false, nextBeforeTurn: '', onLoadEarlier: noop,
+            preserveScroll: true, historicalOnly: true,
+          }});
+          const atTopBefore = !feed.loadMoreBtn;
+          feed.reconcileHistory({{
+            turns: [byId('t81'), byId('t82')], events: [], has_more_turns: true,
+          }}, {{ onLoadEarlier: noop }});
+          const atTopAfterReconcile = !feed.loadMoreBtn;
+          process.stdout.write(JSON.stringify({{ atTopBefore, atTopAfterReconcile }}));
+        }})();
+        """
+    )
+    assert out["atTopBefore"] is True, out
+    assert out["atTopAfterReconcile"] is True, out

@@ -46,6 +46,7 @@ from .http_plugin_api import PluginSettingsApi
 from .http_skill_api import SkillSettingsApi
 from .http_skill_proposals import SkillProposalApi
 from .http_sse import _sse_event_stream as _sse_event_stream
+from .http_timeline import TimelineApi
 from .http_watches import WatchApi
 from .http_webhooks import _build_feishu_route, _build_pocket_route
 from .http_workspace_api import WorkspaceApi
@@ -127,6 +128,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         *AttachmentApi(deps).routes(),
         *WorkspaceApi(deps).routes(),
         *ClientThreadApi(deps).routes(),
+        *TimelineApi(deps).routes(),
         *ModelCatalogApi(deps).routes(),
         *ChatGPTAuthApi(deps).routes(),
         *ImSettingsApi(deps).routes(),

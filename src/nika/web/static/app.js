@@ -127,6 +127,10 @@ class NikaApp {
         this.nav.regenerateTurn(this.nav.curThread, taskId, model),
       onFetchTaskPrompt: (taskId) =>
         this.nav.fetchTaskPrompt(this.nav.curThread, taskId),
+      onFetchTimeline: (taskId) =>
+        this.nav.fetchTaskTimeline(this.nav.curThread, taskId),
+      onFetchThreadTimeline: () =>
+        this.nav.fetchThreadTimeline(this.nav.curThread),
       onFetchModels: (spec) =>
         this.nav.fetchAvailableModels(this.nav.curThread, spec),
       onResume: () => this.actions.runControl({ action: 'resume' }, '续跑'),
