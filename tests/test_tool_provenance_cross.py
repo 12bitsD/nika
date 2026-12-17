@@ -5558,3 +5558,172 @@ async def test_consecutive_identical_users_pending_steer_latest_turn(
             owner[m.content or ""] = cur
     assert owner["LATE_T2"] == "A_T2"
     assert owner["SYNC_T3"] == "A_T3"
+
+
+@pytest.mark.parametrize("probe", ["early_slot", "inbox"])
+async def test_pending_steer_historical_pair_and_inbox_probes(
+    probe: str,
+) -> None:
+    from nextloop.events.outcome import Completed, outcome_event
+    from nextloop.events.repair import repair_events
+
+    reg = ToolProvenanceRegistry()
+    sid = f"s_r20_{probe}"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    writer = _R16Writer(store, sid, ep, sq + 1)
+
+    def asst(turn: int, step: int, ops: list[tuple[str, str]]) -> NewEvent:
+        return NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            turn,
+            step,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "call_id": cid,
+                            "name": "read",
+                            "arguments": "{}",
+                            "operation_id": op,
+                        }
+                        for cid, op in ops
+                    ],
+                },
+            },
+        )
+
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 1, 0, payload={"input_id": "u1"}),
+            _r15_user(1, "ok" if probe == "inbox" else "q1"),
+            NewEvent(EventType.STEP_START, 1, 2),
+            asst(1, 2, [("call_0", "op_1a"), ("call_1", "op_1b")]),
+            outcome_event(
+                ToolCall("call_1", "read", "{}", operation_id="op_1b"),
+                Completed("sync_1b"),
+                turn=1,
+                step=2,
+            ),
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "operation_id": "op_1a",
+                    "name": "read",
+                    "arguments": "{}",
+                    "resources": [],
+                },
+            ),
+        ]
+    )
+    if probe == "early_slot":
+        # Trailing T1 user "ok" adjacent to T2's "ok" forms a historical pair.
+        await writer.commit(
+            [
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "input_id": "wc1",
+                        "message": {"role": "user", "content": "ok"},
+                    },
+                )
+            ]
+        )
+    await writer.commit(
+        [
+            NewEvent(EventType.TURN_START, 2, 0, payload={"input_id": "u2"}),
+            _r15_user(2, "ok"),
+            NewEvent(EventType.STEP_START, 2, 2),
+            asst(2, 2, [("call_0", "op_2")]),
+        ]
+    )
+    rep = repair_events(await store.load_recovery(sid))
+    await writer.commit(list(rep.events))
+    if probe == "early_slot":
+        await writer.commit(
+            [
+                NewEvent(
+                    EventType.TURN_START, 3, 0, payload={"input_id": "u3"}
+                ),
+                _r15_user(3, "mid"),
+                NewEvent(
+                    EventType.ASSISTANT_MESSAGE,
+                    3,
+                    1,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "ack",
+                            "tool_calls": [],
+                        },
+                    },
+                ),
+            ]
+        )
+    cur_turn = 4 if probe == "early_slot" else 3
+    await writer.commit(
+        [
+            NewEvent(
+                EventType.TURN_START,
+                cur_turn,
+                0,
+                payload={"input_id": f"u{cur_turn}"},
+            ),
+            _r15_user(cur_turn, "ok" if probe == "early_slot" else "continue"),
+            NewEvent(EventType.STEP_START, cur_turn, 1),
+            asst(cur_turn, 1, [("call_0", "op_cur")]),
+            outcome_event(
+                ToolCall("call_0", "read", "{}", operation_id="op_cur"),
+                Completed("r_cur"),
+                turn=cur_turn,
+                step=1,
+            ),
+            NewEvent(
+                EventType.INPUT_ACCEPTED,
+                cur_turn + 1,
+                0,
+                surface_op=SurfaceOp.NONE,
+                payload={"input_id": "st1", "content": "ok"},
+            ),
+        ]
+    )
+    boot = (
+        (Message(role="user", content="demo"),) if probe == "early_slot" else ()
+    )
+    ps = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=cur_turn,
+    )
+    ps.seed(await store.load_surface(sid))
+    extra = (Message(role="user", content="ok"),) if probe == "inbox" else ()
+    raw = ps.project(
+        turn=cur_turn, step=2, extra_messages=extra
+    ).request.messages
+    idx = reg.get(sid)
+    assert idx is not None
+    aligned = idx._resolve_alignment(raw, None, cur_turn)
+    assert idx.resolve(raw, align=aligned) is not None
+    out = pair_with_provenance(sid, raw, registry=reg, turn=cur_turn)
+    assert pair_with_provenance(sid, out, registry=reg, turn=cur_turn) is out
+    _validate_all_protocols(out)
+    for i, m in enumerate(out):
+        ops = [c.operation_id for c in m.tool_calls]
+        if ops == ["op_1a", "op_1b"]:
+            assert out[i + 1].content.startswith("[UNCERTAIN_EFFECT_HANGING]")
+            assert out[i + 2].content == "sync_1b"
+        elif ops == ["op_2"]:
+            assert out[i + 1].content.startswith("[skipped]")

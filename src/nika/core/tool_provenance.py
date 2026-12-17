@@ -784,6 +784,34 @@ class _SessionToolIndex:
                 return t + 1
         return None
 
+    def _align_committed_suffix(
+        self,
+        messages: Sequence[Message],
+        users: list[int],
+        ordinal: int,
+        inbox_texts: set[str] | None,
+    ) -> int | None:
+        """Two-pointer backward alignment of committed users onto plain users.
+
+        Returns the plain-user index of `turn`'s first USER_MESSAGE, or None.
+        """
+        e = len(self._user_turns) - 1
+        u = len(users) - 1
+        while u >= ordinal and e >= ordinal:
+            text = messages[users[u]].content or ""
+            if text != self._user_turns[e][2]:
+                if (
+                    e < len(self._user_turns) - 1
+                    or inbox_texts is None
+                    or text not in inbox_texts
+                ):
+                    return None
+                u -= 1
+                continue
+            e -= 1
+            u -= 1
+        return u + 1 if e < ordinal and u >= ordinal else None
+
     def _turn_inject_positions(
         self,
         messages: Sequence[Message],
@@ -798,20 +826,12 @@ class _SessionToolIndex:
         )
         if ordinal is None:
             return [tail]
-        # Match the committed USER_MESSAGE suffix from `turn` onward, scanning
-        # latest-first so consecutive identical historical users are never
-        # mistaken for the pending run before `turn`. At least `ordinal`
-        # committed users must precede the injection slot (u >= ordinal);
-        # same-turn working_context / protocol-correction users are part of
-        # `suffix`, so they cannot be matched as `turn`'s first user.
-        suffix = [ev[2] for ev in self._user_turns[ordinal:]]
+        inbox = set(self._pending_inputs.values())
         slots: list[int] = []
-        for u in range(len(users) - len(suffix), ordinal - 1, -1):
-            if all(
-                (messages[users[u + d]].content or "") == want
-                for d, want in enumerate(suffix)
-            ):
-                slots.append(users[u] - k)
+        for allowed in (None, inbox):
+            p = self._align_committed_suffix(messages, users, ordinal, allowed)
+            if p is not None:
+                slots.append(users[p] - k)
         slots.append(tail)
         return slots
 
