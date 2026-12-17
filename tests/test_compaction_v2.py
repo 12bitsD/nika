@@ -1593,3 +1593,43 @@ def test_summary_handle_seed_handles_markdown_headers_and_failed_keyword() -> No
     carried = extract_handles_from_messages([env])
     assert carried.task_ids == ("task_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",)
     assert carried.job_ids == ("job_live12345",)
+
+
+
+def test_summary_seed_keeps_partial_progress_open_and_empty_payload_falls_back() -> None:
+    from nika.core.compaction_v2 import (
+        extract_active_handles,
+        extract_handles_from_messages,
+    )
+
+    summary = (
+        "3. 活跃外部句柄与待决事项\n"
+        "- task_0123456789abcdef0123456789abcdef（coder）：已完成初版修改，等待回包验收。\n"
+        "- PR #12 已合并，等 task_abcdef0123456789abcdef0123456789 回包确认无遗留"
+    )
+    env = Message(
+        role="user",
+        content="[Constraint ledger]\n- (none)\n\n[Task summary]\n" + summary,
+    )
+    carried = extract_handles_from_messages([env])
+    assert set(carried.task_ids) == {
+        "task_0123456789abcdef0123456789abcdef",
+        "task_abcdef0123456789abcdef0123456789",
+    }
+
+    # Empty open_handles (e.g. written by v1) must not suppress the summary fallback.
+    epoch = Event(
+        session_id="s",
+        seq=10,
+        turn=1,
+        step=1,
+        attempt=0,
+        writer_epoch=1,
+        event_id="e10",
+        event_type=EventType.COMPACTION,
+        surface_op=SurfaceOp.EPOCH,
+        payload={"summary": summary, "ledger": "- (none)", "open_handles": {"task_ids": [], "job_ids": []}},
+        occurred_at="2026-01-01T00:00:00Z",
+        schema_version="2.0",
+    )
+    assert len(extract_active_handles([epoch]).task_ids) == 2
