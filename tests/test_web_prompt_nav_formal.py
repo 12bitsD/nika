@@ -2485,8 +2485,8 @@ def _wave_r6(
     mut_v4 = _copy_static(tmp_path / "mut_v4")
     _replace_once(
         mut_v4 / "prompt_nav.js",
-        "        const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];",
-        "        const peerLines = [];",
+        "      const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];",
+        "      const peerLines = [];",
     )
 
     results = _run_real_bfs(
