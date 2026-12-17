@@ -422,6 +422,23 @@ export class ThreadStore {
     if (isResumePayload(p)) {
       return Boolean(seq && latch?.seq && seq < latch.seq);
     }
+    const settledMs0 = parseMs(latch?.settledAt);
+    const evMs0 = parseMs(ev?.created_at);
+    const notBeforeSettle = !(
+      Number.isFinite(settledMs0)
+      && Number.isFinite(evMs0)
+      && evMs0 < settledMs0
+    );
+    const explicitRestart =
+      ev?.kind === 'task_started'
+      || (ev?.kind === 'state_sync' && p.state === 'running')
+      || p.status === 'running';
+    if (explicitRestart && notBeforeSettle && seq && latch?.seq && seq > latch.seq) {
+      // Watchdog / runner restarted this task_id in place (started_at may be
+      // unchanged); a run-start strictly newer than the terminal latch (and not
+      // timestamped before settle) is live.
+      return false;
+    }
     if (latch) {
       if (seq && latch.seq && seq <= latch.seq) return true;
       const settledMs = parseMs(latch.settledAt);
@@ -455,6 +472,22 @@ export class ThreadStore {
     const latch = this.runLatch(tk, ev?.task_id || p.task_id || '');
     if (isResumePayload(p)) {
       return !(seq && latch?.seq && seq < latch.seq);
+    }
+    const settledMs0 = parseMs(latch?.settledAt || settledAt);
+    const evMs0 = parseMs(ev?.created_at);
+    const notBeforeSettle = !(
+      Number.isFinite(settledMs0)
+      && Number.isFinite(evMs0)
+      && evMs0 < settledMs0
+    );
+    const explicitRestart =
+      ev?.kind === 'task_started'
+      || p.state === 'running'
+      || p.status === 'running'
+      || p.status === 'queued'
+      || p.state === 'queued';
+    if (explicitRestart && notBeforeSettle && seq && latch?.seq && seq > latch.seq) {
+      return true;
     }
     if (this.isStaleRunEvent(tk, ev)) return false;
     if (!terminal) return true;

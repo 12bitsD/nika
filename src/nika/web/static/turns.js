@@ -46,7 +46,7 @@ import {
 } from './thread_store.js';
 
 const ACTIVE_STATUSES = OPEN_TASK_STATUS_SET;
-const DECISION_PROMPT_RE = /^\[Decision from [^\]]+\]$/;
+const DECISION_PROMPT_RE = /^\[Decision from [\s\S]*\]$/;
 // Sync pseudo-state 'stopped' stays local, outside TaskStatus sets.
 const TERMINAL = new Set([...TERMINAL_TASK_STATUS_SET, 'stopped']);
 const PHASE_RANK = Object.freeze({
@@ -1556,38 +1556,24 @@ export class FeedView {
           continue;
         }
         if (ev.kind === 'text_delta' && view && !view.isHistorical) {
-          // /history compacts active deltas per (step, attempt) stamped with
-          // first_seq..seq. Compare against that stream's applied prefix (not
-          // the whole-turn _rawText, which spans steps and rolls back on retry)
-          // so reconnect fills only the unseen suffix without dropping text.
+          // Align compacted snapshot deltas against the rendered text (active
+          // segment + sealed segments) via the shared helper used by onDelta.
           const step = Number(ev.payload?.step) || 0;
-          const delta = String(ev.payload?.delta || '');
-          const hasFirst = ev.payload?.first_seq !== undefined;
-          const firstSeq = Number(hasFirst ? ev.payload.first_seq : seq) || 0;
-          const dKey =
-            typeof view.deltaAttemptKey === 'function'
-              ? view.deltaAttemptKey(step, ev.payload?.attempt, id)
-              : `${id}:${Number(ev.payload?.attempt) || view.steps?.attemptByStep?.get(step) || 1}:${step}`;
-          const prefix = view.appliedDeltaByStep?.get(dKey) || '';
-          if (prefix) {
-            if (prefix.startsWith(delta)) {
-              this.placeTurn(view, ev.seq);
-              continue;
-            }
-            if (delta.startsWith(prefix)) {
-              const tail = delta.slice(prefix.length);
-              if (!tail) {
-                this.placeTurn(view, ev.seq);
-                continue;
+          const raw = String(ev.payload?.delta || '');
+          if (raw) {
+            const tail = view.alignReplayDelta(raw, step, ev.payload?.attempt, id);
+            if (!tail) {
+              if (seq > 0 && seq >= (view.appliedDeltaSeq || 0)) {
+                view.appliedDeltaByStep?.set(
+                  view.deltaAttemptKey(step, ev.payload?.attempt, id),
+                  raw,
+                );
+                view.appliedDeltaSeq = seq;
               }
-              ev = { ...ev, payload: { ...ev.payload, delta: tail } };
-            } else if (
-              (firstSeq > 0 && firstSeq <= (view.appliedDeltaSeq || 0))
-              || seq <= (view.appliedDeltaSeq || 0)
-            ) {
               this.placeTurn(view, ev.seq);
               continue;
             }
+            ev = { ...ev, payload: { ...ev.payload, delta: tail } };
           }
         }
         this.historicalOnly = false;
@@ -1595,6 +1581,14 @@ export class FeedView {
           this.handlers[ev.kind]?.(ev);
         } finally {
           this.historicalOnly = true;
+        }
+        if (ev.kind === 'text_delta' && view && !view.isHistorical && seq > 0) {
+          const step = Number(ev.payload?.step) || 0;
+          view.appliedDeltaByStep?.set(
+            view.deltaAttemptKey(step, ev.payload?.attempt, id),
+            String(rawEv.payload?.delta || ''),
+          );
+          view.appliedDeltaSeq = Math.max(view.appliedDeltaSeq || 0, seq);
         }
         if (view) {
           this.placeTurn(view, ev.seq);
@@ -1930,10 +1924,22 @@ export class FeedView {
       return existing;
     }
     if (DECISION_PROMPT_RE.test(prompt)) {
-      const prior = this.findPriorSessionTurn(turn.session_id, turn.task_id);
+      const parentId = String(turn.parent_task_id || turn.origin_task_id || '');
+      const parentView = parentId ? this.turns.get(parentId) : null;
+      const prior =
+        parentView && parentView.key !== turn.task_id
+          ? parentView
+          : this.findPriorSessionTurn(turn.session_id, turn.task_id);
       if (prior) {
-        prior.resetDeltaPrefixesForTask?.(turn.task_id);
-        this.turns.set(turn.task_id, prior);
+        // Consume resume/decide latches and map active/waiting keys just like
+        // linkResumedTurn, so the folded child's new approval is not swallowed
+        // by the parent's local-decision latch.
+        this.linkResumedTurn(
+          turn.task_id,
+          prior,
+          turn.specialist || prior.spec,
+          turn.session_id,
+        );
         prior.promptRendered = false;
         prior._provMemoKey = '';
         prior.setSourceMeta(turn);
@@ -2160,6 +2166,37 @@ export class FeedView {
         this.markActive(turn.task_id, turn.specialist);
       }
     }
+    // In-place daemon retry / resume of the same task_id: an active snapshot row
+    // strictly newer than the terminal latch reopens the view even if started_at
+    // was kept unchanged by the runner.
+    for (const turn of turns || []) {
+      const view = turn?.task_id ? this.turns.get(turn.task_id) : null;
+      if (!view?.terminal || !ACTIVE_STATUSES.has(turn.status)) {
+        continue;
+      }
+      const tk = this.eventThreadKey();
+      const snapSeq = Number(turn.last_seq) || 0;
+      const latchSeq = Number(threadStore.runLatch(tk, turn.task_id)?.seq) || 0;
+      const wire = {
+        task_id: turn.task_id,
+        specialist: turn.specialist || view.spec,
+        seq: snapSeq,
+        created_at: turn.updated_at || turn.started_at || '',
+        payload: { state: turn.status, status: turn.status, started_at: turn.started_at || '' },
+      };
+      if (
+        (snapSeq > 0 && snapSeq > latchSeq)
+        || threadStore.shouldReopenTerminal(tk, wire, {
+          terminal: true,
+          isBlocked: Boolean(view.isBlocked),
+          settledAt: view.settledAt,
+          runStartedAt: view.runStartedAt || '',
+        })
+      ) {
+        this.reopenTurnForRun(turn.task_id);
+        this.markActive(turn.task_id, turn.specialist);
+      }
+    }
     if (!this.replaying) {
       this.applyFilter();
     }
@@ -2343,15 +2380,29 @@ export class FeedView {
         this.placeTurn(existing, ev.seq);
         return;
       }
-      if (
-        existing.terminal
-        && ev.kind !== 'final'
-        && ev.kind !== 'error'
-        && ev.kind !== 'need_decision'
-        && !terminalEventStatus(ev)
-      ) {
-        this.placeTurn(existing, ev.seq);
-        return;
+      if (existing.terminal) {
+        const syncState = ev.payload?.state || '';
+        const latchSeq = Number(threadStore.runLatch(tk, id)?.seq) || 0;
+        const explicitRestart =
+          evSeq > latchSeq
+          && (
+            ev.kind === 'task_started'
+            || (ev.kind === 'state_sync' && syncState === 'running')
+          );
+        if (explicitRestart) {
+          this.reopenTurnForRun(id);
+        } else if (
+          ev.kind !== 'final'
+          && ev.kind !== 'error'
+          && ev.kind !== 'need_decision'
+          && !terminalEventStatus(ev)
+          && !(ev.kind === 'state_sync' && (syncState === 'steered' || syncState === 'switched'))
+          && ev.kind !== 'attachment'
+          && ev.kind !== 'provenance'
+        ) {
+          this.placeTurn(existing, ev.seq);
+          return;
+        }
       }
       // Older prepend pages (loadEarlier) hydrate shells but never overwrite
       // an already-live view's body/lifecycle from an overlapping stale window.
@@ -2917,19 +2968,17 @@ export class FeedView {
     }
     this.consumeTaskResumeActivity(ev.task_id);
     const step = Number(ev.payload?.step) || 0;
-    let delta = ev.payload?.delta;
-    // /history compacts deltas across steps into one event stamped with the
-    // last delta's seq: strip any prefix already rendered from an earlier step.
-    if (this.replaying && delta && view._rawText && step !== view._lastStep) {
-      if (view._rawText.startsWith(delta)) {
+    const rawDelta = String(ev.payload?.delta || '');
+    let delta = rawDelta;
+    if (this.replaying && this.historicalOnly && rawDelta) {
+      delta = view.alignReplayDelta(
+        rawDelta,
+        step,
+        ev.payload?.attempt,
+        ev.task_id,
+      );
+      if (!delta) {
         return;
-      }
-      if (delta.startsWith(view._rawText)) {
-        // ingestDelta inserts the step boundary '\n\n' when crossing steps.
-        delta = delta.slice(view._rawText.length).replace(/^\r?\n\r?\n/, '');
-        if (!delta) {
-          return;
-        }
       }
     }
     if (Number.isFinite(ev.payload?.ttft_ms)) {
@@ -2941,11 +2990,8 @@ export class FeedView {
     const deltaSeq = Number(ev.seq) || 0;
     if (deltaSeq > 0 && deltaSeq >= (view.appliedDeltaSeq || 0)) {
       const dKey = view.deltaAttemptKey(step, ev.payload?.attempt, ev.task_id);
-      const prior = view.appliedDeltaByStep?.get(dKey) || '';
-      view.appliedDeltaByStep?.set(
-        dKey,
-        prior + String(ev.payload?.delta || ''),
-      );
+      const prior = this.replaying ? '' : (view.appliedDeltaByStep?.get(dKey) || '');
+      view.appliedDeltaByStep?.set(dKey, prior + rawDelta);
       view.appliedDeltaSeq = deltaSeq;
     }
     view.steps.clearWaiting();
@@ -3216,6 +3262,9 @@ export class FeedView {
       this.replaying
       && view?.settledAt
       && (p.state === 'running' || p.state === 'queued')
+      && !(
+        Number(ev?.seq) > (Number(threadStore.runLatch(this.eventThreadKey(ev), id)?.seq) || 0)
+      )
     ) {
       return;
     }

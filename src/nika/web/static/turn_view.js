@@ -526,6 +526,57 @@ export class TurnView {
     return 'stream';
   }
 
+  alignReplayDelta(delta, step = 0, attempt = 0, taskId = this.key) {
+    const chunk = String(delta || '');
+    if (!chunk) return chunk;
+    // Align compacted /history deltas against what is already on screen:
+    // 1) this (task, attempt, step)'s recorded live stream prefix;
+    // 2) the current step's suffix of _rawText (backend compacts per step);
+    // 3) the active segment _rawText (backend may compact across steps);
+    // 4) full composed text including approval-sealed segments.
+    // Only the unseen suffix is ingested. _lastStep advances only when a
+    // prefix matched, so unrelated next-step deltas still get their '\n\n'
+    // boundary inserted by ingestDelta.
+    const raw = this._rawText || '';
+    const full = this.composeText();
+    const tid = String(taskId || this.key);
+    const curAttempt =
+      Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;
+    const stepPrefix =
+      this.appliedDeltaByStep?.get(this.deltaAttemptKey(step, attempt, tid)) || '';
+    let sawOwnAttempt = Boolean(stepPrefix);
+    let sawOtherAttempt = false;
+    for (const k of this.appliedDeltaByStep?.keys?.() || []) {
+      const parts = k.split(':');
+      if (parts.length === 3 && parts[0] === tid && Number(parts[2]) === step) {
+        if (Number(parts[1]) === curAttempt) sawOwnAttempt = true;
+        else sawOtherAttempt = true;
+      }
+    }
+    if (sawOtherAttempt && !sawOwnAttempt) {
+      // First compacted chunk of a retry attempt for this step: _rawText still
+      // holds the previous attempt's text and must not swallow the new attempt.
+      return chunk;
+    }
+    const currentStepText =
+      step > 0 && step === this._lastStep && raw.includes('\n\n')
+        ? raw.slice(raw.lastIndexOf('\n\n') + 2)
+        : '';
+    const candidates = [stepPrefix, currentStepText, raw, full];
+    for (const rendered of candidates) {
+      if (!rendered) continue;
+      if (rendered === chunk || rendered.startsWith(chunk)) {
+        if (step > 0) this._lastStep = step;
+        return '';
+      }
+      if (chunk.startsWith(rendered)) {
+        if (step > 0) this._lastStep = step;
+        return chunk.slice(rendered.length);
+      }
+    }
+    return chunk;
+  }
+
   deltaAttemptKey(step, attempt = 0, taskId = this.key) {
     const att =
       Number(attempt) || this.steps?.attemptByStep?.get(step) || 1;

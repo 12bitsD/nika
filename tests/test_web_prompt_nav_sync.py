@@ -2785,3 +2785,315 @@ process.stdout.write(JSON.stringify({
     assert 1 <= out["requestsBeforeFresh"] <= 9
     assert out["feedEpoch"] == "ep2"
     assert out["hasPrompt"] is True
+
+
+def test_same_step_compacted_delta_strips_rendered_prefix_on_replay() -> None:
+    """R5-1a: SSE rendered 'Hello ' (step 1, seq 212); reconnect missed 'world'.
+    /history compacts step 1 into {seq:214, step:1, delta:'Hello world'}; replay
+    must strip the already-rendered prefix even though step === _lastStep."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 212, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, delta: 'Hello ' },
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 220,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 214 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 214, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, delta: 'Hello world' } },
+  ],
+});
+await p1;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({ text: u.composeText() }));
+"""
+    )
+    assert out["text"] == "Hello world"
+
+
+def test_sealed_segment_compacted_delta_appends_unseen_suffix() -> None:
+    """R5-1b: step 1 text 'Hello' was sealed into _segments by an approval
+    (_rawText cleared). A compacted snapshot delta 'Hello done' must align
+    against the full rendered text (_segments + _rawText) and ingest only the
+    unseen suffix instead of dropping it or duplicating 'Hello'."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 212, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, delta: 'Hello' },
+});
+w.feed.applyEvent({
+  seq: 213, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { approval_id: 'AP1', text: 'Hello' },
+});
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+const sealedBefore = [...u._segments];
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 220,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 214 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 214, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, delta: 'Hello done' } },
+  ],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  sealedBefore,
+  text: u.composeText(),
+}));
+"""
+    )
+    assert out["sealedBefore"] == ["Hello"]
+    assert " done" in out["text"]
+    assert out["text"].count("Hello") == 1
+
+
+def test_terminal_turn_renders_late_steer_echo_on_replay() -> None:
+    """R5-2a: T1 finished at seq 215 (terminal=true), then the server emitted a
+    late steered echo at seq 220. Snapshot replay must still render the steer
+    line even though the view is already terminal."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, latest_seq: 210, events: [] });
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 215, thread_key: TK, kind: 'final', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { text: 'done first' },
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 220,
+  turns: [{ ...HIST.turns[0], status: 'done', last_seq: 220 }],
+  events: [
+    { seq: 215, thread_key: TK, kind: 'final', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { text: 'done first' } },
+    { seq: 220, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: 'late steer note' } },
+  ],
+});
+await p1;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  steerCount: u.userInputs.filter((i) => i.isSteer && i.text === 'late steer note').length,
+}));
+"""
+    )
+    assert out["steerCount"] == 1
+
+
+def test_in_place_retry_with_same_started_at_reopens_terminal_turn() -> None:
+    """R5-2b: watchdog retries the same task_id in place (started_at unchanged,
+    <= settledAt), snapshot shows status='running' with last_seq=125 > latch 115.
+    The terminal view must reopen and stream the new delta."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 110,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 105 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 215, thread_key: TK, kind: 'final', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main', created_at: '2026-12-16T16:40:10Z',
+  payload: { text: 'crashed', started_at: '2026-12-16T16:40:00Z' },
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 225,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 225, started_at: '2026-12-16T16:40:00Z', updated_at: '2026-12-16T16:40:20Z' }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 220, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', created_at: '2026-12-16T16:40:18Z', payload: { state: 'running', started_at: '2026-12-16T16:40:00Z' } },
+    { seq: 225, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', created_at: '2026-12-16T16:40:20Z', payload: { step: 2, delta: 'retried output' } },
+  ],
+});
+await p1;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  terminal: u.terminal,
+  text: u.composeText(),
+}));
+"""
+    )
+    assert out["terminal"] is False
+    assert "retried output" in out["text"]
+
+
+def test_decision_prompt_with_bracket_and_newline_folds_into_parent_turn() -> None:
+    """R5-3a: approval note containing ']' or a newline must still match
+    DECISION_PROMPT_RE (aligned with session_state.js) and fold into the parent."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+const t1 = {
+  task_id: 'U1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'first question', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 10, last_seq: 15,
+};
+const t2 = {
+  task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: '[Decision from web: 批准 [方案A]\\n继续执行]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'U1',
+  created_at: '2026-12-16T16:40:00Z', first_seq: 16, last_seq: 18,
+};
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 18,
+  turns: [t1, t2],
+  events: [],
+});
+await p0;
+await settle();
+process.stdout.write(JSON.stringify({
+  folded: w.feed.turns.get('U2') === w.feed.turns.get('U1'),
+}));
+"""
+    )
+    assert out["folded"] is True
+
+
+def test_decision_resume_folds_into_parent_task_id_not_latest_session_turn() -> None:
+    """R5-3b: concurrent tasks in one session (D0 last_seq=80 done, D1 last_seq=30
+    approval). D2 resumes D1 (parent_task_id='D1'); it must fold into D1, not D0."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+const d1 = {
+  task_id: 'D1', session_id: 'S_coder', specialist: 'coder', kind: 'dispatch',
+  status: 'need_decision', prompt: 'task one', sender: 'agent', sender_specialist: 'main',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 25, last_seq: 30,
+};
+const d0 = {
+  task_id: 'D0', session_id: 'S_coder', specialist: 'coder', kind: 'dispatch',
+  status: 'done', prompt: 'task zero', sender: 'agent', sender_specialist: 'main',
+  created_at: '2026-12-16T16:39:40Z', first_seq: 70, last_seq: 80,
+};
+const d2 = {
+  task_id: 'D2', session_id: 'S_coder', specialist: 'coder', kind: 'ingress',
+  status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'D1',
+  created_at: '2026-12-16T16:41:00Z', first_seq: 85, last_seq: 86,
+};
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 86,
+  turns: [d0, d1, d2],
+  events: [],
+});
+await p0;
+await settle();
+const v0 = w.feed.turns.get('D0');
+const v1 = w.feed.turns.get('D1');
+const v2 = w.feed.turns.get('D2');
+process.stdout.write(JSON.stringify({
+  foldedToD1: v2 === v1,
+  foldedToD0: v2 === v0,
+  d0Prompt: v0.promptText,
+}));
+"""
+    )
+    assert out["foldedToD1"] is True
+    assert out["foldedToD0"] is False
+    assert out["d0Prompt"] == "task zero"
+
+
+def test_compact_decision_fold_consumes_resume_latch_for_new_approval() -> None:
+    """R5-3c: U1 was locally decided (awaitingResume latch set). A compact
+    snapshot folds U2 (no task_started) into U1 and carries U2's new
+    need_decision@23; folding must consume the resume latch so AP_NEW renders."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+const u1 = {
+  task_id: 'U1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'need_decision', prompt: 'first question', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 10, last_seq: 15,
+};
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 15, turns: [u1],
+  agents: [{ ...HIST.agents[0], session_id: 'S_main', task_id: 'U1', status: 'running' }],
+  events: [
+    { seq: 15, thread_key: TK, kind: 'need_decision', task_id: 'U1', session_id: 'S_main', specialist: 'main', payload: { approval_id: 'AP_OLD', text: 'first?' } },
+  ],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 16, thread_key: TK, kind: 'state_sync', task_id: 'U1', session_id: 'S_main',
+  specialist: 'main', payload: { state: 'decided', decision: 'approve' },
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 23,
+  turns: [
+    { ...u1, status: 'done', last_seq: 20 },
+    {
+      task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+      status: 'need_decision', prompt: '[Decision from web: approve]', sender: 'user',
+      sender_specialist: '', parent_task_id: 'U1',
+      created_at: '2026-12-16T16:40:00Z', first_seq: 21, last_seq: 23,
+    },
+  ],
+  agents: [{ ...HIST.agents[0], session_id: 'S_main', task_id: 'U2', status: 'running' }],
+  events: [
+    { seq: 23, thread_key: TK, kind: 'need_decision', task_id: 'U2', session_id: 'S_main', specialist: 'main', payload: { approval_id: 'AP_NEW', text: 'second?' } },
+  ],
+});
+await p1;
+await settle();
+const v = w.feed.turns.get('U2');
+process.stdout.write(JSON.stringify({
+  folded: v === w.feed.turns.get('U1'),
+  approvalId: v?.approval?.id || null,
+}));
+"""
+    )
+    assert out["folded"] is True
+    assert out["approvalId"] == "AP_NEW"
