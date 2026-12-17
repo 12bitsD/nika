@@ -2087,6 +2087,54 @@ export class FeedView {
     );
   }
 
+  hasMissingSnapshotPrompt(turn) {
+    // Same yardstick as prompt hydration: dispatch rows render their prompt on
+    // the DispatchCard and peer rows on `.peer-input-line`, so neither counts
+    // as a missing user input (otherwise a multi-agent thread would force a
+    // full backfill on every background refresh).
+    const v = this.turns.get(turn?.task_id || '');
+    if (!v) {
+      return true;
+    }
+    if (!turn.prompt || this.hasRenderedTaskPrompt(v, turn.task_id)) {
+      return false;
+    }
+    return !v.dispatchCard;
+  }
+
+  snapshotEventsUnapplied(events) {
+    // The metadata-only fast path applies no events: it may only be taken when
+    // every snapshot event's effect is already on screen.
+    for (const ev of events || []) {
+      const view = this.turns.get(String(ev?.task_id || ''));
+      if (!view) {
+        return true;
+      }
+      const kind = String(ev?.kind || '');
+      if (
+        kind === 'need_decision'
+        && !view.terminal
+        && !view.approval
+        && !this.hasLocalDecision(view, view.key)
+      ) {
+        return true;
+      }
+      if ((kind === 'final' || kind === 'error') && !view.terminal) {
+        return true;
+      }
+      if (kind === 'state_sync') {
+        const st = String(ev?.payload?.state || '');
+        if (TERMINAL_SYNC_STATES.has(st) && !view.terminal) {
+          return true;
+        }
+        if (st === 'blocked' && !view.isBlocked && !view.terminal) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   hasHydratedPrompt(view) {
     return Boolean(
       view.userInputs.some((input) => !input.isSteer)

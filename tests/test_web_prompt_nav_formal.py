@@ -1602,13 +1602,11 @@ def _wave_conv(
         "      !TERMINAL.has(turn.status)\n      && (\n        viewTurns.some((t) => this.hasLocalDecision(view, t.task_id))\n",
         "      !TERMINAL.has(turn.status)\n      && (\n        false\n",
     )
-    # Mutant S: background tail refresh overwrites pagination frontier.
-    mut_s = _copy_static(tmp_path / "mut_s")
-    _replace_once(
-        mut_s / "turns.js",
-        "    const keepPagination = !meta.prepend && this.hasEarlierThanSnapshot(turns);",
-        "    const keepPagination = false;",
-    )
+    # Mutant S (background tail refresh overwrites the pagination frontier) is
+    # no longer reachable from this heavy BFS: a caught-up tail refresh now
+    # takes the metadata-only fast path and never calls applyHistory. It is
+    # killed deterministically by
+    # test_paginated_tail_refresh_keeps_load_more_frontier.
     # Mutant T: loadEarlier skips the post-json() stale thread/feed check.
     mut_t = _copy_static(tmp_path / "mut_t")
     _replace_once(
@@ -1636,7 +1634,6 @@ def _wave_conv(
             ("mutant_N_keep_forked_ghost_turns", mut_n.as_uri()),
             ("mutant_O_steered_turn_skips_approval", mut_o.as_uri()),
             ("mutant_P_decision_replay_not_idempotent", mut_p.as_uri()),
-            ("mutant_S_tail_refresh_clobbers_pagination", mut_s.as_uri()),
             ("mutant_T_loadEarlier_cross_thread_mix", mut_t.as_uri()),
             ("mutant_V_skip_compact_decision_prompt", mut_v.as_uri()),
         ]
@@ -1669,10 +1666,6 @@ def _wave_conv(
                     "I14_approval_resurrected_after_decide",
                     "I16_approval_seq_bumped_on_replay",
                 ),
-            ),
-            (
-                "mutant_S_tail_refresh_clobbers_pagination",
-                ("I17_pagination_clobbered_by_tail_refresh",),
             ),
             (
                 "mutant_T_loadEarlier_cross_thread_mix",
@@ -2899,3 +2892,58 @@ def test_real_modules_bfs_extended_wave_b_mutants_killed(tmp_path: Path) -> None
     _run_combined_waves(
         tmp_path, (_wave_r7, _wave_r8, _wave_r9), profile="extended", depth=6
     )
+
+
+def _run_nav_script(static_uri: str, script: str) -> Any:
+    """Run the nav harness against production or a mutated static copy."""
+    from tests.support import STATIC_URI as PROD_STATIC
+    from tests.support import run_web_module
+    from tests.test_web_prompt_nav_sync import _HARNESS
+
+    # _HARNESS embeds STATIC_URI (which already ends with '/'), so the swap
+    # target must keep exactly one trailing slash.
+    base = static_uri.rstrip("/") + "/"
+    return run_web_module(_HARNESS.replace(PROD_STATIC, base) + script)
+
+
+def test_paginated_tail_refresh_keeps_load_more_frontier(tmp_path: Path) -> None:
+    """Mutant S: a tail snapshot claiming there is nothing more to load must
+    not drop the earlier-pages frontier of an already-paginated feed."""
+    script = """
+const w = makeWorld();
+await openClean(w);
+const earlier = {
+  task_id: 'OLD0', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: '更早的一页', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T15:00:00Z', first_seq: 1, last_seq: 5,
+};
+w.feed.applyHistory([earlier], [], {
+  prepend: true, hasMoreTurns: true, epoch: 'ep1', latestSeq: 200,
+  baseSeq: 200, historicalOnly: true,
+  onLoadEarlier: (tid) => w.nav.loadEarlier(tid),
+});
+const before = Boolean(w.feed.loadMoreBtn);
+w.feed.applyHistory(HIST.turns, [], {
+  hasMoreTurns: false, epoch: 'ep1', latestSeq: 240, baseSeq: 200,
+  historicalOnly: true,
+  onLoadEarlier: (tid) => w.nav.loadEarlier(tid),
+});
+process.stdout.write(JSON.stringify({
+  before,
+  after: Boolean(w.feed.loadMoreBtn),
+  hasOld: w.feed.turns.has('OLD0'),
+}));
+"""
+    prod = _run_nav_script(STATIC_URI, script)
+    assert prod["before"] is True
+    assert prod["after"] is True, prod
+    assert prod["hasOld"] is True, prod
+
+    mut = _copy_static(tmp_path / "mut_s_pag")
+    _replace_once(
+        mut / "turns.js",
+        "    const keepPagination = !meta.prepend && this.hasEarlierThanSnapshot(turns);",
+        "    const keepPagination = false;",
+    )
+    broken = _run_nav_script(mut.as_uri(), script)
+    assert broken["after"] is False, broken

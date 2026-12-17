@@ -6216,3 +6216,36 @@ process.stdout.write(JSON.stringify({
     assert out["shadows"] <= 16, out
     assert out["pending"] <= 16, out
     assert out["own"] <= 16, out
+
+
+def test_dispatch_and_peer_turns_do_not_force_full_backfill() -> None:
+    """R28-3: dispatch prompts live on the DispatchCard and peer prompts on
+    `.peer-input-line`; neither is a missing user input, so a background
+    revalidate must still take the metadata-only fast path (while a snapshot
+    event whose effect is not on screen must still force the full path)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+const feed = w.feed;
+const views = [...new Set(feed.turns.values())];
+const report = views.map((v) => ({
+  key: v.key,
+  dispatch: Boolean(v.dispatchCard),
+  missing: feed.hasMissingSnapshotPrompt({
+    task_id: v.key,
+    prompt: HIST.turns.find((t) => t.task_id === v.key)?.prompt || '',
+  }),
+}));
+const pendingEvents = feed.snapshotEventsUnapplied([
+  { seq: 900, thread_key: TK, task_id: 'task_disp_tt', kind: 'need_decision',
+    payload: { approval_id: 'AP9', text: 'second?' } },
+]);
+process.stdout.write(JSON.stringify({ report, pendingEvents }));
+"""
+    )
+    dispatch = [r for r in out["report"] if r["dispatch"]]
+    assert dispatch, out
+    assert all(r["missing"] is False for r in dispatch), out
+    assert out["pendingEvents"] is True, out

@@ -1503,10 +1503,21 @@ export class ThreadNavigator {
           }
           const hasMissingTurns = (data.turns || []).some((t) => {
             if (!t?.task_id) return false;
+            if (typeof feed.hasMissingSnapshotPrompt === 'function') {
+              return feed.hasMissingSnapshotPrompt(t);
+            }
             const v = feed?.turns?.get(t.task_id);
             return !v || Boolean(t.prompt && !v.userInputs?.some((i) => !i.isSteer));
           });
-          if (feed?.domReady && liveSeq >= serverLatest && !hasMissingTurns) {
+          // The metadata-only shortcut applies no events, so it may only run
+          // when every snapshot event's effect is already on screen.
+          const snapshotPendingEvents = (
+            feed.snapshotEventsUnapplied?.(data.events) ?? false
+          );
+          if (
+            feed?.domReady && liveSeq >= serverLatest && !hasMissingTurns
+            && !snapshotPendingEvents
+          ) {
             // SSE already brought the view up to date and every snapshot turn
             // is on screen: refresh metadata only, never reset rendered turns.
             session.noteSeq(serverLatest);
