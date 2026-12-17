@@ -365,11 +365,17 @@ export class ThreadSession {
   async openHistory(ctx, isRetry) {
     const requestBaseSeq = Number(ctx.handlers.requestBaseSeq?.())
       || Number(this.lastSeq) || 0;
-    const currentBaseSeq = () => Math.max(
-      requestBaseSeq,
-      Number(ctx.handlers.requestBaseSeq?.()) || 0,
-      Number(this.lastSeq) || 0,
-    );
+    // Snapshot the cursor right after a cache render (before the network
+    // response is awaited); SSE may legitimately advance views afterwards.
+    let cacheBaseSeq = 0;
+    const snapshotCacheBaseSeq = () => {
+      cacheBaseSeq = Math.max(
+        requestBaseSeq,
+        Number(ctx.handlers.requestBaseSeq?.()) || 0,
+        Number(this.lastSeq) || 0,
+      );
+      return cacheBaseSeq;
+    };
     if (!this.source) {
       ctx.handlers.onConnState('connecting…');
     }
@@ -378,8 +384,9 @@ export class ThreadSession {
     if (mem) {
       if (this.applyCached(ctx, mem, requestBaseSeq)) {
         // Cache render advances the applied cursor (e.g. cold open from E1
-        // cache at 500): the revalidate request's baseline must include it.
-        await this.revalidate(ctx, signal, mem.etag, currentBaseSeq());
+        // cache at 500): snapshot it before the revalidate fetch starts.
+        const revalBaseSeq = snapshotCacheBaseSeq();
+        await this.revalidate(ctx, signal, mem.etag, revalBaseSeq);
       }
       return;
     }
@@ -404,6 +411,7 @@ export class ThreadSession {
         return;
       }
       usedCache = this.applyCached(ctx, entry, requestBaseSeq);
+      if (usedCache) snapshotCacheBaseSeq();
     });
 
     const settleCatchUp = () => {
@@ -426,6 +434,7 @@ export class ThreadSession {
       }
       if (entry && this.isCurrent(ctx)) {
         usedCache = this.applyCached(ctx, entry, requestBaseSeq);
+        if (usedCache) snapshotCacheBaseSeq();
       }
       return usedCache;
     };
@@ -440,7 +449,7 @@ export class ThreadSession {
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
-        this._deliverRevalidated(ctx, data, currentBaseSeq());
+        this._deliverRevalidated(ctx, data, cacheBaseSeq);
         return;
       }
       this.noteHistory(data);

@@ -212,6 +212,16 @@ class _EventCompactor:
             idx = int(p.get("index") or 0)
             self.tool_steps[(ev.task_id, snum, attempt, idx)] = ev
             return
+        if not attempt:
+            # Legacy frames without attempt: bind to the latest attempt seen
+            # for this (task, step) in state or tool steps.
+            seen_attempts = [
+                k[2]
+                for k in (*self.state_steps.keys(), *self.tool_steps.keys())
+                if k[0] == ev.task_id and k[1] == snum and k[2]
+            ]
+            if seen_attempts:
+                attempt = max(seen_attempts)
         key = (ev.task_id, snum, attempt)
         prev = self.state_steps.get(key)
         merged_payload = dict(p)
@@ -229,7 +239,7 @@ class _EventCompactor:
                     if (
                         tid2 == ev.task_id
                         and snum2 == snum
-                        and att2 == attempt
+                        and (att2 == attempt or att2 == 0 or attempt == 0)
                         and tool_ev.payload.get(field) is not None
                     ):
                         inherited = tool_ev.payload.get(field)
@@ -276,6 +286,15 @@ class _EventCompactor:
         out = list(self.kept)
         for (tid, snum, attempt, _idx), ev in self.tool_steps.items():
             state_ev = self.state_steps.get((tid, snum, attempt))
+            if state_ev is None and attempt == 0:
+                state_ev = next(
+                    (
+                        se
+                        for (t2, s2, a2), se in self.state_steps.items()
+                        if t2 == tid and s2 == snum and a2
+                    ),
+                    None,
+                )
             if state_ev is None or ev.seq > state_ev.seq:
                 out.append(ev)
         out.extend(_merged_deltas(self.deltas))

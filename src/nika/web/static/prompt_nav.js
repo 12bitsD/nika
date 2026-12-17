@@ -253,9 +253,11 @@ export class PromptNavigator {
       const card = view.dispatchCard;
       // A rendered DispatchCard is always a peer-originated dispatch, even if
       // a later folded [Decision ...] child changed the view's source metadata.
+      const seenPeerTexts = new Set();
       if (card?.root) {
         const text =
           String(card.state?.goal || '').trim() || String(view.promptText || '');
+        if (text) seenPeerTexts.add(text);
         peer.push({
           view,
           input: {
@@ -268,32 +270,37 @@ export class PromptNavigator {
           flashEl: card.root,
           role: 'peer',
         });
-      } else {
-        // consult_peer / agent-originated prompts render as .peer-input-line
-        // (neither userInputs nor a DispatchCard); index them for navigation.
-        const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];
-        for (const el of Array.from(peerLines)) {
-          const text = String(
-            el.querySelector?.('.peer-input-line-text')?.textContent
-            || el.textContent
-            || view.promptText
-            || '',
-          );
-          peer.push({
-            view,
-            input: {
-              el,
-              text,
-              isSteer: false,
-              source: {
-                role: 'peer',
-                senderSpecialist: el.dataset?.sender || '分身',
-              },
-            },
-            flashEl: el,
-            role: 'peer',
-          });
+      }
+      // Always scan .peer-input-line in parallel with the DispatchCard: folded
+      // children / need_decision / consult prompts can add peer lines to the
+      // same view. Skip lines already covered by the card (node/text dup).
+      const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];
+      for (const el of Array.from(peerLines)) {
+        if (card?.root && (card.root === el || card.root.contains?.(el))) {
+          continue;
         }
+        const text = String(
+          el.querySelector?.('.peer-input-line-text')?.textContent
+          || el.textContent
+          || view.promptText
+          || '',
+        );
+        if (text && seenPeerTexts.has(text)) continue;
+        if (text) seenPeerTexts.add(text);
+        peer.push({
+          view,
+          input: {
+            el,
+            text,
+            isSteer: false,
+            source: {
+              role: 'peer',
+              senderSpecialist: el.dataset?.sender || '分身',
+            },
+          },
+          flashEl: el,
+          role: 'peer',
+        });
       }
     }
     return { user, peer };

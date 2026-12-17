@@ -4631,3 +4631,161 @@ def test_retry_attempt2_ttft_not_overwritten_by_attempt1() -> None:
     assert step3
     # attempt 2 has no ttft of its own -> must NOT inherit attempt 1's 222.
     assert step3[-1].payload.get("ttft_ms") is None
+
+
+def test_idb_cache_plus_sse_advance_lagging_e2_snapshot_no_reset() -> None:
+    """R14-1: IDB renders E1@500, SSE pushes session to 520 during net flight,
+    /history returns E2@500 (>= cached 500). Baseline must be snapshotted at
+    cache-render time (500), so 500 is not < 520 and feed must not reset."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+const entry = {
+  threadKey: TK, etag: '"etag-e1"', cachedAt: Date.now(),
+  data: { epoch: 'E1', activity_seq: 500, latest_seq: 500, turns: [t1], events: [] },
+  earlierTurns: [], earlierEvents: [], hasMoreTurns: false,
+};
+const cache = w.session.cache;
+cache.getMemory = () => null;
+cache._getIdb = () => ({});
+cache.get = async () => entry;
+const p0 = w.nav.open(TK);
+await settle();
+const view = w.feed.turns.get('T1');
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({ data: JSON.stringify({
+  seq: 520, thread_key: TK, kind: 'state_sync', task_id: 'T1',
+  session_id: 'S_main', specialist: 'main', payload: { state: 'notice', text: 'tick' },
+}) });
+if (w.pendingHist.length > 0) {
+  w.pendingHist[0].resolve({ ...HIST, epoch: 'E2', latest_seq: 500, turns: [{ ...t1, last_seq: 500 }], events: [] });
+}
+await p0;
+await settle();
+process.stdout.write(JSON.stringify({
+  sameView: w.feed.turns.get('T1') === view,
+  domReady: w.feed.domReady,
+  lastSeq: view.lastSeq,
+}));
+"""
+    )
+    assert out["sameView"] is True
+    assert out["domReady"] is True
+    assert out["lastSeq"] == 520
+
+
+def test_retry_step_history_replay_keeps_tools_and_ttft() -> None:
+    """R14-2: retry step (attempt 2) frames carry attempt so compaction keeps
+    its tools and ttft instead of collapsing into a bare running step."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t_retry2", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    evs = [
+        _ev(10, "step", {"step": 2, "attempt": 1, "channel": "tool_call", "index": 0, "name": "bash", "args_summary": "ls", "ttft_ms": 150}),
+        _ev(11, "step", {"step": 2, "status": "retry", "attempt": 2}),
+        _ev(12, "step", {"step": 2, "attempt": 2, "status": "running", "ttft_ms": 900}),
+        _ev(13, "step", {"step": 2, "attempt": 2, "tools": [{"index": 0, "name": "bash", "args_summary": "ls"}]}),
+    ]
+    compacted = compact_history_events(evs)
+    step2 = [e for e in compacted if e.kind == "step" and int(e.payload.get("step") or 0) == 2]
+    assert step2
+    tools_frames = [e for e in step2 if e.payload.get("tools")]
+    assert tools_frames
+    assert max(e.payload.get("ttft_ms") or 0 for e in tools_frames + step2) >= 150
+
+
+def test_dispatch_card_and_peer_input_line_both_indexed_in_prompt_nav() -> None:
+    """R14-3: a view with both a DispatchCard and a .peer-input-line must
+    index BOTH under the peer section (not either/or)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const d1 = {
+  task_id: 'D1', session_id: 'S_coder', specialist: 'coder', kind: 'dispatch',
+  status: 'running', prompt: 'implement feature X', sender: 'agent', sender_specialist: 'main',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 25, last_seq: 30,
+  dispatch: { goal: 'implement feature X', mode: 'async' },
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 36, turns: [d1],
+  agents: [{ ...HIST.agents[0], session_id: 'S_coder', task_id: 'D1', status: 'running', specialist: 'coder' }],
+  events: [],
+});
+await p0;
+await settle();
+w.agentBar.focus = 'main';
+w.feed.applyFilter();
+const view = w.feed.turns.get('D1');
+view.addPeerLine('额外分身回调内容', { origin: '来自 main', source: { role: 'peer', senderSpecialist: 'main' }, taskId: 'D1' });
+w.promptNav.sync(w.feed);
+const peerTexts = w.promptNav.peerItems.map((it) => it.input.text);
+process.stdout.write(JSON.stringify({ hasCard: Boolean(view.dispatchCard), peerTexts }));
+"""
+    )
+    assert out["hasCard"] is True
+    assert any("implement feature X" in t for t in out["peerTexts"])
+    assert any("额外分身回调内容" in t for t in out["peerTexts"])
+
+
+def test_preview_mapping_attaches_attempt_to_tool_and_tools_frames() -> None:
+    """R14-2b: tool_call deltas and tools snapshots must carry attempt so
+    history compaction keys them under the right attempt."""
+    from nextloop import PreviewEvent, PreviewKind
+
+    from nika.runtime.events import UnifiedPreviewBridge
+
+    tool = UnifiedPreviewBridge._map_preview(
+        PreviewEvent(
+            stream_id="st", seq=1, session_id="s", turn=1, step=2, attempt=2,
+            kind=PreviewKind.DELTA,
+            delta={"channel": "tool_call", "index": 0, "name_delta": "bash", "arguments_delta": "{}"},
+        )
+    )
+    assert tool is not None and tool[0] == "step"
+    assert tool[1]["attempt"] == 2
+    started = UnifiedPreviewBridge._map_preview(
+        PreviewEvent(
+            stream_id="st", seq=2, session_id="s", turn=1, step=2, attempt=2,
+            kind=PreviewKind.ATTEMPT_STARTED,
+        )
+    )
+    assert started is not None and started[1]["attempt"] == 2
+
+
+def test_legacy_missing_attempt_tool_step_still_inherits_ttft() -> None:
+    """R14-2c: legacy/attempt-less tool_call + state step at attempt=2 must
+    still inherit ttft/tools via compatible attempt matching."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t_legacy", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    evs = [
+        _ev(10, "step", {"step": 2, "channel": "tool_call", "index": 0, "name": "bash", "ttft_ms": 150}),
+        _ev(12, "step", {"step": 2, "attempt": 2, "status": "running"}),
+        _ev(13, "step", {"step": 2, "attempt": 2, "tools": [{"index": 0, "name": "bash", "args_summary": "ls"}]}),
+    ]
+    compacted = compact_history_events(evs)
+    step2 = [e for e in compacted if e.kind == "step" and int(e.payload.get("step") or 0) == 2]
+    assert any((e.payload.get("ttft_ms") or 0) == 150 for e in step2)
