@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Protocol
 
 from starlette.requests import Request
 
@@ -393,10 +393,14 @@ async def _iter_global_lifecycle(
             break
 
 
+class _DisconnectProbe(Protocol):
+    async def is_disconnected(self) -> bool: ...
+
+
 async def _global_sse_event_stream(
     bus: OutputEventBus,
     ledger: NikaLedger,
-    request: Request,
+    request: _DisconnectProbe,
     *,
     after_seq: int,
     max_events: int,
