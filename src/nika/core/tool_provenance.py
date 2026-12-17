@@ -136,6 +136,7 @@ class _SessionToolIndex:
 
     def __init__(self) -> None:
         self.results: list[_ResultEntry] = []
+        self.last_seq = 0
         # Every non-rejected ASSISTANT_MESSAGE(APPEND) with tool_calls, in the
         # exact order ProjectionState projects them (including multi-attempt
         # steps whose earlier attempts kept tool_calls).
@@ -144,7 +145,6 @@ class _SessionToolIndex:
         self._by_origin: dict[tuple[int, int], list[_CallStep]] = {}
         self._consumed: dict[int, set[int]] = {}
         self._rejected: dict[tuple[int, int], int] = {}
-        self._dispatched: dict[tuple[int, int, str], deque[int]] = {}
 
     def _rebuild_attempts(self) -> None:
         self._ord_by_seq = {s.seq: i for i, s in enumerate(self._attempts)}
@@ -152,12 +152,6 @@ class _SessionToolIndex:
         self._consumed = {
             sq: c for sq, c in self._consumed.items() if sq in live
         }
-        pruned: dict[tuple[int, int, str], deque[int]] = {}
-        for key, queue in self._dispatched.items():
-            kept = deque(sq for sq in queue if sq in live)
-            if kept:
-                pruned[key] = kept
-        self._dispatched = pruned
         self._by_origin = {}
         for s in self._attempts:
             self._by_origin.setdefault(s.origin, []).append(s)
@@ -176,6 +170,14 @@ class _SessionToolIndex:
         self._rejected = {
             o: sq for o, sq in self._rejected.items() if sq >= cut
         }
+        # Surface snapshots list EPOCH(seq=N) before the retained tail
+        # [cut, N). Lower the cursor to accept that tail on a fresh rebuild,
+        # without re-accepting retained events already indexed live.
+        indexed = max(
+            [cut - 1, *(r.seq for r in self.results)]
+            + [s.seq for s in self._attempts]
+        )
+        self.last_seq = max(cut - 1, indexed)
 
     @staticmethod
     def _take_call_slot(
@@ -194,29 +196,15 @@ class _SessionToolIndex:
                 fallback = k
         return fallback
 
-    def _candidate_attempts(
-        self, origin: tuple[int, int], result_seq: int, cid: str
-    ) -> list[_CallStep]:
-        steps = self._by_origin.get(origin, ())
-        queue = self._dispatched.get((origin[0], origin[1], cid))
-        if queue:
-            by_seq = {s.seq: s for s in steps}
-            ordered = [by_seq[sq] for sq in queue if sq in by_seq]
-            if ordered:
-                return ordered
-        # Without a dispatch record (legacy logs or recovery reconciliation),
-        # prefer the latest attempt committed before the result.
-        return [s for s in reversed(steps) if s.seq < result_seq]
-
     def _consume_step_slot(
-        self,
-        origin: tuple[int, int],
-        result_seq: int,
-        cid: str,
-        name: str | None,
+        self, origin: tuple[int, int], cid: str, name: str | None
     ) -> tuple[str, tuple[int, int, int], int] | None:
+        # nextloop only persists ASSISTANT_MESSAGE(APPEND, visible=True) with
+        # tool_calls when the response enters dispatch; recovery also walks
+        # visible attempts FIFO. Using surface FIFO keeps incremental feeds and
+        # post-evict load_surface replays identical without non-surface events.
         duplicate = False
-        for step in self._candidate_attempts(origin, result_seq, cid):
+        for step in self._by_origin.get(origin, ()):
             calls = step.calls
             used = self._consumed.setdefault(step.seq, set())
             k = self._take_call_slot(calls, used, cid, name)
@@ -242,7 +230,7 @@ class _SessionToolIndex:
         raw_step = e.payload.get("origin_step")
         origin = (_int_or(raw_turn, e.turn), _int_or(raw_step, e.step))
         if origin in self._by_origin:
-            return self._consume_step_slot(origin, e.seq, cid, name) or (
+            return self._consume_step_slot(origin, cid, name) or (
                 "",
                 _UnknownOrigin,
                 0,
@@ -321,25 +309,26 @@ class _SessionToolIndex:
         ):
             self._record_result(e, msg)
 
-    def _note_dispatch(self, e: Event) -> None:
-        origin = (e.turn, e.step)
-        for step in reversed(self._by_origin.get(origin, ())):
-            if step.seq < e.seq:
-                cid = _clean_cid(str(e.payload.get("call_id") or ""))
-                key = (origin[0], origin[1], cid)
-                self._dispatched.setdefault(key, deque()).append(step.seq)
-                return
-
     def feed(self, events: Sequence[Event]) -> None:
+        if not events:
+            return
+        # Monotonic seq watermark deduplicates concurrent load_surface +
+        # notify_committed interleavings that observe the same commit twice.
+        high_water = self.last_seq
         for e in events:
+            if e.seq > high_water:
+                high_water = e.seq
+            if e.seq <= self.last_seq:
+                continue
             if e.surface_op == SurfaceOp.EPOCH:
                 self._apply_epoch(e)
-            elif e.event_type == EventType.TOOL_BATCH_REJECTED:
+                continue
+            self.last_seq = e.seq
+            if e.event_type == EventType.TOOL_BATCH_REJECTED:
                 self._drop_step((e.turn, e.step), e.seq)
-            elif e.event_type == EventType.TOOL_CALL:
-                self._note_dispatch(e)
             elif e.surface_op == SurfaceOp.APPEND:
                 self._feed_surface(e)
+        self.last_seq = max(self.last_seq, high_water)
 
     @staticmethod
     def _attempt_matches(calls: tuple[ToolCall, ...], step: _CallStep) -> bool:
@@ -583,7 +572,7 @@ class ToolProvenanceRegistry:
         *,
         high_water: int | None = None,
     ) -> None:
-        snapshot_seq = events[-1].seq if events else 0
+        snapshot_seq = max((e.seq for e in events), default=0)
         tail = [e for e in guard.pending if e.seq > snapshot_seq]
         epoch_ev = next(
             (e for e in reversed(tail) if e.surface_op == SurfaceOp.EPOCH), None
@@ -898,14 +887,10 @@ class _Pairing:
 
     @staticmethod
     def _coord_compatible(m: Message, slot: _Slot) -> bool:
-        # Both call_id (exact, including both-empty legacy IDs) and a
-        # non-empty tool name must agree on both sides; one-sided or missing
-        # names are ambiguous and fall back to local pairing.
-        name = m.name or ""
-        return (
-            _clean_cid(m.tool_call_id) == slot.raw_call_id
-            and bool(name)
-            and name == slot.name
+        # Align with _take_call_slot: exact call_id (including both-empty
+        # legacy IDs), and matching tool name when the message carries one.
+        return _clean_cid(m.tool_call_id) == slot.raw_call_id and (
+            not m.name or m.name == slot.name
         )
 
     def _bind_indexed(self, provenance: dict[int, str]) -> None:

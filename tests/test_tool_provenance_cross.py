@@ -2158,7 +2158,7 @@ async def test_bootstrap_same_content_few_shot_never_steals_or_oscillates(
         await store.close()
 
 
-async def test_multi_attempt_retry_result_binds_to_latest_attempt_without_op(
+async def test_multi_attempt_visible_fifo_matches_replay_without_op(
     tmp_path: Path,
 ) -> None:
     reg = ToolProvenanceRegistry()
@@ -2232,9 +2232,14 @@ async def test_multi_attempt_retry_result_binds_to_latest_attempt_without_op(
         att0, att1 = out[asst_pos[0]], out[asst_pos[1]]
         assert att0.tool_calls[0].arguments == '{"path":"bad.txt"}'
         assert att1.tool_calls[0].arguments == '{"path":"README.md"}'
-        assert out[asst_pos[0] + 1].content == INTERRUPTED_TOOL_RESULT
-        assert out[asst_pos[1] + 1].content == "README content"
+        # Visible attempts consume in surface FIFO order (same as recovery).
+        assert out[asst_pos[0] + 1].content == "README content"
+        assert out[asst_pos[1] + 1].content == INTERRUPTED_TOOL_RESULT
         assert pair_with_provenance(sid, out, registry=reg) is out
+        reg.evict(sid)
+        replay_msgs = _project(sid, await store.load_surface(sid), turn=2)
+        replay_out = pair_with_provenance(sid, replay_msgs, registry=reg)
+        assert replay_out == out
     finally:
         await store.close()
 
@@ -2634,3 +2639,319 @@ def test_whitespace_only_call_id_normalized_to_deterministic_placeholder() -> (
     assert out[asst_pos[1] + 1].content == INTERRUPTED_TOOL_RESULT
     assert out[asst_pos[1] + 1].tool_call_id == cid1
     assert pair_with_provenance("", out, registry=reg) is out
+
+
+# 11. Round-7 review: concurrent load/notify double-feed, live vs replay
+# attempt-consumption equivalence, and nameless tool message coord: binding.
+async def test_concurrent_load_surface_and_notify_never_double_feeds(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_race_dbl"
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+
+    class _PauseAfterCommit(EventStoreWrapper):
+        pause_next = False
+
+        async def append(
+            self,
+            session_id: str,
+            writer_epoch: int,
+            expected_seq: int,
+            events: Any,
+        ) -> Any:
+            out = await super().append(
+                session_id, writer_epoch, expected_seq, events
+            )
+            if self.pause_next:
+                self.pause_next = False
+                committed.set()
+                await resume.wait()
+            return out
+
+    raw = _PauseAfterCommit(SQLiteEventStore(str(tmp_path / "race_dbl.db")))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid, ep, sq + 1, _seed_events([(1, [("c1", "read", None, "r1")])])
+        )
+        await store.load_surface(sid)
+        t2 = _seed_events([(2, [("c2", "read", None, "r2")])])
+        last_seq = (await store.load_recovery(sid))[-1].seq
+        raw.pause_next = True
+        write_task = asyncio.create_task(
+            store.append(sid, ep, last_seq + 1, t2)
+        )
+        await asyncio.wait_for(committed.wait(), timeout=5.0)
+        # Snapshot already contains turn 2, but notify_committed has not run.
+        await store.load_surface(sid)
+        resume.set()
+        await asyncio.wait_for(write_task, timeout=5.0)
+        idx = reg.get(sid)
+        assert idx is not None
+        assert len(idx._attempts) == 2
+        assert len({s.seq for s in idx._attempts}) == 2
+        assert len(idx.results) == 2
+        assert len({r.seq for r in idx.results}) == 2
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        assert idx.resolve(msgs) is not None
+        assert pair_with_provenance(sid, msgs, registry=reg) is msgs
+    finally:
+        resume.set()
+        await store.close()
+
+
+async def test_incremental_and_replay_attempt_pairing_are_identical(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_live_vs_replay"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "live_vs_replay.db")), reg
+    )
+    try:
+        attached = await store.attach_session_writer(
+            sid, input_id="in_1", content="q1"
+        )
+        assert attached is not None
+        evs: list[NewEvent] = _seed_events(
+            [(1, [("call_0", "read", None, None)])]
+        )[:-1]
+        evs[5].payload["message"]["tool_calls"][0]["arguments"] = '{"a":0}'
+        evs.append(
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "name": "read",
+                    "arguments": '{"a":0}',
+                    "resources": [],
+                },
+            )
+        )
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                attempt=1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": '{"a":1}',
+                            }
+                        ],
+                    },
+                },
+            )
+        )
+        evs.append(
+            NewEvent(
+                EventType.TOOL_CALL,
+                1,
+                2,
+                payload={
+                    "call_id": "call_0",
+                    "name": "read",
+                    "arguments": '{"a":1}',
+                    "resources": [],
+                },
+            )
+        )
+        for body in ("body A", "body B"):
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "origin_turn": 1,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": body,
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": body},
+                    },
+                )
+            )
+        await store.append(sid, attached.epoch, attached.last_seq + 1, evs)
+        surf = [
+            e
+            for e in await store.load_recovery(sid)
+            if e.surface_op == SurfaceOp.APPEND
+        ]
+        live_msgs = _project(sid, surf, turn=2)
+        live_out = pair_with_provenance(sid, live_msgs, registry=reg)
+        reg.evict(sid)
+        replay_msgs = _project(sid, await store.load_surface(sid), turn=2)
+        replay_out = pair_with_provenance(sid, replay_msgs, registry=reg)
+        assert live_out == replay_out
+        assert pair_with_provenance(sid, replay_out, registry=reg) is replay_out
+        _validate_all_protocols(replay_out)
+        asst_pos = [i for i, m in enumerate(replay_out) if m.tool_calls]
+        assert replay_out[asst_pos[0] + 1].content == "body A"
+        assert replay_out[asst_pos[1] + 1].content == "body B"
+    finally:
+        await store.close()
+
+
+async def test_nameless_tool_messages_keep_disambiguated_coord_ownership(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_nameless_coord"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "nameless_coord.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (1, [("call_0", "read", None, None)]),
+                (2, [("call_0", "read", None, None)]),
+            ]
+        )
+        evs.insert(
+            len(evs) - 1,
+            NewEvent(
+                EventType.USER_MESSAGE,
+                3,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": "in_3",
+                    "message": {"role": "user", "content": "q3"},
+                },
+            ),
+        )
+        for origin_turn, body in ((2, "r2"), (1, "r1")):
+            evs.insert(
+                len(evs) - 1,
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    3,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "origin_turn": origin_turn,
+                        "origin_step": 2,
+                        "message": {
+                            "role": "tool",
+                            "content": body,
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": body},
+                    },
+                ),
+            )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 2
+        assert out[asst_pos[0] + 1].content == "r1"
+        assert out[asst_pos[1] + 1].content == "r2"
+        assert pair_with_provenance(sid, out, registry=reg) is out
+    finally:
+        await store.close()
+
+
+async def test_concurrent_partial_epoch_attach_checked_never_double_feeds(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_race_epoch"
+    committed = asyncio.Event()
+    resume = asyncio.Event()
+
+    class _PauseChecked(EventStoreWrapper):
+        pause_next = False
+
+        async def attach_writer_checked(
+            self,
+            session_id: str,
+            check: Any,
+            *,
+            force: bool = False,
+            initial_events: Any = (),
+        ) -> Any:
+            out = await super().attach_writer_checked(
+                session_id,
+                check,
+                force=force,
+                initial_events=initial_events,
+            )
+            if self.pause_next:
+                self.pause_next = False
+                committed.set()
+                await resume.wait()
+            return out
+
+    raw = _PauseChecked(SQLiteEventStore(str(tmp_path / "race_epoch.db")))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(
+            sid,
+            ep,
+            sq + 1,
+            _seed_events(
+                [
+                    (1, [("c1", "read", None, "old")]),
+                    (2, [("call_0", "read", None, "r2")]),
+                ]
+            ),
+        )
+        pre = await store.load_surface(sid)
+        retain_from = next(e.seq for e in pre if e.turn == 2)
+        raw.pause_next = True
+        task = asyncio.create_task(
+            store.attach_writer_checked(
+                sid,
+                lambda h: None,
+                initial_events=[
+                    NewEvent(
+                        EventType.COMPACTION,
+                        3,
+                        1,
+                        surface_op=SurfaceOp.EPOCH,
+                        payload={
+                            "summary": "folded t1",
+                            "retained_from_seq": retain_from,
+                        },
+                    )
+                ],
+            )
+        )
+        await asyncio.wait_for(committed.wait(), timeout=5.0)
+        # Snapshot is [EPOCH(N), *retained]; notify_committed has not run yet.
+        await store.load_surface(sid)
+        resume.set()
+        await asyncio.wait_for(task, timeout=5.0)
+        idx = reg.get(sid)
+        assert idx is not None
+        assert len(idx._attempts) == 1
+        assert len(idx.results) == 1 and idx.results[0].head == "r2"
+        msgs = _project(sid, await store.load_surface(sid), turn=4)
+        assert pair_with_provenance(sid, msgs, registry=reg) is msgs
+    finally:
+        resume.set()
+        await store.close()

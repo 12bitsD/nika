@@ -1094,8 +1094,13 @@ def _ab_retry(
     if retry_kind != "tool_call":
         return []
     op_retry = _ab_op("retry", op_mode)
-    # Latest attempt committed before the result owns the dispatched slot.
-    want.append(("att1", "out_att1"))
+    if op_retry is not None:
+        want.append(("att1", "out_att1"))
+    else:
+        # Visible attempts consume unannotated slots in surface FIFO order,
+        # matching repair_events and load_surface replay identically.
+        want[0] = ("att0", "out_att1")
+        want.append(("att1", "lost"))
     return [
         _ab_asst(1, 1, "att1", op_retry),
         _ab_result(1, 1, "att1", op_retry),
@@ -1194,6 +1199,11 @@ async def test_multi_attempt_and_bootstrap_reused_call_id_differential(
                 out = pair_with_provenance(sid, raw, registry=reg)
                 _ab_check(out, boot_want, want)
                 assert pair_with_provenance(sid, out, registry=reg) is out
+                reg.evict(sid)
+                proj.seed(await store.load_surface(sid))
+                replay_raw = proj.project(turn=3, step=1).request.messages
+                replay_out = pair_with_provenance(sid, replay_raw, registry=reg)
+                assert replay_out == out, f"{sid} replay diverged from live"
                 reg.evict(sid)
     finally:
         await store.close()
