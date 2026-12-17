@@ -268,6 +268,57 @@ def _pending_user_indices(
     return set(range(best[1], best[1] + k))
 
 
+def _is_prompt_trailer(
+    m: Message, last_committed: str | None, pending_set: set[str]
+) -> bool:
+    text = m.content or ""
+    return (
+        _is_plain_user(m)
+        and text != (last_committed or "")
+        and text not in pending_set
+    )
+
+
+def _trailing_non_event_users(
+    messages: Sequence[Message],
+    pending_inputs: Mapping[str, str],
+    start: int,
+    last_committed: str | None,
+    n_committed: int,
+) -> set[int]:
+    """Trailing uncommitted user indices (actor.inbox copies / prompt trailer).
+
+    Bounded by the excess of plain users over committed + pending users, so a
+    trailing committed USER_MESSAGE (even identical to a steer) is never
+    stripped. Preserves original message indices.
+    """
+    pendings = list(pending_inputs.values())
+    n_plain = sum(1 for m in messages[start:] if _is_plain_user(m))
+    excess = n_plain - n_committed - len(pendings)
+    if excess <= 0:
+        return set()
+    ignored: set[int] = set()
+    i = len(messages) - 1
+    if i >= start and _is_prompt_trailer(
+        messages[i], last_committed, set(pendings)
+    ):
+        ignored.add(i)  # e.g. make_compaction_request's prompt trailer
+        i -= 1
+    p = len(pendings) - 1
+    while (
+        len(ignored) < excess
+        and i >= start
+        and p >= 0
+        and _is_plain_user(messages[i])
+    ):
+        if (messages[i].content or "") != pendings[p]:
+            break
+        ignored.add(i)
+        i -= 1
+        p -= 1
+    return ignored
+
+
 def _scan_user_turns(
     messages: Sequence[Message],
     users: Sequence[int],
@@ -287,14 +338,16 @@ def _match_user_turns(
     user_events: Sequence[tuple[int, int, str]],
     head_end: int | None,
     pending_indices: set[int],
+    non_event_tail: set[int] | None = None,
 ) -> dict[int, int]:
     """Map projected user message indices to their committed event turns."""
     if not user_events:
         return {}
+    excluded = pending_indices | (non_event_tail or set())
     event_users = [
         i
         for i in range(head_end or 0, len(messages))
-        if i not in pending_indices and _is_plain_user(messages[i])
+        if i not in excluded and _is_plain_user(messages[i])
     ]
     if len(event_users) == len(user_events):
         return {
@@ -789,7 +842,6 @@ class _SessionToolIndex:
         messages: Sequence[Message],
         users: list[int],
         ordinal: int,
-        inbox_texts: set[str] | None,
     ) -> int | None:
         """Two-pointer backward alignment of committed users onto plain users.
 
@@ -798,16 +850,8 @@ class _SessionToolIndex:
         e = len(self._user_turns) - 1
         u = len(users) - 1
         while u >= ordinal and e >= ordinal:
-            text = messages[users[u]].content or ""
-            if text != self._user_turns[e][2]:
-                if (
-                    e < len(self._user_turns) - 1
-                    or inbox_texts is None
-                    or text not in inbox_texts
-                ):
-                    return None
-                u -= 1
-                continue
+            if (messages[users[u]].content or "") != self._user_turns[e][2]:
+                return None
             e -= 1
             u -= 1
         return u + 1 if e < ordinal and u >= ordinal else None
@@ -826,20 +870,17 @@ class _SessionToolIndex:
         )
         if ordinal is None:
             return [tail]
-        inbox = set(self._pending_inputs.values())
-        slots: list[int] = []
-        for allowed in (None, inbox):
-            p = self._align_committed_suffix(messages, users, ordinal, allowed)
-            if p is not None:
-                slots.append(users[p] - k)
-        slots.append(tail)
-        return slots
+        p = self._align_committed_suffix(messages, users, ordinal)
+        if p is not None:
+            return [users[p] - k, tail]
+        return [tail]
 
     def _pending_inject_positions(
         self,
         messages: Sequence[Message],
         head_end: int | None,
         turn: int | None,
+        non_event_tail: set[int] | None = None,
     ) -> list[int]:
         """Mirror ProjectionState.project's pending-input injection slots."""
         if not self._pending_inputs:
@@ -847,12 +888,25 @@ class _SessionToolIndex:
         appr_pos = self._approval_inject_pos(messages, head_end)
         if appr_pos is not None:
             return [appr_pos]
+        start = head_end or 0
+        last = self._user_turns[-1][2] if self._user_turns else None
+        tail_ignored = (
+            non_event_tail
+            if non_event_tail is not None
+            else _trailing_non_event_users(
+                messages,
+                self._pending_inputs,
+                start,
+                last,
+                len(self._user_turns),
+            )
+        )
         k = len(self._pending_inputs)
         tail = len(messages) - k
         users = [
             i
-            for i in range(head_end or 0, len(messages))
-            if _is_plain_user(messages[i])
+            for i in range(start, len(messages))
+            if i not in tail_ignored and _is_plain_user(messages[i])
         ]
         if turn is None:
             return [(users[-1] - k) if users else -1, tail]
@@ -873,12 +927,22 @@ class _SessionToolIndex:
         are never mistaken for event turns.
         """
         head_end = _head_end(messages, bootstrap)
-        inject = self._pending_inject_positions(messages, head_end, turn)
+        last = self._user_turns[-1][2] if self._user_turns else None
+        non_event_tail = _trailing_non_event_users(
+            messages,
+            self._pending_inputs,
+            head_end or 0,
+            last,
+            len(self._user_turns),
+        )
+        inject = self._pending_inject_positions(
+            messages, head_end, turn, non_event_tail
+        )
         pending = _pending_user_indices(
             messages, self._pending_inputs, head_end, inject
         )
         matched = _match_user_turns(
-            messages, self._user_turns, head_end, pending
+            messages, self._user_turns, head_end, pending, non_event_tail
         )
         event_pos = _first_event_pos(messages, matched, head_end)
         event_start = next(
