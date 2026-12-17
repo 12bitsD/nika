@@ -332,10 +332,13 @@ async def test_history_panels_and_sync_endpoints(tmp_path: Path) -> None:
         assert not s1.get("unchanged")
         assert s1["latest_seq"] > h["latest_seq"]
         assert any(t["task_id"] == tid1 for t in s1["turns"])
+        # events stays strictly seq > since_seq; settled turn bodies ship once
+        # via replace_events (R2-3: no duplicate serialization in events).
         assert all(e["seq"] > h["latest_seq"] for e in s1["events"])
+        assert all(e["task_id"] != tid1 for e in s1["events"])
         assert any(
             e["task_id"] == tid1 and e["kind"] == "final"
-            for e in s1["events"]
+            for e in s1["replace_events"][tid1]
         )
     finally:
         await client.aclose()

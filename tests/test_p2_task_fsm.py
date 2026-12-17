@@ -984,7 +984,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 20 and ver == 20
+        assert SCHEMA_VERSION == 21 and ver == SCHEMA_VERSION
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")

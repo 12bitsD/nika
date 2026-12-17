@@ -193,7 +193,7 @@ async def test_estimate_cost_usd_protocol_cache_and_no_early_rounding() -> (
 
 
 async def test_v18_to_v19_migration_and_light_tables(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 20
+    assert SCHEMA_VERSION == 21
     db_path = tmp_path / "legacy.db"
     seed = NikaLedger(db_path)
     await seed.close()
@@ -222,7 +222,7 @@ async def test_v18_to_v19_migration_and_light_tables(tmp_path: Path) -> None:
     ledger = NikaLedger(db_path)
     try:
         ver = ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert ver == 20
+        assert ver == SCHEMA_VERSION
         row = ledger._conn.execute(
             "SELECT day_local, purpose, status FROM usage_stats"
         ).fetchone()
