@@ -2,7 +2,11 @@ import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
+const MAX_SSE_RECONNECT_MS = 15000;
+const MAX_RETRY_MS = 30000;
 const MAX_HISTORY_RETRIES = 5;
+const HISTORY_TIMEOUT_MS = 15000;
+const SSE_CONNECT_TIMEOUT_MS = 15000;
 
 function makeContext(session, threadKey, handlers) {
   return Object.freeze({
@@ -22,9 +26,18 @@ export class ThreadSession {
     this.abortController = null;
     this.source = null;
     this.reconnectTimer = null;
+    this.connectTimer = null;
     this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this._loadingCtx = null;
     this._ctx = null;
+  }
+
+  _clearConnectTimer() {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
   }
 
   isCurrent(ctx) {
@@ -58,6 +71,7 @@ export class ThreadSession {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    this._clearConnectTimer();
     if (this.source) {
       const previous = this.source;
       this.source = null;
@@ -70,6 +84,7 @@ export class ThreadSession {
     this.threadKey = threadKey;
     this.lastSeq = 0;
     this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -119,20 +134,28 @@ export class ThreadSession {
   }
 
   scheduleHistoryRetry(ctx, message, isRetry) {
-    // Keep the initial loading indicator steady across bounded retry backoff;
-    // terminal failure or close() ends it and leaves the error notice visible.
+    // Keep the initial loading indicator steady across the first few retries;
+    // after that, unblock the feed and keep retrying with capped backoff so
+    // the session self-heals once the server recovers.
     this.retryFailures += 1;
-    if (this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES) {
+    const exhaustedInitial = (
+      this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES
+    );
+    if (exhaustedInitial) {
       this._endLoading(ctx);
-      ctx.handlers.onConnState('连接失败');
-      ctx.handlers.onError(message + '（已停止自动重试，可重新打开会话重试）');
-      return;
+      ctx.handlers.onConnState('offline');
+      if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
+        ctx.handlers.onError(message + '（将持续自动重连）');
+      }
+    } else {
+      ctx.handlers.onConnState('retry…');
+      if (!isRetry) {
+        ctx.handlers.onError(message);
+      }
     }
-    ctx.handlers.onConnState('retry…');
-    if (!isRetry) {
-      ctx.handlers.onError(message);
-    }
-    this._scheduleRetry(ctx, this._backoffDelay(), this._isHistoryStale(ctx));
+    const backoff = Math.min(Math.max(this.retryFailures - 1, 0), 5);
+    const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
+    this._scheduleRetry(ctx, delay, this._isHistoryStale(ctx));
   }
 
   open(threadKey, handlers) {
@@ -150,11 +173,24 @@ export class ThreadSession {
     if (!this.source) {
       ctx.handlers.onConnState('connecting…');
     }
-    const signal = this.abortController.signal;
+    const sessionSignal = this.abortController.signal;
+    const reqAbort = new AbortController();
+    const onSessionAbort = () => reqAbort.abort();
+    let timedOut = false;
+    if (sessionSignal.aborted) {
+      reqAbort.abort();
+    } else {
+      sessionSignal.addEventListener('abort', onSessionAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      reqAbort.abort();
+    }, HISTORY_TIMEOUT_MS);
+    timeoutId?.unref?.();
     try {
       const resp = await this.fetchImpl(
         threadApiUrl(ctx.threadKey, '/history'),
-        { signal },
+        { signal: reqAbort.signal },
       );
       if (!this.isCurrent(ctx)) {
         return;
@@ -179,11 +215,18 @@ export class ThreadSession {
       this.connect(ctx);
     } catch (err) {
       const aborted = err?.name === 'AbortError';
-      if (aborted || !this.isCurrent(ctx)) {
+      if (!this.isCurrent(ctx) || (!timedOut && aborted)) {
         return;
       }
       console.error('[nika] history load failed', err);
-      this.scheduleHistoryRetry(ctx, '历史加载失败，请重试', isRetry);
+      this.scheduleHistoryRetry(
+        ctx,
+        timedOut ? '历史加载超时，请重试' : '历史加载失败，请重试',
+        isRetry,
+      );
+    } finally {
+      clearTimeout(timeoutId);
+      sessionSignal.removeEventListener('abort', onSessionAbort);
     }
   }
 
@@ -199,6 +242,7 @@ export class ThreadSession {
   }
 
   connect(ctx) {
+    this._clearConnectTimer();
     if (this.source) {
       const previous = this.source;
       this.source = null;
@@ -207,8 +251,21 @@ export class ThreadSession {
     const path = '/events?after_seq=' + this.lastSeq;
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (!this.isCurrent(ctx) || source !== this.source) {
+        return;
+      }
+      source.close();
+      this.source = null;
+      ctx.handlers.onConnState('retry…');
+      this.scheduleReconnect(ctx);
+    }, SSE_CONNECT_TIMEOUT_MS);
+    this.connectTimer?.unref?.();
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
+        this._clearConnectTimer();
+        this.sseRetryFailures = 0;
         if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
           this.retryFailures = 0;
         }
@@ -229,6 +286,7 @@ export class ThreadSession {
     };
     source.onerror = () => {
       const wasCurrent = source === this.source;
+      this._clearConnectTimer();
       source.close();
       if (wasCurrent) {
         this.source = null;
@@ -252,6 +310,9 @@ export class ThreadSession {
     if (this._isHistoryStale(ctx) && this.retryFailures > MAX_HISTORY_RETRIES) {
       this.retryFailures = 0;
     }
-    this._scheduleRetry(ctx, RECONNECT_MS);
+    const backoff = Math.min(this.sseRetryFailures, 4);
+    this.sseRetryFailures += 1;
+    const delay = Math.min(MAX_SSE_RECONNECT_MS, RECONNECT_MS * 2 ** backoff);
+    this._scheduleRetry(ctx, delay);
   }
 }
