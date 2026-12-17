@@ -28,6 +28,7 @@ from nextloop import (
 
 import nika.web.auth as auth_module
 import nika.web.http_app as http_module
+import nika.web.web_ui as web_ui_module
 from nika.config import (
     AuthConfig,
     FeishuConfig,
@@ -1415,8 +1416,9 @@ async def test_terminal_ui_serves_split_static_assets() -> None:
     ) as client:
         index = await client.get("/")
         assert index.status_code == 200
-        assert '/static/styles.css' in index.text
-        assert '/static/app.js' in index.text
+        rev = web_ui_module.static_asset_rev()
+        assert f'/static/_v/{rev}/styles.css' in index.text
+        assert f'/static/_v/{rev}/app.js' in index.text
         css = await client.get("/static/styles.css")
         assert css.status_code == 200
         assert css.headers["content-type"].startswith("text/css")
