@@ -156,7 +156,9 @@ async def _session_route(
     task = await led.get_task(ident.task_id)
     if task is None:
         return "", "local"
-    if getattr(task, "device", ""):
+    if getattr(task, "device", "") and str(
+        getattr(task, "status", "")
+    ) not in ("queued", "TaskStatus.QUEUED"):
         return (getattr(task, "workspace", "") or ""), str(task.device)
     thread = await led.get_thread(task.thread_key)
     if thread is None:

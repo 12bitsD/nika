@@ -3871,6 +3871,9 @@ class NikaScheduler:
                 requested_workspace=(
                     thread.workspace if thread is not None else None
                 ),
+                requested_device=(
+                    thread.device if thread is not None else None
+                ),
                 send_mode="queue",
             ),
             grant_scope=None,

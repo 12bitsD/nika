@@ -778,7 +778,11 @@ def prepare_fork(
         anchor_updated_at=str(anchor["updated_at"]),
         require_idle=not cleaned_anchor,
         custom_title=custom_title,
-        workspace=anchor_ws or thread_row["workspace"],
+        workspace=(
+            (anchor_ws or None)
+            if anchor_dev
+            else thread_row["workspace"]
+        ),
         device=anchor_dev
         or (
             str(thread_row["device"] or "local")
