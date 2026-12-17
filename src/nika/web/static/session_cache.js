@@ -183,7 +183,9 @@ export function appendLiveEventToSnapshot(prev, ev) {
       if ((Number(nextEvents[mid]?.seq) || 0) < seq) lo = mid + 1;
       else hi = mid;
     }
-    if (lo > 0 && Number(nextEvents[lo - 1]?.seq) === seq) return prev;
+    // Lower-bound lands on the first entry with seq >= the new one, so an
+    // equal seq sits at lo (lo - 1 is strictly smaller).
+    if (Number(nextEvents[lo]?.seq) === seq) return prev;
     nextEvents.splice(lo, 0, ev);
     if (nextEvents.length > MAX_CACHED_EVENTS) nextEvents.shift();
   }
@@ -240,11 +242,78 @@ export function appendLiveEventToSnapshot(prev, ev) {
 }
 
 export class SessionSnapshotCache {
-  constructor({ idbFactory = globalThis.indexedDB, maxEntries = DEFAULT_MAX_ENTRIES } = {}) {
+  constructor({
+    idbFactory = globalThis.indexedDB,
+    maxEntries = DEFAULT_MAX_ENTRIES,
+    storage = undefined,
+  } = {}) {
     this.idbFactory = idbFactory || null;
     this.maxEntries = Math.max(1, maxEntries);
     this.mem = new Map();
     this._dbPromise = null;
+    this._storageOverride = storage;
+    this.etagStorageKey = 'nika-session-cache-etag-v1';
+  }
+
+  _getStorage() {
+    try {
+      return this._storageOverride !== undefined
+        ? this._storageOverride
+        : globalThis.localStorage;
+    } catch {
+      return null;
+    }
+  }
+
+  _readEtagMap() {
+    const storage = this._getStorage();
+    if (!storage) return {};
+    try {
+      const raw = storage.getItem(this.etagStorageKey);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return {};
+      }
+      return parsed;
+    } catch {
+      return {};
+    }
+  }
+
+  _writeEtagMap(map) {
+    const storage = this._getStorage();
+    if (!storage) return;
+    try {
+      storage.setItem(this.etagStorageKey, JSON.stringify(map));
+    } catch {}
+  }
+
+  _setEtag(key, etag) {
+    const map = this._readEtagMap();
+    delete map[key];
+    if (etag) map[key] = etag;
+    const keys = Object.keys(map);
+    while (keys.length > DEFAULT_MAX_ENTRIES * 4) {
+      delete map[keys.shift()];
+    }
+    this._writeEtagMap(map);
+  }
+
+  _removeEtag(key) {
+    const map = this._readEtagMap();
+    if (!(key in map)) return;
+    delete map[key];
+    this._writeEtagMap(map);
+  }
+
+  // ETag + mtime hints survive a F5 warm reload: without them the first
+  // /history request would re-download a body the snapshot already holds.
+  getEtag(tk) {
+    const key = String(tk || '');
+    if (!key) return '';
+    const map = this._readEtagMap();
+    return typeof map[key] === 'string' ? map[key] : '';
   }
 
   getMemory(tk) {
@@ -308,8 +377,9 @@ export class SessionSnapshotCache {
     });
   }
 
-  async put(tk, snap) {
+  async put(tk, snap, etag = '') {
     this.putMemory(tk, snap);
+    if (etag) this._setEtag(tk, typeof etag === 'string' ? etag : '');
     const db = await this._openDb();
     if (!db || !snap) return;
     return new Promise((resolve) => {
@@ -327,6 +397,7 @@ export class SessionSnapshotCache {
 
   async remove(tk) {
     this.mem.delete(tk);
+    this._removeEtag(tk);
     const db = await this._openDb();
     if (!db) return;
     return new Promise((resolve) => {
@@ -354,8 +425,15 @@ export class SessionSnapshotCache {
     });
   }
 
+  // main's session paths call `invalidate()` when a snapshot is proven stale
+  // (404/410, retired epoch); a snapshot cache drops the whole record.
+  invalidate(tk) {
+    return this.remove(tk);
+  }
+
   async clear() {
     this.mem.clear();
+    this._writeEtagMap({});
     const db = await this._openDb();
     if (!db) return;
     return new Promise((resolve) => {

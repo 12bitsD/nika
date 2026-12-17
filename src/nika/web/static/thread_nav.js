@@ -1902,8 +1902,19 @@ export class ThreadNavigator {
       this.reconcileTimer = null;
     }
     const memEntry = session?.cache?.getMemory(tk);
-    const hasSnapshot = Boolean(memEntry?.threadEpoch || memEntry?.data?.thread_epoch);
-    if (!hasSnapshot) {
+    const hasSnapshot = Boolean(
+      memEntry?.threadEpoch
+      || memEntry?.thread_epoch
+      || memEntry?.data?.thread_epoch,
+    );
+    // A cached open renders its snapshot straight into the feed instead of
+    // paying an extra reset, but another card's DOM must never survive into
+    // this one: applyFull can early-return (retired-epoch snapshot) without
+    // rendering anything, and a later /history/sync delta would then be
+    // appended next to the previous card's turns.
+    const staleFeed = Boolean(prevTk) && prevTk !== tk
+      && (feed.domReady || Boolean(feed.turns?.size));
+    if (!hasSnapshot || staleFeed) {
       feed.reset();
     }
     if (agentBar) {

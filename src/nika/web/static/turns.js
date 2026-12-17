@@ -569,6 +569,7 @@ export class FeedView {
     this.pendingResumeIds.clear();
     this.retiredQueueTasks.clear();
     this._liveTail = [];
+    this._liveTailFloor = 0;
     this.filterDirty = false;
     this.activeSig = '';
     this.activeSpec = '';
@@ -1851,6 +1852,12 @@ export class FeedView {
   }
 
   _appliedDeltaPrefix(tid, baseSeq, uptoSeq, step) {
+    // The live tail is bounded: once events at or below baseSeq were dropped
+    // the applied prefix is unknown (null) instead of a truncated suffix —
+    // callers must not silently drop the merged frame in that case.
+    if (baseSeq > 0 && baseSeq < (this._liveTailFloor || 0)) {
+      return null;
+    }
     let out = '';
     for (const ev of this._liveTail || []) {
       if (
@@ -1864,6 +1871,15 @@ export class FeedView {
       }
     }
     return out;
+  }
+
+  _appliedStepText(tid, step, attempt) {
+    const view = this.turns.get(tid);
+    if (!view) return '';
+    const dKey = typeof view.deltaAttemptKey === 'function'
+      ? view.deltaAttemptKey(step, attempt, tid)
+      : `${tid}:${Number(attempt) || 1}:${step}`;
+    return String(view.appliedDeltaByStep?.get(dKey) || '');
   }
 
   applySyncDelta(data, { baseSeq = 0, appliedFloor = 0, sseFloorAtStart = 0, snapshotEvents = null } = {}) {
@@ -1995,6 +2011,10 @@ export class FeedView {
           }
           replayList = [...bySeq.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
         }
+        // replace_events listing a task with no events means "nothing to
+        // re-render": resetting here would wipe the body the user is reading
+        // and replay nothing back into it.
+        if (!replayList.length) continue;
         view.resetForReplay?.();
         for (const ev of replayList) {
           this.applyEvent(ev);
@@ -2038,8 +2058,22 @@ export class FeedView {
       if (vLive >= seq && vLive > 0) continue;
       if (ev.kind === 'text_delta' && vLive > baseSeq && vLive < seq) {
         const step = Number(ev.payload?.step) || 0;
-        const prefix = this._appliedDeltaPrefix(ev.task_id, baseSeq, vLive, step);
         const chunk = String(ev.payload?.delta || '');
+        const prefix = this._appliedDeltaPrefix(ev.task_id, baseSeq, vLive, step);
+        if (prefix === null) {
+          // Live tail trimmed past the snapshot cursor: strip the longest
+          // overlap with what this step already rendered, else keep the whole
+          // frame. Dropping it would lose the unseen tail entirely.
+          const applied = this._appliedStepText(ev.task_id, step, ev.payload?.attempt);
+          let k = Math.min(applied.length, chunk.length);
+          for (; k >= 1; k -= 1) {
+            if (applied.endsWith(chunk.slice(0, k))) break;
+          }
+          const rest = chunk.slice(k);
+          if (!rest) continue;
+          this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
+          continue;
+        }
         if (prefix && chunk.startsWith(prefix)) {
           const rest = chunk.slice(prefix.length);
           if (!rest) continue;
@@ -3082,7 +3116,11 @@ export class FeedView {
       if (!this._liveTail) this._liveTail = [];
       this._liveTail.push(ev);
       if (this._liveTail.length > 800) {
-        this._liveTail.splice(0, this._liveTail.length - 800);
+        const dropped = this._liveTail.splice(0, this._liveTail.length - 800);
+        // Anything at or below the last dropped seq can no longer be
+        // reconstructed from the bounded tail window.
+        const droppedSeq = Number(dropped[dropped.length - 1]?.seq) || 0;
+        this._liveTailFloor = Math.max(this._liveTailFloor || 0, droppedSeq);
       }
     }
     const ctx = ev.payload?.context;

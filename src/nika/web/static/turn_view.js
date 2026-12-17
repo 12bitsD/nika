@@ -1014,6 +1014,9 @@ export class TurnView {
       this.longToggle.remove();
       this.longToggle = null;
     }
+    // Release the stream view before dropping the reference: a replayed turn
+    // otherwise leaks one subscribed markdown view per reset.
+    this.md?.dispose?.();
     this.md = null;
     this.head = null;
     if (this.slot?.querySelectorAll) {
