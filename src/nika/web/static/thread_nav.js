@@ -1301,6 +1301,10 @@ export class ThreadNavigator {
           feed?.setConnectionNotice?.(
             '历史加载失败: ' + String(meta.status || 404),
           );
+          feed?.hooks?.onHistoryRendered?.({
+            prepend: false,
+            preserveScroll: true,
+          });
           return;
         }
         if (!meta.revalidate) {

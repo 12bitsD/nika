@@ -5282,3 +5282,129 @@ process.stdout.write(JSON.stringify({
 
 
 
+
+
+def test_rewind_receipt_not_flushed_when_reload_only_schedules_retry() -> None:
+    """R20-1: first reload returns 5xx (only schedules retry, no render); the
+    receipt must wait for the retry's successful render instead of being
+    appended to the old feed and wiped by rewind reset."""
+    out = _run_node(
+        _HARNESS
+        + f"""
+import {{ createComposerHooks }} from '{_STATIC}wiring.js';
+const sys = [];
+let stale = false;
+let renderedCb = null;
+const fakeApp = {{
+  session: {{
+    generation: 2,
+    isHistoryStale: () => stale,
+    cache: {{ invalidate: () => {{}} }},
+  }},
+  nav: {{ curThread: TK, reloadCurrent: () => Promise.resolve() }},
+  feed: {{
+    hooks: {{ set onHistoryRendered(fn) {{ renderedCb = fn; }}, get onHistoryRendered() {{ return renderedCb; }} }},
+    appendSystem: (t) => sys.push(t),
+  }},
+  agentBar: {{ activeSessionId: () => 's1', focus: 'main' }},
+  composer: {{ specialist: 'main' }},
+}};
+const hooks = createComposerHooks(fakeApp);
+hooks.onRewind({{ threadKey: TK, text: '已回退 2 轮', active: true }});
+await Promise.resolve();
+await Promise.resolve();
+const afterReloadSettled = sys.length;
+// Retry succeeds -> rewound cold render triggers non-prepend render.
+fakeApp.feed.hooks.onHistoryRendered({{ prepend: false, preserveScroll: false }});
+process.stdout.write(JSON.stringify({{ afterReloadSettled, sys }}));
+"""
+    )
+    assert out["afterReloadSettled"] == 0
+    assert out["sys"] == ["已回退 2 轮"]
+
+
+def test_stale_retry_exhaustion_does_not_report_offline_while_sse_live() -> None:
+    """R20-2: exhausting retired-epoch revalidation while SSE stays open must
+    not flip conn state to offline."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('ep1');
+threadStore.adoptEpoch('ep2');
+const p0 = w.nav.open(TK);
+let served = 0;
+const serve = async (ep) => {
+  while (served < w.pendingHist.length) {
+    w.pendingHist[served].resolve({ ...HIST, epoch: ep, latest_seq: 250 });
+    served += 1;
+    await settle();
+  }
+};
+await serve('ep1');
+// Simulate the SSE stream having opened (live) before retries exhaust.
+w.sseSources.filter((s) => !s.closed).at(-1).onopen?.();
+await settle();
+for (let i = 0; i < 10 && w.session.reconnectTimer !== null; i++) {
+  const id = w.session.reconnectTimer;
+  const t = w.timers.get(id);
+  w.timers.delete(id);
+  t.fn();
+  await settle();
+  await serve('ep1');
+  w.sseSources.filter((s) => !s.closed).at(-1)?.onopen?.();
+}
+const sseLive = w.sseSources.some((s) => !s.closed);
+process.stdout.write(JSON.stringify({
+  sseLive,
+  conn: w.feed.connStatus,
+  retryFailures: w.session.retryFailures,
+}));
+"""
+    )
+    assert out["sseLive"] is True
+    assert out["conn"] != "offline"
+    assert out["retryFailures"] > 5
+
+
+def test_cancel_cache_catch_up_releases_hold_and_keeps_pill_visible() -> None:
+    """R20-3a: cancelling cache catch-up hold must exit the hold state so the
+    new-message pill and follow logic work again."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const feedEl = w.feed.feedEl;
+feedEl.clientHeight = 400;
+feedEl.scrollHeight = 2000;
+feedEl.scrollTop = 1600;
+w.feed.scroller.pinned = true;
+w.feed.beginCacheCatchUp();
+const during = { mode: w.feed.scroller.state.mode, pill: w.feed.scroller.state.pillVisible };
+w.feed.cancelCacheCatchUp();
+const after = { mode: w.feed.scroller.state.mode, pill: w.feed.scroller.state.pillVisible };
+process.stdout.write(JSON.stringify({ during, after }));
+"""
+    )
+    assert out["during"] == {"mode": "READING", "pill": False}
+    assert out["after"]["pill"] is True
+
+
+def test_same_millisecond_optimistic_messages_use_distinct_keys() -> None:
+    """R20-3b: two optimistic messages in the same millisecond must get unique
+    pending keys instead of colliding on Date.now()."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+const origNow = Date.now;
+Date.now = () => 1700000000000;
+w.feed.appendUserMessage('第一条', '', {});
+w.feed.appendUserMessage('第二条', '', {});
+Date.now = origNow;
+const keys = [...w.feed.turns.keys()].filter((k) => k.startsWith('pending:'));
+process.stdout.write(JSON.stringify({ count: keys.length, keys }));
+"""
+    )
+    assert out["count"] == 2

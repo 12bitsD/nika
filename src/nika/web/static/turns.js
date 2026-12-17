@@ -47,6 +47,7 @@ import {
 } from './thread_store.js';
 
 const ACTIVE_STATUSES = OPEN_TASK_STATUS_SET;
+let pendingMsgSeq = 0;
 const DECISION_PROMPT_RE = /^\[Decision from [\s\S]*\]$/;
 
 // Events that remain meaningful (additive user input, attachments, provenance,
@@ -386,8 +387,14 @@ export class FeedView {
   }
 
   cancelCacheCatchUp() {
+    const wasHolding = Boolean(this.pendingCacheCatchUp);
     this.pendingCacheCatchUp = false;
     this.catchUpTargetSeq = 0;
+    if (wasHolding) {
+      // Release the catch-up scroll hold so auto-follow and the new-message
+      // pill work again (no stale READING + hidden pill state).
+      this.scroller.applyAction?.({ type: 'unpin' });
+    }
   }
 
   finishCacheCatchUp() {
@@ -2471,7 +2478,7 @@ export class FeedView {
   appendUserMessage(text, taskId, opts) {
     this.cancelCacheCatchUp();
     const isSteer = Boolean(opts?.isSteer);
-    const id = taskId || 'pending:' + String(Date.now());
+    const id = taskId || 'pending:' + String(++pendingMsgSeq);
     const spec = opts?.specialist || 'main';
     const view = this.ensureTurn(id, spec, opts?.sessionId);
     const resumesDecision = !isSteer || Boolean(view.approval);

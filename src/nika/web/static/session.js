@@ -190,14 +190,18 @@ export class ThreadSession {
     );
     if (exhaustedInitial || exhaustedBounded) {
       this._endLoading(ctx);
-      ctx.handlers.onConnState('offline');
+      if (!this.source) {
+        ctx.handlers.onConnState('offline');
+      }
       if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
         ctx.handlers.onError(
           message + (exhaustedBounded ? '（等待自动恢复）' : '（将持续自动重连）'),
         );
       }
     } else {
-      ctx.handlers.onConnState('retry…');
+      if (!this.source) {
+        ctx.handlers.onConnState('retry…');
+      }
       if (!isRetry) {
         ctx.handlers.onError(message);
       }
@@ -403,9 +407,10 @@ export class ThreadSession {
           if (
             this.reconnectTimer === null
             && this.retryFailures > MAX_HISTORY_RETRIES
+            && !this.source
           ) {
-            // Budget exhausted: surface offline and let the activity poll /
-            // SSE reconnect restart revalidation instead of dropping silently.
+            // Budget exhausted while no SSE stream is open: surface offline;
+            // the activity poll / SSE reconnect restarts revalidation.
             ctx.handlers.onConnState?.('offline');
           }
         }

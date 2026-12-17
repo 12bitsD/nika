@@ -11,11 +11,21 @@ const rewindWiredFeeds = new WeakSet();
 function queueRewindNotice(tk, text, gen = 0) {
   if (!tk || !text) return;
   const list = rewindNotices.get(tk) || [];
-  list.push({ text, gen: Number(gen) || 0 });
+  list.push({ text, gen: Number(gen) || 0, rendered: false });
   rewindNotices.set(tk, list);
 }
 
-function flushRewindNotices(app, { force = false } = {}) {
+function markRewindNoticesRendered(app) {
+  const tk = app.nav?.curThread || '';
+  const list = tk ? rewindNotices.get(tk) : null;
+  if (!list || !list.length) return;
+  const curGen = Number(app.session?.generation) || 0;
+  for (const entry of list) {
+    if (entry.gen <= curGen) entry.rendered = true;
+  }
+}
+
+function flushRewindNotices(app) {
   const tk = app.nav?.curThread || '';
   const list = tk ? rewindNotices.get(tk) : null;
   if (!list || !list.length) return;
@@ -23,7 +33,7 @@ function flushRewindNotices(app, { force = false } = {}) {
   const ready = [];
   const rest = [];
   for (const entry of list) {
-    if (force || entry.gen <= curGen) ready.push(entry);
+    if (entry.rendered && entry.gen <= curGen) ready.push(entry);
     else rest.push(entry);
   }
   if (rest.length) rewindNotices.set(tk, rest);
@@ -132,27 +142,20 @@ export function createComposerHooks(app) {
         hooks.onHistoryRendered = (info = {}) => {
           prev?.(info);
           // prepend distinguishes loadEarlier pages from in-place refreshes
-          // (which also pass preserveScroll=true).
-          if (!info || !info.prepend) flushRewindNotices(app);
-        };
-      }
-      const reload = active && tk && tk === app.nav?.curThread
-        ? app.nav?.reloadCurrent?.()
-        : null;
-      const gen = Number(app.session?.generation) || 0;
-      if (tk && text) queueRewindNotice(tk, text, gen);
-      if (reload) {
-        void Promise.resolve(reload).finally(() => {
-          // 404/410 / retired-snapshot paths never call onHistoryRendered:
-          // flush once reload settles and the session is no longer stale.
-          if (
-            app.nav?.curThread === tk
-            && !app.session?.isHistoryStale?.()
-          ) {
+          // (which also pass preserveScroll=true). Only a completed render
+          // marks receipts ready; a reload that merely scheduled a retry does
+          // not flush prematurely.
+          if (!info || !info.prepend) {
+            markRewindNoticesRendered(app);
             flushRewindNotices(app);
           }
-        });
+        };
       }
+      if (active && tk && tk === app.nav?.curThread) {
+        void app.nav?.reloadCurrent?.();
+      }
+      const gen = Number(app.session?.generation) || 0;
+      if (tk && text) queueRewindNotice(tk, text, gen);
     },
   };
 }
