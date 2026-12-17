@@ -33,6 +33,15 @@ _PROXY_VARS = (
 
 
 @pytest.fixture(autouse=True)
+def _isolate_process_sampler() -> Iterator[None]:
+    from nika import proc as _proc
+
+    _proc._stop_process_sampler()
+    yield
+    _proc._stop_process_sampler()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host proxy settings from hijacking local loopback HTTP tests."""
     for name in _PROXY_VARS:

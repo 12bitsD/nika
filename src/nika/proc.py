@@ -529,6 +529,7 @@ class ProcessTableSampler:
         self._stop = False
         self._thread: threading.Thread | None = None
         self._async_waiters: list[_AsyncScanWaiter] = []
+        self._last_demand_at = 0.0
 
     def stop(self) -> None:
         with self._cond:
@@ -544,8 +545,9 @@ class ProcessTableSampler:
 
     def memory(self) -> SystemMemorySnapshot | None:
         with self._cond:
-            self._ensure_thread_locked()
             cached = self._memory
+            if cached is None:
+                self._ensure_thread_locked()
         if cached is not None:
             return cached
         snapshot = _read_system_memory()
@@ -556,6 +558,7 @@ class ProcessTableSampler:
 
     def request_burst(self) -> None:
         with self._cond:
+            self._last_demand_at = time.monotonic()
             self._ensure_thread_locked()
             self._burst_until = max(
                 self._burst_until,
@@ -580,6 +583,7 @@ class ProcessTableSampler:
     def warm(self) -> None:
         """Start the sampler thread without waiting for its first scan."""
         with self._cond:
+            self._last_demand_at = time.monotonic()
             self._ensure_thread_locked()
 
     def table_sync(self, *, fresh: bool = False) -> ProcessTable:
@@ -589,6 +593,7 @@ class ProcessTableSampler:
                 age = time.monotonic() - self._scan_started_at
                 if age <= self.interval_s * 1.5:
                     return self._table
+            self._last_demand_at = time.monotonic()
             request_time = time.monotonic()
             self._request_scan_locked(request_time)
             deadline = request_time + _TABLE_WAIT_TIMEOUT_S
@@ -611,6 +616,7 @@ class ProcessTableSampler:
                 age = time.monotonic() - self._scan_started_at
                 if age <= self.interval_s * 1.5:
                     return self._table
+            self._last_demand_at = time.monotonic()
         loop = asyncio.get_running_loop()
         future: asyncio.Future[ProcessTable] = loop.create_future()
         with self._cond:
@@ -631,6 +637,7 @@ class ProcessTableSampler:
     def _ensure_thread_locked(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        self._last_demand_at = time.monotonic()
         self._stop = False
         self._thread = threading.Thread(
             target=self._run, name="nika-proc-snapshot", daemon=True
@@ -659,6 +666,13 @@ class ProcessTableSampler:
                     )
                     wait = self._scan_started_at + interval - now
                     if wait <= 0:
+                        if (
+                            self._last_demand_at
+                            and now - self._last_demand_at
+                            > max(2.0, self.interval_s * 2.0)
+                        ):
+                            self._thread = None
+                            return
                         break
                     self._cond.wait(timeout=wait)
                 if self._stop:

@@ -178,6 +178,7 @@ class MemoryGate:
         self._probe_failed = False
         self._probe_generation = 0
         self._pressure_killed: set[str] = set()
+        self._pressure_episode_killed = False
         self._total_mb_probe = total_mb_probe
         self._monitor_interval_s = monitor_interval_s
         self._monitor_thread: threading.Thread | None = None
@@ -472,6 +473,7 @@ class MemoryGate:
             with self._lock:
                 was_paused = self._paused
                 self._paused = False
+                self._pressure_episode_killed = False
                 if was_paused:
                     self._dispatch_locked()
             return None
@@ -479,7 +481,15 @@ class MemoryGate:
         kill: Callable[[], None] | None = None
         with self._lock:
             self._paused = True
-            victim = self._largest_holder_locked()
+            first_kill = not self._pressure_episode_killed
+        if not first_kill:
+            return None
+        # One kill per pressure episode; use a fresh table so a newly grown
+        # tree (not a stale cached sample) is selected.
+        table = _proc.process_table(fresh=True)
+        with self._lock:
+            self._pressure_episode_killed = True
+            victim = self._largest_holder_locked(table)
             if (
                 victim is not None
                 and victim.kill is not None
@@ -494,8 +504,11 @@ class MemoryGate:
             kill()
         return victim.holder_id if victim is not None else None
 
-    def _largest_holder_locked(self) -> _Holder | None:
-        table = _proc.process_table()
+    def _largest_holder_locked(
+        self, table: _proc.ProcessTable | None = None
+    ) -> _Holder | None:
+        if table is None:
+            table = _proc.process_table()
         best: _Holder | None = None
         best_score = -1.0
         for holder in self._holders.values():
