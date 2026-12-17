@@ -523,7 +523,7 @@ def get_memory_gate() -> MemoryGate:
         return _GATE
 
 
-def reset_memory_gate(gate: MemoryGate | None = None) -> MemoryGate:
+def _reset_memory_gate(gate: MemoryGate | None = None) -> MemoryGate:
     """Replace the global gate (tests); stops the previous monitor thread."""
     global _GATE
     with _GATE_LOCK:
