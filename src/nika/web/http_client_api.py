@@ -7,11 +7,14 @@ import hashlib
 import json
 import logging
 import re
+import struct
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nextloop import utc_now
@@ -35,7 +38,11 @@ from nika.contracts import (
     is_btw_prompt,
     normalize_requested_device,
 )
-from nika.core.attachments import AttachmentStore
+from nika.core.attachments import (
+    _IMAGE_HEADER_PROBE_LIMIT,
+    AttachmentStore,
+    probe_image_dimensions,
+)
 from nika.core.context_meter import (
     CONTEXT_METERS,
     DEFAULT_METER_RESERVE,
@@ -142,6 +149,70 @@ def _prompt_is_truncated(task: Any, limit: int) -> bool:
     return len(str(task.prompt).strip()) > limit
 
 
+def _prompt_attachment_ids(prompt: str) -> list[str]:
+    """Extract deduplicated attachment IDs from a trailing [Attachments] block."""
+    if "[Attachments]" not in prompt:
+        return []
+    _, raw_att_block = _split_trailing_attachments(prompt)
+    if not raw_att_block:
+        return []
+    return list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
+
+
+@lru_cache(maxsize=256)
+def _probe_attachment_dims(
+    root: str, local_path: str, size_bytes: int
+) -> tuple[int, int] | None:
+    """Read bounded image headers once per immutable attachment (O(1) cached)."""
+    del size_bytes
+    base = Path(root).resolve()
+    try:
+        target = (base / local_path).resolve()
+        with target.open("rb") as fh:
+            head = (
+                fh.read(_IMAGE_HEADER_PROBE_LIMIT)
+                if base in target.parents
+                else b""
+            )
+        return probe_image_dimensions(head) if head else None
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _resolve_turns_attachments(
+    store: AttachmentStore, tasks: Sequence[TaskRecord]
+) -> dict[str, list[dict[str, Any]]]:
+    """Batch-resolve turn attachment metadata in O(attachments), no SQL queries."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    root = str(store.root)
+    for task in tasks:
+        ids = _prompt_attachment_ids(str(task.prompt or ""))
+        if not ids:
+            continue
+        items: list[dict[str, Any]] = []
+        for aid in ids:
+            ref = store.get_ref(aid)
+            if ref is None:
+                continue
+            entry: dict[str, Any] = {
+                "attachment_id": ref.attachment_id,
+                "id": ref.attachment_id,
+                "filename": redact_display_text(ref.filename),
+                "mime_type": ref.mime_type,
+                "url": f"/api/attachments/{ref.attachment_id}",
+            }
+            if ref.kind == "image":
+                dims = _probe_attachment_dims(
+                    root, ref.local_path, ref.size_bytes
+                )
+                if dims is not None:
+                    entry["width"], entry["height"] = dims
+            items.append(entry)
+        if items:
+            out[task.task_id] = items
+    return out
+
+
 def _turn_wire_dict(
     task: Any,
     *,
@@ -150,6 +221,7 @@ def _turn_wire_dict(
     started_at: str = "",
     first_seq: int | None = None,
     last_seq: int | None = None,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
     prompt_truncated = _prompt_is_truncated(task, limit)
@@ -185,6 +257,8 @@ def _turn_wire_dict(
     }
     if started_at:
         out["started_at"] = started_at
+    if attachments:
+        out["attachments"] = [dict(item) for item in attachments]
     if (
         task.status == TaskStatus.FAILED
         and task.summary in QUEUE_TOMBSTONE_MARKERS
@@ -1139,10 +1213,19 @@ class ClientThreadApi:
                         or getattr(e, "created_at", "")
                         or ""
                     )
+        attachments_by_task: dict[str, list[dict[str, Any]]] = {}
+        att_store = self._deps.attachments
+        if att_store is not None and any(
+            "[Attachments]" in str(t.prompt or "") for t in selected
+        ):
+            attachments_by_task = await asyncio.to_thread(
+                _resolve_turns_attachments, att_store, selected
+            )
         return [
             _turn_wire_dict(
                 t,
                 started=started_map.get(t.task_id),
+                attachments=attachments_by_task.get(t.task_id),
                 parent_specialist=(
                     str(by_id[t.parent_task_id].specialist)
                     if t.parent_task_id and t.parent_task_id in by_id
