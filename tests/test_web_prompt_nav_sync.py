@@ -4955,23 +4955,22 @@ ComposerController.prototype.afterSend.call(fakeThis, {
 const calls = [];
 const fakeApp = {
   session: { cache: { invalidate: (tk) => calls.push(['invalidate', tk]) } },
-  nav: { reloadCurrent: () => { calls.push(['reload']); return Promise.resolve(); } },
-  feed: { appendSystem: (t, ...rest) => calls.push(['sys', t]) },
+  nav: { curThread: TK, reloadCurrent: () => { calls.push(['reload']); return Promise.resolve(); } },
+  feed: { hooks: {}, appendSystem: (t, ...rest) => calls.push(['sys', t]) },
   agentBar: { activeSessionId: () => 's1', focus: 'main' },
   composer: { specialist: 'main' },
 };
 const hooks = createComposerHooks(fakeApp);
-hooks.onRewind({ threadKey: TK, text: '已回退 2 轮' });
+hooks.onRewind({ threadKey: TK, text: '已回退 2 轮', active: true });
+fakeApp.feed.hooks.onHistoryRendered?.(false);
 await Promise.resolve();
-process.stdout.write(JSON.stringify({ sent: sent.length, rewinds, calls }));
+process.stdout.write(JSON.stringify({ sent: sent.length, rewinds, calls, tk: TK }));
 """
     )
     assert out["sent"] == 0
     assert len(out["rewinds"]) == 1
     assert out["rewinds"][0]["text"] == "已回退 2 轮"
-    assert ["invalidate", "web:test"] in out["calls"] or any(
-        c[0] == "invalidate" for c in out["calls"]
-    )
+    assert ["invalidate", out["tk"]] in out["calls"]
     assert any(c[0] == "reload" for c in out["calls"])
     assert any(c[0] == "sys" for c in out["calls"])
 
@@ -5077,3 +5076,154 @@ process.stdout.write(JSON.stringify({
     )
     assert out["sameView"] is True
     assert out["domReady"] is True
+
+
+def test_open_history_inflight_merges_retry_and_reruns() -> None:
+    """R17-1: a retry timer firing while openHistory is in flight must not be
+    dropped: after the in-flight request finishes, a fresh attempt runs and
+    heals the stale cache instead of stalling forever."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+threadStore.adoptEpoch('E2');
+w.session.cache.put(TK, {
+  epoch: 'E1', activity_seq: 500, latest_seq: 500,
+  turns: [{ task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'done', prompt: 'old', first_seq: 495, last_seq: 500 }],
+  events: [],
+}, '"etag-e1"');
+const p0 = w.nav.open(TK);
+await settle();
+const reqsBefore = w.pendingHist.length;
+// Fire the scheduled retired-epoch revalidation while the first revalidate is
+// still in flight (pendingHist has not resolved yet).
+const tid = w.session.reconnectTimer;
+if (tid !== null && w.timers.has(tid)) {
+  const t = w.timers.get(tid);
+  w.timers.delete(tid);
+  t.fn();
+}
+await settle();
+// In-flight request fails with 503 -> pending rerun must issue a fresh fetch.
+if (w.pendingHist.length > 0) w.pendingHist[0].resolveRaw({ ok: false, status: 503 });
+await settle();
+const afterFail = w.pendingHist.length;
+if (w.pendingHist.length > reqsBefore) {
+  w.pendingHist[w.pendingHist.length - 1].resolve({
+    ...HIST, epoch: 'E2', latest_seq: 600,
+    turns: [{ task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'done', prompt: 'fresh', first_seq: 595, last_seq: 600 }],
+    events: [],
+  });
+}
+await p0;
+await settle();
+process.stdout.write(JSON.stringify({
+  reqsBefore, afterFail,
+  feedEpoch: w.feed.historyMeta?.epoch || '',
+  prompt: w.feed.turns.get('T1')?.promptText || '',
+}));
+"""
+    )
+    assert out["afterFail"] > out["reqsBefore"]
+    assert out["feedEpoch"] == "E2"
+    assert out["prompt"] == "fresh"
+
+
+def test_rewind_receipt_waits_for_render_and_targets_its_thread() -> None:
+    """R17-2: rewind receipt is stored per thread and appended only after a
+    non-prepend history render of that same current thread."""
+    out = _run_node(
+        _HARNESS
+        + f"""
+import {{ createComposerHooks }} from '{_STATIC}wiring.js';
+const sys = [];
+const invalidated = [];
+let reloads = 0;
+let renderedCb = null;
+const fakeApp = {{
+  session: {{ cache: {{ invalidate: (tk) => invalidated.push(tk) }} }},
+  nav: {{
+    curThread: TK,
+    reloadCurrent: () => {{ reloads += 1; return Promise.resolve(); }},
+  }},
+  feed: {{
+    hooks: {{ set onHistoryRendered(fn) {{ renderedCb = fn; }}, get onHistoryRendered() {{ return renderedCb; }} }},
+    appendSystem: (t) => sys.push(t),
+  }},
+  agentBar: {{ activeSessionId: () => 's1', focus: 'main' }},
+  composer: {{ specialist: 'main' }},
+}};
+const hooks = createComposerHooks(fakeApp);
+hooks.onRewind({{ threadKey: TK, text: '已回退 2 轮', active: true }});
+const sysBeforeRender = sys.length;
+// Prepends must not flush the notice.
+fakeApp.feed.hooks.onHistoryRendered(true);
+const sysAfterPrepend = sys.length;
+// Switching to another thread must not receive the receipt.
+fakeApp.nav.curThread = 'web:other';
+fakeApp.feed.hooks.onHistoryRendered(false);
+const sysOnOther = sys.length;
+// Back on the target thread, non-prepend render flushes exactly once.
+fakeApp.nav.curThread = TK;
+fakeApp.feed.hooks.onHistoryRendered(false);
+fakeApp.feed.hooks.onHistoryRendered(false);
+process.stdout.write(JSON.stringify({{
+  invalidated, reloads, sysBeforeRender, sysAfterPrepend, sysOnOther, sys, sysFinal: sys.length, tk: TK,
+}}));
+"""
+    )
+    assert out["invalidated"] == [out["tk"]]
+    assert out["reloads"] == 1
+    assert out["sysBeforeRender"] == 0
+    assert out["sysAfterPrepend"] == 0
+    assert out["sysOnOther"] == 0
+    assert out["sys"] == ["已回退 2 轮"]
+    assert out["sysFinal"] == 1
+
+
+def test_load_earlier_while_pinned_unpins_and_keeps_anchor() -> None:
+    """R17-3: clicking loadEarlier while PINNED must unpin and keep the anchor
+    so the newly prepended older page is not yanked back to bottom."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+const feedEl = w.feed.feedEl;
+feedEl.clientHeight = 400;
+feedEl.scrollHeight = 2000;
+feedEl.scrollTop = 1600;
+w.feed.scroller.pinned = true;
+const origApi = w.nav.deps.api;
+w.nav.deps.api = async (url, opts) => {
+  if (!String(url).includes('before_turn=')) return origApi(url, opts);
+  return {
+    ok: true,
+    json: async () => {
+      feedEl.scrollHeight += 600;
+      return {
+        ...HIST,
+        turns: [{ ...HIST.turns[0], task_id: 'older_page', prompt: '更早消息', created_at: '2026-12-16T15:00:00Z', first_seq: 2, last_seq: 3 }],
+        events: [], has_more_turns: false,
+      };
+    },
+  };
+};
+const origApply = w.feed.applyHistory.bind(w.feed);
+w.feed.applyHistory = (...args) => {
+  feedEl.scrollHeight += 600;
+  return origApply(...args);
+};
+await w.nav.loadEarlier(HIST.turns[0].task_id);
+await settle();
+process.stdout.write(JSON.stringify({
+  pinned: w.feed.scroller.pinned,
+  scrollTop: feedEl.scrollTop,
+  hasOlder: w.feed.turns.has('older_page'),
+}));
+"""
+    )
+    assert out["hasOlder"] is True
+    assert out["pinned"] is False
+    assert out["scrollTop"] == 2200

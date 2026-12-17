@@ -4,8 +4,10 @@ import { threadApiUrl } from './store.js';
 
 const RECONNECT_MS = 1500;
 const MAX_SSE_RECONNECT_MS = 15000;
-// Per-context guard so retries cannot dispatch concurrent /history fetches.
+// Per-context guard so retries cannot dispatch concurrent /history fetches;
+// requests arriving while in flight coalesce into one rerun after completion.
 const inFlightHistoryCtxs = new WeakSet();
+const pendingHistoryReruns = new WeakSet();
 const MAX_RETRY_MS = 30000;
 const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
@@ -366,6 +368,7 @@ export class ThreadSession {
 
   async openHistory(ctx, isRetry) {
     if (inFlightHistoryCtxs.has(ctx)) {
+      pendingHistoryReruns.add(ctx);
       return;
     }
     inFlightHistoryCtxs.add(ctx);
@@ -373,6 +376,12 @@ export class ThreadSession {
       return await this._openHistory(ctx, isRetry);
     } finally {
       inFlightHistoryCtxs.delete(ctx);
+      if (pendingHistoryReruns.has(ctx)) {
+        pendingHistoryReruns.delete(ctx);
+        if (this.isCurrent(ctx)) {
+          void this.openHistory(ctx, true);
+        }
+      }
     }
   }
 
@@ -493,7 +502,12 @@ export class ThreadSession {
           return;
         }
         // 304 without an IDB body (evicted / cleared): retry once without INM.
-        resp = await this.fetchHistory(ctx.threadKey, signal, '');
+        const retryReq = this._requestTimeout(signal);
+        try {
+          resp = await this.fetchHistory(ctx.threadKey, retryReq.signal, '');
+        } finally {
+          retryReq.dispose();
+        }
         if (!this.isCurrent(ctx)) {
           return;
         }

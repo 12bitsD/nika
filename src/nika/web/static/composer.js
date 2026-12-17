@@ -1061,16 +1061,21 @@ export class ComposerController {
       return !sentIds.has(a.attachment_id);
     });
     this.setAttachments(threadKey, rest);
-    if (!isCurrent()) {
-      return;
-    }
     const fallback = text || atts.map((a) => a.filename).join(', ');
     const label = data.text || fallback;
     if (data.rewind === true) {
-      // /rewind reply is a server receipt, not a user message: keep it out of
-      // user bubbles and force a clean history reload.
+      // /rewind reply is a server receipt, not a user message: always
+      // invalidate this thread's cache (even if the user switched away), and
+      // let the hook schedule reload + deferred receipt for the active thread.
       this.renderAtts(threadKey);
-      this.hooks.onRewind?.({ threadKey, text: data.text || label });
+      this.hooks.onRewind?.({
+        threadKey,
+        text: data.text || label,
+        active: Boolean(isCurrent()),
+      });
+      return;
+    }
+    if (!isCurrent()) {
       return;
     }
     this.hooks.onSent(label, Boolean(data.steered), data.task_id, {

@@ -1225,6 +1225,11 @@ export class ThreadNavigator {
     this.deps.session?.prependEarlier?.(tk, data, byteHint);
     const feedEl = byId(this.deps.doc, 'feed');
     const scroller = feed.scroller;
+    // Explicitly loading earlier pages while PINNED must unpin first so the
+    // prepend is anchored above the viewport instead of yanked to bottom.
+    if (scroller?.pinned) {
+      scroller.unpin?.();
+    }
     const snap = scroller?.captureAnchor?.();
     const prevHeight = feedEl ? feedEl.scrollHeight : 0;
     const prevTop = feedEl ? feedEl.scrollTop : 0;

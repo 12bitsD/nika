@@ -5,6 +5,21 @@ import {
   buildSessionPaletteItems,
 } from './palette_items.js';
 
+const rewindNotices = new Map();
+const rewindWiredFeeds = new WeakSet();
+
+function flushRewindNotices(app) {
+  const tk = app.nav?.curThread || '';
+  const text = tk ? rewindNotices.get(tk) : '';
+  if (!text) return;
+  rewindNotices.delete(tk);
+  app.feed?.appendSystem?.(
+    text,
+    app.agentBar?.activeSessionId?.() || '',
+    'main',
+  );
+}
+
 function handleSent(app, label, steered, taskId, meta = {}) {
   threadStore.bumpLocal(app.nav?.curThread || '');
   const id = taskId || app.feed.lastTaskId;
@@ -90,17 +105,22 @@ export function createComposerHooks(app) {
     onSent: (label, steered, taskId, meta) => {
       handleSent(app, label, steered, taskId, meta);
     },
-    onRewind: ({ threadKey, text }) => {
-      app.session?.cache?.invalidate?.(threadKey);
-      void Promise.resolve(app.nav?.reloadCurrent?.()).finally(() => {
-        if (text) {
-          app.feed?.appendSystem?.(
-            text,
-            app.agentBar?.activeSessionId?.() || '',
-            'main',
-          );
-        }
-      });
+    onRewind: ({ threadKey, text, active = true }) => {
+      const tk = threadKey || app.nav?.curThread || '';
+      if (tk) app.session?.cache?.invalidate?.(tk);
+      if (tk && text) rewindNotices.set(tk, text);
+      if (app.feed && !rewindWiredFeeds.has(app.feed)) {
+        rewindWiredFeeds.add(app.feed);
+        const hooks = app.feed.hooks || (app.feed.hooks = {});
+        const prev = hooks.onHistoryRendered;
+        hooks.onHistoryRendered = (isPrepend) => {
+          prev?.(isPrepend);
+          if (!isPrepend) flushRewindNotices(app);
+        };
+      }
+      if (active && tk && tk === app.nav?.curThread) {
+        void app.nav?.reloadCurrent?.();
+      }
     },
   };
 }
