@@ -387,7 +387,7 @@ async def test_r4_superseded_decision_and_archive_clear_runtime_routes(
         tmp_path, _P(), extra_main=("probe_env",)
     )
 
-    async def _probe(args: dict[str, Any], ctx: ToolContext) -> Any:
+    async def _probe(args: Mapping[str, Any], ctx: ToolContext) -> Any:
         del args, ctx
         return Completed("probed", concludes_turn=False)
 
@@ -433,14 +433,15 @@ async def test_r4_superseded_decision_and_archive_clear_runtime_routes(
             await asyncio.sleep(0.005)
         assert r1.task_id in rt1._task_routes
 
-        sched1._deps.provider = _HoldP()
+        hold_provider = _HoldP()
+        sched1._deps.provider = hold_provider
         r2 = await sched1._ingest(
             _env("e2", tk, "replace approval", workspace="alpha", device="node1"),
             grant_scope=None,
         )
         assert r1.task_id not in rt1._task_routes
         for _ in range(200):
-            if getattr(sched1._deps.provider, "calls", 0) > 0:
+            if hold_provider.calls > 0:
                 break
             await asyncio.sleep(0.005)
         assert r2.task_id in rt1._task_routes

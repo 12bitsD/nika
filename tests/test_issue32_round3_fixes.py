@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from nextloop import (
     ApprovalPolicy,
@@ -78,7 +78,7 @@ def _env(
         reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
         requested_workspace=workspace,
         requested_device=device,
-        send_mode=cast(Any, send_mode),
+        send_mode=send_mode,
     )
 
 

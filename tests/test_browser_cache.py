@@ -2188,7 +2188,7 @@ def _running_history_and_sse(
         "first_seq": first_seq,
         "last_seq": last_seq,
     }
-    out = _run_node(
+    out: dict[str, Any] = _run_node(
         f"""
         import {{ FeedView }} from '{_STATIC}turns.js';
         (async () => {{
@@ -2211,18 +2211,18 @@ def _running_history_and_sse(
         }})();
         """
     )
-    return dict(out)
+    return out
 
 
 def test_running_multistep_history_revalidate_then_merged_sse_no_duplicate() -> (
     None
 ):
-    from nika.contracts import OutputEvent
+    from nika.contracts import OutputEvent, OutputEventKind
 
     tk, tid = "web:a", "t_multi"
     sid = f"s_{tid}"
 
-    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
@@ -2258,12 +2258,12 @@ def test_running_multistep_history_revalidate_then_merged_sse_no_duplicate() -> 
 def test_running_retry_attempt_history_revalidate_then_merged_sse_no_duplicate() -> (
     None
 ):
-    from nika.contracts import OutputEvent
+    from nika.contracts import OutputEvent, OutputEventKind
 
     tk, tid = "web:a", "t_retry_hist"
     sid = f"s_{tid}"
 
-    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
@@ -2296,12 +2296,17 @@ def test_reconcile_history_fills_unseen_suffix_per_step_and_attempt() -> None:
     """SSE reconnect reconcileHistory must not drop unseen suffixes on multi-step or retried turns."""
     from types import SimpleNamespace
 
-    from nika.contracts import OutputEvent, TaskKind, TaskStatus
+    from nika.contracts import (
+        OutputEvent,
+        OutputEventKind,
+        TaskKind,
+        TaskStatus,
+    )
     from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
 
     tk, tid, sid = "web:a", "t_rec", "s_t_rec"
 
-    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,
@@ -2377,13 +2382,20 @@ def test_need_decision_resume_reconcile_history_uses_task_scoped_delta_prefixes(
     """Approval resume reuses TurnView with step=1 again; prefixes must be scoped by task_id."""
     from types import SimpleNamespace
 
-    from nika.contracts import OutputEvent, TaskKind, TaskStatus
+    from nika.contracts import (
+        OutputEvent,
+        OutputEventKind,
+        TaskKind,
+        TaskStatus,
+    )
     from nika.runtime.events import _event_wire_dict
     from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
 
     tk, sid = "web:a", "s_resume_prefix"
 
-    def _ev(tid: str, seq: int, kind: Any, payload: dict) -> OutputEvent:
+    def _ev(
+        tid: str, seq: int, kind: OutputEventKind, payload: dict
+    ) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key=tk,

@@ -3,6 +3,7 @@ import { smoothStreamingText } from './fence_tracker.js';
 import { highlightCode, onLanguageLoaded } from './highlight.js';
 import { setIconText } from './icons.js';
 import { renderMarkdown } from './markdown.js';
+import { hydrateMathElements, onKatexLoaded } from './math_render.js';
 import {
   linkifyInlineCodePaths,
   linkifyWorkspaceAnchors,
@@ -18,6 +19,9 @@ function buildBlockElement(doc, html) {
   const wrap = doc.createElement('div');
   wrap.className = 'md-block';
   wrap.innerHTML = html;
+  if (html.includes('data-md-math')) {
+    hydrateMathElements(wrap, { doc });
+  }
   wrap.querySelectorAll('.code-copy').forEach((btn) => {
     setIconText(btn, 'copy', '复制', doc);
   });
@@ -150,6 +154,17 @@ export class MarkdownStreamView {
           this.update(this.lastText, this.lastStreaming);
         }
       };
+      if (this.onPreserveAnchor) {
+        this.onPreserveAnchor(apply);
+      } else {
+        apply();
+      }
+    });
+    this.unsubscribeMath = onKatexLoaded(() => {
+      if (!this.lastText) {
+        return;
+      }
+      const apply = () => hydrateMathElements(this.host, { doc: this.doc });
       if (this.onPreserveAnchor) {
         this.onPreserveAnchor(apply);
       } else {
@@ -450,6 +465,8 @@ export class MarkdownStreamView {
   dispose() {
     this.unsubscribe?.();
     this.unsubscribe = null;
+    this.unsubscribeMath?.();
+    this.unsubscribeMath = null;
     this.disarmReleaseListener();
     this.lastText = '';
     this.pendingLangs.clear();

@@ -623,7 +623,7 @@ def _formal_running_history_revalidate_sse_case(
         "last_seq": raw_events[-1].seq,
     }
     latest_seq = raw_events[-1].seq
-    out = run_web_module(
+    out: dict[str, Any] = run_web_module(
         _TRACE_RUNNER_JS
         + f"""
 const staticBase = {str(STATIC_URI)!r};
@@ -691,15 +691,15 @@ session.close();
 process.stdout.write(JSON.stringify({{ afterRevalidate, afterSse }}));
 """
     )
-    return dict(out)
+    return out
 
 
 def test_formal_running_multistep_revalidate_then_merged_sse_no_duplicate() -> (
     None
 ):
-    from nika.contracts import OutputEvent
+    from nika.contracts import OutputEvent, OutputEventKind
 
-    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key="web:a",
@@ -730,9 +730,9 @@ def test_formal_running_multistep_revalidate_then_merged_sse_no_duplicate() -> (
 def test_formal_running_retry_attempt_revalidate_then_merged_sse_no_duplicate() -> (
     None
 ):
-    from nika.contracts import OutputEvent
+    from nika.contracts import OutputEvent, OutputEventKind
 
-    def _ev(seq: int, kind: Any, payload: dict) -> OutputEvent:
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
         return OutputEvent(
             seq=seq,
             thread_key="web:a",

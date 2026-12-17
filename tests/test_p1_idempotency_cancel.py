@@ -378,8 +378,8 @@ async def test_approval_scope_survives_kill9_before_runner(
         assert res["ok"] is True
         cont = await storage.ledger.get_active_task(tk)
         assert cont is not None
-        cont_session_id = cont.session_id
         assert cont.granted_approval_scope == "git_host_push"
+        cont_session_id = cont.session_id
     finally:
         await sched.close()
         await storage.close()
@@ -394,7 +394,10 @@ async def test_approval_scope_survives_kill9_before_runner(
             observed.append(
                 (
                     runtime2.has_approval(cont_session_id, "git_host_push"),
-                    runtime2.consume_approval(cont_session_id, "git_host_push"),
+                    runtime2.consume_approval(
+                        cont_session_id,
+                        "git_host_push",
+                    ),
                 )
             )
             return await super().complete(
