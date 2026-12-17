@@ -1633,3 +1633,21 @@ def test_summary_seed_keeps_partial_progress_open_and_empty_payload_falls_back()
         schema_version="2.0",
     )
     assert len(extract_active_handles([epoch]).task_ids) == 2
+
+
+
+def test_summary_seed_ignores_conditional_prose_close_phrases() -> None:
+    from nika.core.compaction_v2 import extract_handles_from_messages
+
+    summary = (
+        "3. 活跃外部句柄与待决事项\n"
+        "- task_id=task_a1b2c3d4e5f6a7b8 已完成初稿，在途等回包验收\n"
+        "4. 下一步动作\n"
+        "- 待 task_id=task_a1b2c3d4e5f6a7b8 已回包后合并 PR"
+    )
+    env = Message(
+        role="user",
+        content="[Constraint ledger]\n- (none)\n\n[Task summary]\n" + summary,
+    )
+    carried = extract_handles_from_messages([env])
+    assert "task_a1b2c3d4e5f6a7b8" in carried.task_ids

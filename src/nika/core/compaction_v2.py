@@ -413,8 +413,9 @@ class _HandleScanner:
                 if jid not in self.open_jobs:
                     self.open_jobs[jid] = seq
 
-    def scan_close_markers(self, text: str) -> None:
-        for regex in _ASYNC_TASK_CLOSE_RES:
+    def scan_close_markers(self, text: str, *, machine_only: bool = False) -> None:
+        regexes = _ASYNC_TASK_CLOSE_RES[:2] if machine_only else _ASYNC_TASK_CLOSE_RES
+        for regex in regexes:
             for m in regex.finditer(text):
                 self.closed_tasks.add(m.group(1))
 
@@ -486,7 +487,7 @@ def _seed_handles_from_compaction(
 ) -> None:
     """Carry still-open handles across an epoch boundary before scanning new events."""
     summary = str(payload.get("summary") or "")
-    scanner.scan_close_markers(summary)
+    scanner.scan_close_markers(summary, machine_only=True)
     raw = payload.get("open_handles")
     seeded = False
     if isinstance(raw, Mapping):
