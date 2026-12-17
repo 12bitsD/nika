@@ -61,6 +61,7 @@ const PHASE_RANK = Object.freeze({
 const WAITING_PHASES = new Set(['queued', 'ttft', 'tool']);
 const FEED_TICK_PHASES = new Set(['queued', 'ttft', 'tool']);
 const STOPWATCH_MS = 500;
+const MAX_LOCATE_HISTORY_PAGES = 20;
 
 function syncNoteText(p) {
   if (p.state === 'queued' && p.mode === 'async') {
@@ -521,11 +522,17 @@ export class FeedView {
     this.emptyHint = null;
     this.loadMoreBtn = null;
     this.connNoticeEl = null;
+    this._locateSeq = (this._locateSeq || 0) + 1;
+    clearTimeout(this._locateHintTimer);
+    this._locateHint?.remove();
+    this._locateHint = null;
     this.feedEl.innerHTML = '';
     this.inner = this.doc.createElement('div');
     this.inner.className = 'feed-inner';
     this.board?.dispose();
+    const dock = this.doc.getElementById?.('dispatchBoardDock') || null;
     this.board = new DispatchBoard(this.doc, {
+      dock,
       onSwitch: (spec) => this.hooks.onSwitchSpecialist?.(spec),
       onLocate: (id) => this.locateTurn(id),
       onStopTask: (id) => this.hooks.onStopTask?.(id),
@@ -534,7 +541,7 @@ export class FeedView {
     });
     this.bootBanner = buildBootBanner(this.doc);
     this.inner.appendChild(this.bootBanner);
-    this.feedEl.appendChild(this.board.root);
+    dock?.appendChild(this.board.root);
     this.feedEl.appendChild(this.inner);
     this.scroller.observeContent?.();
   }
@@ -575,9 +582,7 @@ export class FeedView {
     return r.json();
   }
 
-  locateTurn(taskId) {
-    const view = this.turns.get(taskId);
-    if (!view?.dispatchCard) return;
+  highlightTurn(view) {
     this.scroller.unpin?.();
     view.root.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
     view.dispatchCard.root.classList.remove('is-located');
@@ -588,6 +593,72 @@ export class FeedView {
       view.dispatchCard?.root.classList.remove('is-located');
     }, 1400);
     this._locateTimer?.unref?.();
+  }
+
+  showLocateHint(text) {
+    announceStatus(this.doc, text);
+    const host = this.board?.root?.parentNode || this.feedEl;
+    if (!this._locateHint) {
+      this._locateHint = this.doc.createElement('div');
+      this._locateHint.className = 'dispatch-locate-hint';
+      this._locateHint.setAttribute('role', 'status');
+      host.appendChild(this._locateHint);
+    }
+    this._locateHint.textContent = text;
+    this._locateHint.classList.remove('hidden');
+    clearTimeout(this._locateHintTimer);
+    this._locateHintTimer = setTimeout(() => {
+      this._locateHint?.classList.add('hidden');
+    }, 3200);
+    this._locateHintTimer?.unref?.();
+  }
+
+  locateTurn(taskId) {
+    const seq = (this._locateSeq = (this._locateSeq || 0) + 1);
+    const view = this.turns.get(taskId);
+    if (view?.dispatchCard) {
+      this.highlightTurn(view);
+      return;
+    }
+    return this.locateHistoricalTurn(taskId, seq);
+  }
+
+  async loadEarlierForLocate(taskId, seq) {
+    const loadEarlier = this.hooks.loadEarlier;
+    if (!loadEarlier) {
+      return;
+    }
+    for (let i = 0; i < MAX_LOCATE_HISTORY_PAGES; i += 1) {
+      const oldest = this.oldestTurnId();
+      const found = this.turns.get(taskId)?.dispatchCard;
+      if (found || !oldest || !this.loadMoreBtn) {
+        return;
+      }
+      announceStatus(this.doc, '正在加载更早的历史记录…');
+      try {
+        await loadEarlier(oldest);
+      } catch {
+        return;
+      }
+      if (seq !== this._locateSeq || this.oldestTurnId() === oldest) {
+        return;
+      }
+    }
+  }
+
+  async locateHistoricalTurn(taskId, seq) {
+    await this.loadEarlierForLocate(taskId, seq);
+    if (seq !== this._locateSeq) {
+      return;
+    }
+    const view = this.turns.get(taskId);
+    if (view?.dispatchCard) {
+      this.highlightTurn(view);
+      return;
+    }
+    this.showLocateHint(
+      '该任务卡片在更早的历史记录中，向上滚动加载后查看',
+    );
   }
 
   applyDispatchBoardTasks(list, boardApplied = false) {
