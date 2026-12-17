@@ -2249,8 +2249,8 @@ def test_running_multistep_history_revalidate_then_merged_sse_no_duplicate() -> 
     assert out["afterHistory"] == "First.\n\nSecond.", out
     assert out["afterSse"] == "First.\n\nSecond. More.", out
     assert out["prefixes"] == {
-        "1:1": "First.",
-        "1:2": "Second. More.",
+        f"{tid}:1:1": "First.",
+        f"{tid}:1:2": "Second. More.",
     }, out
 
 
@@ -2288,7 +2288,7 @@ def test_running_retry_attempt_history_revalidate_then_merged_sse_no_duplicate()
     out = _running_history_and_sse(tid, raw, tail)
     assert out["afterHistory"] == "abab", out
     assert out["afterSse"] == "ababef", out
-    assert out["prefixes"] == {"1:1": "ab", "2:1": "abef"}, out
+    assert out["prefixes"] == {f"{tid}:1:1": "ab", f"{tid}:2:1": "abef"}, out
 
 
 def test_reconcile_history_fills_unseen_suffix_per_step_and_attempt() -> None:
