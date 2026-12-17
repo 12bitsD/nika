@@ -411,7 +411,7 @@ async def test_b5_stage2_purge_drops_concurrent_read_through_backfill(
             )
         )
 
-        _, pending = await ledger.read_snapshot_locked(
+        _, pending = await ledger.read_snapshot(
             lambda conn, _a: read_projected_window_sync(conn, tk, turn_limit=40).pending
         )
         assert pending, "expected a read-through projection to be pending"

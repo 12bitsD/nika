@@ -535,7 +535,7 @@ async def test_t11e_snapshot_off_event_loop_and_30ms_tick_budget(
     storage = build_ledger_store(tmp_path / "offloop.db")
     ledger = storage.ledger
     await _seed_search_batch(storage, turns=20, tag="offloop")
-    assert ledger._read_conn is not None
+    assert ledger._read_conns
     loop_thread = threading.get_ident()
     snap_threads: list[int] = []
     real_snapshot = search_index._snapshot_search_backlog

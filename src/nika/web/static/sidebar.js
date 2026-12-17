@@ -70,7 +70,8 @@ export function renderThemeControls(doc, onPick) {
     seg.type = 'button';
     seg.className = 'theme-seg';
     seg.dataset.themeId = t.id;
-    seg.title = t.hint;
+    seg.title = t.label + ' · ' + t.hint;
+    seg.setAttribute('aria-label', t.label);
     seg.setAttribute('aria-pressed', 'false');
     setIconText(seg, t.icon, t.label, doc);
     seg.onclick = () => {
@@ -761,6 +762,7 @@ function startInlineRename(doc, model, item, titleEl, row, onRename) {
   const restore = () => {
     finishInputEdit(item, input);
     titleEl.textContent = dot + model.titleFor(row.thread_key);
+    syncThreadRowMeta(model, item, row);
   };
   const commit = async () => {
     if (done) {
@@ -816,8 +818,12 @@ function buildThreadRow(doc, model, row, hooks = {}) {
   const meta = doc.createElement('div');
   meta.className = 'th-meta';
   const src = doc.createElement('span');
+  src.className = 'th-meta-src';
+  const act = doc.createElement('span');
+  act.className = 'th-meta-act';
   const time = doc.createElement('span');
-  meta.append(src, time);
+  time.className = 'th-meta-time';
+  meta.append(src, act, time);
   item.append(title, meta);
   const begin = (e) => {
     e.stopPropagation();
@@ -880,10 +886,6 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
   } else if (!waiting && item.dataset.waiting) {
     delete item.dataset.waiting;
   }
-  const actLabel = threadActivityLabel(row);
-  if (item.title !== actLabel) {
-    item.title = actLabel;
-  }
   const drag = finePointer() && item.dataset.renaming !== '1';
   const dragAttr = drag ? 'true' : 'false';
   if (item.getAttribute('draggable') !== dragAttr) {
@@ -900,17 +902,42 @@ function syncThreadRow(doc, model, item, row, hooks = {}) {
       title.textContent = text;
     }
   }
-  const meta = item.children[1];
+  syncThreadRowMeta(model, item, row);
+}
+
+function syncThreadRowMeta(model, item, row) {
+  const actLabel = threadActivityLabel(row);
+  const actFullLabel = threadActivityLabel(row, { fullSpecs: true });
   const arch = row.archived_at ? ' · 已归档' : '';
   const ws = row.workspace ? ' · ' + row.workspace : '';
-  const actSuffix = actLabel ? ' · ' + actLabel : '';
-  const srcText = sourceLabel(row.source) + arch + ws + actSuffix;
+  const metaPrefix = sourceLabel(row.source) + arch + ws;
+  const srcFullText = metaPrefix + (actFullLabel ? ' · ' + actFullLabel : '');
   const timeText = formatTime(row.updated_at);
-  if (meta.children[0].textContent !== srcText) {
-    meta.children[0].textContent = srcText;
+  const rowTitle = model.titleFor(row.thread_key);
+  const tipText = rowTitle + '\n' + srcFullText;
+  const ariaText =
+    rowTitle + '，' + srcFullText + (timeText ? '，' + timeText : '');
+  if (item.title !== tipText) {
+    item.title = tipText;
   }
-  if (meta.children[1].textContent !== timeText) {
-    meta.children[1].textContent = timeText;
+  if (item.getAttribute('aria-label') !== ariaText) {
+    item.setAttribute('aria-label', ariaText);
+  }
+  const meta = item.querySelector('.th-meta');
+  if (!meta) {
+    return;
+  }
+  const srcEl = meta.querySelector('.th-meta-src');
+  const actEl = meta.querySelector('.th-meta-act');
+  const timeEl = meta.querySelector('.th-meta-time');
+  if (srcEl && srcEl.textContent !== metaPrefix) {
+    srcEl.textContent = metaPrefix;
+  }
+  if (actEl && actEl.textContent !== actLabel) {
+    actEl.textContent = actLabel;
+  }
+  if (timeEl && timeEl.textContent !== timeText) {
+    timeEl.textContent = timeText;
   }
 }
 
@@ -2344,7 +2371,7 @@ export class SidebarView {
     if (!row) {
       return;
     }
-    const dot = row.active_task_id ? '● ' : '○ ';
+    const dot = threadStatusDot(row);
     const text = dot + this.model.titleFor(threadKey);
     for (const id of ['threadList', 'mThreadList']) {
       const container = this.doc.getElementById(id);
@@ -2354,6 +2381,7 @@ export class SidebarView {
       const item = this.cacheFor(container).get('t:' + threadKey);
       if (item && item.dataset?.renaming !== '1' && item.children[0]) {
         item.children[0].textContent = text;
+        syncThreadRowMeta(this.model, item, row);
       }
     }
   }

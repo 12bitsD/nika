@@ -834,3 +834,262 @@ def test_board_upsert_skips_unchanged_render_while_bumping_epoch() -> None:
     assert out["unchangedRenders"] == 0
     assert out["epochDelta"] >= 20
     assert out["changedRenders"] == 1
+
+
+def test_board_popover_capsule_sections_and_close_triggers() -> None:
+    """Board capsule docks outside #feed, opens a non-modal popover with active
+    rows pinned on top and settled rows collapsed behind a summary toggle."""
+    out = _run_node(
+        f"import {{ DispatchBoard }} from '{_STATIC}dispatch_board.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const docListeners = {};\n"
+        "fakeDoc.addEventListener = (t, fn) => { (docListeners[t] ||= []).push(fn); };\n"
+        "fakeDoc.removeEventListener = (t, fn) => {\n"
+        "  docListeners[t] = (docListeners[t] || []).filter((f) => f !== fn);\n"
+        "};\n"
+        "const strip = new FakeEl('div');\n"
+        "strip.className = 'agent-strip';\n"
+        "const agentBar = new FakeEl('div');\n"
+        "agentBar.id = 'agentBar';\n"
+        "agentBar.className = 'agent-bar hidden';\n"
+        "const dock = fakeDoc.getElementById('dispatchBoardDock');\n"
+        "dock.className = 'dispatch-board-dock hidden';\n"
+        "strip.append(agentBar, dock);\n"
+        "const events = [];\n"
+        "const feedEl = new FakeEl('main');\n"
+        "feedEl.id = 'feed';\n"
+        "const feed = makeFeedView(FeedView, {}, feedEl);\n"
+        "feed.locateTurn = (id) => events.push('locate:' + id);\n"
+        "const keydownBeforeBoard = (docListeners.keydown || []).length;\n"
+        "feed.reset();\n"
+        "const board = feed.board;\n"
+        "const mountedInDock = board.root.parentNode === dock;\n"
+        "const boardInsideFeed = feedEl.querySelectorAll('.dispatch-board').length > 0;\n"
+        "const feedChildren = feedEl.children.map((c) => c.className);\n"
+        "const hiddenWhenEmpty = board.root.classList.contains('hidden') && dock.classList.contains('hidden');\n"
+        "const expandedOnInit = board.head.getAttribute('aria-expanded');\n"
+        "const panelHiddenOnInit = board.popoverEl.classList.contains('hidden');\n"
+        "board.applyTasks([\n"
+        "  { task_id: 't_done1', specialist: 'coder', status: 'done', title: 'done 1', created_at: '2026-01-01T00:00:01Z' },\n"
+        "  { task_id: 't_q1', specialist: 'eval', status: 'queued', title: 'queued 1', created_at: '2026-01-01T00:00:02Z' },\n"
+        "  { task_id: 't_fail', specialist: 'coder', status: 'failed', title: 'failed 1', created_at: '2026-01-01T00:00:03Z' },\n"
+        "  { task_id: 't_run', specialist: 'coder', status: 'running', title: 'run 1', created_at: '2026-01-01T00:00:04Z' },\n"
+        "  { task_id: 't_done2', specialist: 'eval', status: 'done', title: 'done 2', created_at: '2026-01-01T00:00:05Z' },\n"
+        "]);\n"
+        "const visibleWithTasks = !board.root.classList.contains('hidden') && !dock.classList.contains('hidden');\n"
+        "const statsText = board.headStats.textContent;\n"
+        "const ariaControls = board.head.getAttribute('aria-controls');\n"
+        "const panelId = board.popoverEl.id;\n"
+        "const stillCollapsedBeforeClick = board.popoverEl.classList.contains('hidden');\n"
+        "board.head.onclick();\n"
+        "const expandedAfterClick = board.head.getAttribute('aria-expanded');\n"
+        "const panelVisibleAfterClick = !board.popoverEl.classList.contains('hidden');\n"
+        "const activeIds = board.activeListEl.children.map((r) => r.dataset.taskId);\n"
+        "const settledHiddenByDefault = board.settledListEl.classList.contains('hidden');\n"
+        "const settledAriaBefore = board.settledToggleEl.getAttribute('aria-expanded');\n"
+        "const settledLabel = board.settledToggleEl.textContent;\n"
+        "board.settledToggleEl.onclick();\n"
+        "const settledVisibleAfterToggle = !board.settledListEl.classList.contains('hidden');\n"
+        "const settledIds = board.settledListEl.children.map((r) => r.dataset.taskId);\n"
+        "// Board does not register its own document keydown listener (single Escape entry in NikaApp).\n"
+        "const boardDocKeydownListeners = (docListeners.keydown || []).length - keydownBeforeBoard;\n"
+        "board.closePopover({ restoreFocus: true });\n"
+        "const closedByEscape = board.popoverEl.classList.contains('hidden') && board.head.getAttribute('aria-expanded') === 'false';\n"
+        "const focusReturned = fakeDoc.activeElement === board.head;\n"
+        "// Outside pointerdown closes; inside pointerdown keeps it open.\n"
+        "board.head.onclick();\n"
+        "for (const fn of docListeners.pointerdown || []) fn({ target: board.activeListEl.children[0] });\n"
+        "const insideClickKeptOpen = !board.popoverEl.classList.contains('hidden');\n"
+        "const outside = new FakeEl('div');\n"
+        "for (const fn of docListeners.pointerdown || []) fn({ target: outside });\n"
+        "const closedByOutside = board.popoverEl.classList.contains('hidden');\n"
+        "// Switching agent perspective closes the popover.\n"
+        "board.head.onclick();\n"
+        "board.setAgent('coder');\n"
+        "const closedByAgentSwitch = board.popoverEl.classList.contains('hidden');\n"
+        "// Clicking a row closes the popover first, then locates the card.\n"
+        "board.head.onclick();\n"
+        "const origClose = board.closePopover.bind(board);\n"
+        "board.closePopover = (opts) => { events.push('close'); return origClose(opts); };\n"
+        "board.activeListEl.children[0].onclick();\n"
+        "const closedByRowClick = board.popoverEl.classList.contains('hidden');\n"
+        "// Feed reset disposes the old board and mounts a fresh collapsed one.\n"
+        "board.head.onclick();\n"
+        "feed.reset();\n"
+        "const closedByReset = feed.board !== board && feed.board.popoverEl.classList.contains('hidden');\n"
+        "const oldBoardDetached = board.root.parentNode === null;\n"
+        "feed.board.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  boardDocKeydownListeners,\n"
+        "  mountedInDock, boardInsideFeed, feedChildren, hiddenWhenEmpty, expandedOnInit,\n"
+        "  panelHiddenOnInit, visibleWithTasks, statsText, ariaControls, panelId,\n"
+        "  stillCollapsedBeforeClick, expandedAfterClick, panelVisibleAfterClick,\n"
+        "  activeIds, settledHiddenByDefault, settledAriaBefore, settledLabel,\n"
+        "  settledVisibleAfterToggle, settledIds, closedByEscape, focusReturned,\n"
+        "  insideClickKeptOpen, closedByOutside, closedByAgentSwitch, closedByRowClick,\n"
+        "  events, closedByReset, oldBoardDetached,\n"
+        "}));"
+    )
+    assert out["mountedInDock"] is True
+    assert out["boardInsideFeed"] is False
+    assert out["feedChildren"] == ["feed-inner"]
+    assert out["hiddenWhenEmpty"] is True
+    assert out["expandedOnInit"] == "false"
+    assert out["panelHiddenOnInit"] is True
+    assert out["visibleWithTasks"] is True
+    assert (
+        out["statsText"]
+        == "✗ 1 失败 · ▶ 1 执行中 · ◷ 1 排队 · ✓ 2 完成"
+    )
+    assert out["ariaControls"] and out["ariaControls"] == out["panelId"]
+    assert out["stillCollapsedBeforeClick"] is True
+    assert out["expandedAfterClick"] == "true"
+    assert out["panelVisibleAfterClick"] is True
+    assert out["activeIds"] == ["t_run", "t_q1"]
+    assert out["settledHiddenByDefault"] is True
+    assert out["settledAriaBefore"] == "false"
+    assert "已结束 · 3 条" in out["settledLabel"]
+    assert "1 条失败" in out["settledLabel"]
+    assert out["settledVisibleAfterToggle"] is True
+    assert set(out["settledIds"]) == {"t_done1", "t_fail", "t_done2"}
+    assert out["boardDocKeydownListeners"] == 0
+    assert out["closedByEscape"] is True
+    assert out["focusReturned"] is True
+    assert out["insideClickKeptOpen"] is True
+    assert out["closedByOutside"] is True
+    assert out["closedByAgentSwitch"] is True
+    assert out["closedByRowClick"] is True
+    assert out["events"] == ["close", "locate:t_run"]
+    assert out["closedByReset"] is True
+    assert out["oldBoardDetached"] is True
+
+
+def test_board_popover_focus_buttons_aria_and_reset() -> None:
+    out = _run_node(
+        f"import {{ DispatchBoard }} from '{_STATIC}dispatch_board.js';\n"
+        "const stopped = [];\n"
+        "const located = [];\n"
+        "const dock = fakeDoc.getElementById('dispatchBoardDock');\n"
+        "const board = new DispatchBoard(fakeDoc, {\n"
+        "  dock,\n"
+        "  onStopTask: (id) => stopped.push(id),\n"
+        "  onLocate: (id) => located.push(id),\n"
+        "});\n"
+        "dock.appendChild(board.root);\n"
+        "board.applyTasks([\n"
+        "  { task_id: 't_run', specialist: 'coder', status: 'running', title: 'run' },\n"
+        "  { task_id: 't_q', specialist: 'eval', status: 'queued', title: 'q' },\n"
+        "  { task_id: 't_done', specialist: 'coder', status: 'done', title: 'done' },\n"
+        "]);\n"
+        "const ariaLabel = board.head.getAttribute('aria-label');\n"
+        "const iconHidden = board.headIcon.getAttribute('aria-hidden');\n"
+        "const shortWithActive = board.headStats.dataset.short || '';\n"
+        "board.togglePopover();\n"
+        "const runRow = board.rows.get('t_run');\n"
+        "const stopBtn = runRow.stopBtn;\n"
+        "stopBtn.focus();\n"
+        "let prevented = false;\n"
+        "runRow.root.onkeydown({\n"
+        "  key: 'Enter', target: stopBtn, preventDefault() { prevented = true; },\n"
+        "});\n"
+        "stopBtn.onclick({ stopPropagation() {} });\n"
+        "runRow.root.onclick({ target: stopBtn });\n"
+        "const keyPreventedOnButton = prevented;\n"
+        "const openAfterStop = board.open;\n"
+        "// Row Enter when the row itself is focused locates and closes.\n"
+        "runRow.root.focus();\n"
+        "runRow.root.onkeydown({\n"
+        "  key: 'Enter', target: runRow.root, preventDefault() {},\n"
+        "});\n"
+        "const focusAfterRowLocate = fakeDoc.activeElement === board.head;\n"
+        "// Dynamic reorder into collapsed settled list moves focus to the toggle.\n"
+        "board.togglePopover();\n"
+        "board.rows.get('t_run').root.focus();\n"
+        "board.upsert({\n"
+        "  task_id: 't_run', specialist: 'coder', status: 'done',\n"
+        "  updated_at: '2026-01-01T00:10:00Z',\n"
+        "});\n"
+        "const focusAfterSettle = fakeDoc.activeElement === board.settledToggleEl;\n"
+        "// Switching perspective while focus is inside the panel returns focus to capsule.\n"
+        "board.togglePopover();\n"
+        "if (!board.open) board.togglePopover();\n"
+        "board.rows.get('t_q').root.focus();\n"
+        "board.setAgent('coder');\n"
+        "const focusAfterSwitch = fakeDoc.activeElement === board.head;\n"
+        "// Only-done summary shows compact done count.\n"
+        "board.applyTasks([\n"
+        "  { task_id: 't_done', specialist: 'coder', status: 'done', title: 'done' },\n"
+        "]);\n"
+        "const shortOnlyDone = board.headStats.dataset.short || '';\n"
+        "// reset() synchronously hides popover, capsule, and dock.\n"
+        "board.setAgent('main');\n"
+        "board.togglePopover();\n"
+        "board.reset();\n"
+        "const syncAfterReset = {\n"
+        "  popHidden: board.popoverEl.classList.contains('hidden'),\n"
+        "  expanded: board.head.getAttribute('aria-expanded'),\n"
+        "  rootHidden: board.root.classList.contains('hidden'),\n"
+        "  dockHidden: dock.classList.contains('hidden'),\n"
+        "};\n"
+        "board.dispose();\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  ariaLabel, iconHidden, shortWithActive, shortOnlyDone,\n"
+        "  keyPreventedOnButton, stopped, located, openAfterStop,\n"
+        "  focusAfterRowLocate, focusAfterSettle, focusAfterSwitch, syncAfterReset,\n"
+        "}));"
+    )
+    assert "任务列表" in out["ariaLabel"]
+    assert "▶ 1 执行中" in out["ariaLabel"]
+    assert out["iconHidden"] == "true"
+    assert "▶1" in out["shortWithActive"]
+    assert "◷1" in out["shortWithActive"]
+    assert "✓" not in out["shortWithActive"]
+    assert "✓" in out["shortOnlyDone"]
+    assert out["keyPreventedOnButton"] is False
+    assert out["stopped"] == ["t_run"]
+    assert out["located"] == ["t_run"]
+    assert out["openAfterStop"] is True
+    assert out["focusAfterRowLocate"] is True
+    assert out["focusAfterSettle"] is True
+    assert out["focusAfterSwitch"] is True
+    assert out["syncAfterReset"] == {
+        "popHidden": True,
+        "expanded": "false",
+        "rootHidden": True,
+        "dockHidden": True,
+    }
+
+
+def test_feed_locate_turn_pages_history_or_shows_hint() -> None:
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const loaded = [];\n"
+        "const feed = makeFeedView(FeedView, {\n"
+        "  loadEarlier: async (beforeId) => {\n"
+        "    loaded.push(beforeId);\n"
+        "    const v = feed.ensureTurn('task_old', 'coder', 's_old');\n"
+        "    v.updateDispatch({\n"
+        "      taskId: 'task_old', sender: 'main', specialist: 'coder', status: 'done',\n"
+        "    }, feed.dispatchHooks());\n"
+        "    v.root.scrollIntoView = () => { loaded.push('scrolled'); };\n"
+        "    feed.loadMoreBtn = null;\n"
+        "  },\n"
+        "});\n"
+        "const recent = feed.ensureTurn('task_recent', 'main', 's_recent');\n"
+        "recent.firstSeq = 99;\n"
+        "feed.loadMoreBtn = new FakeEl('button');\n"
+        "await feed.locateTurn('task_old');\n"
+        "const oldCard = feed.turns.get('task_old').dispatchCard.root;\n"
+        "const highlighted = oldCard.classList.contains('is-located');\n"
+        "// Missing turn with no more history shows a lightweight hint + SR status.\n"
+        "await feed.locateTurn('task_never');\n"
+        "const hintText = feed._locateHint ? feed._locateHint.textContent : '';\n"
+        "const srText = fakeDoc.getElementById('srStatus').textContent;\n"
+        "feed.board.dispose();\n"
+        "process.stdout.write(JSON.stringify({ loaded, highlighted, hintText, srText }));"
+    )
+    assert out["loaded"][0] == "task_recent"
+    assert "scrolled" in out["loaded"]
+    assert out["highlighted"] is True
+    assert "更早的历史记录" in out["hintText"]
+    assert "更早的历史记录" in out["srText"]

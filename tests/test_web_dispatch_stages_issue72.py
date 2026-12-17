@@ -139,12 +139,13 @@ def test_stopwatch_retry_stale_tool_and_cleanup() -> None:
     assert out["timerStarted"] is True
     assert "全局排队 #2 1s…" in out["queuedTick"]
     assert "queued" not in out["afterLateQueued"]
-    assert "等待首字 2s…" in out["ttftTick"]
+    # Stage stopwatch resets on phase switch (ttft at 6400ms, tool at 7000ms).
+    assert "等待首字 0s…" in out["ttftTick"]
     assert "等待首字" in out["stepTick"] and "s…" in out["stepTick"]
     assert "第 2 次重试" in out["retryLabel"]
     assert "等待首字（第 2 次重试）" in out["retryPreserved"]
     assert "running" not in out["retryPreserved"]
-    assert "执行工具 bash 3s…" in out["toolTick"]
+    assert "执行工具 bash 1s…" in out["toolTick"]
     assert "执行工具 bash" in out["afterOldSettled"]
     assert out["timerAfterFinal"] is False
     assert out["idleText"] == ""

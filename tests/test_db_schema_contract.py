@@ -13,14 +13,12 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # Originally captured on origin/main (5e5ff05) before splitting db_migrations.py
 # / watch_store.py out of db.py; refreshed on 186895c3 (#127 added
 # ingress_events.actor_id/is_owner and dreamed_sessions via additive ALTER in
-# init_or_migrate, keeping user_version=18). Refreshed for PR #116 (v19 adds
-# dreaming_runs, task_approvals, attachments_meta, and usage_stats lineage).
-# Refreshed for v20 (turn_projections, threads.epoch, partial indexes).
-# Refreshed for v21 (tasks.rev / watermarks / delete log migration for draft v20,
-# and view-columns-only WHEN guard on tasks_rev_au).
+# init_or_migrate, keeping user_version=18); refreshed for v22 (v19
+# observability, v20 wake_retries + outbox failed, v21 tasks.workspace/device,
+# v22 turn_projections, threads.epoch, tasks.rev, watermarks, and delete log).
 # Intentional schema changes must regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "94807d1c7f609d1d7f502d8391f230d88de0d06740ebc2db502740c0cddaf166"
+    "47acc3d01a3978eec96315dbfde7e335e8ea8276ac28d90ec369a6f3d36bb679"
 )
 
 

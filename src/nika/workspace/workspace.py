@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import fnmatch
 import math
 import os
 import re
@@ -20,9 +21,10 @@ import shlex
 import shutil
 import stat
 import tempfile
+from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,6 +36,7 @@ from nextloop import (
     ToolExecutionMode,
     ToolOutcome,
     ToolSpec,
+    UncertainSettled,
 )
 
 from nika.contracts import SpecialistId, is_btw_session
@@ -42,7 +45,12 @@ if TYPE_CHECKING:
     from .local_jobs import LocalJobManager
 
 from nika.core.tools import NikaToolRuntime
-from nika.proc import BoundedProcessResult, run_bounded_process
+from nika.proc import (
+    BoundedProcessResult,
+    bash_spill_dir_path,
+    is_registered_spill_file,
+    run_bounded_process,
+)
 
 from .device_link import (
     DEFAULT_REMOTE_DETACH_TIMEOUT,
@@ -135,8 +143,41 @@ def _allowed_roots_for(
     return tuple(r.expanduser().resolve() for r in combined)
 
 
+async def _session_route(
+    runtime: NikaToolRuntime,
+    session_id: str,
+    ledger: Any | None = None,
+) -> tuple[str, str]:
+    """Return (raw_workspace, device) pinned to the running task, if any."""
+    if not session_id:
+        return "", "local"
+    ident = runtime.get_identity(session_id)
+    if ident is None or not ident.task_id:
+        return "", "local"
+    pinned = runtime.task_route(ident.task_id)
+    if pinned is not None:
+        return pinned[0] or "", pinned[1] or "local"
+    led = runtime.watch_ledger or runtime.plan_ledger or ledger
+    if led is None:
+        return "", "local"
+    task = await led.get_task(ident.task_id)
+    if task is None:
+        return "", "local"
+    if getattr(task, "device", "") and str(
+        getattr(task, "status", "")
+    ) not in ("queued", "TaskStatus.QUEUED"):
+        return (getattr(task, "workspace", "") or ""), str(task.device)
+    thread = await led.get_thread(task.thread_key)
+    if thread is None:
+        return "", "local"
+    return (thread.workspace or ""), (thread.device or "local")
+
+
 async def _session_explicit_workspace(
-    runtime: NikaToolRuntime, session_id: str, roots: Sequence[Path]
+    runtime: NikaToolRuntime,
+    session_id: str,
+    roots: Sequence[Path],
+    ledger: Any | None = None,
 ) -> Path | None:
     """Resolve a valid explicit /ws binding when no worktree owns this session.
 
@@ -150,14 +191,8 @@ async def _session_explicit_workspace(
     ident = runtime.get_identity(session_id)
     if ident is None or ident.specialist == SpecialistId.TOP_TALENT:
         return None
-    ledger = runtime.watch_ledger or runtime.plan_ledger
-    if ledger is None or not ident.task_id:
-        return None
-    task = await ledger.get_task(ident.task_id)
-    if task is None:
-        return None
-    thread = await ledger.get_thread(task.thread_key)
-    raw = (thread.workspace or "").strip() if thread is not None else ""
+    raw_ws, _ = await _session_route(runtime, session_id, ledger)
+    raw = raw_ws.strip()
     if not raw:
         return None
     from .workspace_browser import EffectiveRoot, resolve_effective_root
@@ -235,6 +270,14 @@ HAS_NOFOLLOW_DIR_FD = (
 )
 
 
+def _is_bash_spill_file(resolved: Path) -> bool:
+    return (
+        resolved.parent == bash_spill_dir_path()
+        and resolved.is_file()
+        and is_registered_spill_file(resolved)
+    )
+
+
 def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
     """Resolve a read target and enforce containment within allowed_roots."""
     roots = [r.expanduser().resolve() for r in allowed_roots]
@@ -246,6 +289,8 @@ def resolve_read_path(raw_path: str, allowed_roots: Sequence[Path]) -> Path:
         return existing
     resolved = (raw if raw.is_absolute() else (roots[0] / raw)).resolve()
     if any(resolved == root or root in resolved.parents for root in roots):
+        return resolved
+    if raw.is_absolute() and _is_bash_spill_file(resolved):
         return resolved
     raise PermissionError(f"Path outside allowed roots: {raw_path}")
 
@@ -365,9 +410,7 @@ def _over_diff_byte_cap(text: str) -> bool:
     return len(text.encode("utf-8", errors="surrogatepass")) > _DIFF_MAX_BYTES
 
 
-def _count_line_changes(
-    before: list[str], after: list[str]
-) -> tuple[int, int]:
+def _count_line_changes(before: list[str], after: list[str]) -> tuple[int, int]:
     matcher = difflib.SequenceMatcher(None, before, after, autojunk=True)
     added = 0
     removed = 0
@@ -479,30 +522,116 @@ _PRUNED_GREP_DIRS = frozenset(
 _MAX_GREP_FILE_BYTES = 2 * 1024 * 1024
 
 
-def _grep_single_file(
-    file_path: Path, rx: re.Pattern[str], max_hits: int = 60
-) -> list[str]:
-    hits: list[str] = []
-    with file_path.open("rb") as raw:
+_GREP_LINE_MAX_CHARS = 4000
+_GREP_SAFE_OUTPUT_BYTES = 40_000
+
+
+@dataclass(frozen=True)
+class _GrepEntry:
+    file_path: Path
+    line_no: int
+    text: str
+    is_match: bool
+
+    def format(self) -> str:
+        sep = ": " if self.is_match else "- "
+        text = self.text.strip()
+        if len(text) > _GREP_LINE_MAX_CHARS:
+            total = len(text)
+            text = (
+                f"{text[:_GREP_LINE_MAX_CHARS]}"
+                f" … [line truncated at {_GREP_LINE_MAX_CHARS}/{total} chars;"
+                f" use read(path={self.file_path},"
+                f" start_line={self.line_no}, end_line={self.line_no})]"
+            )
+        return f"{self.file_path}:L{self.line_no}{sep}{text}"
+
+
+def _open_text_lines(file_path: Path) -> Iterator[tuple[int, str]]:
+    raw = file_path.open("rb")
+    try:
         first = raw.read(4096)
         if b"\x00" in first:
-            return []
+            return
         raw.seek(0)
         for idx, raw_line in enumerate(raw, start=1):
-            line = raw_line.decode("utf-8", errors="ignore").rstrip("\r\n")
-            if not rx.search(line):
-                continue
-            hits.append(f"{file_path}:L{idx}: {line.strip()[:140]}")
+            yield idx, raw_line.decode("utf-8", errors="ignore").rstrip("\r\n")
+    finally:
+        raw.close()
+
+
+def _grep_file_plain(
+    file_path: Path, rx: re.Pattern[str], max_hits: int
+) -> list[_GrepEntry]:
+    hits: list[_GrepEntry] = []
+    for idx, line in _open_text_lines(file_path):
+        if rx.search(line):
+            hits.append(_GrepEntry(file_path, idx, line, True))
             if len(hits) >= max_hits:
                 break
     return hits
 
 
+@dataclass
+class _GrepContextBuffer:
+    context: int
+    hits: list[_GrepEntry]
+    before: deque[_GrepEntry]
+    matched: int = 0
+    after: int = 0
+    last_emitted: int = -1
+
+    def emit_hit(self, file_path: Path, idx: int, line: str) -> None:
+        for entry in self.before:
+            if entry.line_no > self.last_emitted:
+                self.hits.append(entry)
+                self.last_emitted = entry.line_no
+        self.hits.append(_GrepEntry(file_path, idx, line, True))
+        self.last_emitted = idx
+        self.matched += 1
+        self.after = self.context
+
+    def emit_non_hit(self, file_path: Path, idx: int, line: str) -> None:
+        entry = _GrepEntry(file_path, idx, line, False)
+        if self.after > 0:
+            self.hits.append(entry)
+            self.last_emitted = idx
+            self.after -= 1
+        else:
+            self.before.append(entry)
+
+
+def _grep_file_with_context(
+    file_path: Path, rx: re.Pattern[str], max_hits: int, context: int
+) -> list[_GrepEntry]:
+    buf = _GrepContextBuffer(context, [], deque(maxlen=context))
+    for idx, line in _open_text_lines(file_path):
+        if rx.search(line):
+            buf.emit_hit(file_path, idx, line)
+        else:
+            buf.emit_non_hit(file_path, idx, line)
+        if buf.matched >= max_hits and buf.after == 0:
+            break
+    return buf.hits
+
+
+def _grep_single_file(
+    file_path: Path,
+    rx: re.Pattern[str],
+    max_hits: int = 60,
+    *,
+    context: int = 0,
+) -> list[_GrepEntry]:
+    if max_hits <= 0:
+        return []
+    if context > 0:
+        return _grep_file_with_context(file_path, rx, max_hits, context)
+    return _grep_file_plain(file_path, rx, max_hits)
+
+
 def _is_pruned_dir(name: str, extra: frozenset[str]) -> bool:
     return (
-        name in _PRUNED_WALK_DIRS
-        or name in extra
-        or name.endswith(".egg-info")
+        name in _PRUNED_WALK_DIRS or name in extra or name.endswith(".egg-info")
     )
 
 
@@ -548,34 +677,228 @@ def _collect_grep_files(target: Path) -> Iterable[Path]:
     return _iter_safe_files(target, extra_prune=_PRUNED_GREP_DIRS)
 
 
-def _run_grep_sync(target: Path, pattern: str) -> Completed:
-    """Search regex pattern across regular files; invalid regex propagates."""
-    rx = re.compile(pattern)
-    hits: list[str] = []
+def _skipped_large_suffix(skipped: Sequence[str]) -> str:
+    if not skipped:
+        return ""
+    shown = ", ".join(skipped[:10])
+    more = f" (+{len(skipped) - 10} more)" if len(skipped) > 10 else ""
+    return f"\nskipped_large_files (>2MiB): {shown}{more}"
+
+
+@dataclass
+class _GrepScanResult:
+    entries: list[_GrepEntry]
+    match_count: int
+    skipped_large: list[str]
+    stopped_early: bool = False
+
+
+def _matches_glob(file_path: Path, base: Path, pattern: str) -> bool:
+    if not pattern:
+        return True
+    if fnmatch.fnmatch(file_path.name, pattern):
+        return True
+    rel = file_path.relative_to(base).as_posix()
+    return fnmatch.fnmatch(rel, pattern)
+
+
+def _scan_grep(
+    target: Path,
+    rx: re.Pattern[str],
+    *,
+    scan_cap: int,
+    context: int,
+    glob: str,
+) -> _GrepScanResult:
+    scan = _GrepScanResult([], 0, [])
+    base = target.resolve() if target.is_dir() else target.parent.resolve()
     for f in _collect_grep_files(target):
+        if not _matches_glob(f.resolve(), base, glob):
+            continue
         try:
             if f.stat().st_size > _MAX_GREP_FILE_BYTES:
+                scan.skipped_large.append(str(f))
                 continue
-            hits.extend(_grep_single_file(f, rx, 60 - len(hits)))
+            remaining = scan_cap - scan.match_count
+            chunk = (
+                _grep_single_file(f, rx, remaining)
+                if context <= 0
+                else _grep_single_file(f, rx, remaining, context=context)
+            )
         except OSError:
             continue
-        if len(hits) >= 60:
+        scan.entries.extend(chunk)
+        scan.match_count += sum(1 for entry in chunk if entry.is_match)
+        if scan.match_count >= scan_cap:
+            scan.stopped_early = True
             break
-    if not hits:
-        return Completed(f"No matches for pattern: {pattern}")
-    return Completed("\n".join(hits[:60]))
+    return scan
+
+
+@dataclass
+class _GrepPageBuffer:
+    page: list[str]
+    offset: int
+    page_limit: int
+    seen: int = 0
+    taken: int = 0
+    used_bytes: int = 0
+    started: bool = False
+    pending: list[_GrepEntry] = field(default_factory=list)
+    last_entry: _GrepEntry | None = None
+
+    def offer(self, entry: _GrepEntry) -> bool:
+        """Consume one entry; return False once the page is full."""
+        if entry.is_match:
+            return self._offer_hit(entry)
+        if not self.started:
+            if self.pending and entry.line_no != self.pending[-1].line_no + 1:
+                self.pending.clear()
+            self.pending.append(entry)
+            return True
+        if self.taken >= self.page_limit and self._needs_separator(entry):
+            return False
+        return self._append_entry(entry)
+
+    def _offer_hit(self, entry: _GrepEntry) -> bool:
+        if not self.started:
+            if self.seen < self.offset:
+                self.seen += 1
+                self.pending.clear()
+                return True
+            self.started = True
+            for ctx in self.pending:
+                self._append_entry(ctx)
+            self.pending.clear()
+        elif self.taken >= self.page_limit:
+            return False
+        if not self._append_entry(entry):
+            return False
+        self.seen += 1
+        self.taken += 1
+        return True
+
+    def _needs_separator(self, entry: _GrepEntry) -> bool:
+        prev = self.last_entry
+        if prev is None:
+            return False
+        return (
+            prev.file_path != entry.file_path
+            or prev.line_no + 1 != entry.line_no
+        )
+
+    def _append_entry(self, entry: _GrepEntry) -> bool:
+        text = entry.format()
+        needs_sep = bool(self.page) and self._needs_separator(entry)
+        cost = len(text.encode("utf-8")) + 1 + (4 if needs_sep else 0)
+        if self.page and self.used_bytes + cost > _GREP_SAFE_OUTPUT_BYTES:
+            return False
+        if needs_sep:
+            self.page.append("---")
+        self.page.append(text)
+        self.used_bytes += cost
+        self.last_entry = entry
+        return True
+
+
+def _slice_grep_page(
+    entries: Sequence[_GrepEntry], *, offset: int, page_limit: int
+) -> tuple[list[str], int, int]:
+    buf = _GrepPageBuffer([], offset, page_limit)
+    for entry in entries:
+        if not buf.offer(entry):
+            break
+    return buf.page, buf.seen, buf.taken
+
+
+def _run_grep_sync(
+    target: Path,
+    pattern: str,
+    *,
+    offset: int = 0,
+    limit: int = 100,
+    ignore_case: bool = False,
+    context: int = 0,
+    glob: str = "",
+) -> Completed:
+    """Search regex pattern across regular files; invalid regex propagates."""
+    if not target.exists():
+        return Completed(f"Path not found: {target}", is_error=True)
+    rx = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    page_limit = limit if limit > 0 else 1000
+    scan = _scan_grep(
+        target, rx, scan_cap=offset + page_limit + 1, context=context, glob=glob
+    )
+    skipped_note = _skipped_large_suffix(scan.skipped_large)
+    if scan.match_count == 0 and offset == 0:
+        return Completed(f"No matches for pattern: {pattern}{skipped_note}")
+    if offset >= scan.match_count:
+        return Completed(
+            f"Offset {offset} out of range (total matches: {scan.match_count})"
+            f"{skipped_note}",
+            is_error=True,
+        )
+    page_lines, seen, taken = _slice_grep_page(
+        scan.entries, offset=offset, page_limit=page_limit
+    )
+    shown_end = offset + taken
+    total_str = (
+        f"{scan.match_count}+" if scan.stopped_early else str(scan.match_count)
+    )
+    header = f"showing {offset + 1}-{shown_end} of {total_str} matches"
+    if scan.stopped_early or seen < scan.match_count:
+        header += f" (next_offset={shown_end})"
+    return Completed(f"{header}\n" + "\n".join(page_lines) + skipped_note)
+
+
+def _bash_truncation_notice(
+    label: str, text: str, omitted: int, spill: str | None
+) -> str | None:
+    if omitted <= 0 and not spill:
+        return None
+    cap = len(text.encode("utf-8"))
+    detail = (
+        f"full log ({cap + omitted} bytes): {spill}"
+        if spill
+        else f"{omitted} additional bytes omitted"
+    )
+    return f"[{label} truncated at {cap} bytes; {detail}]"
 
 
 def _decode_bash_result(result: BoundedProcessResult) -> Completed:
-    combined = (result.stdout[:32_000] + result.stderr[:32_000]).strip()
+    notices = [
+        note
+        for note in (
+            _bash_truncation_notice(
+                "stdout",
+                result.stdout,
+                result.stdout_truncated_bytes,
+                result.stdout_spill_path,
+            ),
+            _bash_truncation_notice(
+                "stderr",
+                result.stderr,
+                result.stderr_truncated_bytes,
+                result.stderr_spill_path,
+            ),
+        )
+        if note is not None
+    ]
+    out = result.stdout.strip()
+    err = result.stderr.strip()
+    body = f"{out}\n--- stderr ---\n{err}" if out and err else out or err
+    if notices:
+        note_text = "\n".join(notices)
+        body = f"{note_text}\n{body}\n{note_text}" if body else note_text
     return Completed(
-        combined or f"(exit {result.returncode})",
+        body or f"(exit {result.returncode})",
         is_error=(result.returncode != 0),
     )
 
 
 _LOCAL_DEFAULT_TIMEOUT = 30.0
 _LOCAL_MAX_TIMEOUT = 300.0
+_BASH_MAX_CAPTURE_BYTES = 1_048_576
 
 
 def _resolve_bash_cwd(raw_cwd: str) -> Path:
@@ -628,6 +951,7 @@ def _bash_executable() -> str:
     raise FileNotFoundError(
         "Git Bash was not found; install Git for Windows or set NIKA_BASH_PATH"
     )
+
 
 # Git's built-in empty tree disables working-tree .gitattributes without
 # failing (unlike GIT_ATTR_SOURCE=/dev/null, which Git 2.47 rejects with
@@ -813,9 +1137,11 @@ _GIT_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]")
 def _bare_config_has_worktree(git_dir: Path) -> bool:
     for cfg_name in ("config", "config.worktree"):
         try:
-            lines = (git_dir / cfg_name).read_text(
-                encoding="utf-8", errors="replace"
-            ).splitlines()
+            lines = (
+                (git_dir / cfg_name)
+                .read_text(encoding="utf-8", errors="replace")
+                .splitlines()
+            )
         except OSError:
             continue
         in_core = False
@@ -1003,8 +1329,10 @@ async def run_plan_readonly_command(
         except PermissionError as exc:
             return Completed(str(exc), is_error=True)
     try:
-        with nullcontext() if not is_git else _readonly_git_index_env(
-            git_sub, cwd, env, git_args
+        with (
+            nullcontext()
+            if not is_git
+            else _readonly_git_index_env(git_sub, cwd, env, git_args)
         ):
             result = await run_bounded_process(
                 argv,
@@ -1012,6 +1340,8 @@ async def run_plan_readonly_command(
                 env=env,
                 max_seconds=min(limit.timeout, 30.0),
                 cancel=limit.cancel,
+                max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
+                spill_output=True,
             )
     except PermissionError as exc:
         return Completed(str(exc), is_error=True)
@@ -1040,6 +1370,8 @@ async def _run_bash_command(
         env=clean_env,
         max_seconds=limit.timeout,
         cancel=limit.cancel,
+        max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
+        spill_output=True,
     )
     if result.cancelled:
         return Cancelled(
@@ -1088,7 +1420,7 @@ EDIT_SPEC = ToolSpec(
 
 GREP_SPEC = ToolSpec(
     name="grep",
-    description="在工作区文件中使用正则表达式搜索内容",
+    description="在工作区文件中使用正则表达式搜索内容（支持 offset/limit 分页）",
     parameters={
         "type": "object",
         "properties": {
@@ -1096,6 +1428,33 @@ GREP_SPEC = ToolSpec(
             "path": {
                 "type": "string",
                 "description": "搜索起点文件或目录，默认工作区根目录",
+            },
+            "offset": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "跳过的匹配条数（用于翻页）",
+            },
+            "limit": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 100,
+                "description": "单次返回的最大匹配条数，0 表示在安全字节上限内尽量返回",
+            },
+            "ignore_case": {
+                "type": "boolean",
+                "default": False,
+                "description": "忽略大小写",
+            },
+            "context": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+                "description": "每个匹配前后各带出的上下文行数",
+            },
+            "glob": {
+                "type": "string",
+                "description": "按文件名 glob 过滤（如 *.py）",
             },
         },
         "required": ["pattern"],
@@ -1107,7 +1466,10 @@ GREP_SPEC = ToolSpec(
 
 BASH_SPEC = ToolSpec(
     name="bash",
-    description="在本机或指定 Device Link 设备执行 shell 命令（默认同步，超时杀进程）",
+    description=(
+        "在本机或 Device Link 设备执行 shell 命令"
+        "（默认跟随会话绑定设备，超时杀进程）"
+    ),
     parameters={
         "type": "object",
         "properties": {
@@ -1127,7 +1489,12 @@ BASH_SPEC = ToolSpec(
             },
             "device": {
                 "type": ["string", "null"],
-                "description": "Device Link 设备名；不填或 local 表示本机执行",
+                "description": (
+                    "Device Link 设备名；缺省跟随会话默认设备（未绑定为本机），"
+                    "显式传 'local' 强制本机执行；非本机时 "
+                    "read/write/edit/grep 与工作区面板仍操作本机，"
+                    "只读/Plan 模式禁止远端执行"
+                ),
             },
             "detach": {
                 "type": "boolean",
@@ -1155,12 +1522,14 @@ class _WorkspaceToolSet:
         clean_env: Mapping[str, str],
         device_link: DeviceLinkRunner | None = None,
         local_jobs: LocalJobManager | None = None,
+        ledger: Any | None = None,
     ) -> None:
         self._runtime = runtime
         self._mount = mount
         self._env = clean_env
         self._device_link = device_link
         self._local_jobs = local_jobs
+        self._ledger = ledger
 
     def _journal_task_id(self, session_id: str) -> str:
         ident = self._runtime.get_identity(session_id)
@@ -1171,7 +1540,7 @@ class _WorkspaceToolSet:
         if _session_worktree(self._runtime, session_id) is not None:
             return roots
         ws = await _session_explicit_workspace(
-            self._runtime, session_id, self._mount.roots
+            self._runtime, session_id, self._mount.roots, self._ledger
         )
         if ws is None or ws in roots:
             return roots
@@ -1232,20 +1601,81 @@ class _WorkspaceToolSet:
     async def grep(
         self, args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
+        offset = int(args.get("offset", 0))
+        limit = int(args.get("limit", 100))
+        context = int(args.get("context", 0))
+        if offset < 0 or limit < 0 or context < 0:
+            return Completed(
+                "offset, limit, and context must be >= 0", is_error=True
+            )
         roots = await self._tool_roots(ctx.session_id)
         raw_p = str(args.get("path") or "") or (str(roots[0]) if roots else "")
         target = resolve_read_path(raw_p, roots)
         return await asyncio.to_thread(
-            _run_grep_sync, target, str(args["pattern"])
+            _run_grep_sync,
+            target,
+            str(args["pattern"]),
+            offset=offset,
+            limit=limit,
+            ignore_case=bool(args.get("ignore_case", False)),
+            context=context,
+            glob=str(args.get("glob") or ""),
         )
+
+    async def _resolve_bash_device(
+        self, args: Mapping[str, Any], ctx: ToolContext
+    ) -> tuple[str, Completed | None]:
+        from nika.contracts import normalize_requested_device
+
+        ident = self._runtime.get_identity(ctx.session_id)
+        is_top_talent = ident is not None and (
+            str(ident.specialist) == SpecialistId.TOP_TALENT
+        )
+        raw = args.get("device")
+        has_explicit = raw is not None and (
+            not isinstance(raw, str) or bool(raw.strip())
+        )
+        if has_explicit:
+            try:
+                device = normalize_requested_device(raw) or "local"
+            except ValueError as exc:
+                return "local", Completed(str(exc), is_error=True)
+            if device != "local" and is_top_talent:
+                return "local", Completed(
+                    "top_talent is restricted to local scratch_roots; "
+                    f"remote bash on '{device}' is not permitted.",
+                    is_error=True,
+                )
+            return device, None
+        if is_top_talent or ident is None:
+            return "local", None
+        _, bound_device = await _session_route(
+            self._runtime, ctx.session_id, self._ledger
+        )
+        if bound_device == "local":
+            return "local", None
+        runner = self._device_link or getattr(
+            self._runtime, "device_link", None
+        )
+        if runner is None:
+            return "local", Completed(
+                f"[device={bound_device} · remote shell; file tools remain local]\n"
+                f"Thread is bound to remote device '{bound_device}', but "
+                "[device_link] is not configured; refusing local fallback. "
+                "Pass device='local' explicitly to run on this machine.",
+                is_error=True,
+            )
+        return bound_device, None
 
     async def _bash_remote(
         self, device: str, args: Mapping[str, Any], ctx: ToolContext
     ) -> ToolOutcome:
+        tag = f"[device={device} · remote shell; file tools remain local]"
         if self._device_link is None:
             return Completed(
-                "Remote bash requires [device_link] configuration and the "
-                "`dl` binary; omit 'device' to run locally.",
+                f"{tag}\nRemote bash on device '{device}' requires "
+                "[device_link] configuration and the `dl` binary; "
+                "refusing local fallback.",
                 is_error=True,
             )
         detach = bool(args.get("detach", False))
@@ -1255,7 +1685,13 @@ class _WorkspaceToolSet:
             else DEFAULT_REMOTE_SYNC_TIMEOUT
         )
         raw_timeout = args.get("timeout_seconds")
-        timeout = fallback if raw_timeout is None else float(raw_timeout)
+        try:
+            timeout = fallback if raw_timeout is None else float(raw_timeout)
+        except (TypeError, ValueError):
+            return Completed(
+                f"{tag}\nInvalid timeout_seconds: {raw_timeout!r}",
+                is_error=True,
+            )
         req = RemoteExecRequest(
             device=device,
             command=str(args["command"]),
@@ -1263,7 +1699,24 @@ class _WorkspaceToolSet:
             timeout_seconds=timeout,
             detach=detach,
         )
-        return await self._device_link.exec_remote(req, ctx.cancel)
+        try:
+            outcome = await self._device_link.exec_remote(req, ctx.cancel)
+        except ValueError as exc:
+            return Completed(f"{tag}\n{exc}", is_error=True)
+        if isinstance(outcome, Completed):
+            return Completed(
+                f"{tag}\n{outcome.content}",
+                is_error=outcome.is_error,
+                structured=outcome.structured,
+            )
+        if isinstance(outcome, UncertainSettled):
+            return UncertainSettled(f"{tag}\n{outcome.content}")
+        if isinstance(outcome, Cancelled):
+            return Cancelled(
+                settled=outcome.settled,
+                partial_content=f"{tag}\n{outcome.partial_content}",
+            )
+        return outcome
 
     async def _readonly_bash(
         self, args: Mapping[str, Any], ctx: ToolContext, raw_cwd: str
@@ -1273,9 +1726,25 @@ class _WorkspaceToolSet:
             resolve_session_readonly_bash_target,
         )
 
+        device, device_err = await self._resolve_bash_device(args, ctx)
+        if device_err is not None:
+            return device_err
+        if device != "local":
+            return Completed(
+                f"Remote bash on device '{device}' is disabled in "
+                "read-only (Plan / Watch read_only) mode; pass "
+                "device='local' for sandboxed local read-only commands.",
+                is_error=True,
+            )
+        if args.get("detach"):
+            return Completed(
+                "detach=true requires a Device Link node name in 'device'; "
+                "use `nohup ... &` for untracked local background commands.",
+                is_error=True,
+            )
         try:
             cwd, roots = await resolve_session_readonly_bash_target(
-                self._runtime, ctx.session_id, raw_cwd
+                self._runtime, ctx.session_id, raw_cwd, ledger=self._ledger
             )
         except (OSError, RuntimeError, PermissionError) as exc:
             return Completed(str(exc), is_error=True)
@@ -1305,9 +1774,7 @@ class _WorkspaceToolSet:
 
             from .watch_guard import isolated_watch_env
 
-            with tempfile.TemporaryDirectory(
-                prefix="nika-watch-gh-"
-            ) as gh_dir:
+            with tempfile.TemporaryDirectory(prefix="nika-watch-gh-") as gh_dir:
                 env = isolated_watch_env(self._env, gh_dir)
                 return await run_plan_readonly_command(
                     str(args["command"]),
@@ -1341,7 +1808,11 @@ class _WorkspaceToolSet:
         from .plan_mode import is_session_in_plan
         from .watch_guard import resolve_session_watch
 
-        ledger = self._runtime.watch_ledger or self._runtime.plan_ledger
+        ledger = (
+            self._ledger
+            or self._runtime.watch_ledger
+            or self._runtime.plan_ledger
+        )
         watch_autonomy = ""
         in_plan = False
         if ledger is not None:
@@ -1359,8 +1830,10 @@ class _WorkspaceToolSet:
         raw_cwd = str(args.get("cwd") or "").strip()
         if readonly:
             return await self._readonly_bash(args, ctx, raw_cwd)
-        device = str(args.get("device") or "").strip()
-        if device and device != "local":
+        device, device_err = await self._resolve_bash_device(args, ctx)
+        if device_err is not None:
+            return device_err
+        if device != "local":
             return await self._bash_remote(device, args, ctx)
         if not raw_cwd:
             wt = _session_worktree(self._runtime, ctx.session_id)
@@ -1368,7 +1841,10 @@ class _WorkspaceToolSet:
                 raw_cwd = str(wt.path)
             else:
                 ws = await _session_explicit_workspace(
-                    self._runtime, ctx.session_id, self._mount.roots
+                    self._runtime,
+                    ctx.session_id,
+                    self._mount.roots,
+                    ledger,
                 )
                 if ws is not None and ws.is_dir():
                     raw_cwd = str(ws)
@@ -1409,9 +1885,7 @@ class _WorkspaceToolSet:
 
             from .watch_guard import isolated_watch_env
 
-            with tempfile.TemporaryDirectory(
-                prefix="nika-watch-gh-"
-            ) as gh_dir:
+            with tempfile.TemporaryDirectory(prefix="nika-watch-gh-") as gh_dir:
                 env = isolated_watch_env(self._env, gh_dir)
                 return await _run_bash_command(
                     str(args["command"]), cwd, env, limit
@@ -1428,6 +1902,7 @@ def register_workspace_tools(
     base_env: Mapping[str, str] | None = None,
     device_link: DeviceLinkRunner | None = None,
     local_jobs: LocalJobManager | None = None,
+    ledger: Any | None = None,
 ) -> None:
     """Register write/edit/grep/bash with sanitized subprocess environment."""
     clean_env = _sanitize_env(
@@ -1435,7 +1910,7 @@ def register_workspace_tools(
     )
     runtime.workspace_mount = mount
     toolset = _WorkspaceToolSet(
-        runtime, mount, clean_env, device_link, local_jobs
+        runtime, mount, clean_env, device_link, local_jobs, ledger=ledger
     )
     fs_roles = ["coder", "top_talent"]
     read_roles = ["main", "coder", "doc_research", "eval", "top_talent"]

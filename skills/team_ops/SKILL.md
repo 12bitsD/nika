@@ -26,6 +26,7 @@ min_nextloop: 1.1.0rc1
 5. **Parallel Fan-Out (Same Step)**: `message_peer` supports true parallelism across **different** specialists. When two subtasks are independent (e.g., `doc_research` checks upstream protocol/docs while `coder` builds a local repro), emit both `message_peer` calls in the SAME step, then synthesize and resolve contradictions.
 6. **Staged Pipeline**: When stage N+1 depends on stage N (`top_talent` design cut -> `coder` minimal patch -> `eval` adversarial verification), pass verified concrete outputs/file paths forward via `files`/`constraints`/`acceptance`.
 7. **Direct Handoff (`report_task`)**: Only when the user explicitly wants to talk directly with a specialist, call `report_task(status="handoff", target="<specialist>", summary="<first-person brief>")` with zero background `message_peer`.
+8. **Fresh-Context Reset (`/clear`)**: To wipe a peer's resident history in place (same card, same `session_id`, new EPOCH), call `team_ctl(action="clear", specialist="eval")` when the peer is idle, or pass `clear_context=true` on `message_peer` to clear-then-dispatch atomically. Clearing only checks the TARGET specialist's session (`main` running does not block it); if the target is busy or has pending approvals/inputs, `message_peer(clear_context=true)` fails closed without dispatching.
 
 ## 3. Receipt-Driven QA, Bounce-Back & Exception Handling
 **Golden Rule — Proportional Acceptance & One-Bounce Closure**:
