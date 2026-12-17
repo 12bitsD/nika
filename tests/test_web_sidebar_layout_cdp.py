@@ -334,6 +334,7 @@ _MEASURE_SIDEBAR_JS = r"""
   });
   const head = box(document.querySelector('.side-head'));
   const brand = box(document.querySelector('.side-brand'));
+  const searchBox = box(document.querySelector('.side-head .search-box'));
   const secTitle = box(document.querySelector('.side-sec-title'));
   const secActions = [...document.querySelectorAll('.side-sec-actions > *')].map(box);
   const groupHeads = [...document.querySelectorAll('#threadList .th-group-head')].map((g) => {
@@ -368,8 +369,9 @@ _MEASURE_SIDEBAR_JS = r"""
   return {
     vw: window.innerWidth,
     side: sideRect, foot: footRect, footItems,
-    head, brand, secTitle, secActions, groupHeads, rows,
+    head, brand, searchBox, secTitle, secActions, groupHeads, rows,
     sideOverflow: sidebar.scrollWidth > sidebar.clientWidth + 1,
+    headOverflow: document.querySelector('.side-head').scrollWidth > document.querySelector('.side-head').clientWidth + 1,
     footOverflow: foot.scrollWidth > foot.clientWidth + 1,
     scrollOverflow: document.querySelector('.side-scroll').scrollWidth > document.querySelector('.side-scroll').clientWidth + 1,
   };
@@ -593,6 +595,12 @@ def test_sidebar_responsive_geometry_desktop_and_mobile(tmp_path: Path) -> None:
 def _assert_desktop(vw: int, d: dict[str, Any]) -> None:
     ctx = f"desktop {vw}"
     assert d["sideOverflow"] is False, (ctx, d["side"])
+    assert d["headOverflow"] is False, (ctx, d["head"], d["brand"], d["searchBox"])
+    head_left = d["head"]["left"] + d["head"]["padL"]
+    head_right = d["head"]["right"] - d["head"]["padR"]
+    for part in (d["brand"], d["searchBox"]):
+        assert part["left"] >= head_left - 0.5 and part["right"] <= head_right + 0.5, (ctx, ".side-head child outside padding", part, d["head"])
+        assert part["scrollW"] <= part["clientW"] + 1, (ctx, ".side-head child clipped", part)
     assert d["scrollOverflow"] is False, ctx
     assert d["footOverflow"] is False, (ctx, d["foot"])
     for item in d["footItems"]:
