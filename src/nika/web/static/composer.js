@@ -1080,6 +1080,21 @@ export class ComposerController {
     this.setAttachments(threadKey, rest);
     const fallback = text || atts.map((a) => a.filename).join(', ');
     const label = data.text || fallback;
+    if (data.duplicate === true) {
+      // A retried send (same client_request_id) the server already ingested:
+      // the message is in the log and was steered/queued by the first attempt,
+      // so never append a second user line or open a turn for it.
+      this.renderAtts(threadKey);
+      if (isCurrent()) {
+        this.hooks.onDuplicate?.({
+          threadKey,
+          text: label,
+          taskId: data.task_id || '',
+          steered: Boolean(data.steered),
+        });
+      }
+      return;
+    }
     if (data.rewind === true) {
       // /rewind reply is a server receipt, not a user message: always
       // invalidate this thread's cache (even if the user switched away), and

@@ -135,6 +135,16 @@ export function createComposerHooks(app) {
     onSendStart: ({ clientRequestId }) => {
       app.feed?.noteLocalSend?.(clientRequestId);
     },
+    onDuplicate: ({ text, steered = false }) => {
+      // The retried send already landed server-side (first attempt timed out);
+      // surface it without rendering a second user line or a ghost turn.
+      app.feed?.appendSystem?.(
+        steered ? '已送达（首次提交已生效，无需重试）' : '已送达（首次提交已生效）',
+        app.agentBar?.activeSessionId?.() || '',
+        app.composer?.specialist || app.agentBar?.focus || 'main',
+      );
+      app.feed?.hooks?.onPromptIndex?.();
+    },
     onSendFailed: ({ clientRequestId }) => {
       app.feed?.clearLocalSend?.(clientRequestId);
     },

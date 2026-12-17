@@ -573,6 +573,40 @@ def test_steer_with_attachments_renders_once_in_both_race_orders() -> None:
     assert "[Attachments]" in out["rendered"][1]
 
 
+def test_duplicate_send_response_does_not_add_a_ghost_turn() -> None:
+    """R27-1: a retried send (same client_request_id) that the server already
+    ingested answers `{duplicate:true, steered:false}`. The client must not
+    append a second user line or open a fresh turn for it."""
+    out = _run_node(
+        f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ createComposerHooks }} from '{_STATIC}wiring.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "feed.appendUserMessage('parent', 't1', { specialist: 'main' });\n"
+        "const app = {\n"
+        "  doc: fakeDoc, feed, nav: { curThread: 'web:t' },\n"
+        "  composer: { specialist: 'main', workspace: '' },\n"
+        "  setMobilePage: () => {}, applyTheme: () => {}, slashDefs: [],\n"
+        "  palette: { close: () => {}, updateSlash: () => {} },\n"
+        "};\n"
+        "const composer = new ComposerController(fakeDoc, createComposerHooks(app));\n"
+        "app.composer = composer;\n"
+        "composer.afterSend({\n"
+        "  threadKey: 'web:t', isCurrent: () => true,\n"
+        "  text: '继续', atts: [],\n"
+        "  data: { ok: true, duplicate: true, steered: false,\n"
+        "    task_id: 't_ghost', text: '继续' },\n"
+        "});\n"
+        "const view = feed.turns.get('t1');\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  turns: [...feed.turns.keys()],\n"
+        "  lines: view.root.querySelectorAll('.user-line').length,\n"
+        "}));"
+    )
+    assert out["turns"] == ["t1"], out
+    assert out["lines"] == 1, out
+
+
 def test_attachment_echo_consistent_across_modes_races_and_history() -> None:
     out = _run_node(
         f"import {{ ComposerController }} from '{_STATIC}composer.js';\n"

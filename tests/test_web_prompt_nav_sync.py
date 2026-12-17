@@ -6006,3 +6006,123 @@ process.stdout.write(JSON.stringify({ applied }));
 """
     )
     assert out["applied"] == 132, out
+
+
+def test_lagging_snapshot_row_still_hydrates_a_missing_prompt() -> None:
+    """R27-3: a live view can run ahead of a lagging /history row. The
+    watermark guard must keep lifecycle state from regressing, but the prompt
+    itself is immutable — it still has to hydrate, otherwise the user's own
+    input never appears and every refresh re-runs a full backfill."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = {
+  ...HIST.turns[0], status: 'running', prompt: '', last_seq: 100,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 100, activity_seq: 100, turns: [running], events: [],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+const inputsBefore = v.userInputs.length;
+// Live SSE pushes the view ahead of the snapshot row.
+w.feed.applyEvent({
+  seq: 120, thread_key: TK, kind: 'text_delta',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1',
+  specialist: 'main', created_at: '2026-12-16T16:45:00Z',
+  payload: { step: 1, delta: '实时输出' },
+});
+await settle();
+// The live view watermark is ahead of the snapshot row.
+v.lastSeq = 120;
+// Lagging backfill row carries the prompt but an older last_seq.
+w.feed.reconcileHistory({
+  latest_seq: 120,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 100 }],
+  events: [],
+  has_more_turns: false,
+}, {});
+await settle();
+process.stdout.write(JSON.stringify({
+  inputsBefore,
+  inputs: v.userInputs.length,
+  prompts: w.promptNav.items.map((e) => e.input.text),
+}));
+"""
+    )
+    assert out["inputsBefore"] == 0, out
+    assert out["inputs"] == 1, out
+    assert "我想提高一下我们 compact 现在的能力" in out["prompts"], out
+
+
+def test_compacted_delta_ttft_survives_without_step_frame() -> None:
+    """R27-4: a compacted delta can carry ttft_ms while the matching `step`
+    frame is outside the window. The first-token latency must not be dropped."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 130 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 130, activity_seq: 130, turns: [running],
+  events: [{
+    seq: 121, thread_key: TK, kind: 'text_delta',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1',
+    specialist: 'main', created_at: '2026-12-16T16:45:00Z',
+    payload: { step: 1, delta: '首字输出', ttft_ms: 420 },
+  }],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  ttft: v.steps.firstTtft(),
+  text: v.composeText(),
+}));
+"""
+    )
+    assert out["text"] == "首字输出", out
+    assert out["ttft"] == 420, out
+
+
+def test_steer_shadow_registry_stays_bounded() -> None:
+    """R27-2: the per-request echo shadow registry must not grow without bound
+    on a long-lived page (pending requests and own-request ids are capped)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 120 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 120, activity_seq: 120, turns: [running], events: [],
+});
+await p0;
+await settle();
+for (let i = 0; i < 40; i += 1) {
+  w.feed.noteLocalSend('req-' + i);
+  w.feed.applyEvent({
+    seq: 300 + i, thread_key: TK, kind: 'state_sync',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1',
+    specialist: 'main', created_at: '2026-12-16T16:45:00Z',
+    payload: {
+      state: 'steered', text: 'line ' + i,
+      origin_event_id: 'web:' + TK + ':req-' + i,
+    },
+  });
+  await settle();
+}
+process.stdout.write(JSON.stringify({
+  shadows: w.feed.steerShadows.size,
+  pending: w.feed.pendingLocalSends.size,
+  own: w.feed.ownSteerReqs.size,
+}));
+"""
+    )
+    assert out["shadows"] <= 16, out
+    assert out["pending"] <= 16, out
+    assert out["own"] <= 16, out

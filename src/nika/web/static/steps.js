@@ -33,6 +33,7 @@ export class TurnSteps {
   constructor(doc) {
     this.doc = doc;
     this.byNum = new Map();
+    this.pendingTtft = new Map();
     this.toolByStep = new Map();
     this.settledToolsByStep = new Map();
     this.settled = false;
@@ -297,6 +298,12 @@ export class TurnSteps {
       ttftMs: null,
       waitingSince: 0,
     };
+    const pendingTtft = this.pendingTtft.get(stepNum);
+    if (pendingTtft != null) {
+      this.pendingTtft.delete(stepNum);
+      info.ttftMs = pendingTtft;
+      info.label = this.withTtft(info.baseLabel, pendingTtft);
+    }
     this.byNum.set(stepNum, info);
     return info;
   }
@@ -526,6 +533,12 @@ export class TurnSteps {
     }
     const info = this.byNum.get(stepNum);
     if (!info) {
+      // A compacted snapshot delta can carry ttft_ms while the matching `step`
+      // frame is outside the window: keep it until that row is created (or
+      // read it through firstTtft) instead of dropping the first-token time.
+      if (!this.pendingTtft.has(stepNum)) {
+        this.pendingTtft.set(stepNum, num);
+      }
       return;
     }
     if (info.ttftMs == null) {
@@ -544,6 +557,10 @@ export class TurnSteps {
       if (info.ttftMs != null) {
         return info.ttftMs;
       }
+    }
+    if (this.pendingTtft?.size) {
+      const [stepNum] = [...this.pendingTtft.keys()].sort((a, b) => a - b);
+      return this.pendingTtft.get(stepNum);
     }
     return null;
   }

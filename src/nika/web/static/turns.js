@@ -1440,6 +1440,13 @@ export class FeedView {
       ...viewTurns.map((t) => Number(t.last_seq) || 0),
     );
     if (snapSeq && view.lastSeq > snapSeq) {
+      // The live view is ahead of this snapshot row: never regress lifecycle
+      // state, but the prompt text is immutable and still has to hydrate.
+      const withPrompt = viewTurns.find((t) => String(t.prompt || ''));
+      if (withPrompt && !view.dispatchCard
+        && !this.hasRenderedTaskPrompt(view, withPrompt.task_id)) {
+        this.hydrateTurnPrompt(view, withPrompt);
+      }
       return;
     }
     if (
@@ -1708,14 +1715,19 @@ export class FeedView {
               || this.hasLocalDecision(existing, turn.task_id)
               || staleRow;
             if (
-              !guarded
-              && !existing.dispatchCard
+              !existing.dispatchCard
               && !this.hasRenderedTaskPrompt(existing, turn.task_id)
+              && (!guarded || staleRow)
             ) {
               // Hydrate a missing prompt on an existing shell view without
-              // touching its lifecycle/watermark; dispatch cards and
-              // terminal/decided/stale rows keep their authoritative state.
-              this.hydrateTurnPrompt(existing, turn, { refreshDispatch: true });
+              // touching its lifecycle/watermark; terminal/decided rows keep
+              // their authoritative state. A lagging row (staleRow) carries
+              // the same immutable prompt, so it still hydrates.
+              this.hydrateTurnPrompt(
+                existing,
+                turn,
+                { refreshDispatch: !guarded },
+              );
             }
           }
           continue;
@@ -3645,6 +3657,10 @@ export class FeedView {
       // Remember the negative balance this request's echo wrote so a failed
       // POST can undo it instead of swallowing a later local steer.
       this.steerShadows.set(req, { taskId, text });
+      while (this.steerShadows.size > 16) {
+        const oldest = this.steerShadows.keys().next().value;
+        this.steerShadows.delete(oldest);
+      }
     }
   }
 
