@@ -8,7 +8,7 @@ import json
 import sqlite3
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 from nextloop import (
@@ -563,7 +563,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             gen = _global_sse_event_stream(
                 bus,
                 ledger,
-                cast(Any, req),
+                req,
                 after_seq=0,
                 max_events=3,
             )
@@ -600,7 +600,7 @@ async def test_p06_global_sse_cold_snapshot_filter_and_replay(
             gen2 = _global_sse_event_stream(
                 bus,
                 ledger,
-                FakeRequest(),  # type: ignore[arg-type]
+                FakeRequest(),
                 after_seq=live_final.seq,
                 max_events=3,
             )
@@ -656,7 +656,7 @@ async def test_p07_global_sse_256_overflow_exactly_once(
         gen = _global_sse_event_stream(
             bus,
             ledger,
-            cast(Any, FakeRequest()),
+            FakeRequest(),
             after_seq=0,
             max_events=2,
         )
@@ -694,7 +694,7 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         gen = _global_sse_event_stream(
             bus,
             ledger,
-            cast(Any, FakeRequest()),
+            FakeRequest(),
             after_seq=0,
             max_events=1,
         )
@@ -736,7 +736,7 @@ async def test_p07b_out_of_order_publish_and_sse_secret_leak_guard(
         gen2 = _global_sse_event_stream(
             bus,
             ledger,
-            cast(Any, FakeRequest()),
+            FakeRequest(),
             after_seq=ev_fin.seq,
             max_events=1,
         )
@@ -797,7 +797,7 @@ async def test_p08_windowed_turn_seq_bounds_and_above_window(
 
         deps = HttpDaemonDeps(
             feishu_adapter=FeishuAdapter(
-                scheduler=cast(Any, None),
+                scheduler=None,  # type: ignore[arg-type]
                 allowlist=frozenset(),
             ),
             event_bus=bus,
@@ -926,16 +926,16 @@ def test_read_preserves_history_cache_and_sse_epoch_reset(
 
             max_seq = await ledger.max_global_output_seq()
             # Client cursor far ahead of server (DB reset/restore).
-            req = httpx.Request("GET", "http://test.local/api/events")
+            req: Any = httpx.Request("GET", "http://test.local/api/events")
 
             async def _not_disconnected() -> bool:
                 return False
 
-            req.is_disconnected = _not_disconnected  # type: ignore[attr-defined]
+            req.is_disconnected = _not_disconnected
             gen = _global_sse_event_stream(
                 bus,
                 ledger,
-                cast(Any, req),
+                req,
                 after_seq=max_seq + 500,
                 max_events=2,
             )

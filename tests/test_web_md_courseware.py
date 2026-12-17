@@ -50,6 +50,26 @@ def test_plain_note_renders_without_toc_or_rich_assets() -> None:
     assert out["mathTex"] == ["a+b"]
 
 
+def test_courseware_extracts_paren_and_bracket_math_delimiters() -> None:
+    out = _run_node(
+        f"import {{ extractMathSegments, hydrateMath }} from '{_STATIC}md_courseware.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const seg = extractMathSegments('行内 \\\\(a+b\\\\) 与\\n\\n\\\\[\\nx = 1\\n\\\\]');\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const p = fakeDoc.createElement('p');\n"
+        "p.appendChild(fakeDoc.createTextNode('MDMATHPLACEHOLDER0TOKEN'));\n"
+        "p.appendChild(fakeDoc.createTextNode('MDMATHPLACEHOLDER1TOKEN'));\n"
+        "host.appendChild(p);\n"
+        "await hydrateMath(host, seg.items, { katex, doc: fakeDoc });\n"
+        "const classes = [];\n"
+        "const walk = (e) => { if (String(e.className || '').startsWith('md-math')) classes.push(e.className); (e.children || []).forEach(walk); };\n"
+        "walk(host);\n"
+        "process.stdout.write(JSON.stringify({ items: seg.items, classes }));"
+    )
+    assert [i["tex"] for i in out["items"]] == ["a+b", "x = 1"]
+    assert out["classes"] == ["md-math", "md-math md-math-display"]
+
+
 def test_math_katex_offline_render_and_syntax_error_reporting() -> None:
     out = _run_node(
         f"import {{ extractMathSegments, hydrateMath }} from '{_STATIC}md_courseware.js';\n"
@@ -766,3 +786,175 @@ async def test_wheel_bundles_katex_fonts_and_licenses_and_loads_offline(
         _kill_proc_tree(srv)
         shutil.rmtree(repo / "build", ignore_errors=True)
         shutil.rmtree(repo / "src/nika.egg-info", ignore_errors=True)
+
+
+@pytest.mark.skipif(not _find_chrome(), reason="Chrome/Chromium not installed")
+async def test_real_browser_chat_stream_math_offline(tmp_path: Path) -> None:
+    """Chat MarkdownStreamView renders offline KaTeX, local fonts/CSS, scrollable
+    display math inside a narrow bubble, zero external network requests."""
+    import socket
+
+    import uvicorn
+    import websockets
+
+    from nika.storage.db import NikaLedger
+    from nika.web.auth import SingleUserAuth
+    from nika.web.http_app import HttpDaemonDeps, create_http_app
+    from tests.test_dashboard import _CdpClient
+
+    auth = SingleUserAuth.from_plaintext("pw")
+    ledger = NikaLedger(tmp_path / "chat-math.db")
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=None,  # type: ignore[arg-type]
+            auth=auth,
+            ledger=ledger,
+            workspace_roots=(tmp_path,),
+        )
+    )
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
+    )
+    serve_task = asyncio.create_task(server.serve())
+    proc, page_ws_url = await _launch_chrome_page_ws(
+        tmp_path / "chrome-chat-math"
+    )
+    try:
+        await _wait_uvicorn(server)
+        async with websockets.connect(
+            page_ws_url, max_size=32 * 1024 * 1024
+        ) as ws:
+            cdp = _CdpClient(ws)
+            await cdp.cmd("Page.enable")
+            await cdp.cmd(
+                "Page.navigate", {"url": f"http://127.0.0.1:{port}/"}
+            )
+            await cdp.wait_for("document.readyState === 'complete'")
+            login = await cdp.eval(
+                "(async () => { const r = await fetch('/auth/login', {"
+                " method: 'POST', headers: {'Content-Type':'application/json'},"
+                " body: JSON.stringify({password:'pw'}) }); return r.status; })()"
+            )
+            assert login == 200
+            await cdp.cmd("Page.reload")
+            await cdp.wait_for("document.readyState === 'complete'")
+            result = await cdp.eval(
+                """(async () => {
+                  const { MarkdownStreamView } = await import('/static/stream_markdown.js');
+                  performance.clearResourceTimings();
+                  const bubble = document.createElement('div');
+                  bubble.style.cssText = 'width:380px;max-width:380px;overflow:hidden;padding:12px;box-sizing:border-box;position:fixed;left:0;top:0;z-index:99999;';
+                  const host = document.createElement('div');
+                  host.className = 'agent-body';
+                  bubble.appendChild(host);
+                  document.body.appendChild(bubble);
+                  const view = new MarkdownStreamView(document, host);
+                  view.update('先看一段无公式文本：价格 $100 和 $200，代码 `$x$`。', true);
+                  await new Promise((r) => setTimeout(r, 120));
+                  const katexBeforeMath = performance.getEntriesByType('resource')
+                    .filter((e) => e.name.includes('katex')).length;
+
+                  const longTerm = Array.from({ length: 18 }, (_, i) => '\\\\frac{x_{' + i + '}}{\\\\sqrt{1 + y_{' + i + '}^2}}').join(' + ');
+                  const full = [
+                    '先看一段无公式文本：价格 $100 和 $200，代码 `$x$`。',
+                    '',
+                    '- **理论最快**：首屏速度可以做到和历史总量 $N$ 基本无关（$\\\\Theta(\\\\log N + V)$，$V$ 是眼睛看到的那一屏内容）',
+                    '',
+                    '行内 $E=mc^2$ 与 \\\\(a_i + b_j\\\\) 对比。',
+                    '',
+                    '$$\\\\int_0^1 x^2 \\\\,dx = \\\\frac{1}{3}$$',
+                    '',
+                    '\\\\[\\\\sum_{k=1}^n k = \\\\frac{n(n+1)}{2}\\\\]',
+                    '',
+                    '$$' + longTerm + '$$',
+                    '',
+                    '坏公式 $\\\\frac{1}{$ 结束。',
+                    '',
+                    '遮盖测试 $\\\\smash{\\\\rule[-500em]{1000em}{1000em}}$ 不应溢出。',
+                  ].join('\\n');
+                  for (let p = 0; p < full.length; p += 17) {
+                    view.update(full.slice(0, p + 17), true);
+                  }
+                  view.finish(full);
+                  for (let i = 0; i < 120; i++) {
+                    if (host.querySelectorAll('.katex').length >= 8) break;
+                    await new Promise((r) => setTimeout(r, 50));
+                  }
+                  await document.fonts.load('16px KaTeX_Main');
+                  await document.fonts.load('16px KaTeX_Math');
+                  const displays = Array.from(host.querySelectorAll('.md-math-display'));
+                  const longDisplay = displays[displays.length - 1] || null;
+                  const longStyle = longDisplay ? getComputedStyle(longDisplay) : {};
+                  const resources = performance.getEntriesByType('resource').map((e) => e.name);
+                  const katexModuleLoads = resources.filter((u) => u.includes('/vendor/katex.mjs')).length;
+                  const fontUrls = resources.filter((u) => u.includes('/static/vendor/fonts/KaTeX_'));
+                  const cssLoaded = Array.from(document.styleSheets).some((s) => (s.href || '').includes('katex.min.css'));
+                  const themeColors = {};
+                  for (const theme of ['amber', 'paper']) {
+                    document.documentElement.setAttribute('data-theme', theme);
+                    const firstKatex = host.querySelector('.katex');
+                    const katexColor = firstKatex ? getComputedStyle(firstKatex).color : '';
+                    const bodyColor = getComputedStyle(document.body).color;
+                    themeColors[theme] = { katexColor, fg: getComputedStyle(document.documentElement).getPropertyValue('--fg').trim(), bodyColor };
+                  }
+                  const externalResources = resources.filter((u) => !u.startsWith(location.origin) && !u.startsWith('data:') && !u.startsWith('blob:'));
+                  const ruleEl = host.querySelector('.mord.rule');
+                  const ruleHtml = ruleEl?.closest('.katex-html');
+                  const clipPath = ruleHtml ? getComputedStyle(ruleHtml).clipPath : '';
+                  const res = {
+                    katexBeforeMath,
+                    katexCount: host.querySelectorAll('.katex').length,
+                    displayCount: displays.length,
+                    errorCount: host.querySelectorAll('.md-math-error').length,
+                    errorText: host.querySelector('.md-math-error')?.textContent || '',
+                    currencyKept: host.textContent.includes('价格 $100 和 $200'),
+                    codeKept: Array.from(host.querySelectorAll('code')).some((c) => c.textContent === '$x$'),
+                    katexModuleLoads,
+                    cssLoaded,
+                    fontUrls,
+                    mainFont: document.fonts.check('16px KaTeX_Main'),
+                    mathFont: document.fonts.check('16px KaTeX_Math'),
+                    bubbleClientWidth: bubble.clientWidth,
+                    bubbleScrollWidth: bubble.scrollWidth,
+                    longDisplayClientWidth: longDisplay ? longDisplay.clientWidth : 0,
+                    longDisplayScrollWidth: longDisplay ? longDisplay.scrollWidth : 0,
+                    longOverflowX: longStyle.overflowX || '',
+                    longMaxWidth: longStyle.maxWidth || '',
+                    shortDisplayAlign: displays[0] ? getComputedStyle(displays[0]).textAlign : '',
+                    themeColors,
+                    externalResources,
+                    ruleClipped: clipPath !== '' && clipPath !== 'none',
+                  };
+                  view.dispose();
+                  bubble.remove();
+                  return res;
+                })()"""
+            )
+            assert isinstance(result, dict), result
+            assert result["katexBeforeMath"] == 0, result
+            assert result["katexCount"] >= 9, result
+            assert result["displayCount"] == 3, result
+            assert result["ruleClipped"] is True, result
+            assert result["errorCount"] == 1, result
+            assert "公式语法错误" in result["errorText"], result
+            assert result["currencyKept"] is True, result
+            assert result["codeKept"] is True, result
+            assert result["katexModuleLoads"] == 1, result
+            assert result["cssLoaded"] is True, result
+            assert result["mainFont"] is True, result
+            assert result["mathFont"] is True, result
+            assert any(str(u).endswith(".woff2") for u in result["fontUrls"]), result
+            assert result["bubbleScrollWidth"] <= result["bubbleClientWidth"] + 1, result
+            assert result["longDisplayScrollWidth"] > result["longDisplayClientWidth"], result
+            assert result["longOverflowX"] == "auto", result
+            assert result["shortDisplayAlign"] == "center", result
+            assert result["themeColors"]["amber"]["katexColor"] != result["themeColors"]["paper"]["katexColor"], result
+            assert result["externalResources"] == [], result
+    finally:
+        server.should_exit = True
+        _kill_proc_tree(proc)
+        await asyncio.wait_for(serve_task, timeout=5)
+        await ledger.close()
