@@ -11,7 +11,9 @@ a ``MemoryLease`` released in ``finally`` by exit, timeout, cancel, or kill.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import sys
 import threading
 from collections import deque
 from collections.abc import Callable
@@ -25,7 +27,12 @@ DEFAULT_DESKTOP_RESERVE_MB = 4096.0
 DEFAULT_TASK_QUOTA_MB = 1536.0
 DEFAULT_PRESSURE_FREE_PCT = 5.0
 DEFAULT_ADMISSION_TIMEOUT_S = 120.0
+# Fail-safe cap used while the host memory probe is still warming up or when
+# it is unavailable by design (Windows): at most one default task at a time.
+DEFAULT_CONSERVATIVE_BUDGET_MB = 2048.0
 _PRESSURE_POLL_SECONDS = 1.0
+
+logger = logging.getLogger(__name__)
 
 
 class MemoryAdmissionError(RuntimeError):
@@ -86,10 +93,14 @@ def admission_timeout_s() -> float:
 
 
 def main_process_rss_mb() -> float:
-    """Resident memory of this harness process from the shared table."""
-    table = _proc.process_table()
-    entry = table.by_pid.get(os.getpid())
-    return entry.rss_kib / 1024.0 if entry is not None else 0.0
+    """Resident memory of this harness process without blocking on a scan."""
+    try:
+        import resource
+    except ImportError:  # Windows: no resource module, no probe cost
+        return 0.0
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+    return float(usage.ru_maxrss) / divisor
 
 
 @dataclass
@@ -164,6 +175,8 @@ class MemoryGate:
         self._waiters: deque[_Waiter] = deque()
         self._reserved_mb = 0.0
         self._paused = False
+        self._probe_failed = False
+        self._probe_generation = 0
         self._pressure_killed: set[str] = set()
         self._total_mb_probe = total_mb_probe
         self._monitor_interval_s = monitor_interval_s
@@ -173,7 +186,8 @@ class MemoryGate:
     # ---- host probes -------------------------------------------------
 
     def _system_memory(self) -> _proc.SystemMemorySnapshot | None:
-        return _proc.system_memory_snapshot()
+        """Non-blocking cached host memory sample (sampler warms in background)."""
+        return _proc.cached_system_memory()
 
     def available_pct(self) -> float | None:
         memory = self._system_memory()
@@ -193,9 +207,20 @@ class MemoryGate:
             return None
         return max(0.0, total - desktop_reserve_mb() - main_process_rss_mb())
 
+    def probe_failed(self) -> bool:
+        """True when host memory probing is failing on a platform that has it."""
+        if self._total_mb_probe is not None or os.name == "nt":
+            return False
+        if self._probe_failed:
+            return True
+        return _proc.memory_probe_state() == "failed"
+
     def under_pressure(self) -> bool:
         pct = self.available_pct()
-        return pct is not None and pct < pressure_free_pct()
+        if pct is None:
+            # Fail closed: unreadable host memory pauses new admissions.
+            return self.probe_failed()
+        return pct < pressure_free_pct()
 
     def snapshot(self) -> GateSnapshot:
         with self._lock:
@@ -224,6 +249,7 @@ class MemoryGate:
         wait_timeout = (
             admission_timeout_s() if wait_seconds is None else wait_seconds
         )
+        _proc.warm_process_sampler()
         self._ensure_monitor()
         with self._lock:
             if holder_id in self._holders:
@@ -325,7 +351,8 @@ class MemoryGate:
             return False
         budget = self.usable_budget_mb()
         if budget is None:
-            return True
+            # Conservative fail-safe cap instead of an unbounded allowance.
+            budget = DEFAULT_CONSERVATIVE_BUDGET_MB
         return self._reserved_mb + request_mb <= budget
 
     def _dispatch_locked(self) -> None:
@@ -370,16 +397,18 @@ class MemoryGate:
             reserved = self._reserved_mb
             queued = len(self._waiters)
             paused = self._paused
-        under = paused or (
-            pct is not None and pct < pressure_free_pct()
-        )
-        reason = (
-            "system memory pressure"
-            if under
-            else "global memory budget exhausted"
-        )
+        probe_failed = self.probe_failed()
+        pressure = pct is not None and pct < pressure_free_pct()
+        if probe_failed or (paused and pct is None):
+            reason = "host memory probe unavailable"
+        elif pressure or paused:
+            reason = "system memory pressure"
+        else:
+            reason = "global memory budget exhausted"
         budget_text = (
-            "unbounded" if budget is None else f"{budget:g} MB"
+            f"{budget:g} MB"
+            if budget is not None
+            else f"conservative {DEFAULT_CONSERVATIVE_BUDGET_MB:g} MB"
         )
         return (
             f"memory admission denied for {holder_id}: {reason}; "
@@ -423,7 +452,23 @@ class MemoryGate:
 
     def check_pressure_once(self) -> str | None:
         """Pause admission and kill the largest tree under memory pressure."""
-        if not self.under_pressure():
+        pct = self.available_pct()
+        if pct is None:
+            if self.probe_failed():
+                with self._lock:
+                    if not self._probe_failed:
+                        logger.warning(
+                            "Host memory probe failed; memory admission is "
+                            "fail-closed (paused) until readings recover"
+                        )
+                    self._probe_failed = True
+                    self._paused = True
+            else:
+                _proc.warm_process_sampler()
+            return None
+        with self._lock:
+            self._probe_failed = False
+        if pct >= pressure_free_pct():
             with self._lock:
                 was_paused = self._paused
                 self._paused = False

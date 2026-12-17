@@ -25,7 +25,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 _OUTPUT_READ_CHUNK_BYTES = 8192
 _POST_KILL_WAIT_SECONDS = 2.0
@@ -522,6 +522,7 @@ class ProcessTableSampler:
         self._cond = threading.Condition()
         self._table: ProcessTable | None = None
         self._memory: SystemMemorySnapshot | None = None
+        self._memory_failed = False
         self._scan_started_at = 0.0
         self._pending_request_at: float | None = None
         self._burst_until = 0.0
@@ -557,9 +558,29 @@ class ProcessTableSampler:
         with self._cond:
             self._ensure_thread_locked()
             self._burst_until = max(
-                self._burst_until, time.monotonic() + self.burst_window_s
+                self._burst_until,
+                time.monotonic() + self.burst_window_s,
             )
             self._cond.notify_all()
+
+    def cached_memory(self) -> SystemMemorySnapshot | None:
+        """Last published host memory sample without blocking on a scan."""
+        with self._cond:
+            return self._memory
+
+    def memory_probe_state(self) -> Literal["pending", "ok", "failed"]:
+        """Whether the last completed scan produced a host memory sample."""
+        with self._cond:
+            if self._memory is not None:
+                return "ok"
+            if self._memory_failed:
+                return "failed"
+            return "pending"
+
+    def warm(self) -> None:
+        """Start the sampler thread without waiting for its first scan."""
+        with self._cond:
+            self._ensure_thread_locked()
 
     def table_sync(self, *, fresh: bool = False) -> ProcessTable:
         with self._cond:
@@ -649,6 +670,7 @@ class ProcessTableSampler:
             with self._cond:
                 self._table = table
                 self._memory = memory
+                self._memory_failed = memory is None
                 self._scan_started_at = scan_started_at
                 ready = [
                     w
@@ -733,6 +755,35 @@ def system_memory_snapshot() -> SystemMemorySnapshot | None:
     if os.name == "nt":
         return None
     return _process_sampler().memory()
+
+
+def cached_system_memory() -> SystemMemorySnapshot | None:
+    """Non-blocking host memory read (None until the first scan lands)."""
+    if os.name == "nt":
+        return None
+    with _SAMPLER_LOCK:
+        sampler = _SAMPLER
+    if sampler is None:
+        return None
+    return sampler.cached_memory()
+
+
+def memory_probe_state() -> Literal["pending", "ok", "failed"]:
+    """Sampler host-memory probe status: pending, ok, or failed."""
+    if os.name == "nt":
+        return "failed"
+    with _SAMPLER_LOCK:
+        sampler = _SAMPLER
+    if sampler is None:
+        return "pending"
+    return sampler.memory_probe_state()
+
+
+def warm_process_sampler() -> None:
+    """Ensure the shared sampler thread is running (never blocks)."""
+    if os.name == "nt":
+        return
+    _process_sampler().warm()
 
 
 def _leader_lstart_tokens(pgid: int) -> set[str]:
@@ -846,9 +897,14 @@ async def track_descendant_pgids(
 ) -> AsyncIterator[dict[int, str]]:
     """Record descendant PGIDs (incl. setsid escapees) from the shared table.
 
-    The first snapshot is taken immediately on entry (no warmup delay) so an
-    escapee that reparents to PID 1 within milliseconds is still observed
-    while its PPID link exists; later polls only read the shared snapshot.
+    The first snapshot is taken immediately on entry (no warmup delay) and
+    the shared sampler then bursts at a bounded global cadence, so an escapee
+    is observed whenever its PPID link survives at least one scan. Residual
+    boundary: a middle process that forks a ``setsid`` child and exits before
+    any snapshot enumerates the table leaves the child reparented to PID 1,
+    which no portable kernel API here can attribute (macOS rejects
+    ``NOTE_TRACK`` with ENOTSUP; Linux child-subreaper would not say which
+    job owns the orphan). Later polls only read the shared snapshot.
     """
     tracked: dict[int, str] = {}
     if os.name == "nt":
@@ -1080,15 +1136,26 @@ async def _drive_process(
             stdout_spill_path=out_cap.spill_path,
             stderr_spill_path=err_cap.spill_path,
         )
-    except BaseException:
-        await _kill_and_reap(proc, comm, tracked_pgids)
-        raise
     finally:
+        # Failure paths are killed + reaped once by run_bounded_process so a
+        # cancelled cleanup can never issue a duplicate killpg.
         for task in (cancel_task, abort_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+
+
+async def _await_uninterruptible(task: asyncio.Task[Any]) -> None:
+    """Wait for a cleanup task even if the caller keeps being cancelled."""
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:  # noqa: BLE001
+            logger.warning("Process cleanup failed", exc_info=True)
+            return
 
 
 async def run_bounded_process(
@@ -1134,8 +1201,10 @@ async def run_bounded_process(
     )
     abort = _MemoryAbort(asyncio.Event()) if watch_memory else None
     result: BoundedProcessResult | None = None
+    tracked: dict[int, str] = {}
     try:
-        async with track_descendant_pgids(proc, on_pgids) as tracked:
+        async with track_descendant_pgids(proc, on_pgids) as live_tracked:
+            tracked = live_tracked
             if abort is not None and memory_lease is not None:
                 _bind_lease(
                     memory_lease,
@@ -1167,6 +1236,15 @@ async def run_bounded_process(
                     with suppress(asyncio.CancelledError):
                         await watch
         return result
+    except BaseException:
+        # Cancellation or failure anywhere after spawn (including the first
+        # snapshot await and the output collectors) must still kill + reap the
+        # whole tree and leave no dangling asyncio tasks.
+        cleanup = asyncio.create_task(
+            _kill_and_reap(proc, comm, tracked)
+        )
+        await _await_uninterruptible(cleanup)
+        raise
     finally:
         if on_finish is not None:
             await on_finish(result)

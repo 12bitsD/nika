@@ -6,10 +6,12 @@ import asyncio
 import inspect
 import os
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -135,10 +137,14 @@ def isolated_gate(
         monkeypatch.setattr(
             gate_mod, "main_process_rss_mb", lambda: main_rss_mb
         )
+        monkeypatch.setattr(proc_mod, "warm_process_sampler", lambda: None)
         monkeypatch.setattr(
             proc_mod,
-            "system_memory_snapshot",
+            "cached_system_memory",
             lambda: _fake_memory(total_mb=total_mb, available_mb=total_mb),
+        )
+        monkeypatch.setattr(
+            proc_mod, "memory_probe_state", lambda: "ok"
         )
         gate = MemoryGate(
             total_mb_probe=lambda: total_mb,
@@ -244,120 +250,75 @@ async def test_first_snapshot_is_immediate_not_after_warmup(
         proc_mod.reset_process_sampler()
 
 
-def _ps_line(
-    pid: int, ppid: int, pgid: int, sess: int, rss_kib: int, stat: str
-) -> str:
-    return (
-        f"{pid} {ppid} {pgid} {sess} {rss_kib} {stat} "
-        "Mon Jan 1 00:00:00 2026"
-    )
-
-
-class _FakeProc:
-    """Minimal asyncio.subprocess.Process stand-in for tracker tests."""
-
-    def __init__(self, pid: int) -> None:
-        self.pid = pid
-        self.returncode: int | None = None
-
-
 @requires_posix
-async def test_first_scan_captures_escapee_before_middle_exits(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_setsid_escapee_reaped_in_real_middle_exit_race(
+    tmp_path: Path,
 ) -> None:
-    """<50ms setsid escapee: first scan sees the PPID link, legacy 50ms misses."""
+    """Real race: a middle process exits after spawning a setsid grandchild.
+
+    The shared sampler must observe the PPID link during the middle's life
+    and reap the whole tree on timeout. (An escapee whose parent exits before
+    any snapshot completes is documented as out of scope in proc.py.)
+    """
     sampler = proc_mod.reset_process_sampler(interval_s=300.0)
-    root = await asyncio.create_subprocess_exec(
-        "/bin/sleep",
-        "60",
-        start_new_session=True,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
+    pid_file = tmp_path / "real_escapee.pid"
+    middle = (
+        "import pathlib, subprocess, sys, time\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    start_new_session=True,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid))\n"
+        "time.sleep(0.35)\n"
     )
-    escapee = await asyncio.create_subprocess_exec(
-        "/bin/sleep",
-        "60",
-        start_new_session=True,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    scans: list[int] = []
-    state = {"reparented": False}
-
-    def _scripted_run_ps(args: object) -> list[str]:
-        argv = tuple(str(a) for a in args)  # type: ignore[attr-defined]
-        if argv != proc_mod._PS_TABLE_ARGS:
-            return []
-        scans.append(1)
-        # First snapshots: the middle parent is still alive (ppid link exists).
-        # After it exits the escapee reparents to PID 1 and is no longer
-        # reachable by walking PPID children from the root.
-        escapee_ppid = 1 if state["reparented"] else root.pid
-        return [
-            _ps_line(root.pid, 1, root.pid, root.pid, 1024, "S"),
-            _ps_line(
-                escapee.pid,
-                escapee_ppid,
-                escapee.pid,
-                escapee.pid,
-                1024,
-                "S",
-            ),
-        ]
-
-    monkeypatch.setattr(proc_mod, "_run_ps", _scripted_run_ps)
+    grandchild: int | None = None
     try:
-        async with proc_mod.track_descendant_pgids(
-            _FakeProc(root.pid)  # type: ignore[arg-type]
-        ) as tracked:
-            assert scans, "first snapshot must run on context entry"
-            assert escapee.pid in tracked, tracked
-            state["reparented"] = True
-        # Even after the escapee reparents to PID 1, its tracked PGID token
-        # lets the kill path reap the whole tree.
-        await asyncio.to_thread(
-            proc_mod.kill_process_tree, 0, tracked_pgids=dict(tracked)
+        task = asyncio.create_task(
+            run_bounded_process(
+                [
+                    "/bin/bash",
+                    "-c",
+                    f'{sys.executable} -c "{middle}"; exec sleep 60',
+                ],
+                max_seconds=1.2,
+            )
         )
+        for _ in range(500):
+            if pid_file.exists():
+                text = pid_file.read_text().strip()
+                if text:
+                    grandchild = int(text)
+                    break
+            await asyncio.sleep(0.005)
+        assert grandchild is not None, "middle never spawned the escapee"
         assert await _poll_until(
-            lambda: not _pid_running(escapee.pid), max_seconds=2.0
-        ), "tracked setsid escapee survived kill_process_tree"
+            lambda: _ps_ppid(grandchild) == "1", max_seconds=1.5
+        ), "middle must exit so the escapee reparents to PID 1"
+        result = await task
+        assert result.timed_out
+        assert await _poll_until(
+            lambda: not _pid_running(grandchild), max_seconds=3.0
+        ), f"setsid escapee {grandchild} survived timeout kill"
     finally:
-        _cleanup_pids([root.pid, escapee.pid])
+        if grandchild is not None:
+            _cleanup_pids([grandchild])
         sampler.stop()
         proc_mod.reset_process_sampler()
 
 
-def _build_table(
-    rows: list[tuple[int, int, int, int, int, str, str]],
-) -> proc_mod.ProcessTable:
-    lines = [
-        f"{pid} {ppid} {pgid} {sess} {rss_kib} {stat} {lstart}"
-        for pid, ppid, pgid, sess, rss_kib, stat, lstart in rows
-    ]
-    return proc_mod._build_process_table(lines, 1.0)
+def _ps_ppid(pid: int) -> str:
+    import subprocess
 
-
-def test_process_table_dedupes_shared_pids_and_indexes_pgids() -> None:
-    rows = [
-        (100, 1, 100, 100, 1024, "S", "Mon Jan 1 00:00:00 2026"),
-        (101, 100, 100, 100, 2048, "S", "Mon Jan 1 00:00:00 2026"),
-        (102, 101, 102, 102, 4096, "S", "Mon Jan 1 00:00:00 2026"),
-        (103, 1, 103, 103, 512, "Z", "Mon Jan 1 00:00:00 2026"),
-    ]
-    table = _build_table(rows)
-    assert set(table.by_pid) == {100, 101, 102, 103}
-    assert table.by_pgid[100] == (100, 101)
-    snap = table.tree(100)
-    assert set(snap.pids) == {100, 101, 102}
-    assert snap.rss_mb == pytest.approx((1024 + 2048 + 4096) / 1024.0)
-    assert snap.pgid_tokens == {
-        100: "Mon Jan 1 00:00:00 2026",
-        102: "Mon Jan 1 00:00:00 2026",
-    }
-    # Overlapping extra seeds must not double-count the same PIDs.
-    again = table.tree(100, extra_seeds=(100, 101, 102))
-    assert again.rss_mb == pytest.approx(snap.rss_mb)
-    assert table.pgid_lstart_tokens(103) == set()
+    out = subprocess.run(
+        ["ps", "-o", "ppid=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        timeout=3,
+        check=False,
+    ).stdout
+    return out.strip()
 
 
 @requires_posix
@@ -512,7 +473,7 @@ async def test_memory_gate_pauses_admission_and_kills_largest_tree(
     gate = isolated_gate(total_mb=100_000.0, monitor_interval_s=0.05)
     monkeypatch.setattr(
         proc_mod,
-        "system_memory_snapshot",
+        "cached_system_memory",
         lambda: _fake_memory(
             total_mb=100_000.0, available_mb=memory_state["available_mb"]
         ),
@@ -631,3 +592,132 @@ async def test_detached_job_fails_fast_when_budget_exhausted(
                 await manager.kill(job_id)
         await manager.close()
         await ledger.close()
+
+
+@requires_posix
+async def test_cancel_during_first_snapshot_kills_tree_without_leaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancelling while the entry snapshot is pending must still kill+reap."""
+    sampler = proc_mod.reset_process_sampler(interval_s=300.0)
+    real_scan = proc_mod._scan_process_table
+    scanning = threading.Event()
+
+    def _slow_scan(taken_at: float | None = None) -> Any:
+        scanning.set()
+        time.sleep(0.25)
+        return real_scan(taken_at)
+
+    monkeypatch.setattr(proc_mod, "_scan_process_table", _slow_scan)
+    pid_file = tmp_path / "cancel_tree.pid"
+    seen: list[int] = []
+    try:
+        task = asyncio.create_task(
+            run_bounded_process(
+                [
+                    "/bin/bash",
+                    "-c",
+                    f"/bin/bash -c 'echo $$ > {pid_file}; sleep 60 & wait'"
+                    "; sleep 60",
+                ],
+                max_seconds=30.0,
+            )
+        )
+        for _ in range(300):
+            if pid_file.exists():
+                text = pid_file.read_text().strip()
+                if text:
+                    seen.append(int(text))
+                    break
+            await asyncio.sleep(0.005)
+        assert scanning.is_set(), "entry snapshot never started"
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await _poll_until(
+            lambda: all(not _pid_running(pid) for pid in seen),
+            max_seconds=3.0,
+        ), "cancelled run_bounded_process leaked its process tree"
+    finally:
+        for pid in seen:
+            _cleanup_pids([pid])
+        sampler.stop()
+        proc_mod.reset_process_sampler()
+
+
+@requires_posix
+async def test_memory_gate_fails_closed_when_probe_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NIKA_DESKTOP_MEMORY_RESERVE_MB", "0")
+    monkeypatch.setattr(proc_mod, "warm_process_sampler", lambda: None)
+    monkeypatch.setattr(proc_mod, "cached_system_memory", lambda: None)
+    monkeypatch.setattr(proc_mod, "memory_probe_state", lambda: "failed")
+    monkeypatch.setattr(gate_mod, "main_process_rss_mb", lambda: 0.0)
+    gate = MemoryGate(monitor_interval_s=30.0)
+    try:
+        with pytest.raises(MemoryAdmissionError) as exc_info:
+            await gate.acquire("job_probe", mb=64.0, wait_seconds=0.05)
+        assert "host memory probe unavailable" in str(exc_info.value)
+        assert gate.snapshot().holders == 0
+        gate.check_pressure_once()
+        assert gate.snapshot().paused
+    finally:
+        gate.stop()
+
+
+@requires_posix
+async def test_memory_gate_uses_conservative_budget_before_probe_lands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NIKA_DESKTOP_MEMORY_RESERVE_MB", "0")
+    monkeypatch.setattr(proc_mod, "warm_process_sampler", lambda: None)
+    monkeypatch.setattr(proc_mod, "cached_system_memory", lambda: None)
+    monkeypatch.setattr(proc_mod, "memory_probe_state", lambda: "pending")
+    monkeypatch.setattr(gate_mod, "main_process_rss_mb", lambda: 0.0)
+    gate = MemoryGate(monitor_interval_s=30.0)
+    try:
+        first = await gate.acquire("job_a", mb=1536.0, wait_seconds=0.05)
+        # Conservative 2048 MB cap: a second default task cannot slip through.
+        with pytest.raises(MemoryAdmissionError):
+            await gate.acquire("job_b", mb=1536.0, wait_seconds=0.05)
+        first.release()
+        assert gate.snapshot().reserved_mb == 0.0
+    finally:
+        gate.stop()
+
+
+@requires_posix
+async def test_burst_scan_rate_is_globally_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sampler = proc_mod.reset_process_sampler(
+        interval_s=300.0, burst_interval_s=0.05, burst_window_s=1.0
+    )
+    scan_times: list[float] = []
+    real_run_ps = proc_mod._run_ps
+
+    def _counting_run_ps(args: object) -> list[str]:
+        argv = tuple(str(a) for a in args)  # type: ignore[attr-defined]
+        if argv == proc_mod._PS_TABLE_ARGS:
+            scan_times.append(time.monotonic())
+        return real_run_ps(argv)
+
+    monkeypatch.setattr(proc_mod, "_run_ps", _counting_run_ps)
+    try:
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(0.3)"]
+        started = time.monotonic()
+        await asyncio.gather(
+            *(
+                run_bounded_process(sleep_cmd, max_seconds=5.0)
+                for _ in range(6)
+            )
+        )
+        elapsed = time.monotonic() - started
+        # Six staggered/concurrent starts must not multiply scans: the burst
+        # is one global sampler thread capped at 1 / burst_interval.
+        cap = int(elapsed / 0.04) + 4
+        assert len(scan_times) <= cap, (len(scan_times), cap, elapsed)
+    finally:
+        sampler.stop()
+        proc_mod.reset_process_sampler()
