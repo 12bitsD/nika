@@ -1217,7 +1217,9 @@ export class ThreadNavigator {
       preserveScroll: true,
       historicalOnly: true,
       prepend: true,
-      epoch: data.epoch || '',
+      epoch: data.epoch || feed.historyMeta?.epoch || '',
+      latestSeq:
+        Number(data.latest_seq) || Number(feed.historyMeta?.latestSeq) || 0,
     });
     if (snap) {
       scroller.restoreAnchor(snap);
@@ -1268,16 +1270,27 @@ export class ThreadNavigator {
           && !retired
         );
         const latestSeq = Number(data.latest_seq) || 0;
-        const feedEpoch = feed?.historyMeta?.epoch || '';
+        const prevMeta = feed?.historyMeta || {};
+        const prevHistSeq = Number(prevMeta.latestSeq) || 0;
+        const feedEpoch = prevMeta.epoch || '';
+        const sameEpoch = Boolean(
+          prevHistSeq > 0 && (!data?.epoch ? !feedEpoch : data.epoch === feedEpoch),
+        );
         const epochSwitched = Boolean(
           data?.epoch && feedEpoch && data.epoch !== feedEpoch,
         );
-        // Server event log reset/rewind (fresh DB with a new epoch and lower
-        // cursor, or same-DB rollback below the pre-request cursor): reset the
-        // SSE cursor and do a clean full reload instead of in-place backfill.
+        let maxTurnSeq = 0;
+        for (const t of data.turns || []) {
+          const ls = Number(t?.last_seq) || 0;
+          if (ls > maxTurnSeq) maxTurnSeq = ls;
+        }
+        // True server log rewind (never use global threadSeq, which can be
+        // polluted by other threads' activity cursor or lead a lagging snapshot
+        // during normal streaming): compare snapshot-to-snapshot cursors.
+        const knownCursor = Math.max(prevSessionSeq, session.lastSeq);
         const rewound = !retired && (
-          (epochSwitched && latestSeq < Math.max(prevSessionSeq, session.lastSeq))
-          || (baseSeq > 0 && latestSeq < baseSeq)
+          (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
+          || (epochSwitched && latestSeq < knownCursor && maxTurnSeq < knownCursor)
         );
         if (rewound) {
           session.lastSeq = latestSeq;

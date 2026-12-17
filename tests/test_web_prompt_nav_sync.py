@@ -2316,3 +2316,291 @@ process.stdout.write(JSON.stringify({
     assert out["ghostAfter"] is False
     assert out["keptIngress"] is True
     assert out["seqAfter"] == 600
+
+
+def test_global_cursor_or_sse_ahead_of_snapshot_does_not_trigger_rewind_reset() -> (
+    None
+):
+    """R4-1a: threadStore.threadSeq polluted by global activity cursor (e.g. 5000
+    from another thread), or live SSE slightly ahead of /history (120 vs 115),
+    must NEVER trigger feed.reset() / full reload during streaming."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  epoch: 'E1',
+  latest_seq: 230,
+  activity_seq: 230,
+  turns: [{ ...HIST.turns[0], status: 'running', first_seq: 220, last_seq: 230 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+// Pollute global store cursor (e.g. activity snapshot from busier threads).
+threadStore.applyGlobalSnapshot({ epoch: 'E1', cursor: 5000, tasks: [] });
+// Live SSE streams up to 250 while a /history snapshot at 240 is in flight.
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({ data: JSON.stringify({ seq: 250, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, delta: '正在流式输出' } }) });
+const viewBefore = w.feed.turns.get('task_ingress_main');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  epoch: 'E1',
+  latest_seq: 240,
+  activity_seq: 240,
+  turns: [{ ...HIST.turns[0], status: 'running', first_seq: 220, last_seq: 240 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  sameViewObject: w.feed.turns.get('task_ingress_main') === viewBefore,
+  domReady: w.feed.domReady,
+  textKept: w.feed.turns.get('task_ingress_main').composeText().includes('正在流式输出'),
+}));
+"""
+    )
+    assert out["sameViewObject"] is True
+    assert out["domReady"] is True
+    assert out["textKept"] is True
+
+
+def test_same_epoch_rewind_detected_from_previous_history_cursor() -> None:
+    """R4-1b: even when threadStore.threadSeq is 0 (no live SSE yet), a same-epoch
+    /history cursor regressing below the previous /history snapshot cursor
+    (800 -> 600 after rollback) must trigger a clean full reload."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  epoch: 'E1',
+  latest_seq: 800,
+  turns: [
+    HIST.turns[0],
+    { ...HIST.turns[0], task_id: 'ghost_t80', prompt: 'T80 幽灵', created_at: '2026-12-16T16:49:00+00:00', first_seq: 790, last_seq: 800 },
+  ],
+  events: [],
+});
+await p0;
+await settle();
+// Force threadSeq to 0 to simulate cold store without SSE watermark.
+threadStore.entries.get(TK).lastSseSeq = 0;
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  epoch: 'E1',
+  latest_seq: 600,
+  turns: [HIST.turns[0]],
+  events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  ghostRemoved: !w.feed.turns.has('ghost_t80'),
+  keptIngress: w.feed.turns.has('task_ingress_main'),
+}));
+"""
+    )
+    assert out["ghostRemoved"] is True
+    assert out["keptIngress"] is True
+
+
+def test_missed_delta_step_and_steer_backfill_without_duplicate_replay() -> None:
+    """R4-2a/2b: missed text_delta / step / steered while offline are backfilled
+    by background /history, and a SECOND background /history must not duplicate
+    err-box, sys-line, steer lines, or interrupted text on any view."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  latest_seq: 210,
+  turns: [
+    { ...HIST.turns[0], status: 'running', last_seq: 205 },
+    { ...HIST.turns[1], status: 'failed', last_seq: 208 },
+  ],
+  agents: [{ ...HIST.agents[0], status: 'running' }, { ...HIST.agents[1], status: 'failed' }, HIST.agents[2]],
+  events: [
+    { seq: 208, thread_key: TK, kind: 'error', task_id: 'task_disp_tt', session_id: 'sess_tt_1', specialist: 'top_talent', payload: { error: '工具执行失败' } },
+  ],
+});
+await p0;
+await settle();
+const snap = {
+  ...HIST,
+  latest_seq: 240,
+  turns: [
+    { ...HIST.turns[0], status: 'running', last_seq: 230 },
+    { ...HIST.turns[1], status: 'failed', last_seq: 208 },
+  ],
+  agents: [{ ...HIST.agents[0], status: 'running' }, { ...HIST.agents[1], status: 'failed' }, HIST.agents[2]],
+  events: [
+    { seq: 208, thread_key: TK, kind: 'error', task_id: 'task_disp_tt', session_id: 'sess_tt_1', specialist: 'top_talent', payload: { error: '工具执行失败' } },
+    { seq: 220, thread_key: TK, kind: 'step', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 2, status: 'running', channel: 'tool_call', name: 'bash' } },
+    { seq: 225, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 3, delta: '断线期间的增量文本' } },
+    { seq: 230, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: '断线期间的插话' } },
+  ],
+};
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve(snap);
+await p1;
+await settle();
+const p2 = w.nav.reloadCurrent();
+w.pendingHist[2].resolve(snap);
+await p2;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+const d = w.feed.turns.get('task_disp_tt');
+process.stdout.write(JSON.stringify({
+  hasDelta: u.composeText().includes('断线期间的增量文本'),
+  steerCount: u.userInputs.filter((i) => i.isSteer && i.text === '断线期间的插话').length,
+  errBoxCount: d.root.querySelectorAll('.err-box').length,
+  hasStep: u.steps.byNum.has(2),
+}));
+"""
+    )
+    assert out["hasDelta"] is True
+    assert out["steerCount"] == 1
+    assert out["errBoxCount"] == 1
+    assert out["hasStep"] is True
+
+
+def test_cross_step_compacted_delta_strips_rendered_prefix_on_replay() -> None:
+    """R4-2c: /history compacts cross-step deltas into {step:2, delta:'Hello\\n\\nWorld'}
+    while the view already rendered step 1 ('Hello'). Replay must strip the
+    rendered prefix instead of duplicating 'Hello'."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 212, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, delta: 'Hello' },
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 220,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 214 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 214, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 2, delta: 'Hello\\n\\nWorld' } },
+  ],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  text: w.feed.turns.get('task_ingress_main').composeText(),
+}));
+"""
+    )
+    assert out["text"].replace("\r\n", "\n") == "Hello\n\nWorld"
+
+
+def test_reconcile_steer_echo_claims_optimistic_steer_without_duplicate() -> None:
+    """R4-2d: a locally rendered optimistic steer line must be claimed (not
+    duplicated) when reconcileHistory replays its state_sync:'steered' echo."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const runningTurn = { ...HIST.turns[0], status: 'running', last_seq: 150 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, turns: [runningTurn], events: [], agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)] });
+await p0;
+await settle();
+w.feed.appendUserMessage('乐观插话内容', 'task_ingress_main', { isSteer: true, specialist: 'main' });
+w.feed.reconcileHistory({
+  ...HIST,
+  latest_seq: 260,
+  turns: [runningTurn],
+  events: [
+    { seq: 255, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: '乐观插话内容' } },
+  ],
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 260,
+  turns: [runningTurn],
+  events: [
+    { seq: 255, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: '乐观插话内容' } },
+  ],
+});
+await p1;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  steerLines: u.userInputs.filter((i) => i.isSteer && i.text === '乐观插话内容').length,
+}));
+"""
+    )
+    assert out["steerLines"] == 1
+
+
+def test_stale_running_snapshot_does_not_override_live_need_decision_phase() -> (
+    None
+):
+    """R4-3: snapshot row says T1=running(last_seq=110), but live SSE already
+    delivered need_decision(seq=115) before loadTurns runs. T1 must not be put
+    back into activeTasks."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  latest_seq: 105,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 105 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+});
+await p0;
+await settle();
+const p1 = w.nav.reloadCurrent();
+const nd = { seq: 315, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'ap_lag', text: '等待拍板' } };
+threadStore.applySseEvent(TK, nd);
+w.feed.applyEvent(nd);
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 310,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 310 }],
+  events: [],
+  agents: [{ ...HIST.agents[0], status: 'need_decision' }, ...HIST.agents.slice(1)],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  active: w.feed.activeTasks.has('task_ingress_main'),
+  waiting: w.feed.waitingTasks.has('task_ingress_main'),
+  approval: w.feed.turns.get('task_ingress_main').approval?.id || null,
+}));
+"""
+    )
+    assert out["active"] is False
+    assert out["waiting"] is True
+    assert out["approval"] == "ap_lag"

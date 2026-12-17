@@ -979,6 +979,12 @@ export class FeedView {
     const prevBackfillOpen = this.backfillOpen;
     const prevPreKeys = this._preHistoryKeys;
     const prevApprovalSig = this._approvalSig;
+    // Per-view watermark captured before replay starts (local to this replay;
+    // zero persistent instance fields).
+    const preSeqs = new Map();
+    for (const v of new Set(this.turns.values())) {
+      preSeqs.set(v, Number(v.lastSeq) || 0);
+    }
     this._preHistoryKeys = new Set(this.turns.keys());
     this.replaying = true;
     this.historicalOnly = historicalOnly;
@@ -1005,7 +1011,7 @@ export class FeedView {
         (a, b) => (Number(a?.seq) || 0) - (Number(b?.seq) || 0),
       );
       for (const ev of sortedEvents) {
-        this.applyEvent(ev);
+        this.applyEvent(ev, preSeqs);
       }
       if (historicalOnly) {
         // Group folded/resumed task rows by their shared TurnView so a done
@@ -1377,6 +1383,10 @@ export class FeedView {
     const turns = Array.isArray(data.turns) ? data.turns : [];
     const events = Array.isArray(data.events) ? data.events : [];
     const keepPagination = this.hasEarlierThanSnapshot(turns);
+    const preSeqs = new Map();
+    for (const v of new Set(this.turns.values())) {
+      preSeqs.set(v, Number(v.lastSeq) || 0);
+    }
     const pinned = this.scroller.pinned;
     const snap = pinned ? null : this.scroller.captureAnchor?.();
     this._preHistoryKeys = new Set(this.turns.keys());
@@ -1474,20 +1484,22 @@ export class FeedView {
         const view = this.turns.get(id);
         const seq = Number(ev.seq) || 0;
         const isTerm = Boolean(terminalEventStatus(ev));
-        if (ev.kind === 'need_decision' && view) {
-          const apId = ev.payload?.approval_id || id || 'default';
-          if (
-            view.approval?.id === apId
-            || (!view.terminal && this.hasLocalDecision(view, id))
-          ) {
-            if (seq > (view.lastSeq || 0)) this.placeTurn(view, ev.seq);
-            continue;
-          }
-        }
-        if (view?.terminal && !(isTerm && seq > (view.lastSeq || 0))) {
+        const preSeq = view ? (preSeqs.get(view) ?? 0) : 0;
+        if (view && preSeqs.has(view) && seq > 0 && seq <= preSeq) {
           continue;
         }
-        if (view && !isTerm && seq && seq <= (view.lastSeq || 0)) {
+        if (
+          ev.kind === 'need_decision'
+          && view
+          && !view.terminal
+          && (
+            view.approval?.id === (ev.payload?.approval_id || id || 'default')
+            || this.hasLocalDecision(view, id)
+          )
+        ) {
+          continue;
+        }
+        if (view?.terminal && !isTerm && ev.kind !== 'need_decision') {
           continue;
         }
         if (ev.kind === 'text_delta' && view && !view.isHistorical) {
@@ -2042,11 +2054,13 @@ export class FeedView {
         view.markSettled();
         continue;
       }
-      // Never re-activate/re-open a turn that live SSE already settled or
-      // decided while this history page was in flight (or a stale row).
+      // Never re-activate/re-open a turn from a stale snapshot row when live
+      // SSE already moved past turn.last_seq (e.g. into approval or terminal).
+      const snapSeq = Number(turn.last_seq) || 0;
       if (
         !view
         || view.terminal
+        || (this.historicalOnly && snapSeq > 0 && (view.lastSeq || 0) > snapSeq)
         || (turn.status === 'need_decision' && this.hasLocalDecision(view, turn.task_id))
         || (this.historicalOnly && this.isStaleSnapshotTurn(turn))
       ) {
@@ -2151,7 +2165,7 @@ export class FeedView {
     this.applyFilter();
   }
 
-  applyEvent(ev) {
+  applyEvent(ev, preSeqs = null) {
     const ctx = ev.payload?.context;
     if (ctx && !this.replaying && this.hooks.onContext) {
       const isSync = ev.kind === 'state_sync';
@@ -2192,62 +2206,42 @@ export class FeedView {
         });
       }
     }
-    const prevViewSeq = Number(existing?.lastSeq) || 0;
-    if (existing) {
-      this.placeTurn(existing, ev.seq);
-    }
-    if (
-      this.historicalOnly
-      && existing
-      && !existing.isHistorical
-      && this._preHistoryKeys?.has(key)
-    ) {
-      const syncState = ev.payload?.state || '';
+    // Unified replay invariant (replaces per-kind allowlists): a view that
+    // existed before replay started only applies events strictly newer than its
+    // pre-replay watermark (so missed deltas/steps/steers/lifecycle events all
+    // backfill, and already-applied events never duplicate). task_started is
+    // always allowed for idempotent shell prompt hydration.
+    if (this.replaying && preSeqs && existing && preSeqs.has(existing)) {
       const evSeq = Number(ev.seq) || 0;
-      // Snapshot events replay in seq order without pre-advancing lastSeq:
-      // strictly newer events apply, older ones never regress the view, and an
-      // equal-seq approval already on screen is idempotent.
-      const olderThanView = Boolean(evSeq && prevViewSeq && evSeq < prevViewSeq);
-      const newerThanView = Boolean(!evSeq || !prevViewSeq || evSeq > prevViewSeq);
-      const decided = this.hasLocalDecision(existing, key);
-      const approvalId = ev.payload?.approval_id || id || 'default';
-      if (ev.kind === 'task_started') {
-        // Fall through to onTaskStarted for idempotent prompt hydration.
-      } else if (
-        ev.kind === 'need_decision'
-        && !existing.terminal
-        && !decided
-        && !olderThanView
-        && (newerThanView || existing.approval?.id !== approvalId)
-      ) {
-        // Establish approval (including a second approval after a replayed
-        // decided event cleared the first one); steered turns qualify too.
-      } else if (
-        this.backfillOpen
-        && !existing.terminal
-        && !olderThanView
-        && (
-          ev.kind === 'final'
-          || ev.kind === 'error'
-          || ev.kind === 'agent_report'
-          || (
-            ev.kind === 'state_sync'
-            && (
-              syncState === 'decided'
-              || syncState === 'resumed'
-              || syncState === 'blocked'
-              || TERMINAL_SYNC_STATES.has(syncState)
-            )
-          )
-        )
-      ) {
-        // Full-window refresh converges open (including folded/resumed) turns
-        // through missed decided/terminal transitions in seq order.
-      } else if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
-        // Thread-level specialist switch has no per-turn state to regress.
-      } else if (id) {
+      const preSeq = preSeqs.get(existing) || 0;
+      if (evSeq > 0 && evSeq <= preSeq && ev.kind !== 'task_started') {
+        this.placeTurn(existing, ev.seq);
         return;
       }
+      if (
+        existing.terminal
+        && ev.kind !== 'final'
+        && ev.kind !== 'error'
+        && ev.kind !== 'need_decision'
+        && !terminalEventStatus(ev)
+      ) {
+        this.placeTurn(existing, ev.seq);
+        return;
+      }
+      // Older prepend pages (loadEarlier) hydrate shells but never overwrite
+      // an already-live view's body/lifecycle from an overlapping stale window.
+      if (
+        this.historicalOnly
+        && !this.backfillOpen
+        && !existing.isHistorical
+        && ev.kind !== 'task_started'
+      ) {
+        this.placeTurn(existing, ev.seq);
+        return;
+      }
+    }
+    if (existing) {
+      this.placeTurn(existing, ev.seq);
     }
     const liveBoard = this.board;
     if (this.historicalOnly) {
@@ -2759,10 +2753,25 @@ export class FeedView {
     }
     this.consumeTaskResumeActivity(ev.task_id);
     const step = Number(ev.payload?.step) || 0;
+    let delta = ev.payload?.delta;
+    // /history compacts deltas across steps into one event stamped with the
+    // last delta's seq: strip any prefix already rendered from an earlier step.
+    if (this.replaying && delta && view._rawText && step !== view._lastStep) {
+      if (view._rawText.startsWith(delta)) {
+        return;
+      }
+      if (delta.startsWith(view._rawText)) {
+        // ingestDelta inserts the step boundary '\n\n' when crossing steps.
+        delta = delta.slice(view._rawText.length).replace(/^\r?\n\r?\n/, '');
+        if (!delta) {
+          return;
+        }
+      }
+    }
     if (Number.isFinite(ev.payload?.ttft_ms)) {
       view.recordTtft(step, ev.payload.ttft_ms);
     }
-    if (view.ingestDelta(ev.payload?.delta, step) !== 'stream') {
+    if (view.ingestDelta(delta, step) !== 'stream') {
       return;
     }
     view.steps.clearWaiting();
@@ -3195,6 +3204,10 @@ export class FeedView {
       return false;
     }
     const view = this.turns.get(id);
+    // Claim a locally rendered optimistic steer line so replay never duplicates it.
+    if (this.replaying && view && !view.claimSteerLine(p.text, true)) {
+      return true;
+    }
     if (view?.approval) {
       this.clearApproval(id);
       this.waitingTasks.delete(id);
