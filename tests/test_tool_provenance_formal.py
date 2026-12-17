@@ -1767,13 +1767,16 @@ async def test_rejected_steps_cold_surface_partial_alignment_differential(
         expected_blocks = 3 - int(rej_turn > 0) + len(boot) // 2
         asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
         assert len(asst_pos) == expected_blocks, sid
-        if op_mode == "with_op" and rej_turn != 2:
-            t2_pos = next(
-                i
-                for i, m in enumerate(out)
-                if any(c.operation_id == "op_2_1_0" for c in m.tool_calls)
-            )
-            want = "ok" if t2_fate != "lost" else INTERRUPTED_TOOL_RESULT
-            assert out[t2_pos + 1].content == want, sid
+        event_pos = asst_pos[len(boot) // 2 :]
+        t2_want = "ok" if t2_fate != "lost" else INTERRUPTED_TOOL_RESULT
+        want_by_rej = {
+            0: ["done", t2_want, "done"],
+            1: [t2_want, "done"],
+            2: ["done", "done"],
+            3: ["done", t2_want],
+        }
+        assert [out[pos + 1].content for pos in event_pos] == want_by_rej[
+            rej_turn
+        ], sid
         reg.evict(sid)
     assert cases == 36

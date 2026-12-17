@@ -77,8 +77,8 @@ class _ResultEntry(NamedTuple):
 class _CallStep(NamedTuple):
     seq: int
     origin: tuple[int, int]
-    # (call_id, name, operation_id) per call_idx
-    calls: tuple[tuple[str, str, str], ...]
+    # (call_id, name, operation_id, args_head64) per call_idx
+    calls: tuple[tuple[str, str, str, str], ...]
 
 
 def _header_event_id(content: str) -> str:
@@ -156,6 +156,84 @@ class _Alignment(NamedTuple):
     ord_override: dict[int, int] | None = None
 
 
+def _attempt_weight(step: _CallStep, result_owners: set[int]) -> int:
+    has_op = any(c[2] for c in step.calls)
+    owns_result = step.seq in result_owners
+    return 10 + (100 if owns_result else 0) + (1000 if has_op else 0)
+
+
+def _alignment_scores(
+    attempts: Sequence[_CallStep],
+    blocks: Sequence[int],
+    messages: Sequence[Message],
+    start: int,
+    result_owners: set[int],
+) -> list[list[int]]:
+    n = len(attempts)
+    m = len(blocks) - start
+    scores = [[0] * (m + 1) for _ in range(n + 1)]
+    for i, step in enumerate(attempts, start=1):
+        row, prev = scores[i], scores[i - 1]
+        weight = _attempt_weight(step, result_owners)
+        for j in range(1, m + 1):
+            best = prev[j] if prev[j] >= row[j - 1] else row[j - 1]
+            if _SessionToolIndex._attempt_matches(
+                messages[blocks[start + j - 1]].tool_calls, step
+            ):
+                best = max(best, prev[j - 1] + weight)
+            row[j] = best
+    return scores
+
+
+def _trace_alignment(
+    scores: list[list[int]],
+    attempts: Sequence[_CallStep],
+    blocks: Sequence[int],
+    messages: Sequence[Message],
+    start: int,
+    result_owners: set[int],
+) -> dict[int, int]:
+    ord_map: dict[int, int] = {}
+    i, j = len(attempts), len(blocks) - start
+    while i > 0 and j > 0:
+        step = attempts[i - 1]
+        matched = _SessionToolIndex._attempt_matches(
+            messages[blocks[start + j - 1]].tool_calls, step
+        )
+        if matched and scores[i][j] == scores[i - 1][j - 1] + _attempt_weight(
+            step, result_owners
+        ):
+            ord_map[step.seq] = start + j - 1
+            i -= 1
+            j -= 1
+        elif scores[i - 1][j] >= scores[i][j - 1]:
+            i -= 1
+        else:
+            j -= 1
+    return ord_map
+
+
+def _weighted_block_alignment(
+    attempts: Sequence[_CallStep],
+    blocks: Sequence[int],
+    messages: Sequence[Message],
+    start: int,
+    result_owners: set[int],
+) -> dict[int, int]:
+    """Align attempts to projected blocks, preferring op/result-owning steps.
+
+    When a lossy surface omits TOOL_BATCH_REJECTED, ProjectionState strips the
+    rejected step's tool_calls. Weighted LCS avoids assigning a healthy
+    result-owning attempt to a bootstrap or another turn's block.
+    """
+    if not attempts or len(blocks) <= start:
+        return {}
+    scores = _alignment_scores(attempts, blocks, messages, start, result_owners)
+    return _trace_alignment(
+        scores, attempts, blocks, messages, start, result_owners
+    )
+
+
 class _SessionToolIndex:
     """Ordered tool-result provenance for one session's current surface."""
 
@@ -187,6 +265,16 @@ class _SessionToolIndex:
             self._attempts = [s for s in self._attempts if s.origin != origin]
             self._rebuild_attempts()
 
+    def absorb_rejections(self, events: Sequence[Event]) -> None:
+        """Self-heal when a richer snapshot reveals non-surface rejections."""
+        for e in events:
+            origin = (e.turn, e.step)
+            if (
+                e.event_type == EventType.TOOL_BATCH_REJECTED
+                and origin not in self._rejected
+            ):
+                self._drop_step(origin, e.seq)
+
     def _apply_epoch(self, e: Event) -> None:
         cut = _epoch_cut(e)
         self.results = [r for r in self.results if r.seq >= cut]
@@ -206,13 +294,13 @@ class _SessionToolIndex:
 
     @staticmethod
     def _take_call_slot(
-        calls: tuple[tuple[str, str, str], ...],
+        calls: tuple[tuple[str, str, str, str], ...],
         used: set[int],
         cid: str,
         name: str | None,
     ) -> int | None:
         fallback: int | None = None
-        for k, (step_cid, step_name, _op) in enumerate(calls):
+        for k, (step_cid, step_name, _op, _args) in enumerate(calls):
             if k in used or step_cid != cid:
                 continue
             if not name or step_name == name:
@@ -285,6 +373,7 @@ class _SessionToolIndex:
                     _clean_cid(str(c.get("call_id") or "")),
                     str(c.get("name") or ""),
                     str(c.get("operation_id") or ""),
+                    str(c.get("arguments") or "")[:64],
                 )
                 for c in calls
                 if isinstance(c, Mapping)
@@ -356,10 +445,24 @@ class _SessionToolIndex:
         self.last_seq = max(self.last_seq, high_water)
 
     @staticmethod
-    def _attempt_matches(calls: tuple[ToolCall, ...], step: _CallStep) -> bool:
+    def _call_matches(
+        tc: ToolCall, recorded: tuple[str, str, str, str]
+    ) -> bool:
+        cid, name, op, args = recorded
+        return (
+            (not op or tc.operation_id == op)
+            and (not cid or _clean_cid(tc.call_id) == cid)
+            and (not name or not tc.name or tc.name == name)
+            and (not args or (tc.arguments or "")[:64] == args)
+        )
+
+    @classmethod
+    def _attempt_matches(
+        cls, calls: tuple[ToolCall, ...], step: _CallStep
+    ) -> bool:
         return len(calls) == len(step.calls) and all(
-            (not op or tc.operation_id == op) and (not cid or tc.call_id == cid)
-            for tc, (cid, _name, op) in zip(calls, step.calls, strict=True)
+            cls._call_matches(tc, recorded)
+            for tc, recorded in zip(calls, step.calls, strict=True)
         )
 
     @staticmethod
@@ -369,35 +472,68 @@ class _SessionToolIndex:
             end += 1
         return end
 
-    def _align_partial(
-        self, messages: Sequence[Message], blocks: list[int]
-    ) -> _Alignment:
-        """Align indexed attempts to projected blocks when counts differ.
+    @staticmethod
+    def _is_unindexed_example(
+        m: Message, tools: Sequence[Message], entries: Sequence[_ResultEntry]
+    ) -> bool:
+        k = len(m.tool_calls)
+        if (
+            not k
+            or len(tools) != k
+            or any(c.operation_id for c in m.tool_calls)
+        ):
+            return False
+        return all(
+            t.role == _ROLE_TOOL
+            and not any(_matches_event(t, e) for e in entries)
+            for t in tools
+        )
 
-        A cold surface snapshot may lack non-surface TOOL_BATCH_REJECTED
-        events whose tool_calls ProjectionState stripped. Align right-to-left
-        (leaving any bootstrap prefix unmatched on the left) so healthy op:
-        blocks keep exact provenance instead of disabling the whole index.
-        """
-        ord_map: dict[int, int] = {}
-        b = len(blocks) - 1
-        for step in reversed(self._attempts):
-            probe = b
-            while probe >= 0 and not self._attempt_matches(
-                messages[blocks[probe]].tool_calls, step
-            ):
-                probe -= 1
-            if probe < 0:
-                continue
-            ord_map[step.seq] = probe
-            b = probe - 1
-        prefix = min(ord_map.values()) if ord_map else len(blocks)
+    def _example_prefix_len(
+        self, messages: Sequence[Message], blocks: list[int]
+    ) -> int:
+        """Leading self-contained few-shot blocks matching no indexed entry."""
+        if not self.results:
+            return 0
+        count = 0
+        for pos in blocks:
+            m = messages[pos]
+            tools = messages[pos + 1 : pos + 1 + len(m.tool_calls)]
+            if not self._is_unindexed_example(m, tools, self.results):
+                break
+            count += 1
+        return count
+
+    def _prefix_matches_first_entry(
+        self, messages: Sequence[Message], blocks: list[int], end: int
+    ) -> bool:
+        """True when a would-be skipped prefix block owns the first entry."""
+        if not self.results:
+            return False
+        first = self.results[0]
+        for pos in blocks[:end]:
+            k = len(messages[pos].tool_calls)
+            for t in messages[pos + 1 : pos + 1 + k]:
+                if t.role == _ROLE_TOOL and _matches_event(t, first):
+                    return True
+        return False
+
+    def _fast_align(
+        self, messages: Sequence[Message], blocks: list[int], prefix: int
+    ) -> _Alignment | None:
+        if len(blocks) - prefix != len(self._attempts):
+            return None
+        if not all(
+            self._attempt_matches(messages[i].tool_calls, step)
+            for i, step in zip(blocks[prefix:], self._attempts, strict=True)
+        ):
+            return None
         prefix_end = (
             self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
             if prefix
             else 0
         )
-        return _Alignment(prefix, prefix_end, ord_map)
+        return _Alignment(prefix, prefix_end)
 
     def _align(self, messages: Sequence[Message]) -> _Alignment:
         attempts = self._attempts
@@ -413,18 +549,26 @@ class _SessionToolIndex:
                 else 0
             )
             return _Alignment(len(blocks), end)
-        prefix = max(0, len(blocks) - len(attempts))
-        if len(blocks) >= len(attempts) and all(
-            self._attempt_matches(messages[i].tool_calls, step)
-            for i, step in zip(blocks[prefix:], attempts, strict=True)
+        example_len = self._example_prefix_len(messages, blocks)
+        prefix = max(example_len, len(blocks) - len(attempts))
+        if prefix > example_len and self._prefix_matches_first_entry(
+            messages, blocks, prefix
         ):
-            prefix_end = (
-                self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
-                if prefix
-                else 0
-            )
-            return _Alignment(prefix, prefix_end)
-        return self._align_partial(messages, blocks)
+            prefix = example_len
+        fast = self._fast_align(messages, blocks, prefix)
+        if fast is not None:
+            return fast
+        result_owners = {r.owner_seq for r in self.results if r.owner_seq}
+        ord_map = _weighted_block_alignment(
+            attempts, blocks, messages, example_len, result_owners
+        )
+        prefix = min(ord_map.values()) if ord_map else len(blocks)
+        prefix_end = (
+            self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
+            if prefix
+            else 0
+        )
+        return _Alignment(prefix, prefix_end, ord_map)
 
     def _resolve_key(self, p: _ResultEntry, align: _Alignment) -> str:
         if p.owner_key:
@@ -439,6 +583,11 @@ class _SessionToolIndex:
             ord_n = align.prefix + inner if inner is not None else None
         if ord_n is not None and k >= 0:
             return f"coord:{ord_n}:{k}"
+        if p.owner_seq and p.owner_seq in self._ord_by_seq:
+            # The originating attempt is still live; only its ordinal is
+            # uncertain. Fall back to local pairing rather than dropping a
+            # real result as a compacted orphan.
+            return ""
         return f"raw:{turn}:{step}:{k}"
 
     def _owner_positions(self, align: _Alignment) -> dict[str, int]:
@@ -613,11 +762,13 @@ class ToolProvenanceRegistry:
         session_id: str,
         existing: _SessionToolIndex,
         guard: _LoadGuard,
+        events: Sequence[Event],
         gen: int,
         high_water: int | None,
     ) -> None:
-        # Keep the live index (which also saw non-surface rejections that a
-        # surface snapshot may omit) and apply only newer commits.
+        # Keep the live index and apply only newer commits, while absorbing any
+        # non-surface rejections revealed by a richer snapshot.
+        existing.absorb_rejections(events)
         delta = [e for e in guard.pending if e.seq > existing.last_seq]
         if delta:
             existing.feed(delta)
@@ -651,7 +802,9 @@ class ToolProvenanceRegistry:
             and existing is not None
             and existing.last_seq >= snapshot_seq
         ):
-            self._reuse_live_index(session_id, existing, guard, gen, high_water)
+            self._reuse_live_index(
+                session_id, existing, guard, events, gen, high_water
+            )
             return
         cut = _epoch_cut(epoch_ev) if epoch_ev is not None else 0
         base = _merge_inflight(events, guard.pending, cut)
@@ -1003,11 +1156,13 @@ class _Pairing:
 
     @staticmethod
     def _coord_compatible(m: Message, slot: _Slot) -> bool:
-        # Align with _take_call_slot: exact call_id (including both-empty
-        # legacy IDs), and matching tool name when the message carries one.
-        return _clean_cid(m.tool_call_id) == slot.raw_call_id and (
-            not m.name or m.name == slot.name
-        )
+        # Exact call_id (including both-empty legacy IDs); tool names may be
+        # case-normalized between streaming ToolCall and tool_result payloads.
+        if _clean_cid(m.tool_call_id) != slot.raw_call_id:
+            return False
+        if not m.name or not slot.name:
+            return True
+        return m.name.casefold() == slot.name.casefold()
 
     def _bind_provenance(self, provenance: dict[int, str]) -> set[int]:
         unslotted: set[int] = set()

@@ -3443,3 +3443,282 @@ def test_local_fallback_tolerates_tool_name_mismatch_on_unique_call_id() -> (
     assert out[asst_pos[0] + 1].content == "late r1"
     assert out[asst_pos[1] + 1].content == "sync r2"
     assert pair_with_provenance("", out, registry=reg) is out
+
+
+# 15. Round-12 review: no-op rejected/bootstrap coord alignment, case-normalized
+# tool names, and self-healing live index on richer snapshots.
+@pytest.mark.parametrize("boot_mode", ["no_boot", "boot"])
+async def test_noop_rejected_middle_turn_never_drops_healthy_results(
+    tmp_path: Path, boot_mode: str
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = f"s_noop_rej_mid_{boot_mode}"
+    mem_store = InMemoryEventStore()
+    store = ProvenanceEventStore(mem_store, reg)
+    evs: list[NewEvent] = []
+    for t, body in ((1, "R1"), (2, ""), (3, "R3")):
+        evs.append(
+            NewEvent(
+                EventType.USER_MESSAGE,
+                t,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": f"in_{t}",
+                    "message": {"role": "user", "content": f"q{t}"},
+                },
+            )
+        )
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                t,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": f'{{"p":"f{t}"}}',
+                            }
+                        ],
+                    },
+                },
+            )
+        )
+        if t == 2:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_BATCH_REJECTED,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"issues": [], "executed": False},
+                )
+            )
+        else:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "message": {
+                            "role": "tool",
+                            "content": body,
+                            "name": "read",
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": body},
+                    },
+                )
+            )
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    committed = await store.load_recovery(sid)
+    # Seed from a surface snapshot lacking the non-surface rejection.
+    reg.reset(sid).feed(
+        [e for e in committed if e.surface_op != SurfaceOp.NONE]
+    )
+    boot: tuple[Message, ...] = ()
+    if boot_mode == "boot":
+        boot = (
+            Message(
+                role="assistant",
+                tool_calls=(ToolCall("call_0", "read", '{"p":"f0"}'),),
+            ),
+            Message(
+                role="tool",
+                tool_call_id="call_0",
+                name="read",
+                content="few shot body",
+            ),
+        )
+    proj = ProjectionState(
+        session_id=sid,
+        config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+        tools=(),
+        turn=4,
+    )
+    proj.seed(committed)
+    msgs = proj.project(turn=4, step=1).request.messages
+    out = pair_with_provenance(sid, msgs, registry=reg)
+    _validate_all_protocols(out)
+    bodies = [m.content for m in out if m.role == "tool"]
+    want = (["few shot body"] if boot else []) + ["R1", "R3"]
+    assert bodies == want
+    assert pair_with_provenance(sid, out, registry=reg) is out
+
+
+async def test_noop_case_normalized_tool_name_keeps_adjacent_result(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_case_name"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    evs: list[NewEvent] = []
+    for t, call_name, res_name, body in (
+        (1, "Read", "read", "R1"),
+        (2, "read", "read", None),
+    ):
+        evs.append(
+            NewEvent(
+                EventType.USER_MESSAGE,
+                t,
+                1,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "input_id": f"in_{t}",
+                    "message": {"role": "user", "content": f"q{t}"},
+                },
+            )
+        )
+        evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                t,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": call_name,
+                                "arguments": "{}",
+                            }
+                        ],
+                    },
+                },
+            )
+        )
+        if body is not None:
+            evs.append(
+                NewEvent(
+                    EventType.TOOL_RESULT,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "call_id": "call_0",
+                        "message": {
+                            "role": "tool",
+                            "content": body,
+                            "name": res_name,
+                            "tool_call_id": "call_0",
+                        },
+                        "outcome": {"kind": "completed", "content": body},
+                    },
+                )
+            )
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    msgs = _project(sid, await store.load_surface(sid), turn=3)
+    out = pair_with_provenance(sid, msgs, registry=reg)
+    _validate_all_protocols(out)
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert out[asst_pos[0] + 1].content == "R1"
+    assert out[asst_pos[1] + 1].content == INTERRUPTED_TOOL_RESULT
+    assert pair_with_provenance(sid, out, registry=reg) is out
+
+
+async def test_live_index_self_heals_when_richer_snapshot_arrives(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_self_heal"
+    include_rejected = False
+
+    class _ToggleSurfaceStore(EventStoreWrapper):
+        async def load_surface(self, session_id: str) -> Any:
+            evs = await super().load_surface(session_id)
+            if include_rejected:
+                return evs
+            return tuple(e for e in evs if e.surface_op != SurfaceOp.NONE)
+
+    raw = _ToggleSurfaceStore(SQLiteEventStore(str(tmp_path / "heal.db")))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        evs = _seed_events([(1, [("call_0", "read", "op_1", None)])])[:-1]
+        evs.extend(
+            [
+                NewEvent(
+                    EventType.TOOL_BATCH_REJECTED,
+                    1,
+                    2,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"issues": [], "executed": False},
+                ),
+                NewEvent(
+                    EventType.USER_MESSAGE,
+                    1,
+                    3,
+                    surface_op=SurfaceOp.APPEND,
+                    payload={
+                        "message": {"role": "user", "content": "correct args"}
+                    },
+                ),
+            ]
+        )
+        await store.append(sid, ep, sq + 1, evs)
+        await store.load_surface(sid)
+        idx = reg.get(sid)
+        assert idx is not None and len(idx._attempts) == 1
+        prev_seq = idx.last_seq
+        include_rejected = True
+        await store.load_surface(sid)
+        idx_after = reg.get(sid)
+        assert idx_after is not None and idx_after.last_seq == prev_seq
+        assert idx_after._attempts == []
+        assert (1, 2) in idx_after._rejected
+    finally:
+        await store.close()
+
+
+async def test_extra_projected_attempt_block_never_skips_first_event_turn(
+    tmp_path: Path,
+) -> None:
+    """blocks > attempts (unindexed attempt 0) must not treat T1 as bootstrap."""
+    reg = ToolProvenanceRegistry()
+    sid = "s_extra_block"
+    store = ProvenanceEventStore(InMemoryEventStore(), reg)
+    evs: list[NewEvent] = _seed_events(
+        [
+            (1, [("call_0", "read", None, "R1")]),
+            (2, [("call_0", "read", None, None)]),
+        ]
+    )[:-1]
+    # Attempt 1 of T2 is a pure-text retry; T3 has its own result.
+    evs.append(
+        NewEvent(
+            EventType.ASSISTANT_MESSAGE,
+            2,
+            2,
+            attempt=1,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "plain reply"},
+            },
+        )
+    )
+    evs.extend(_seed_events([(3, [("call_0", "read", None, "R3")])]))
+    ep, sq, _ = await store.attach_writer(sid, force=True)
+    await store.append(sid, ep, sq + 1, evs)
+    msgs = _project(sid, await store.load_surface(sid), turn=4)
+    out = pair_with_provenance(sid, msgs, registry=reg)
+    _validate_all_protocols(out)
+    bodies = [m.content for m in out if m.role == "tool"]
+    assert bodies == ["R1", INTERRUPTED_TOOL_RESULT, "R3"]
+    assert pair_with_provenance(sid, out, registry=reg) is out
