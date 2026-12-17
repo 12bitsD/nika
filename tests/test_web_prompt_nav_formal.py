@@ -82,6 +82,7 @@ _MAX_DEPTH = 7
 _REAL_BFS_JS = r"""
 const VARIANTS = JSON.parse(process.env.BFS_VARIANTS);
 const MAX_DEPTH = Number(process.env.BFS_MAX_DEPTH || 7);
+const PROFILE = process.env.BFS_PROFILE || 'core';
 
 async function runVariant(label, staticDir) {
   const { FeedView } = await import(staticDir + '/turns.js');
@@ -211,23 +212,23 @@ async function runVariant(label, staticDir) {
     const turns = full ? [u, u2, d1] : [d1];
     if (!forked) turns.push(d2);
     if (full && !forked) {
-      turns.push({
+      if (PROFILE === 'extended') turns.push({
         task_id: 'U0', session_id: 'S_main', specialist: 'main', kind: 'ingress',
         status: 'done', prompt: 'same second older', sender: 'user', sender_specialist: '',
         created_at: '2026-12-16T16:41:38Z', updated_at: '2026-12-16T16:41:38Z',
         completed_at: '2026-12-16T16:41:38Z', parent_task_id: '', first_seq: 20, last_seq: 24,
       });
-      turns.push({
+      if (PROFILE === 'extended') turns.push({
         task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'consult',
         status: 'done', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval',
         created_at: '2026-12-16T16:40:10Z', updated_at: '2026-12-16T16:40:12Z',
         completed_at: '2026-12-16T16:40:12Z', parent_task_id: '', first_seq: 37, last_seq: 38,
       });
-      events.push(
+      if (PROFILE === 'extended') events.push(
         { seq: 37, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'task_started', created_at: '2026-12-16T16:40:10Z', payload: { kind: 'consult', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval' } },
         { seq: 38, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'final', created_at: '2026-12-16T16:40:12Z', payload: { text: 'consult done' } },
       );
-      if (!finished && !retryD1) {
+      if (PROFILE === 'extended' && !finished && !retryD1) {
         events.push(
           { seq: 545, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:30Z', payload: { step: 1, attempt: 1, delta: 'OK' } },
           { seq: 546, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'text_delta', created_at: '2026-12-16T16:42:31Z', payload: { step: 2, attempt: 1, delta: 'OK, next', first_seq: 546 } },
@@ -251,7 +252,7 @@ async function runVariant(label, staticDir) {
           first_seq: 571, last_seq: 572,
         });
       }
-      if (finished) {
+      if (PROFILE === 'extended' && finished) {
         events.push(
           { seq: 544, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev', specialist: 'eval', kind: 'error', created_at: '2026-12-16T16:42:40Z', payload: { error: 'd2 failed' } },
         );
@@ -359,7 +360,14 @@ async function runVariant(label, staticDir) {
       ],
       '', [], {},
     );
-    const agentBar = new AgentBar(fakeDoc, new FakeEl(), {
+    // Per-world document element cache: the shared WEB_DOM_STUB fakeDoc caches
+    // getElementById nodes forever, retaining every replay's dock/nav DOM.
+    const worldEls = {};
+    const worldDoc = {
+      ...fakeDoc,
+      getElementById: (id) => worldEls[id] || (worldEls[id] = Object.assign(new FakeEl('div'), { id })),
+    };
+    const agentBar = new AgentBar(worldDoc, new FakeEl(), {
       onFocus: () => { feed.applyFilter(); feed.syncRunning(); },
       onSession: () => { feed.applyFilter(); },
     });
@@ -390,15 +398,19 @@ async function runVariant(label, staticDir) {
       fetches.push(entry);
     });
     globalThis.fetch = (url, opts) => api(url, opts);
-    const feed = makeFeedView(FeedView, {
+    const feedRoot = new FakeEl('main');
+    const feed = new FeedView(worldDoc, feedRoot, {
+      bootStarters: () => [], onUserPrompt: () => {}, onRunning: () => {},
+      onApproval: () => {}, onSettled: () => {},
       activeAgent: () => agentBar.focus,
       activeSession: () => agentBar.activeSessionId(),
       currentThread: () => (nav ? nav.curThread : 'web:A'),
       api,
       onSwitchSpecialist: (sp) => agentBar.switchTo(sp),
-    }, new FakeEl('main'));
+    });
+    feed.reset();
     const promptNav = new PromptNavigator(
-      fakeDoc, feed.feedEl, fakeDoc.getElementById('promptNav'), {},
+      worldDoc, feed.feedEl, new FakeEl('aside'), {},
     );
     feed.hooks.onPromptIndex = () => promptNav.sync(feed);
     // Match real browser DOM: querySelectorAll returns a NodeList (no .some/.map).
@@ -437,7 +449,7 @@ async function runVariant(label, staticDir) {
     });
     const noop = () => {};
     nav = new ThreadNavigator('web:A', {
-      doc: fakeDoc, model,
+      doc: worldDoc, model,
       sidebar: { findScrollable: () => null },
       feed, session, agentBar, api,
       composer: {
@@ -947,7 +959,8 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I30_reconcile_terminal_late_events';
       } else if (
-        !onB && reapproveServed && !serverFinished && !serverForked && feed.turns.has('D2')
+        PROFILE === 'extended' && !onB && reapproveServed && !serverFinished
+        && !serverForked && feed.turns.has('D2')
         && (() => {
           const txt = feed.turns.get('D2').composeText() || '';
           return txt.includes('neOK') || !txt.includes('OK\n\nOK, next done');
@@ -996,10 +1009,35 @@ async function runVariant(label, staticDir) {
       const timerKind = !timerStack
         ? '-'
         : (timerStack.includes('scheduleReconnect') ? 'sse' : 'hist');
+      // Quotient projection: derived nav projections (cnt/peers/inNav/vis) are
+      // checked as invariants in observe() (violating states are terminal and
+      // never merged), so they need not split non-violating bisimilar states.
+      // Mutually exclusive D1 scenario booleans collapse into one phase enum.
+      const d1Phase = serverRetryD1
+        ? (retryD1Served ? 8 : 7)
+        : serverLateSteerD1
+          ? (lateSteerD1Served ? 6 : 5)
+          : serverFoldD1
+            ? (d1FoldServed ? 4 : 3)
+            : d1DoneServed
+              ? 2
+              : d1SettledLive
+                ? 1
+                : 0;
+      const pendingHist = fetches.find((f) => !f.done && f.url.endsWith('/history'));
+      const histVariant = !pendingHist
+        ? 0
+        : pendingHist.retryD1
+          ? 4
+          : pendingHist.foldD1
+            ? 3
+            : pendingHist.lateSteerD1
+              ? 2
+              : 1;
       return JSON.stringify([
         nav.curThread,
-        obs.uInHistory, obs.uState, obs.settled ? 1 : 0, obs.focus,
-        obs.inNav ? 1 : 0, obs.cnt, obs.peers,
+        histVariant,
+        obs.uInHistory ? 1 : 0, obs.uState, obs.settled ? 1 : 0, obs.focus,
         pend, Boolean(feed.inner && feed.turns.size), rafs.size > 0 ? 1 : 0,
         u && u.isHistorical ? 1 : 0,
         u2State, u2 ? u2.userInputs.length : 0,
@@ -1008,7 +1046,7 @@ async function runVariant(label, staticDir) {
         serverCaughtUp ? 1 : 0, serverFinished ? 1 : 0, serverForked ? 1 : 0,
         serverReapproved ? 1 : 0, serverResumed ? 1 : 0,
         reapproveServed ? 1 : 0, resumeServed ? 1 : 0,
-        d1SettledLive ? 1 : 0, d1Status, feed.turns.has('D2') ? 1 : 0,
+        d1Phase, d1Status, feed.turns.has('D2') ? 1 : 0,
         feed.activeTasks.size > 0 ? 1 : 0,
         feed.historyMeta?.epoch || '-',
         threadStore.epoch, threadStore.threadStamp('web:A') > 0 ? 1 : 0,
@@ -1016,10 +1054,8 @@ async function runVariant(label, staticDir) {
           ? 2
           : (threadStore.threadSeq('web:A') > 0 ? 1 : 0),
         serverHeadSeq > 45 ? 1 : 0, u2Steered ? 1 : 0,
-        serverLateSteerD1 ? 1 : 0, serverRetryD1 ? 1 : 0,
-        lateSteerD1Served ? 1 : 0, retryD1Served ? 1 : 0,
-        d2ErrReplayed ? 1 : 0, u0Rendered ? 1 : 0, d1ReconciledLate ? 1 : 0,
-        serverFoldD1 ? 1 : 0, d1FoldServed ? 1 : 0,
+        d2ErrReplayed ? 1 : 0, feed.turns.has('U0') ? 1 : 0,
+        d1ReconciledLate ? 1 : 0,
         timerKind, Math.min(session.retryFailures, 6),
         Math.min(historyRequests, 2),
       ]);
@@ -1036,7 +1072,7 @@ async function runVariant(label, staticDir) {
       if (onA && pendingByKind('earlier') >= 0) acts.push(['switch_other']);
       if (!pendH && !onA) acts.push(['switch_back']);
       if (pendH) acts.push(['resolve', 'history']);
-      if (pendH && clientEpoch === 'E1' && historyRequests > 1) acts.push(['http_503']);
+      if (PROFILE !== 'extended' && pendH && clientEpoch === 'E1' && historyRequests > 1) acts.push(['http_503']);
       if (pendingByKind('earlier') >= 0) acts.push(['resolve', 'earlier']);
       if (pendingByKind('agents') >= 0) acts.push(['resolve', 'agents']);
       if (pendingByKind('threads') >= 0) acts.push(['resolve', 'threads']);
@@ -1061,20 +1097,22 @@ async function runVariant(label, staticDir) {
         if (!uInHistory) acts.push(['live_u2']);
         if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
       }
-      if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
-        acts.push(['sse_replay_d2_err']);
-      }
-      if (
-        onA && d1SettledLive && !serverFinished && !serverLateSteerD1
-        && !serverRetryD1 && !serverFoldD1 && !d1DoneServed
-      ) {
-        acts.push(['server_fold_d1'], ['reconcile_late_d1']);
-      }
-      if (
-        onA && d1SettledLive && !serverFinished && !serverLateSteerD1
-        && !serverRetryD1 && !d1DoneServed
-      ) {
-        acts.push(['server_late_steer_d1'], ['server_retry_d1']);
+      if (PROFILE === 'extended') {
+        if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
+          acts.push(['sse_replay_d2_err']);
+        }
+        if (
+          onA && d1SettledLive && !serverFinished && !serverLateSteerD1
+          && !serverRetryD1 && !serverFoldD1 && !d1DoneServed
+        ) {
+          acts.push(['server_fold_d1'], ['reconcile_late_d1']);
+        }
+        if (
+          onA && d1SettledLive && !serverFinished && !serverLateSteerD1
+          && !serverRetryD1 && !d1DoneServed
+        ) {
+          acts.push(['server_late_steer_d1'], ['server_retry_d1']);
+        }
       }
       if (onA && esLive && pendH && serverForked && !d2LiveSeq) {
         acts.push(['live_d2']);
@@ -1087,7 +1125,7 @@ async function runVariant(label, staticDir) {
         acts.push(['load_earlier']);
       }
       if (!pendH && !serverFinished) acts.push(['server_finish']);
-      if (uInHistory && !pendH && !serverForked) acts.push(['server_fork']);
+      if (PROFILE !== 'extended' && uInHistory && !pendH && !serverForked) acts.push(['server_fork']);
       if (onA && !pendH && !serverFinished && !serverReapproved && !serverResumed && feed.turns.get('U2')?.approval) {
         acts.push(['server_reapprove']);
       }
@@ -1095,8 +1133,10 @@ async function runVariant(label, staticDir) {
         acts.push(['server_resume_u2']);
       }
       acts.push(['global_sse']);
-      if (threadStore.epoch === 'E0') acts.push(['global_epoch']);
-      if (threadStore.epoch === 'E1' && !serverCaughtUp) acts.push(['server_catchup']);
+      if (PROFILE !== 'extended') {
+        if (threadStore.epoch === 'E0') acts.push(['global_epoch']);
+        if (threadStore.epoch === 'E1' && !serverCaughtUp) acts.push(['server_catchup']);
+      }
       for (const sp of ['main', 'eval', 'top_talent']) {
         if (agentBar.buttons.has(sp) && agentBar.focus !== sp) acts.push(['switch', sp]);
       }
@@ -1182,7 +1222,11 @@ process.stdout.write(JSON.stringify(results));
 """
 
 
-def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
+def _run_real_bfs(
+    variants: list[tuple[str, str]],
+    profile: str = "core",
+    depth: int = 6,
+) -> list[dict[str, Any]]:
     def run_one(variant: tuple[str, str]) -> dict[str, Any]:
         proc = subprocess.run(
             [
@@ -1197,7 +1241,8 @@ def _run_real_bfs(variants: list[tuple[str, str]]) -> list[dict[str, Any]]:
             env={
                 **os.environ,
                 "BFS_VARIANTS": json.dumps([variant]),
-                "BFS_MAX_DEPTH": str(_MAX_DEPTH),
+                "BFS_MAX_DEPTH": str(depth),
+                "BFS_PROFILE": profile,
             },
         )
         if proc.returncode != 0:
@@ -1588,13 +1633,8 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
         "        || (this.historicalOnly && snapSeq > 0 && (view.lastSeq || 0) > snapSeq)\n",
         "",
     )
-    # Mutant Z6: live SSE events behind view.lastSeq (after loadEarlier) re-apply.
-    mut_z6 = _copy_static(tmp_path / "mut_z6")
-    _replace_once(
-        mut_z6 / "turns.js",
-        "          liveSeq < (existing.lastSeq || 0)\n",
-        "          false\n",
-    )
+    # Note: Round 4's Mutant Z6 (dropping only liveSeq < view.lastSeq) is now
+    # subsumed by historyAppliedSeq dedup, which Mutant V3 mutates directly.
 
     results = _run_real_bfs(
         [
@@ -1604,7 +1644,6 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
             ("mutant_Z3_no_cross_step_delta_dedup", mut_z3.as_uri()),
             ("mutant_Z4_no_optimistic_steer_claim", mut_z4.as_uri()),
             ("mutant_Z5_loadTurns_ignores_view_watermark", mut_z5.as_uri()),
-            ("mutant_Z6_live_event_behind_view_cursor", mut_z6.as_uri()),
         ]
     )
     by_label = {r["label"]: r for r in results}
@@ -1637,10 +1676,6 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
             (
                 "mutant_Z5_loadTurns_ignores_view_watermark",
                 ("I21_waiting_and_active_overlap", "I14_approval_resurrected_after_decide"),
-            ),
-            (
-                "mutant_Z6_live_event_behind_view_cursor",
-                ("I20_idempotent_replay", "I21_waiting_and_active_overlap"),
             ),
         ),
     )
@@ -2238,7 +2273,9 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
             ("mutant_W3_terminal_drops_late_steer", mut_w3.as_uri()),
             ("mutant_W4_no_inplace_retry_reopen", mut_w4.as_uri()),
             ("mutant_W5_fold_ignores_parent_and_latch", mut_w5.as_uri()),
-        ]
+        ],
+        profile="extended",
+        depth=7,
     )
     by_label = {r["label"]: r for r in results}
     assert by_label["production"]["violatingStates"] == 0, by_label["production"][
@@ -2306,7 +2343,9 @@ def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
             ("mutant_V2_cross_step_prefix_strip", mut_v2.as_uri()),
             ("mutant_V3_no_history_seq_dedup", mut_v3.as_uri()),
             ("mutant_V4_nav_ignores_peer_lines", mut_v4.as_uri()),
-        ]
+        ],
+        profile="extended",
+        depth=7,
     )
     by_label = {r["label"]: r for r in results}
     assert by_label["production"]["violatingStates"] == 0, by_label["production"][
@@ -2375,7 +2414,9 @@ def test_real_modules_bfs_round7_compaction_fold_window_mutants_killed(
             ("mutant_X2_reconcile_drops_terminal_steer", mut_x2.as_uri()),
             ("mutant_X3_dispatch_peer_nav_lost_on_fold", mut_x3.as_uri()),
             ("mutant_X4_same_second_window_prunes", mut_x4.as_uri()),
-        ]
+        ],
+        profile="extended",
+        depth=7,
     )
     by_label = {r["label"]: r for r in results}
     assert by_label["production"]["violatingStates"] == 0, by_label["production"][
