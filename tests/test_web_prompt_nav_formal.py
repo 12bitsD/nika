@@ -297,6 +297,7 @@ async function runVariant(label, staticDir) {
       );
     return {
       epoch: 'E0', activity_seq: 100, latest_seq: latest, last_read_seq: 0,
+      tailTurnIds: (full && foldD1 ? turns.filter((t) => !['U0', 'C1'].includes(t.task_id)) : turns).map((t) => t.task_id),
       has_more_turns: !full, total_turns: 42, execution_mode: 'normal',
       focus_specialist: 'main',
       thread: { thread_key: 'web:A', title: 'A', updated_at: '2026-12-16T16:42:20Z' },
@@ -345,6 +346,7 @@ async function runVariant(label, staticDir) {
     let d2DeltasServed = false;
     let d2OverlapSent = false;
     let perTurnRewindDone = false;
+    let d2Step3OkSent = false;
     let d1LiveSeq = 0;
     let d2LiveSeq = 0;
     let u2DecidedLive = false;
@@ -511,6 +513,7 @@ async function runVariant(label, staticDir) {
         paginationReachedStart = false;
         u0Rendered = false;
         d2OverlapSent = false;
+        d2Step3OkSent = false;
         d1FoldServed = false;
         d1ReconciledLate = false;
         retryD1Served = false;
@@ -580,6 +583,18 @@ async function runVariant(label, staticDir) {
           seq: base, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
           specialist: 'eval', kind: 'text_delta',
           payload: { step: 2, delta: ' next step!', first_seq: base - 2 },
+        });
+      } else if (type === 'sse_step3_ok_d2') {
+        d2Step3OkSent = true;
+        const base = (Number(feed.turns.get('D2')?.lastSeq) || 546) + 1;
+        feed.applyEvent({
+          seq: base, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
+          specialist: 'eval', kind: 'step', payload: { step: 3, attempt: 1, status: 'running' },
+        });
+        feed.applyEvent({
+          seq: base + 1, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
+          specialist: 'eval', kind: 'text_delta',
+          payload: { step: 3, attempt: 1, delta: 'next', first_seq: base - 1 },
         });
       } else if (type === 'epoch_per_turn_rewind') {
         perTurnRewindDone = true;
@@ -1009,6 +1024,11 @@ async function runVariant(label, staticDir) {
       ) {
         violation = 'I30_reconcile_terminal_late_events';
       } else if (
+        !onB && d2Step3OkSent && feed.turns.has('D2')
+        && !(feed.turns.get('D2').composeText() || '').endsWith('OK, next\n\nnext')
+      ) {
+        violation = 'I36_repeated_step_text_kept';
+      } else if (
         !onB && d2OverlapSent && !reapproveServed && (feed.turns.get('D2')?._rawText || '')
         && (() => {
           const txt = feed.turns.get('D2').composeText() || '';
@@ -1124,6 +1144,7 @@ async function runVariant(label, staticDir) {
         d2ErrReplayed ? 1 : 0, feed.turns.has('U0') ? 1 : 0,
         d1ReconciledLate ? 1 : 0,
         d2OverlapSent ? 1 : 0, perTurnRewindDone ? 1 : 0,
+        d2Step3OkSent ? 1 : 0,
         timerKind, Math.min(session.retryFailures, 6),
         Math.min(historyRequests, 2),
       ]);
@@ -1171,8 +1192,11 @@ async function runVariant(label, staticDir) {
         if (onA && uInHistory && threadStore.epoch === 'E0' && !perTurnRewindDone) {
           acts.push(['epoch_per_turn_rewind']);
         }
-        if (onA && d2DeltasServed && !serverReapproved && !serverFinished && !d2OverlapSent && (feed.turns.get('D2')?.composeText() || '').endsWith('OK, next')) {
+        if (onA && d2DeltasServed && !serverReapproved && !serverFinished && !d2OverlapSent && !d2Step3OkSent && (feed.turns.get('D2')?.composeText() || '').endsWith('OK, next')) {
           acts.push(['sse_overlap_d2']);
+        }
+        if (onA && d2DeltasServed && !serverReapproved && !serverFinished && !d2OverlapSent && !d2Step3OkSent && (feed.turns.get('D2')?.composeText() || '').endsWith('OK, next')) {
+          acts.push(['sse_step3_ok_d2']);
         }
         if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
           acts.push(['sse_replay_d2_err']);
@@ -1202,10 +1226,10 @@ async function runVariant(label, staticDir) {
       }
       if (!pendH && !serverFinished) acts.push(['server_finish']);
       if (PROFILE !== 'extended' && uInHistory && !pendH && !serverForked) acts.push(['server_fork']);
-      if (onA && !pendH && !serverFinished && !serverReapproved && !serverResumed && !d2OverlapSent && feed.turns.get('U2')?.approval) {
+      if (onA && !pendH && !serverFinished && !serverReapproved && !serverResumed && !d2OverlapSent && !d2Step3OkSent && feed.turns.get('U2')?.approval) {
         acts.push(['server_reapprove']);
       }
-      if (onA && !pendH && !serverResumed && !serverReapproved && feed.turns.get('U2')?.approval) {
+      if (onA && !pendH && !serverResumed && !serverReapproved && !d2Step3OkSent && !d2OverlapSent && feed.turns.get('U2')?.approval) {
         acts.push(['server_resume_u2']);
       }
       acts.push(['global_sse']);
@@ -2575,3 +2599,149 @@ def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
             ("mutant_Y4_ignore_per_turn_epoch_rewind", ("I35_per_turn_epoch_rewind_resets",)),
         ),
     )
+
+
+def test_real_modules_bfs_round9_overlap_window_fold_mutants_killed(
+    tmp_path: Path,
+) -> None:
+    # Mutant Z9a: partial-overlap dedup compares whole-turn _rawText (swallows
+    # repeated step text such as 'OK' at step 3).
+    mut_z9a = _copy_static(tmp_path / "mut_z9a")
+    _replace_once(
+        mut_z9a / "turns.js",
+        "          const renderedCandidates = [prefix, currentStepText].filter(Boolean);",
+        "          const renderedCandidates = [existing._rawText || prefix].filter(Boolean);",
+    )
+    # Mutant Z9b: ghost pruning ignores the fresh tail window ids (withEarlier
+    # prepended pages + pinned active rows shift the window start).
+    mut_z9b = _copy_static(tmp_path / "mut_z9b")
+    _replace_once(
+        mut_z9b / "turns.js",
+        "    if (tailTurnIds) {",
+        "    if (false) {",
+    )
+
+    results = _run_real_bfs(
+        [
+            ("production", STATIC_URI.rstrip("/")),
+            ("mutant_Z9a_wholeturn_overlap_swallow", mut_z9a.as_uri()),
+        ],
+        profile="extended",
+        depth=6,
+    )
+    by_label = {r["label"]: r for r in results}
+    assert by_label["production"]["violatingStates"] == 0, by_label["production"][
+        "shortestCounterexample"
+    ]
+    _assert_mutants_killed(
+        by_label,
+        (
+            ("mutant_Z9a_wholeturn_overlap_swallow", ("I36_repeated_step_text_kept",)),
+        ),
+    )
+
+    # Directed probe: sliding-window merged withEarlier snapshot must keep the
+    # tail-slid T21..T25 page (mutant ignoring tailTurnIds prunes them).
+    def run_sliding_window(static_dir: str) -> dict[str, Any]:
+        return cast(
+            dict[str, Any],
+            _run_node(
+                f"import {{ FeedView }} from '{static_dir}/turns.js';\n"
+                "const feed = makeFeedView(FeedView, { currentThread: () => 'web:A' });\n"
+                "const mk = (n) => ({\n"
+                "  task_id: 'T' + n, session_id: 'S_main', specialist: 'main', kind: 'ingress',\n"
+                "  status: 'done', prompt: 'p' + n, sender: 'user', sender_specialist: '',\n"
+                "  created_at: '2026-12-16T16:' + String(Math.floor(n / 2)).padStart(2, '0') + ':' + (n % 2 ? '30' : '00') + 'Z',\n"
+                "  updated_at: '2026-12-16T16:' + String(Math.floor(n / 2)).padStart(2, '0') + ':' + (n % 2 ? '30' : '00') + 'Z',\n"
+                "  first_seq: n * 10, last_seq: n * 10 + 5,\n"
+                "});\n"
+                "const early = []; for (let n = 1; n <= 25; n++) early.push(mk(n));\n"
+                "feed.applyHistory(early, [], { latestSeq: 255, hasMoreTurns: true });\n"
+                "const merged = []; for (let n = 1; n <= 20; n++) merged.push(mk(n));\n"
+                "for (let n = 26; n <= 65; n++) merged.push(mk(n));\n"
+                "const tailIds = []; for (let n = 26; n <= 65; n++) tailIds.push('T' + n);\n"
+                "feed.applyHistory(merged, [], { historicalOnly: true, backfillOpen: true, hasMoreTurns: true, latestSeq: 655, tailTurnIds: tailIds });\n"
+                "process.stdout.write(JSON.stringify({ keptT21: feed.turns.has('T21'), keptT25: feed.turns.has('T25'), keptT65: feed.turns.has('T65') }));\n"
+            ),
+        )
+
+    prod_sliding = run_sliding_window(STATIC_URI.rstrip("/"))
+    assert prod_sliding == {"keptT21": True, "keptT25": True, "keptT65": True}
+    mut_sliding = run_sliding_window(mut_z9b.as_uri().rstrip("/"))
+    assert mut_sliding["keptT21"] is False
+    # Directed mutant check: per-turn epoch rewind must compare max(last_seq)
+    # across all task_ids folded into a view (T1@20 + resumed T2@45).
+    mut_z9c = _copy_static(tmp_path / "mut_z9c")
+    _replace_once(
+        mut_z9c / "thread_nav.js",
+        "        const maxSeqByView = new Map();\n"
+        "        for (const t of data.turns || []) {\n"
+        "          const v = t?.task_id && feed?.turns?.get(t.task_id);\n"
+        "          const tSeq = Number(t?.last_seq) || 0;\n"
+        "          if (!v || tSeq <= 0) continue;\n"
+        "          maxSeqByView.set(v, Math.max(maxSeqByView.get(v) || 0, tSeq));\n"
+        "        }",
+        "        const maxSeqByView = new Map();\n"
+        "        for (const t of data.turns || []) {\n"
+        "          const v = t?.task_id && feed?.turns?.get(t.task_id);\n"
+        "          const tSeq = Number(t?.last_seq) || 0;\n"
+        "          if (!v || tSeq <= 0) continue;\n"
+        "          if (!maxSeqByView.has(v)) maxSeqByView.set(v, tSeq);\n"
+        "        }",
+    )
+
+    def run_folded_epoch(static_dir: str) -> dict[str, Any]:
+        return cast(
+            dict[str, Any],
+            _run_node(
+                f"import {{ FeedView }} from '{static_dir}/turns.js';\n"
+                f"import {{ ThreadNavigator }} from '{static_dir}/thread_nav.js';\n"
+                f"import {{ ThreadSession }} from '{static_dir}/session.js';\n"
+                f"import {{ ThreadListModel }} from '{static_dir}/sidebar.js';\n"
+                f"import {{ threadStore }} from '{static_dir}/thread_store.js';\n"
+                "globalThis.history = { replaceState() {} };\n"
+                "globalThis.location = { hash: '' };\n"
+                "const TK = 'web:r9f';\n"
+                "const HIST = { epoch: 'E1', activity_seq: 45, latest_seq: 45, turns: [], events: [], agents: [], dispatch_tasks: [] };\n"
+                "const noop = () => {};\n"
+                "const timers = new Map(); let nextTid = 1;\n"
+                "globalThis.setTimeout = (fn, ms = 0) => { const id = nextTid++; timers.set(id, { fn, ms }); return id; };\n"
+                "globalThis.clearTimeout = (id) => { timers.delete(id); };\n"
+                "const pend = [];\n"
+                "const sources = [];\n"
+                "const feed = makeFeedView(FeedView, { currentThread: () => TK });\n"
+                "const model = new ThreadListModel();\n"
+                "model.setThreads([{ thread_key: TK, title: 'R', updated_at: '' }], '', [], {});\n"
+                "const session = new ThreadSession({\n"
+                "  fetchImpl: (url) => new Promise((resolve) => pend.push({ url, resolve })),\n"
+                "  eventSourceFactory: (url) => { const s = { url, close() {}, onopen() {} }; sources.push(s); return s; },\n"
+                "});\n"
+                "const api = async () => ({ ok: true, json: async () => ({ threads: [], groups: [] }) });\n"
+                "const nav = new ThreadNavigator(TK, {\n"
+                "  doc: fakeDoc, model, sidebar: { findScrollable: () => null }, feed, session, api, agentBar: null,\n"
+                "  composer: { activateThread: noop, focus: noop, drafts: { saved: new Map(), failed: new Map() } },\n"
+                "  palette: { isOpen: () => false, close: noop }, isMobile: () => false, setMobilePage: noop,\n"
+                "});\n"
+                "nav.syncTitlebar = noop; nav.renderLists = noop; nav.syncRunningUi = noop;\n"
+                "threadStore.reset();\n"
+                "threadStore.adoptEpoch('E1');\n"
+                "const t1 = { task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'done', prompt: 'first', sender: 'user', sender_specialist: '', created_at: '2026-12-16T16:00:00Z', first_seq: 15, last_seq: 20 };\n"
+                "const t2 = { task_id: 'T2', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'done', prompt: '[Decision from web: approve]', sender: 'user', sender_specialist: '', parent_task_id: 'T1', created_at: '2026-12-16T16:01:00Z', first_seq: 40, last_seq: 45 };\n"
+                "const p0 = nav.open(TK);\n"
+                "pend[0].resolve({ ok: true, json: async () => ({ ...HIST, epoch: 'E1', latest_seq: 45, turns: [t1, t2] }) });\n"
+                "await p0;\n"
+                "for (let i = 0; i < 6; i++) await Promise.resolve();\n"
+                "const view = feed.turns.get('T1');\n"
+                "threadStore.adoptEpoch('E2');\n"
+                "const p1 = nav.reloadCurrent();\n"
+                "pend[pend.length - 1].resolve({ ok: true, json: async () => ({ ...HIST, epoch: 'E2', latest_seq: 60, turns: [t1, t2] }) });\n"
+                "await p1;\n"
+                "for (let i = 0; i < 6; i++) await Promise.resolve();\n"
+                "process.stdout.write(JSON.stringify({ sameView: feed.turns.get('T1') === view, domReady: feed.domReady }));\n"
+            ),
+        )
+
+    prod_fold = run_folded_epoch(STATIC_URI.rstrip("/"))
+    assert prod_fold == {"sameView": True, "domReady": True}
+    mut_fold = run_folded_epoch(mut_z9c.as_uri().rstrip("/"))
+    assert mut_fold["sameView"] is False
