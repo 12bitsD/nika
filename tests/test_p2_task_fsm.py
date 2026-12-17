@@ -485,6 +485,7 @@ async def test_plan_entry_persists_snapshot_without_store_scan(
     storage = build_ledger_store(tmp_path / "plan.db")
     ledger, store = storage.ledger, storage.store
     try:
+        await ledger.set_thread_execution_mode("feishu:dm:oc_plan", "plan")
         t = await _new_task(ledger, "feishu:dm:oc_plan", "ev_plan")
         await ledger.mark_task_running(t.task_id)
         runtime = NikaToolRuntime()
@@ -984,7 +985,7 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
         ver = upgraded.ledger._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
-        assert SCHEMA_VERSION == 19 and ver == 19
+        assert SCHEMA_VERSION >= 19 and ver == SCHEMA_VERSION
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")

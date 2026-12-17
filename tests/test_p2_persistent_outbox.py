@@ -298,6 +298,8 @@ def _child_approval_window(home_str: str, mode: str) -> None:
         sched = NikaScheduler(deps)
         tk = f"feishu_dm:{mode}"
         invalidate_plan_cache(tk)
+        if is_plan:
+            await storage.ledger.set_thread_execution_mode(tk, "plan")
         await sched.ingest(
             IngressEnvelope(
                 f"ev_{mode}",
@@ -748,7 +750,7 @@ def test_v16_to_v17_migration_creates_outbox_and_peer_reply_idx(
                 ver = upgraded._conn.execute(
                     "PRAGMA user_version"
                 ).fetchone()[0]
-                assert SCHEMA_VERSION == 19 and ver == 19
+                assert SCHEMA_VERSION >= 19 and ver == SCHEMA_VERSION
                 names = {
                     r[0]
                     for r in upgraded._conn.execute(
@@ -931,6 +933,7 @@ async def test_submit_plan_emits_web_need_decision_once(
     storage = build_ledger_store(tmp_path / "plan_ev.db")
     ledger = storage.ledger
     try:
+        await ledger.set_thread_execution_mode("feishu_dm:plan_ev", "plan")
         dec = await ledger.accept_ingress(
             IngressEnvelope(
                 "ev_plan_ev", "feishu_dm", "feishu_dm:plan_ev", "plan", RT_CARD

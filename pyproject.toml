@@ -21,7 +21,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff", "mypy"]
+dev = [
+  "mypy>=1.13,<3",
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.24,<2",
+  "ruff>=0.8,<1",
+  "types-jsonschema>=4.23,<5",
+]
 semantic = ["fastembed>=0.4,<1"]
 
 [project.urls]
