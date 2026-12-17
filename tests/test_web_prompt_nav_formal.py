@@ -1158,8 +1158,8 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
     )
     _replace_once(
         mut_k / "turns.js",
-        "        this.backfillOpen\n        && !existing.terminal\n        && !olderThanView\n",
-        "        false\n        && !existing.terminal\n        && !olderThanView\n",
+        "        this.backfillOpen\n        && ACTIVE_STATUSES.has(turn.status)",
+        "        false\n        && ACTIVE_STATUSES.has(turn.status)",
     )
     # Mutant L: loadTurns re-activates turns already settled by live SSE.
     mut_l = _copy_static(tmp_path / "mut_l")
@@ -1167,8 +1167,7 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
         mut_l / "turns.js",
         "        !view\n"
         "        || view.terminal\n"
-        "        || (turn.status === 'need_decision' && this.hasLocalDecision(view, turn.task_id))\n"
-        "        || (this.historicalOnly && this.isStaleSnapshotTurn(turn))",
+        "        || (this.historicalOnly && snapSeq > 0 && (view.lastSeq || 0) > snapSeq)",
         "        !view",
     )
     # Mutant M: retry timer ignores stale epoch (SSE error / 503 drops revalidation).
@@ -1186,13 +1185,12 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
         "  pruneGhostTurns(turns, meta) {\n",
         "  pruneGhostTurns(turns, meta) {\n    return;\n",
     )
-    # Mutant O: steered turns (userInputs.length > 1) skip need_decision backfill.
+    # Mutant O: previously-prompted turns skip unshown need_decision backfill.
     mut_o = _copy_static(tmp_path / "mut_o")
     _replace_once(
         mut_o / "turns.js",
-        "        && !olderThanView\n        && (newerThanView || existing.approval?.id !== approvalId)",
-        "        && !olderThanView\n        && existing.userInputs.length <= 1\n"
-        "        && (newerThanView || existing.approval?.id !== approvalId)",
+        "        && !unshownApproval",
+        "        && !(unshownApproval && existing.userInputs.length === 0)",
     )
     # Mutant P: approval backfill ignores local decide & bumps approvalSeq on replay.
     mut_p = _copy_static(tmp_path / "mut_p")
@@ -1206,14 +1204,8 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
     )
     _replace_once(
         mut_p / "turns.js",
-        "        ev.kind === 'need_decision'\n"
-        "        && !existing.terminal\n"
-        "        && !decided\n"
-        "        && !olderThanView\n"
-        "        && (newerThanView || existing.approval?.id !== approvalId)",
-        "        ev.kind === 'need_decision'\n"
-        "        && !existing.terminal\n"
-        "        && !olderThanView",
+        "        && ev.kind !== 'task_started'\n        && !unshownApproval",
+        "        && ev.kind !== 'task_started'\n        && ev.kind !== 'need_decision'",
     )
     _replace_once(
         mut_p / "turns.js",
