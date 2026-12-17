@@ -35,9 +35,10 @@ _SEARCH_EVENT_TYPES = (
     "tool/result",
     "final/message",
 )
-_MAX_DOC_CHARS = 16_384
-_DOC_HEAD_CHARS = 12_288
-_DOC_TAIL_CHARS = 4_096
+_MAX_DOC_CHARS = 2_048
+_DOC_HEAD_CHARS = 1_536
+_DOC_TAIL_CHARS = 512
+_DOC_TRUNCATION_MARKER = "\n…[truncated]…\n"
 _SNIPPET_BUDGET = 236
 _ANSI_RE = re.compile(
     r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
@@ -125,16 +126,26 @@ def _strip_skills_header(content: str) -> str:
     return content
 
 
+def clip_doc_text(cleaned: str) -> tuple[str, int]:
+    """Bound already-cleaned doc text to the index cap (head+marker+tail).
+
+    Shared by the write path (`_prepare_doc_text`) and the offline pruner so
+    both produce byte-identical stored content and the same `truncated` flag.
+    """
+    if len(cleaned) <= _MAX_DOC_CHARS:
+        return cleaned, 0
+    tail = _DOC_TAIL_CHARS - len(_DOC_TRUNCATION_MARKER)
+    clipped = (
+        cleaned[:_DOC_HEAD_CHARS] + _DOC_TRUNCATION_MARKER + cleaned[-tail:]
+    )
+    return clipped, 1
+
+
 def _prepare_doc_text(raw: str) -> tuple[str, int]:
     cleaned = redact_secrets(clean_search_text(raw)).strip()
     if not cleaned:
         return "", 0
-    if len(cleaned) <= _MAX_DOC_CHARS:
-        return cleaned, 0
-    marker = "\n…[truncated]…\n"
-    tail = _DOC_TAIL_CHARS - len(marker)
-    clipped = cleaned[:_DOC_HEAD_CHARS] + marker + cleaned[-tail:]
-    return clipped, 1
+    return clip_doc_text(cleaned)
 
 
 def _strip_binary_blocks(value: Any, depth: int = 0) -> Any:
