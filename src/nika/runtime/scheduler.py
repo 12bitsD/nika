@@ -481,6 +481,8 @@ class NikaScheduler:
         self._register_orchestration_tools()
 
     def _kick_search_index(self) -> None:
+        if self._closing:
+            return
         existing = self._search_index_task
         if existing is not None and not existing.done():
             return
@@ -497,6 +499,8 @@ class NikaScheduler:
             logger.warning("Turn-end search indexing failed: %s", exc)
 
     def _kick_outbox_retry(self) -> None:
+        if self._closing:
+            return
         existing = self._outbox_retry_task
         if existing is not None and not existing.done():
             return
