@@ -245,6 +245,13 @@ async function runVariant(label, staticDir) {
         d1.status = 'done';
         d1.last_seq = 570;
         turns.push({
+          task_id: 'D4', session_id: 'S_tt', specialist: 'top_talent', kind: 'ingress',
+          status: 'running', prompt: '[Decision from web: orphan]', sender: 'user',
+          sender_specialist: '', parent_task_id: 'D_PARENT_MISSING',
+          created_at: '2026-12-16T16:43:32Z', updated_at: '2026-12-16T16:43:33Z',
+          first_seq: 573, last_seq: 574,
+        });
+        turns.push({
           task_id: 'D3', session_id: 'S_tt', specialist: 'top_talent', kind: 'ingress',
           status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
           sender_specialist: '', parent_task_id: 'D1',
@@ -335,6 +342,8 @@ async function runVariant(label, staticDir) {
     let serverFoldD1 = false;
     let d1FoldServed = false;
     let d2DeltasServed = false;
+    let d2OverlapSent = false;
+    let perTurnRewindDone = false;
     let d1LiveSeq = 0;
     let d2LiveSeq = 0;
     let u2DecidedLive = false;
@@ -499,6 +508,12 @@ async function runVariant(label, staticDir) {
         u2LiveApprovalSeq = -1;
         u2LiveDecisionSeen = false;
         paginationReachedStart = false;
+        u0Rendered = false;
+        d2OverlapSent = false;
+        d1FoldServed = false;
+        d1ReconciledLate = false;
+        retryD1Served = false;
+        lateSteerD1Served = false;
       };
       const sendLive = (seq, ev) => {
         serverHeadSeq = Math.max(serverHeadSeq, seq);
@@ -556,6 +571,32 @@ async function runVariant(label, staticDir) {
           turns: [{ task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'dispatch', status: 'done', prompt: 'task top_talent', first_seq: 30, last_seq: lateSeq }],
           events: [{ seq: lateSeq, thread_key: 'web:A', task_id: 'D1', session_id: 'S_tt', specialist: 'top_talent', kind: 'state_sync', payload: { state: 'steered', text: 'reconciled steer' } }],
         }, {});
+      } else if (type === 'sse_overlap_d2') {
+        d2OverlapSent = true;
+        const base = (Number(feed.turns.get('D2')?.lastSeq) || 546) + 1;
+        feed.applyEvent({
+          seq: base, thread_key: 'web:A', task_id: 'D2', session_id: 'S_ev',
+          specialist: 'eval', kind: 'text_delta',
+          payload: { step: 2, delta: ' next step!', first_seq: base - 2 },
+        });
+      } else if (type === 'epoch_per_turn_rewind') {
+        perTurnRewindDone = true;
+        clientEpoch = 'E2';
+        resetViewOracle();
+        userReading = false;
+        session.noteSeq(600);
+        threadStore.adoptEpoch('E2');
+        const p = session.openHistory(session._ctx, true);
+        const f = fetches.filter((x) => !x.done && x.url.endsWith('/history')).at(-1);
+        if (f) {
+          f.done = true;
+          f.resolve({ ok: true, status: 200, json: async () => ({
+            epoch: 'E2', latest_seq: 601,
+            turns: [{ task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'done', prompt: 'hi from user', created_at: '2026-12-16T16:39:31Z', first_seq: 290, last_seq: 300 }],
+            events: [],
+          }) });
+        }
+        await p;
       } else if (type === 'sse_replay_d2_err') {
         d2ErrReplayed = true;
         feed.applyEvent({
@@ -791,7 +832,7 @@ async function runVariant(label, staticDir) {
       if (type !== 'open' && type !== 'switch_other' && type !== 'switch_back') {
         if (domReadyBefore && !feed.domReady && !readingViolation) {
           readingViolation = 'I7_dom_ready_lost';
-        } else if (readingBefore && feed.scroller.pinned && !readingViolation) {
+        } else if (readingBefore && userReading && feed.scroller.pinned && !readingViolation) {
           readingViolation = 'I7_reading_reset_to_pinned';
         }
       }
@@ -945,7 +986,7 @@ async function runVariant(label, staticDir) {
         && !promptNav.peerItems.some((it) => String(it.input.text).includes('consult prompt'))
       ) {
         violation = 'I27_consult_peer_indexed';
-      } else if (!onB && u0Rendered && !serverForked && !feed.turns.has('U0')) {
+      } else if (!onB && u0Rendered && !serverForked && !perTurnRewindDone && !feed.turns.has('U0')) {
         violation = 'I28_same_second_page_kept';
       } else if (
         !onB && d1FoldServed && agentBar.focus === 'main' && feed.turns.has('D1')
@@ -958,6 +999,23 @@ async function runVariant(label, staticDir) {
         && !d1?.userInputs?.some((i) => i.isSteer && i.text === 'reconciled steer')
       ) {
         violation = 'I30_reconcile_terminal_late_events';
+      } else if (
+        !onB && d2OverlapSent && !reapproveServed && (feed.turns.get('D2')?._rawText || '')
+        && (() => {
+          const txt = feed.turns.get('D2').composeText() || '';
+          return txt.includes(' next next') || !txt.endsWith('OK, next step!');
+        })()
+      ) {
+        violation = 'I33_partial_sse_overlap_dedup';
+      } else if (
+        !onB && d1FoldServed && feed.turns.has('D4')
+        && (feed.turns.get('D4') === feed.turns.get('D1') || feed.turns.get('D4') === feed.turns.get('U'))
+      ) {
+        violation = 'I34_orphan_decision_not_folded';
+      } else if (
+        !onB && perTurnRewindDone && (Number(feed.turns.get('U')?.lastSeq) || 0) !== 300
+      ) {
+        violation = 'I35_per_turn_epoch_rewind_resets';
       } else if (
         PROFILE === 'extended' && !onB && reapproveServed && !serverFinished
         && !serverForked && feed.turns.has('D2')
@@ -1056,6 +1114,7 @@ async function runVariant(label, staticDir) {
         serverHeadSeq > 45 ? 1 : 0, u2Steered ? 1 : 0,
         d2ErrReplayed ? 1 : 0, feed.turns.has('U0') ? 1 : 0,
         d1ReconciledLate ? 1 : 0,
+        d2OverlapSent ? 1 : 0, perTurnRewindDone ? 1 : 0,
         timerKind, Math.min(session.retryFailures, 6),
         Math.min(historyRequests, 2),
       ]);
@@ -1063,6 +1122,8 @@ async function runVariant(label, staticDir) {
 
     function actions() {
       const acts = [];
+      // epoch_per_turn_rewind is a terminal DB-swap probe; stop expanding after it.
+      if (perTurnRewindDone) return acts;
       const onA = nav.curThread === 'web:A';
       const esLive = esList.some((e) => !e.closed);
       const pendH = pendingByKind('history') >= 0;
@@ -1098,6 +1159,12 @@ async function runVariant(label, staticDir) {
         if (!d1SettledLive && !d1DoneServed) acts.push(['live_final_d1']);
       }
       if (PROFILE === 'extended') {
+        if (onA && uInHistory && threadStore.epoch === 'E0' && !perTurnRewindDone) {
+          acts.push(['epoch_per_turn_rewind']);
+        }
+        if (onA && d2DeltasServed && !serverReapproved && !serverFinished && !d2OverlapSent && (feed.turns.get('D2')?.composeText() || '').endsWith('OK, next')) {
+          acts.push(['sse_overlap_d2']);
+        }
         if (onA && uTerminalServed && !serverForked && !d2ErrReplayed) {
           acts.push(['sse_replay_d2_err']);
         }
@@ -2399,8 +2466,13 @@ def test_real_modules_bfs_round7_compaction_fold_window_mutants_killed(
         "        role: keepPeerRole ? 'peer' : next.role,",
         "        role: next.role,",
     )
-    # Mutant X4: snapshot window start ignores same-second first_seq tie-break.
+    # Mutant X4: window start anchors on pinned active rows and ignores first_seq.
     mut_x4 = _copy_static(tmp_path / "mut_x4")
+    _replace_once(
+        mut_x4 / "turns.js",
+        "    const settled = rows.filter((t) => TERMINAL.has(t?.status) || t?.status === 'blocked');",
+        "    const settled = rows;",
+    )
     _replace_once(
         mut_x4 / "turns.js",
         "      if (view.createdAt < snapCreated) {\n        return true;\n      }",
@@ -2429,5 +2501,68 @@ def test_real_modules_bfs_round7_compaction_fold_window_mutants_killed(
             ("mutant_X2_reconcile_drops_terminal_steer", ("I30_reconcile_terminal_late_events",)),
             ("mutant_X3_dispatch_peer_nav_lost_on_fold", ("I29_dispatch_peer_nav_kept",)),
             ("mutant_X4_same_second_window_prunes", ("I28_same_second_page_kept",)),
+        ),
+    )
+
+
+def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
+    tmp_path: Path,
+) -> None:
+    # Mutant Y1: window start uses min(created_at) over all rows (pinned active).
+    mut_y1 = _copy_static(tmp_path / "mut_y1")
+    _replace_once(
+        mut_y1 / "turns.js",
+        "    const settled = rows.filter((t) => TERMINAL.has(t?.status) || t?.status === 'blocked');",
+        "    const settled = rows;",
+    )
+    # Mutant Y2: no partial suffix/prefix overlap dedup for merged SSE frames.
+    mut_y2 = _copy_static(tmp_path / "mut_y2")
+    _replace_once(
+        mut_y2 / "turns.js",
+        "          if (overlap === raw.length || overlap >= 4) {",
+        "          if (false) {",
+    )
+    # Mutant Y3: explicit missing parent_task_id falls back to session fold.
+    mut_y3 = _copy_static(tmp_path / "mut_y3")
+    _replace_once(
+        mut_y3 / "turns.js",
+        "      const prior = parentId\n"
+        "        ? (parentView && parentView.key !== turn.task_id ? parentView : null)\n"
+        "        : this.findPriorSessionTurn(turn.session_id, turn.task_id);",
+        "      const prior =\n"
+        "        parentView && parentView.key !== turn.task_id\n"
+        "          ? parentView\n"
+        "          : this.findPriorSessionTurn(turn.session_id, turn.task_id);",
+    )
+    # Mutant Y4: epoch switch ignores per-turn sequence regression.
+    mut_y4 = _copy_static(tmp_path / "mut_y4")
+    _replace_once(
+        mut_y4 / "thread_nav.js",
+        "          || perTurnRegressed\n",
+        "",
+    )
+
+    results = _run_real_bfs(
+        [
+            ("production", STATIC_URI.rstrip("/")),
+            ("mutant_Y1_pinned_window_prunes_older", mut_y1.as_uri()),
+            ("mutant_Y2_no_partial_sse_overlap_dedup", mut_y2.as_uri()),
+            ("mutant_Y3_orphan_decision_folds_into_peer", mut_y3.as_uri()),
+            ("mutant_Y4_ignore_per_turn_epoch_rewind", mut_y4.as_uri()),
+        ],
+        profile="extended",
+        depth=7,
+    )
+    by_label = {r["label"]: r for r in results}
+    assert by_label["production"]["violatingStates"] == 0, by_label["production"][
+        "shortestCounterexample"
+    ]
+    _assert_mutants_killed(
+        by_label,
+        (
+            ("mutant_Y1_pinned_window_prunes_older", ("I28_same_second_page_kept",)),
+            ("mutant_Y2_no_partial_sse_overlap_dedup", ("I33_partial_sse_overlap_dedup",)),
+            ("mutant_Y3_orphan_decision_folds_into_peer", ("I34_orphan_decision_not_folded",)),
+            ("mutant_Y4_ignore_per_turn_epoch_rewind", ("I35_per_turn_epoch_rewind_resets",)),
         ),
     )
