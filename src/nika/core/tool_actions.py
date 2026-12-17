@@ -465,20 +465,6 @@ def missing_required_names(
     return [name for name, _ in _missing_required(spec, actions, args)]
 
 
-def missing_required_message(
-    spec: ToolSpec,
-    actions: ActionSchema | None,
-    args: Mapping[str, Any],
-) -> str:
-    """Render the inline missing-required guide, or '' when complete."""
-    missing = _missing_required(spec, actions, args)
-    if not missing:
-        return ""
-    names = [name for name, _ in missing]
-    lines = _field_lines(dict(missing), names, only=names)
-    return f"缺少必填字段，请补充后调用 {spec.name}:\n" + "\n".join(lines)
-
-
 def missing_required_issue_message(
     spec: ToolSpec,
     actions: ActionSchema | None,

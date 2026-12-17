@@ -45,6 +45,8 @@ class BoundedProcessResult:
     stderr_truncated_bytes: int = 0
     stdout_spill_path: str | None = None
     stderr_spill_path: str | None = None
+    stdout_captured_bytes: int = 0
+    stderr_captured_bytes: int = 0
 
 
 _SPILL_LOCK = threading.Lock()
@@ -78,6 +80,16 @@ class _CapturedPipe:
     def cleanup_spill(self) -> None:
         if self.spill_path:
             _unlink_quiet(self.spill_path)
+
+
+def _decode_utf8_prefix(data: bytes) -> str:
+    """Decode captured bytes without emitting U+FFFD for a split tail char."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if exc.end >= len(data):
+            return data[: exc.start].decode("utf-8", errors="replace")
+        return data.decode("utf-8", errors="replace")
 
 
 def bash_spill_dir_path() -> Path:
@@ -543,8 +555,8 @@ async def _drive_process(
         out_cap, err_cap, returncode = await comm
         return BoundedProcessResult(
             returncode=returncode,
-            stdout=out_cap.data.decode("utf-8", errors="replace"),
-            stderr=err_cap.data.decode("utf-8", errors="replace"),
+            stdout=_decode_utf8_prefix(out_cap.data),
+            stderr=_decode_utf8_prefix(err_cap.data),
             stdout_truncated_bytes=max(
                 0, out_cap.total_bytes - len(out_cap.data)
             ),
@@ -553,6 +565,8 @@ async def _drive_process(
             ),
             stdout_spill_path=out_cap.spill_path,
             stderr_spill_path=err_cap.spill_path,
+            stdout_captured_bytes=len(out_cap.data),
+            stderr_captured_bytes=len(err_cap.data),
         )
     except BaseException:
         await _kill_and_reap(proc, comm, tracked_pgids)

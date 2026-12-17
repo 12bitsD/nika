@@ -915,11 +915,20 @@ def _run_grep_sync(
 
 
 def _bash_truncation_notice(
-    label: str, text: str, omitted: int, spill: str | None
+    label: str,
+    text: str,
+    omitted: int,
+    spill: str | None,
+    *,
+    captured_bytes: int = 0,
 ) -> str | None:
     if omitted <= 0 and not spill:
         return None
-    cap = len(text.encode("utf-8"))
+    cap = (
+        captured_bytes
+        if captured_bytes > 0
+        else len(text.encode("utf-8"))
+    )
     detail = (
         f"full log ({cap + omitted} bytes): {spill}"
         if spill
@@ -937,12 +946,14 @@ def _decode_bash_result(result: BoundedProcessResult) -> Completed:
                 result.stdout,
                 result.stdout_truncated_bytes,
                 result.stdout_spill_path,
+                captured_bytes=result.stdout_captured_bytes,
             ),
             _bash_truncation_notice(
                 "stderr",
                 result.stderr,
                 result.stderr_truncated_bytes,
                 result.stderr_spill_path,
+                captured_bytes=result.stderr_captured_bytes,
             ),
         )
         if note is not None

@@ -503,7 +503,7 @@ async def test_action_validation_conclusions_match_across_modes(
             )
 
 
-async def test_non_pinned_disclosure_missing_required_keeps_inline_guide(
+async def test_non_pinned_disclosure_missing_required_is_structured_error(
     tmp_path: Path,
 ) -> None:
     async with _runtime_with_all_actions(tmp_path) as runtime:
@@ -522,7 +522,8 @@ async def test_non_pinned_disclosure_missing_required_keeps_inline_guide(
             arguments=json.dumps(args, ensure_ascii=False),
         )
         _, issues = presented.validate([call])
-        assert issues == ()
+        assert len(issues) == 1
+        assert "TOOL_ERROR code=MISSING_REQUIRED" in issues[0].message
         out = await presented.execute(
             call,
             args,
@@ -532,7 +533,8 @@ async def test_non_pinned_disclosure_missing_required_keeps_inline_guide(
             cancel=asyncio.Event(),
         )
         assert isinstance(out, Completed)
-        assert out.is_error is False
+        assert out.is_error is True
+        assert "TOOL_ERROR code=MISSING_REQUIRED" in out.content
         assert "start_hhmm" in out.content
 
 

@@ -1116,6 +1116,8 @@ def _write_l0_preserving_manual(memory_dir: Path, rendered: str) -> None:
         _write_sha_record(root, "clean", new_sha)
         return
     if recorded or _is_legacy_v1_memory(root, actual):
+        if not recorded and actual.strip():
+            _backup_legacy_memory(root, raw)
         atomic_write_text(mem, rendered)
         _write_sha_record(root, "clean", new_sha)
         return
@@ -1236,16 +1238,17 @@ def render_l0(
     core_byte_budget = max(0, max_bytes - fixed_bytes)
 
     top_redlines = _top_security_redlines(
-        [*high_prefs, *normal_prefs, *lessons]
+        [*high_prefs, *normal_prefs, *lessons, *facts]
     )
     redline_ids = {a.id for a in top_redlines}
     other_lessons = [a for a in lessons if a.id not in redline_ids]
+    other_facts = [a for a in facts if a.id not in redline_ids]
     if prefs_all or other_lessons:
         lesson_quota = other_lessons[:L0_MAX_LESSONS]
-        fact_quota = facts[:L0_MAX_FACTS]
+        fact_quota = other_facts[:L0_MAX_FACTS]
     else:
         lesson_quota = other_lessons
-        fact_quota = facts
+        fact_quota = other_facts
     core_prefs = [
         a
         for a in high_prefs
@@ -1268,7 +1271,7 @@ def render_l0(
     primary_ids = {a.id for a in primary}
     overflow = [
         *[a for a in other_lessons if a.id not in primary_ids],
-        *[a for a in facts if a.id not in primary_ids],
+        *[a for a in other_facts if a.id not in primary_ids],
     ]
     kept_core = _pack_l0_lines(
         [*primary, *overflow],
