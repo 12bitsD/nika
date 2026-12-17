@@ -41,7 +41,10 @@ from nika.contracts import (
 )
 from nika.core.context_meter import CONTEXT_METERS
 from nika.core.tools import NikaToolRuntime
-from nika.runtime.compact_ops import compact_lock_for, preflight_compact_surface
+from nika.runtime.compact_ops import (
+    maintenance_lock_for,
+    preflight_compact_surface,
+)
 from nika.runtime.feishu_commands import handle_feishu_slash_command
 from nika.runtime.scheduler import NikaScheduler
 from tests.support import (
@@ -664,7 +667,7 @@ async def test_compact_unlocked_control_and_concurrent_mutex(
         assert sw["ok"] is True and switch_ms < 200
 
         dup = await sched.apply_control(_compact_action("web:lock"))
-        assert dup["ok"] is False and dup["code"] == "compact_in_progress"
+        assert dup["ok"] is False and dup["code"] == "maintenance_in_progress"
 
         provider.release.set()
         res = await first
@@ -856,8 +859,7 @@ async def test_compact_commits_then_queued_turn_runs_on_new_epoch(
 
         res = await sched.apply_control(_compact_action("web:gate2"))
         assert res["ok"] is True
-        lock = compact_lock_for(sid)
-        assert lock is None or not lock.locked()
+        assert not maintenance_lock_for(sid).locked()
 
         tid2 = await sched.ingest(
             IngressEnvelope(

@@ -343,7 +343,26 @@ async def test_all_five_specialist_packs_load_and_enforce_scopes(
         ):
             assert "bash" in packs[specialist].tools
         assert "write" not in packs[SpecialistId.EVAL].tools
-        assert "wiki" not in packs[SpecialistId.TOP_TALENT].tools
+        assert "wiki" in packs[SpecialistId.TOP_TALENT].tools
+        runtime.bind_session(
+            SessionIdentity(
+                session_id="s_tt_wiki",
+                task_id="t_tt_wiki",
+                specialist=SpecialistId.TOP_TALENT,
+                kind=TaskKind.INGRESS,
+            )
+        )
+        denied = await runtime.invoke_direct(
+            "wiki",
+            {
+                "action": "upsert",
+                "repo": "work",
+                "path": "a.md",
+                "content": "x",
+            },
+            session_id="s_tt_wiki",
+        )
+        assert denied.is_error is True
     await storage.close()
 
 
@@ -1274,9 +1293,9 @@ class _OrchestrateReviewProvider:
             if len(self.coder_sessions) == 1:
                 summary = "draft v1 (missing edge case)"
             else:
-                assert any(
-                    "write fn" in t for t in user_texts
-                ), "resident session lost turn 1 history"
+                assert any("write fn" in t for t in user_texts), (
+                    "resident session lost turn 1 history"
+                )
                 summary = "fixed edge case in v2"
             return ModelResponse(
                 tool_calls=(
@@ -1570,9 +1589,7 @@ async def test_orchestrate_switch_routes_to_resident_session_and_peer_handoff(
         assert len(provider.doc_sessions) == 1
         events = await h.ledger.list_output_events(tk)
         finals = [
-            (e.specialist, str(e.payload))
-            for e in events
-            if e.kind == "final"
+            (e.specialist, str(e.payload)) for e in events if e.kind == "final"
         ]
         assert any(
             s == "coder" and "coder direct answer" in p for s, p in finals
@@ -1804,9 +1821,7 @@ async def test_orchestrate_multiturn_resident_session_exports_single_record(
         await h.sched.drain()
     out_dir = tmp_path / "exported"
     await _export_async(db_path, out_dir)
-    lines = (
-        (out_dir / "coder.jsonl").read_text(encoding="utf-8").splitlines()
-    )
+    lines = (out_dir / "coder.jsonl").read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
     row = json.loads(lines[0])
     contents = [m["content"] for m in row["messages"]]
@@ -2582,8 +2597,7 @@ async def test_orchestrate_default_handoff_reuses_main_session_and_emits_switch(
         switches = [
             str(e.payload.get("specialist"))
             for e in evs
-            if e.kind == "state_sync"
-            and e.payload.get("state") == "switched"
+            if e.kind == "state_sync" and e.payload.get("state") == "switched"
         ]
         assert switches[-1] == "main"
 
@@ -2793,9 +2807,7 @@ async def test_orchestrate_main_explicit_handoff_finalizes_owned_card(
         tk = "feishu:thread:om_mho"
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_m1", "handoff"))
         await h.sched.drain()
-        assert any(
-            "coder takes over" in text for text in h.tx.final_card_texts
-        )
+        assert any("coder takes over" in text for text in h.tx.final_card_texts)
 
 
 async def test_orchestrate_recover_interrupts_orphan_queued_dispatch(
@@ -2863,9 +2875,7 @@ async def test_run_session_continues_after_single_turn_failure(
     ledger = NikaLedger(tmp_path / "rq_fail.db")
     ran: list[str] = []
 
-    async def _run_turn(
-        task: TaskRecord, input_id: str | None
-    ) -> None:
+    async def _run_turn(task: TaskRecord, input_id: str | None) -> None:
         del input_id
         ran.append(task.prompt)
         await ledger.set_task_status(task.task_id, TaskStatus.RUNNING)
@@ -3139,9 +3149,7 @@ async def test_orchestrate_peer_handoff_on_feishu_card_delivers_target_reply(
         await h.sched.ingest(_feishu_ingress(tk, "feishu:om_ph1", "start"))
         await h.sched.drain()
         assert provider.doc_calls == 1
-        assert any(
-            "doc answered" in text for text in h.tx.final_card_texts
-        )
+        assert any("doc answered" in text for text in h.tx.final_card_texts)
 
 
 class _SlowDocSharedCardProvider(_FeishuSharedCardProvider):
@@ -3187,9 +3195,7 @@ async def test_orchestrate_direct_chat_after_card_finalized_sends_new_card(
             raise AssertionError("owner card was not finalized in time")
         provider.release_doc.set()
         await asyncio.wait_for(h.sched.drain(), timeout=5)
-        assert any(
-            "doc direct done" in text for text in h.tx.final_card_texts
-        )
+        assert any("doc direct done" in text for text in h.tx.final_card_texts)
 
 
 async def test_orchestrate_interrupted_recovery_releases_feishu_card_owner(
@@ -3244,17 +3250,13 @@ async def test_orchestrate_direct_chat_on_degraded_card_sends_new_card(
         provider.release_doc.set()
         for _ in range(200):
             agents = await h.ledger.get_card_agents(tk)
-            doc = next(
-                t for t in agents if str(t.specialist) == "doc_research"
-            )
+            doc = next(t for t in agents if str(t.specialist) == "doc_research")
             if doc.status == TaskStatus.DONE:
                 break
             await asyncio.sleep(0.01)
         provider.release_coder.set()
         await asyncio.wait_for(h.sched.drain(), timeout=5)
-        assert any(
-            "doc direct done" in text for text in h.tx.final_card_texts
-        )
+        assert any("doc direct done" in text for text in h.tx.final_card_texts)
 
 
 async def test_session_queue_serializes_within_card_and_runs_parallel_across_cards(
@@ -3300,9 +3302,7 @@ async def test_session_queue_serializes_within_card_and_runs_parallel_across_car
                 await asyncio.wait_for(probe.release_first.wait(), timeout=2)
         finally:
             probe.active_coders -= 1
-        await ledger.settle_delivered(
-            task.task_id, f"fm_{task.task_id}", "ok"
-        )
+        await ledger.settle_delivered(task.task_id, f"fm_{task.task_id}", "ok")
 
     def _spec(
         thread_key: str, ev: str, spec: str, prompt: str
@@ -3338,7 +3338,9 @@ async def test_session_queue_serializes_within_card_and_runs_parallel_across_car
         rq.ensure_task(a2)
         rq.ensure_task(m1)
         await asyncio.sleep(0.05)
-        assert "a1" in probe.order and "a2" in probe.order and "m1" in probe.order
+        assert (
+            "a1" in probe.order and "a2" in probe.order and "m1" in probe.order
+        )
         assert "a3" not in probe.order
         a3_now = await ledger.get_task(a3.task_id)
         assert a3_now is not None and a3_now.status == TaskStatus.QUEUED
@@ -3411,9 +3413,7 @@ class _EnvelopeProbeProvider:
         sys_p = request.messages[0].content or ""
         if "你是 coder" in sys_p:
             self.coder_turn += 1
-            snapshot = [
-                (m.role, m.content or "") for m in request.messages[1:]
-            ]
+            snapshot = [(m.role, m.content or "") for m in request.messages[1:]]
             self.coder_calls.append(snapshot)
             if self.coder_turn == 1 and not self.release_first_coder.is_set():
                 self.first_coder_started.set()
@@ -3584,9 +3584,7 @@ async def test_user_steer_into_running_specialist_is_tagged_as_boss(
         provider.release_first_coder.set()
         await asyncio.wait_for(h.sched.drain(), timeout=5)
         all_text = "\n".join(
-            content
-            for call in provider.coder_calls
-            for _, content in call
+            content for call in provider.coder_calls for _, content in call
         )
         assert "[来自 牢大（本人插话，优先响应）]" in all_text
 
@@ -3690,9 +3688,7 @@ async def test_turn_crash_flushes_tail_deltas_before_error_event(
         with pytest.raises(RuntimeError, match="provider exploded"):
             await st.sched._run_task(task, None)
 
-        events = await st.ledger.list_output_events(
-            task.thread_key, limit=200
-        )
+        events = await st.ledger.list_output_events(task.thread_key, limit=200)
         errors = [e for e in events if e.kind == "error"]
         deltas = [e for e in events if e.kind == "text_delta"]
         assert len(errors) == 1

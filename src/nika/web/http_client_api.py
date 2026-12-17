@@ -7,11 +7,14 @@ import hashlib
 import json
 import logging
 import re
+import struct
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from nextloop import utc_now
@@ -33,8 +36,13 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
     is_btw_prompt,
+    normalize_requested_device,
 )
-from nika.core.attachments import AttachmentStore
+from nika.core.attachments import (
+    _IMAGE_HEADER_PROBE_LIMIT,
+    AttachmentStore,
+    probe_image_dimensions,
+)
 from nika.core.context_meter import (
     CONTEXT_METERS,
     DEFAULT_METER_RESERVE,
@@ -93,6 +101,7 @@ from nika.storage.search_index import (
     _escape_like,
 )
 from nika.timing import observe
+from nika.workspace.device_link import DeviceDirectory
 
 from .http_auth import _require_web_auth
 from .http_errors import (
@@ -140,6 +149,70 @@ def _prompt_is_truncated(task: Any, limit: int) -> bool:
     return len(str(task.prompt).strip()) > limit
 
 
+def _prompt_attachment_ids(prompt: str) -> list[str]:
+    """Extract deduplicated attachment IDs from a trailing [Attachments] block."""
+    if "[Attachments]" not in prompt:
+        return []
+    _, raw_att_block = _split_trailing_attachments(prompt)
+    if not raw_att_block:
+        return []
+    return list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
+
+
+@lru_cache(maxsize=256)
+def _probe_attachment_dims(
+    root: str, local_path: str, size_bytes: int
+) -> tuple[int, int] | None:
+    """Read bounded image headers once per immutable attachment (O(1) cached)."""
+    del size_bytes
+    base = Path(root).resolve()
+    try:
+        target = (base / local_path).resolve()
+        with target.open("rb") as fh:
+            head = (
+                fh.read(_IMAGE_HEADER_PROBE_LIMIT)
+                if base in target.parents
+                else b""
+            )
+        return probe_image_dimensions(head) if head else None
+    except (OSError, ValueError, struct.error):
+        return None
+
+
+def _resolve_turns_attachments(
+    store: AttachmentStore, tasks: Sequence[TaskRecord]
+) -> dict[str, list[dict[str, Any]]]:
+    """Batch-resolve turn attachment metadata in O(attachments), no SQL queries."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    root = str(store.root)
+    for task in tasks:
+        ids = _prompt_attachment_ids(str(task.prompt or ""))
+        if not ids:
+            continue
+        items: list[dict[str, Any]] = []
+        for aid in ids:
+            ref = store.get_ref(aid)
+            if ref is None:
+                continue
+            entry: dict[str, Any] = {
+                "attachment_id": ref.attachment_id,
+                "id": ref.attachment_id,
+                "filename": redact_display_text(ref.filename),
+                "mime_type": ref.mime_type,
+                "url": f"/api/attachments/{ref.attachment_id}",
+            }
+            if ref.kind == "image":
+                dims = _probe_attachment_dims(
+                    root, ref.local_path, ref.size_bytes
+                )
+                if dims is not None:
+                    entry["width"], entry["height"] = dims
+            items.append(entry)
+        if items:
+            out[task.task_id] = items
+    return out
+
+
 def _turn_wire_dict(
     task: Any,
     *,
@@ -148,6 +221,7 @@ def _turn_wire_dict(
     started_at: str = "",
     first_seq: int | None = None,
     last_seq: int | None = None,
+    attachments: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     limit = 2000 if task.kind == TaskKind.INGRESS else 800
     prompt_truncated = _prompt_is_truncated(task, limit)
@@ -183,6 +257,8 @@ def _turn_wire_dict(
     }
     if started_at:
         out["started_at"] = started_at
+    if attachments:
+        out["attachments"] = [dict(item) for item in attachments]
     if (
         task.status == TaskStatus.FAILED
         and task.summary in QUEUE_TOMBSTONE_MARKERS
@@ -208,7 +284,6 @@ def _queue_counts(tasks: Sequence[TaskRecord]) -> dict[str, int]:
             key = str(t.specialist)
             counts[key] = counts.get(key, 0) + 1
     return counts
-
 
 
 def _parse_iso_bound(raw: str) -> str | None:
@@ -250,6 +325,7 @@ def _thread_wire_dict(
         "custom_title": row.custom_title,
         "source": row.source,
         "workspace": row.workspace,
+        "device": getattr(row, "device", "local") or "local",
         "active_task_id": row.active_task_id,
         "last_specialist": row.last_specialist,
         "focus_specialist": row.focus_specialist,
@@ -325,9 +401,7 @@ def _web_envelope(
         mode = "auto"
     client_req = _str_field(payload, "client_request_id")
     event_id = (
-        f"web:{tk}:{client_req}"
-        if client_req
-        else f"web:{tk}:{time.time_ns()}"
+        f"web:{tk}:{client_req}" if client_req else f"web:{tk}:{time.time_ns()}"
     )
     return IngressEnvelope(
         event_id=event_id,
@@ -340,8 +414,27 @@ def _web_envelope(
         attachments=refs,
         requested_specialist=_str_field(payload, "specialist") or None,
         requested_workspace=_str_field(payload, "workspace") or None,
+        requested_device=normalize_requested_device(payload.get("device")),
         send_mode=mode,
     )
+
+
+def _workspace_syntax_error(raw: Any) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if not isinstance(raw, str):
+        return "workspace must be a string"
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if (
+        len(cleaned) > 1024
+        or "\x00" in cleaned
+        or any(ord(c) < 32 or ord(c) == 127 for c in cleaned)
+        or ".." in cleaned.replace("\\", "/").split("/")
+    ):
+        return "workspace_outside_roots"
+    return None
 
 
 async def _btw_sse_stream(
@@ -364,7 +457,11 @@ async def _btw_sse_stream(
 
 
 async def _dispatch_web_message(
-    deps: HttpDaemonDeps, tk: str, payload: Mapping[str, Any]
+    deps: HttpDaemonDeps,
+    tk: str,
+    payload: Mapping[str, Any],
+    *,
+    devices: DeviceDirectory | None = None,
 ) -> Response:
     assert deps.scheduler is not None
     raw_req = payload.get("client_request_id")
@@ -404,6 +501,14 @@ async def _dispatch_web_message(
     )
     if attachment_error is not None:
         return attachment_error
+    try:
+        normalize_requested_device(payload.get("device"))
+    except ValueError:
+        return JSONResponse({"error": "invalid_device"}, status_code=400)
+    if _workspace_syntax_error(payload.get("workspace")) is not None:
+        return JSONResponse({"error": "invalid_workspace"}, status_code=400)
+    # Offline remote devices fail closed at `bash` execution time; plain chat
+    # messages must still ingest and queue normally.
     envelope = _web_envelope(tk=tk, text=text, refs=refs, payload=payload)
     outcome = await deps.scheduler.ingest_with_outcome(envelope)
     return JSONResponse(
@@ -442,6 +547,7 @@ async def _card_agents_payload(
         prefetched_queues=prefetched_queues,
     )
 
+
 def _visible_turn_dicts(
     tasks: Sequence[TaskRecord],
     evs: Sequence[OutputEvent],
@@ -460,8 +566,14 @@ def _visible_turn_dicts(
 class ClientThreadApi:
     """Authenticated thread listing, history, message, control, and SSE routes."""
 
-    def __init__(self, deps: HttpDaemonDeps) -> None:
+    def __init__(
+        self,
+        deps: HttpDaemonDeps,
+        *,
+        devices: DeviceDirectory | None = None,
+    ) -> None:
         self._deps = deps
+        self._devices = devices or DeviceDirectory(deps.device_link)
         self._regen_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
     def _regen_lock(self, key: str) -> asyncio.Lock:
@@ -488,10 +600,11 @@ class ClientThreadApi:
             return JSONResponse({"threads": []})
         ledger = deps.ledger
         if request.query_params.get("fields") == "activity":
-            activity_seq, (activity_map, group_active) = (
-                await ledger.read_snapshot(
-                    lambda conn, _seq: ledger._read_open_activity_sync(conn)
-                )
+            (
+                activity_seq,
+                (activity_map, group_active),
+            ) = await ledger.read_snapshot(
+                lambda conn, _seq: ledger._read_open_activity_sync(conn)
             )
             return JSONResponse(
                 {
@@ -867,7 +980,15 @@ class ClientThreadApi:
         qp = request.query_params
         q = qp.get("q", "")
         thread_key = (qp.get("thread_key") or "").strip() or None
-        specialist = (qp.get("specialist") or "").strip() or None
+        if thread_key is not None and len(thread_key) > 256:
+            return JSONResponse(
+                {"error": "invalid_thread_key"}, status_code=400
+            )
+        specialist = (qp.get("specialist") or "").strip().lower() or None
+        if specialist is not None and not _SPECIALIST_RE.match(specialist):
+            return JSONResponse(
+                {"error": "invalid_specialist"}, status_code=400
+            )
         source = (qp.get("source") or "").strip() or None
         kind = (qp.get("kind") or "").strip() or None
         extended_kinds = {"approval", "attachment", "artifact", "error"}
@@ -1026,9 +1147,15 @@ class ClientThreadApi:
         latest_seq = thread.last_output_seq if thread is not None else 0
         stamp = thread.updated_at if thread is not None else ""
         read_seq = thread.last_read_seq if thread is not None else 0
+        ledger = self._deps.ledger
+        epoch = ledger.get_db_epoch() if ledger is not None else ""
+        workspace = (thread.workspace or "") if thread is not None else ""
+        device = (thread.device or "local") if thread is not None else "local"
+        thread_exists = int(thread is not None)
         etag_src = (
-            f"v3|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
+            f"v5|{epoch}|{tk}|{latest_seq}|{stamp}|{after}|{int(compact)}"
             f"|{turn_limit}|{before_turn}|lr:{read_seq}"
+            f"|ws:{workspace}|dev:{device}|exists:{thread_exists}"
         )
         etag = '"' + hashlib.sha256(etag_src.encode()).hexdigest()[:20] + '"'
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
@@ -1086,10 +1213,19 @@ class ClientThreadApi:
                         or getattr(e, "created_at", "")
                         or ""
                     )
+        attachments_by_task: dict[str, list[dict[str, Any]]] = {}
+        att_store = self._deps.attachments
+        if att_store is not None and any(
+            "[Attachments]" in str(t.prompt or "") for t in selected
+        ):
+            attachments_by_task = await asyncio.to_thread(
+                _resolve_turns_attachments, att_store, selected
+            )
         return [
             _turn_wire_dict(
                 t,
                 started=started_map.get(t.task_id),
+                attachments=attachments_by_task.get(t.task_id),
                 parent_specialist=(
                     str(by_id[t.parent_task_id].specialist)
                     if t.parent_task_id and t.parent_task_id in by_id
@@ -1159,8 +1295,7 @@ class ClientThreadApi:
             selected = [
                 t
                 for t in tasks
-                if t.kind in kinds
-                and (visible is None or t.task_id in visible)
+                if t.kind in kinds and (visible is None or t.task_id in visible)
             ]
             total_turns = len(selected)
             has_more = False
@@ -1186,9 +1321,7 @@ class ClientThreadApi:
                 t.task_id for t in selected if t.kind == TaskKind.DISPATCH
             ]
         else:
-            seen = {
-                e.task_id for e in raw_evs if e.kind == "task_started"
-            }
+            seen = {e.task_id for e in raw_evs if e.kind == "task_started"}
             missing = [
                 t.task_id
                 for t in selected
@@ -1208,9 +1341,7 @@ class ClientThreadApi:
             "seq_ranges": seq_ranges,
             "started_map": started_map,
             "evs": (
-                merge_windowed_events(selected, raw_evs)
-                if wire_mode
-                else None
+                merge_windowed_events(selected, raw_evs) if wire_mode else None
             ),
         }
 
@@ -1361,7 +1492,7 @@ class ClientThreadApi:
                 ),
             }
 
-        return await ledger.read_snapshot_locked(_read)
+        return await ledger.read_snapshot(_read)
 
     async def get_history(self, request: Request) -> Response:
         with observe("history.api"):
@@ -1401,9 +1532,7 @@ class ClientThreadApi:
 
             activity_seq, snap = await ledger.read_snapshot(_read_agents)
             thread = snap["thread"]
-            focus = (
-                thread.focus_specialist if thread is not None else "main"
-            )
+            focus = thread.focus_specialist if thread is not None else "main"
             agents = await _card_agents_payload(
                 ledger,
                 tk=tk,
@@ -1478,11 +1607,17 @@ class ClientThreadApi:
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
                 "last_read_seq": (
-                    snap_thread.last_read_seq
-                    if snap_thread is not None
-                    else 0
+                    snap_thread.last_read_seq if snap_thread is not None else 0
                 ),
                 "execution_mode": snap["execution_mode"],
+                "workspace": (
+                    snap_thread.workspace if snap_thread is not None else None
+                ),
+                "device": (
+                    (snap_thread.device or "local")
+                    if snap_thread is not None
+                    else "local"
+                ),
                 "queue_counts": _queue_counts(tasks),
                 "dispatch_tasks": board["dispatch_tasks"],
                 "thread_activity": board["thread_activity"],
@@ -1524,9 +1659,7 @@ class ClientThreadApi:
             return JSONResponse({"error": "task_not_found"}, status_code=404)
         raw_summary = str(task.summary or "")
         if len(task.prompt) > 8 * 1024:
-            prompt = await asyncio.to_thread(
-                redact_display_text, task.prompt
-            )
+            prompt = await asyncio.to_thread(redact_display_text, task.prompt)
         else:
             prompt = redact_display_text(task.prompt)
         prompt_clipped = False
@@ -1582,9 +1715,7 @@ class ClientThreadApi:
         sched_deps = getattr(deps.scheduler, "_deps", None)
         packs = getattr(sched_deps, "packs", None)
         hidden = frozenset(
-            str(k)
-            for k in (packs or {})
-            if is_hidden_specialist(packs, str(k))
+            str(k) for k in (packs or {}) if is_hidden_specialist(packs, str(k))
         )
         board = await build_dispatch_board(
             deps.ledger, tk, hidden_specialists=hidden
@@ -1609,7 +1740,10 @@ class ClientThreadApi:
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
         return await _dispatch_web_message(
-            deps, str(request.path_params["thread_key"]), payload
+            deps,
+            str(request.path_params["thread_key"]),
+            payload,
+            devices=self._devices,
         )
 
     async def post_btw(self, request: Request) -> Response:
@@ -1644,9 +1778,7 @@ class ClientThreadApi:
                 {"error": "btw_concurrency_limit"}, status_code=429
             )
         except BtwClosedError:
-            return JSONResponse(
-                {"error": "scheduler_closed"}, status_code=503
-            )
+            return JSONResponse({"error": "scheduler_closed"}, status_code=503)
         except ValueError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return StreamingResponse(
@@ -2221,9 +2353,7 @@ class ClientThreadApi:
 
             replay_prompt = task.prompt
             cloned_refs = []
-            base_text, raw_att_block = _split_trailing_attachments(
-                task.prompt
-            )
+            base_text, raw_att_block = _split_trailing_attachments(task.prompt)
             att_ids = list(dict.fromkeys(_ATT_ID_RE.findall(raw_att_block)))
             if att_ids:
                 refs = []
@@ -2260,9 +2390,7 @@ class ClientThreadApi:
                         att_block += f"\n- expired:{aid} (原附件已过期)"
                 if att_block:
                     replay_prompt = (
-                        "\n\n".join(
-                            p for p in (base_text, att_block) if p
-                        )
+                        "\n\n".join(p for p in (base_text, att_block) if p)
                         or "[附件]"
                     )
 
@@ -2274,9 +2402,7 @@ class ClientThreadApi:
                     prompt=replay_prompt,
                     reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                     actor_id="web_owner",
-                    speaker=SpeakerContext(
-                        actor_id="web_owner", is_owner=True
-                    ),
+                    speaker=SpeakerContext(actor_id="web_owner", is_owner=True),
                     attachments=tuple(cloned_refs),
                     requested_specialist=str(task.specialist),
                     requested_model=model or None,
@@ -2492,9 +2618,7 @@ class ClientThreadApi:
             sid in deps.scheduler._bridges
         )
         if not busy:
-            busy = (
-                await deps.ledger.get_active_session_task(sid) is not None
-            )
+            busy = await deps.ledger.get_active_session_task(sid) is not None
         archived = bool(thread and thread.archived_at)
         snap = await CONTEXT_METERS.snapshot_for(
             deps.scheduler._deps.store,
@@ -2572,14 +2696,10 @@ class ClientThreadApi:
         tk = str(request.path_params["thread_key"])
         thread = await deps.ledger.get_thread(tk)
         if thread is None:
-            return JSONResponse(
-                {"error": "thread_not_found"}, status_code=404
-            )
+            return JSONResponse({"error": "thread_not_found"}, status_code=404)
         raw_body, within_limit = await _read_bounded_body(request, 4096)
         if not within_limit:
-            return JSONResponse(
-                {"error": "payload_too_large"}, status_code=413
-            )
+            return JSONResponse({"error": "payload_too_large"}, status_code=413)
         payload, ok = _parse_json_object(raw_body)
         raw_seq = payload.get("seq") if ok else None
         if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):

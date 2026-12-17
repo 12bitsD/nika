@@ -246,3 +246,61 @@ def test_prop_feed_multi_session_interleavings_keep_state_consistent() -> None:
         "process.stdout.write(JSON.stringify({ violations }));"
     )
     assert out["violations"] == 0
+
+
+def test_prop_math_stream_splits_currency_and_code_safety() -> None:
+    """Random chunking of mixed math/currency/code prose must match batch HTML
+    byte-for-byte and never promote currency or code dollars into math."""
+    rng = random.Random(7401)
+    fragments = [
+        "行内 $E=mc^2$ 与 \\(a_i + b_j\\) 公式。",
+        "价格 $100 和 $200，折扣 $5 或 $99.95。",
+        "代码 `$x$` 与 `$$y$$`，转义 \\$300 和 \\$z\\$。",
+        "**强调 $a_i + b_j$ 混排** 与 *斜体 $c*d$ 测试*。",
+        "$$\nx = 1\n\ny = 2\n$$\n\n",
+        "\\[\n\\sum_{i=1}^n i\n\\]\n\n",
+        "```bash\necho $HOME $USER\n```\n\n",
+        "- **理论最快**：首屏与 $N$ 无关（$\\Theta(\\log N + V)$）\n",
+        "未闭合 $u + v 与 \\(w 保留字面，",
+        "下一行 $z_0$ 正常闭合。\n\n",
+        "> 引用内 $q_1$\n>\n> $$\n> q = 2\n> $$\n\n",
+        "- 列表项 $l_1$\n\n  $$\n  l = 2\n  $$\n\n",
+    ]
+    docs = [
+        "".join(rng.choice(fragments) for _ in range(rng.randint(2, 6)))
+        for _ in range(30)
+    ]
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ MarkdownStreamView }} from '{_STATIC}stream_markdown.js';\n"
+        "let seed = 7401;\n"
+        "const rand = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };\n"
+        f"const docs = {json.dumps(docs)};\n"
+        "const mismatches = [];\n"
+        "const currencyLeaks = [];\n"
+        "let streamErrors = 0;\n"
+        "for (let d = 0; d < docs.length; d++) {\n"
+        "  const full = docs[d];\n"
+        "  const host = new FakeEl('div');\n"
+        "  const view = new MarkdownStreamView(fakeDoc, host);\n"
+        "  let pos = 0;\n"
+        "  while (pos < full.length) {\n"
+        "    pos = Math.min(full.length, pos + 1 + rand(17));\n"
+        "    try { view.update(full.slice(0, pos), true); } catch { streamErrors++; }\n"
+        "  }\n"
+        "  view.finish(full);\n"
+        "  const got = host.children.map((c) => c.innerHTML).join('');\n"
+        "  const want = renderMarkdown(full);\n"
+        "  if (got !== want) { mismatches.push({ d, got, want }); }\n"
+        "  for (const m of got.matchAll(/<span data-md-math=\"[^\"]*\">([\\s\\S]*?)<\\/span>/g)) {\n"
+        "    if (/^\\$\\d/.test(m[1]) || m[1].includes('$HOME') || m[1].includes('300')) {\n"
+        "      currencyLeaks.push({ d, seg: m[1] });\n"
+        "    }\n"
+        "  }\n"
+        "  view.dispose();\n"
+        "}\n"
+        "process.stdout.write(JSON.stringify({ mismatches, currencyLeaks, streamErrors }));"
+    )
+    assert out["streamErrors"] == 0
+    assert out["currencyLeaks"] == []
+    assert out["mismatches"] == []
