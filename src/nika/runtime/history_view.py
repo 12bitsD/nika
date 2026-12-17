@@ -114,6 +114,24 @@ def select_turn_window(
     return kept, total, len(kept) < total
 
 
+def select_tail_turn_ids(
+    tasks: Sequence[Any],
+    *,
+    turn_limit: int = HISTORY_TURN_WINDOW,
+    before_turn: str = "",
+) -> list[str]:
+    """Ids of the contiguous tail window, excluding pinned ancient active turns."""
+    visible = [t for t in tasks if t.kind in _VISIBLE_KINDS]
+    if before_turn:
+        kept, _total, _more = select_turn_window(
+            tasks, turn_limit=turn_limit, before_turn=before_turn
+        )
+        return [t.task_id for t in kept]
+    if turn_limit <= 0 or len(visible) <= turn_limit:
+        return [t.task_id for t in visible]
+    return [t.task_id for t in visible[-turn_limit:]]
+
+
 def _final_body_task_ids(events: Sequence[OutputEvent]) -> set[str]:
     return {
         e.task_id

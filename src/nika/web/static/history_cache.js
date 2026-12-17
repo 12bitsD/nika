@@ -156,7 +156,9 @@ export function withEarlier(entry) {
     turns,
     events,
     has_more_turns: hasMoreTurns,
-    tailTurnIds: (data.turns || []).map((t) => t?.task_id).filter(Boolean),
+    tailTurnIds: data.tail_turn_ids
+      || data.tailTurnIds
+      || (data.turns || []).map((t) => t?.task_id).filter(Boolean),
   };
 }
 

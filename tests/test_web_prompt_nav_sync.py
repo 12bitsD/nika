@@ -4223,7 +4223,7 @@ const t2 = {
   created_at: '2026-12-16T16:01:00Z', first_seq: 16, last_seq: 20,
 };
 const p0 = w.nav.open(TK);
-w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 20, turns: [t1, t2], events: [] });
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 15, turns: [t1, t2], events: [] });
 await p0;
 await settle();
 const view = w.feed.turns.get('T1');
@@ -4248,3 +4248,176 @@ process.stdout.write(JSON.stringify({
     assert out["folded"] is True
     assert out["domReady"] is True
     assert out["lastSeq"] == 30
+
+
+def test_epoch_switch_older_db_same_turn_ids_triggers_reset() -> None:
+    """R11-1a: E1 had T1@80/T2@90; server swaps to an older DB (E2, latest=20,
+    same task ids at 15/20). Must reset, not keep stale E1 views/text."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const mk = (id, ls, text) => ({
+  task_id: id, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'q ' + id, sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: ls - 5, last_seq: ls,
+});
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, epoch: 'E1', latest_seq: 90,
+  turns: [mk('T1', 80), mk('T2', 90)],
+  events: [{ seq: 88, thread_key: TK, kind: 'text_delta', task_id: 'T2', session_id: 'S_main', specialist: 'main', payload: { step: 1, delta: 'old tick' } }],
+});
+await p0;
+await settle();
+const oldView = w.feed.turns.get('T2');
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 20,
+  turns: [mk('T1', 15), mk('T2', 20)],
+  events: [],
+});
+await p1;
+await settle();
+const newView = w.feed.turns.get('T2');
+process.stdout.write(JSON.stringify({
+  replaced: newView !== oldView,
+  lastSeq: newView?.lastSeq || 0,
+  text: newView?.composeText() || '',
+}));
+"""
+    )
+    assert out["replaced"] is True
+    assert out["lastSeq"] == 20
+    assert out["text"] == ""
+
+
+def test_epoch_switch_live_newer_turn_does_not_mask_regressed_turn() -> None:
+    """R11-1b: during E2 reload, live SSE pushes new turn B to 70; snapshot
+    (latest_seq=60) regresses turn A from view 30 to row 20 -> must reset."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const mk = (id, ls) => ({
+  task_id: id, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'q ' + id, sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: ls - 5, last_seq: ls,
+});
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, epoch: 'E1', latest_seq: 30,
+  turns: [mk('A', 30)],
+  events: [],
+});
+await p0;
+await settle();
+const oldA = w.feed.turns.get('A');
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+w.feed.applyEvent({
+  seq: 70, thread_key: TK, kind: 'task_started', task_id: 'B',
+  session_id: 'S_main', specialist: 'main', payload: { prompt: 'q B', kind: 'ingress', status: 'running' },
+});
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 60,
+  turns: [mk('A', 20), mk('B', 60)],
+  events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  resetA: w.feed.turns.get('A') !== oldA,
+  lastSeqA: w.feed.turns.get('A')?.lastSeq || 0,
+}));
+"""
+    )
+    assert out["resetA"] is True
+    assert out["lastSeqA"] == 20
+
+
+def test_tail_turn_ids_excludes_pinned_ancient_active_turn() -> None:
+    """R11-2: server tail_turn_ids (select_tail_turn_ids) must exclude ancient
+    pinned active turns placed ahead of the tail window."""
+    from types import SimpleNamespace
+
+    from nika.runtime.history_view import select_tail_turn_ids
+
+    def task(tid, created, fs, status="done"):
+        return SimpleNamespace(
+            task_id=tid, kind="ingress", status=status,
+            created_at=created, first_seq=fs,
+        )
+
+    tasks = [
+        task("P_OLD", "2026-12-16T10:00:00Z", 10, status="running"),
+        task("T1", "2026-12-16T11:00:00Z", 20),
+        task("T2", "2026-12-16T11:05:00Z", 30),
+        task("T3", "2026-12-16T11:10:00Z", 40),
+    ]
+    ids = select_tail_turn_ids(tasks, turn_limit=2)
+    assert ids == ["T2", "T3"]
+
+
+def test_snapshot_window_fallback_ignores_ancient_pinned_active_row() -> None:
+    """R11-2b: without explicit tailTurnIds, snapshotWindowStart must drop
+    pinned active rows older than the settled tail so paginated turns survive."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const mk = (id, fs, ls, ca, st) => ({
+  task_id: id, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: st, prompt: 'p ' + id, sender: 'user', sender_specialist: '',
+  created_at: ca, updated_at: ca, first_seq: fs, last_seq: ls,
+});
+const pOld = mk('P_OLD', 10, 15, '2026-12-16T10:00:00Z', 'need_decision');
+const t2 = mk('T2', 20, 25, '2026-12-16T11:05:00Z', 'done');
+const t1 = mk('T1', 16, 19, '2026-12-16T11:00:00Z', 'done');
+const t3 = mk('T3', 30, 35, '2026-12-16T11:10:00Z', 'done');
+w.feed.applyHistory([pOld, t1, t2], [], { latestSeq: 25, hasMoreTurns: true });
+// Tail refresh returns [P_OLD, T2, T3] without tailTurnIds: T1 is older
+// than T2 and must be kept (T1 < T2 window start 11:05).
+w.feed.applyHistory([pOld, t2, t3], [], {
+  historicalOnly: true, backfillOpen: true, latestSeq: 35, hasMoreTurns: true,
+});
+process.stdout.write(JSON.stringify({ keptT1: w.feed.turns.has('T1') }));
+"""
+    )
+    assert out["keptT1"] is True
+
+
+def test_one_char_overlap_does_not_strip_new_step1_content() -> None:
+    """R11-3: step 1 '你好'@10 + step 2 'X'@12, then step 1 continuation
+    first_seq=11 delta='好新内容'. View-level appliedSeq is 12, but step 1's
+    own applied seq is 10 -> 11 > 10 so no partial overlap may be stripped."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+const emit = (seq, payload) => w.feed.applyEvent({
+  seq, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main', payload,
+});
+emit(220, { step: 1, attempt: 1, delta: '你好', first_seq: 220 });
+emit(222, { step: 2, attempt: 1, delta: 'X', first_seq: 222 });
+const before = w.feed.turns.get('task_ingress_main').composeText();
+emit(226, { step: 1, attempt: 1, delta: '好新内容', first_seq: 221 });
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({ before, text: u.composeText() }));
+"""
+    )
+    assert out["before"] == "你好\n\nX"
+    assert "好新内容" in out["text"]

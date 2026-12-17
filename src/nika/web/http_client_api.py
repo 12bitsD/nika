@@ -83,6 +83,7 @@ from nika.runtime.fork_ops import (
 from nika.runtime.history_view import (
     HISTORY_TURN_WINDOW,
     merge_windowed_events,
+    select_tail_turn_ids,
     select_turn_window,
     uncached_window_task_ids,
 )
@@ -1606,6 +1607,11 @@ class ClientThreadApi:
                 ),
                 "total_turns": total_turns,
                 "has_more_turns": has_more,
+                "tail_turn_ids": select_tail_turn_ids(
+                    snap["tasks"],
+                    turn_limit=turn_limit,
+                    before_turn=before_turn,
+                ),
                 "last_read_seq": (
                     snap_thread.last_read_seq if snap_thread is not None else 0
                 ),

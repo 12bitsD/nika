@@ -1030,6 +1030,11 @@ export class FeedView {
             oldView.appliedDeltaByStep?.set(k, v);
           }
         }
+        for (const [k, v] of existingNew.appliedDeltaSeqByStep || []) {
+          if (k.startsWith(`${newTaskId}:`)) {
+            oldView.appliedDeltaSeqByStep?.set(k, v);
+          }
+        }
         oldView.appliedDeltaSeq = Math.max(
           oldView.appliedDeltaSeq || 0, existingNew.appliedDeltaSeq || 0,
         );
@@ -1292,6 +1297,25 @@ export class FeedView {
       const onlyTail = rows.filter((t) => t?.task_id && tailSet.has(t.task_id));
       if (onlyTail.length) {
         rows = onlyTail;
+      }
+    } else if (rows.length) {
+      // Without an explicit tail list, drop pinned ancient active rows placed
+      // ahead of the settled tail window so they cannot anchor its start.
+      const sorted = [...rows].sort((a, b) => {
+        const ca = String(a?.created_at || '');
+        const cb = String(b?.created_at || '');
+        return ca !== cb ? (ca < cb ? -1 : 1) : (Number(a?.first_seq) || 0) - (Number(b?.first_seq) || 0);
+      });
+      const settledRows = sorted.filter((t) => TERMINAL.has(t?.status) || t?.status === 'blocked');
+      if (settledRows.length) {
+        const floor = settledRows[0];
+        const floorKey = `${String(floor?.created_at || '')}|${String(Number(floor?.first_seq) || 0).padStart(12, '0')}`;
+        rows = sorted.filter((t) => {
+          const active = !TERMINAL.has(t?.status) && t?.status !== 'blocked';
+          if (!active) return true;
+          const key = `${String(t?.created_at || '')}|${String(Number(t?.first_seq) || 0).padStart(12, '0')}`;
+          return key >= floorKey;
+        });
       }
     }
     const settled = rows.filter((t) => TERMINAL.has(t?.status) || t?.status === 'blocked');
@@ -2664,7 +2688,10 @@ export class FeedView {
           // first_seq <= appliedSeq proves this frame continues the same
           // compacted run, so any >=1 char overlap is a real prefix match
           // (short CJK tokens like '好的' are 2 chars, not 4 bytes/letters).
-          const continuation = hasFirst && firstSeq <= appliedSeq;
+          const segAppliedSeq = Number(existing.appliedDeltaSeqByStep?.get(dKey)) || 0;
+          const continuation = Boolean(
+            hasFirst && segAppliedSeq > 0 && firstSeq <= segAppliedSeq,
+          );
           if (
             overlap > 0
             && (overlap === raw.length || overlap >= 4 || continuation)
@@ -3225,6 +3252,7 @@ export class FeedView {
       const dKey = view.deltaAttemptKey(step, ev.payload?.attempt, ev.task_id);
       const prior = this.replaying ? '' : (view.appliedDeltaByStep?.get(dKey) || '');
       view.appliedDeltaByStep?.set(dKey, prior + rawDelta);
+      view.appliedDeltaSeqByStep?.set(dKey, deltaSeq);
       view.appliedDeltaSeq = deltaSeq;
     }
     view.steps.clearWaiting();

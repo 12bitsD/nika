@@ -1263,6 +1263,13 @@ export class ThreadNavigator {
     // session.open() -> begin() resets lastSeq to 0; capture the pre-open
     // cursor/epoch here so onHistory can detect a server-side log reset.
     const prevSessionSeq = session?.lastSeq || 0;
+    // Applied cursor at request start: a response head below this is a true
+    // server-side rollback; a response head >= this with a live view ahead is
+    // merely an in-flight lagging snapshot.
+    const requestBaseSeq = Math.max(
+      Number(feed?.historyMeta?.latestSeq) || 0,
+      Number(prevSessionSeq) || 0,
+    );
     return {
       onThreadMeta: (data) => {
         this.deps.composer?.syncThreadMeta?.(this.curThread, data);
@@ -1350,22 +1357,31 @@ export class ThreadNavigator {
             }
           }
         }
-        // A non-empty epoch-switch snapshot describing only already-rendered
-        // turns while a live view is ahead of its head is a lagging in-flight
-        // /history response, not a server-side DB rewind.
-        const snapshotTurns = data.turns || [];
-        const liveAheadOfSnapshot = Boolean(
+        // An epoch-switch response whose head is >= the cursor applied at
+        // request start, while live SSE pushed some view ahead of that head,
+        // is a lagging in-flight snapshot (not a DB rollback). A response head
+        // below requestBaseSeq is always a true rewind and must reset.
+        const inFlightAdvanced = Boolean(
           epochSwitched
-          && latestSeq > 0
-          && snapshotTurns.length > 0
-          && snapshotTurns.every((t) => t?.task_id && feed?.turns?.has(t.task_id))
-          && [...new Set(feed.turns.values())].some(
+          && latestSeq >= requestBaseSeq
+          && [...new Set(feed?.turns?.values?.() || [])].some(
             (v) => (Number(v.lastSeq) || 0) > latestSeq,
           ),
         );
-        const rewound = !retired && !liveAheadOfSnapshot && (
+        const rewound = !retired && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
-          || (epochSwitched && latestSeq < knownCursor && maxTurnSeq < knownCursor)
+          || (
+            epochSwitched
+            && latestSeq < requestBaseSeq
+            && latestSeq < knownCursor
+            && maxTurnSeq < knownCursor
+          )
+          || (
+            epochSwitched
+            && latestSeq < knownCursor
+            && maxTurnSeq < knownCursor
+            && !inFlightAdvanced
+          )
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
           || perTurnRegressed
         );
@@ -1374,7 +1390,9 @@ export class ThreadNavigator {
         }
         const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
         const serverLatest = latestSeq;
-        const snapshotWindowMeta = { tailTurnIds: data.tailTurnIds || null };
+        const snapshotWindowMeta = {
+          tailTurnIds: data.tailTurnIds || data.tail_turn_ids || null,
+        };
         const hasNewerLive = !rewound && !epChanged && !viewEpochChanged && (
           threadStore.localGen(tk) !== baseGen
           || threadStore.threadStamp(tk) > baseStamp

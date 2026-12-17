@@ -126,6 +126,7 @@ export class TurnView {
     this.historyAppliedSeq = 0;
     this.appliedDeltaSeq = 0;
     this.appliedDeltaByStep = new Map();
+    this.appliedDeltaSeqByStep = new Map();
     this.placed = false;
     this.promptRendered = false;
     this.terminal = false;
@@ -638,6 +639,11 @@ export class TurnView {
         this.appliedDeltaByStep.delete(k);
       }
     }
+    for (const k of [...(this.appliedDeltaSeqByStep?.keys() || [])]) {
+      if (!k.startsWith(prefix)) {
+        this.appliedDeltaSeqByStep.delete(k);
+      }
+    }
   }
 
   settle({
@@ -650,6 +656,7 @@ export class TurnView {
       // Terminal or approval-sealed segments no longer receive live deltas for
       // this task; a resumed turn runs under a new task_id and step numbering.
       this.appliedDeltaByStep?.clear();
+      this.appliedDeltaSeqByStep?.clear();
     }
     this.finalized = this.finalized || finalized;
     this.streaming = false;
