@@ -597,7 +597,6 @@ async def serve_async(
                     ),
                     worktrees=getattr(runtime, "worktree_manager", None),
                     task_memory=task_memory,
-                    skill_routing=cfg.skill_routing,
                     skills_config=cfg.skills,
                 )
             )
@@ -844,7 +843,6 @@ async def serve_async(
                     )
                     deps.task_memory = next_tm
                     sched._task_memory = next_tm
-                    deps.skill_routing = next_cfg.skill_routing
                     deps.skills_config = next_cfg.skills
                     _apply_boot_grants(deps.runtime, next_cfg)
                     deps.skill_roots = (
@@ -939,6 +937,7 @@ async def serve_async(
                 workspace_roots=cfg.workspace.roots,
                 worktree_root=cfg.runtime.home_dir / "worktrees",
                 scratch_root=cfg.workspace.scratch_root,
+                home_dir=spec.home_dir,
             )
             listener.start()
             if hasattr(signal, "SIGHUP"):
@@ -955,9 +954,8 @@ async def serve_async(
             watch_settle_task = resources.watch_settle_task = (
                 asyncio.create_task(watch_runner.run_fast_settle())
             )
-            poll_task = resources.poll_task = asyncio.create_task(
-                _poll_schedules()
-            )
+            poll_task = asyncio.create_task(_poll_schedules())
+            resources.poll_task = poll_task
             maintenance_task = resources.maintenance_task = (
                 asyncio.create_task(_maintenance_loop())
             )

@@ -688,11 +688,25 @@ class FakeEl {
   querySelectorAll(sel) {
     const out = [];
     const isCls = sel.startsWith('.');
+    const attrMatch = sel.startsWith('[') && sel.endsWith(']')
+      ? sel.slice(1, -1).match(/^([a-z0-9-]+)(?:="([^"]*)")?$/i)
+      : null;
     const key = isCls ? sel.slice(1) : sel.toUpperCase();
+    const dataKey = attrMatch && attrMatch[1].startsWith('data-')
+      ? attrMatch[1].slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+      : null;
+    const matches = (c) => {
+      if (attrMatch) {
+        const raw = dataKey
+          ? (c.dataset && c.dataset[dataKey] !== undefined ? String(c.dataset[dataKey]) : c.attrs?.[attrMatch[1]])
+          : c.attrs?.[attrMatch[1]];
+        return raw !== undefined && raw !== null && (attrMatch[2] === undefined || String(raw) === attrMatch[2]);
+      }
+      return isCls && c.classList ? c.classList.contains(key) : c.tagName === key;
+    };
     const walk = (el) => {
       for (const c of el.children || []) {
-        const hit = isCls && c.classList ? c.classList.contains(key) : c.tagName === key;
-        if (hit) { out.push(c); }
+        if (matches(c)) { out.push(c); }
         walk(c);
       }
     };

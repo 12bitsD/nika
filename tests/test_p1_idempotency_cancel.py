@@ -97,7 +97,7 @@ def test_schema_v15_columns_receipts_and_record_defaults(
             assert ledger._conn.execute("PRAGMA user_version").fetchone()[
                 0
             ] == (SCHEMA_VERSION)
-            assert SCHEMA_VERSION == 18
+            assert SCHEMA_VERSION >= 20
             cols = {
                 r[1] for r in ledger._conn.execute("PRAGMA table_info(tasks)")
             }
@@ -394,7 +394,8 @@ async def test_approval_scope_survives_kill9_before_runner(
                 (
                     runtime2.has_approval(cont.session_id, "git_host_push"),  # type: ignore[union-attr]
                     runtime2.consume_approval(
-                        cont.session_id, "git_host_push"  # type: ignore[union-attr]
+                        cont.session_id,
+                        "git_host_push",  # type: ignore[union-attr]
                     ),
                 )
             )
@@ -937,6 +938,8 @@ async def test_detached_done_parent_wakes_and_client_request_id_validated(
             )
             assert bad.status_code == 400
             assert bad.json()["error"] == "invalid_client_request_id"
+
+
 async def test_concurrent_image_webhook_and_ws_hydrate_once(
     tmp_path: Path,
 ) -> None:
@@ -955,9 +958,7 @@ async def test_concurrent_image_webhook_and_ws_hydrate_once(
             await asyncio.sleep(0.02)
             return b"png-bytes", f"{file_key}.png", "image/png"
 
-    async with scheduler_stack(
-        tmp_path, tx=_CountingTransport()
-    ) as st:
+    async with scheduler_stack(tmp_path, tx=_CountingTransport()) as st:
         feishu = FeishuAdapter(
             scheduler=st.sched,
             allowlist=frozenset({"ou_owner"}),
@@ -1107,7 +1108,10 @@ async def test_plan_approve_atomic_untaint_and_stop_leaves_no_grant(
         await st.ledger.set_thread_execution_mode(tk, "plan")
         dec = await st.ledger.accept_ingress(
             IngressEnvelope(
-                "plan_ev1", "web", tk, "make plan",
+                "plan_ev1",
+                "web",
+                tk,
+                "make plan",
                 ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
@@ -1169,7 +1173,10 @@ async def test_recover_reaps_unfinalized_preclaims(tmp_path: Path) -> None:
     try:
         await storage.ledger.accept_ingress(
             IngressEnvelope(
-                "feishu:om_done", "feishu", "feishu:dm:oc_r", "done msg",
+                "feishu:om_done",
+                "feishu",
+                "feishu:dm:oc_r",
+                "done msg",
                 ReplyTarget(ReplyKind.WEB_ONLY),
             )
         )
@@ -1191,6 +1198,8 @@ async def test_recover_reaps_unfinalized_preclaims(tmp_path: Path) -> None:
     finally:
         await sched2.close()
         await storage2.close()
+
+
 async def test_unconsumed_grant_never_leaks_after_done_or_stop_mid_run(
     tmp_path: Path,
 ) -> None:
@@ -1356,9 +1365,7 @@ async def test_card_cancel_dedupes_rows_and_async_wake_stop_race(
                 (parent.task_id,),
             )
         )
-        st.runtime.grant_approval(
-            parent.session_id, "git_host_push", uses=2
-        )
+        st.runtime.grant_approval(parent.session_id, "git_host_push", uses=2)
         cancelled = await st.ledger.cancel_open_card_tasks_detailed(tk)
         ids = [t.task_id for t in cancelled]
         assert len(ids) == len(set(ids)) == 2
@@ -1412,27 +1419,35 @@ async def test_card_actions_scoped_by_nonce_and_action_never_share_receipt(
     assert v1["action_id"] and v1["action_id"] != v2["action_id"]
 
     # Legacy callbacks without action_id/event_id must not use card mid.
-    legacy = parse_lark_card_action({
-        "open_message_id": "om_same_card",
-        "operator": {"open_id": "ou_owner"},
-        "action": {"value": {"action": "stop", "thread_key": tk}},
-    })
+    legacy = parse_lark_card_action(
+        {
+            "open_message_id": "om_same_card",
+            "operator": {"open_id": "ou_owner"},
+            "action": {"value": {"action": "stop", "thread_key": tk}},
+        }
+    )
     assert legacy is not None and legacy.event_id == ""
     cli = parse_lark_card_action(
-        _normalize_lark_cli_card_action({  # type: ignore[arg-type]
-            "operator_id": "ou_owner",
-            "message_id": "om_same_card",
-            "action_value": json.dumps({"action": "stop", "thread_key": tk}),
-        })
+        _normalize_lark_cli_card_action(
+            {  # type: ignore[arg-type]
+                "operator_id": "ou_owner",
+                "message_id": "om_same_card",
+                "action_value": json.dumps(
+                    {"action": "stop", "thread_key": tk}
+                ),
+            }
+        )
     )
     assert cli is not None and cli.event_id == ""
-    with_action = parse_lark_card_action({
-        "event": {
-            "message_id": "om_same_card",
-            "operator": {"open_id": "ou_owner"},
-            "action": {"value": v1},
+    with_action = parse_lark_card_action(
+        {
+            "event": {
+                "message_id": "om_same_card",
+                "operator": {"open_id": "ou_owner"},
+                "action": {"value": v1},
+            }
         }
-    })
+    )
     assert with_action is not None
     assert with_action.event_id == v1["action_id"]
 
@@ -1596,6 +1611,7 @@ async def test_doc_comment_multiple_replies_have_independent_idempotency(
             event_bus=st.sched._deps.event_bus,
         )
         async with _authed_client(deps) as client:
+
             def _reply(evt: str, mid: str, text: str) -> dict[str, Any]:
                 return {
                     "header": {"token": "fs_v_tok", "event_id": evt},

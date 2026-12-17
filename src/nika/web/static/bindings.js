@@ -1,4 +1,5 @@
 import { isImeComposing } from './controls.js';
+import { bindSettingsTabs } from './model_settings.js';
 import { IDS, STORAGE_KEYS, writeText } from './store.js';
 
 const SEARCH_DEBOUNCE_MS = 150;
@@ -57,10 +58,6 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
       return;
     }
     if (e.metaKey || e.ctrlKey) {
-      const bar = doc.getElementById(IDS.decisionBar);
-      if (bar && !bar.classList.contains('hidden')) {
-        return;
-      }
       e.preventDefault();
       submitComposer(composer, handlers, composer.oppositeSendMode());
       return;
@@ -100,6 +97,22 @@ export function bindComposerEvents(doc, composer, palette, handlers) {
   doc.getElementById(IDS.stopBtn).onclick = handlers.stopCurrent;
   doc.getElementById('approveBtn').onclick = () => handlers.decide('approve');
   doc.getElementById('rejectBtn').onclick = () => handlers.decide('reject');
+  const prevDecision = doc.getElementById('decisionPrevBtn');
+  if (prevDecision) {
+    prevDecision.onclick = () => handlers.cycleDecision?.(-1);
+  }
+  const nextDecision = doc.getElementById('decisionNextBtn');
+  if (nextDecision) {
+    nextDecision.onclick = () => handlers.cycleDecision?.(1);
+  }
+  const stopOk = doc.getElementById('stopConfirmOk');
+  if (stopOk) {
+    stopOk.onclick = () => handlers.confirmStopAll?.();
+  }
+  const stopCancel = doc.getElementById('stopConfirmCancel');
+  if (stopCancel) {
+    stopCancel.onclick = () => handlers.cancelStopAll?.();
+  }
 }
 
 export function bindNavEvents(doc, actions) {
@@ -251,16 +264,56 @@ export function bindConfigEvents(composer, palette, actions) {
     };
   }
   if (actions.openSettingsTab) {
-    doc.getElementById('settingsTabModel').onclick = () => {
-      actions.openSettingsTab('model');
-    };
-    doc.getElementById('settingsTabSkills').onclick = () => {
-      actions.openSettingsTab('skills');
-    };
+    bindSettingsTabs(doc, actions.openSettingsTab);
   }
   doc.getElementById(IDS.threadTitleBtn).onclick = actions.openSessions;
   doc.getElementById(IDS.themeBtn).onclick = () => palette.open('theme');
-  doc.getElementById('wsBtn').onclick = actions.focusWorkspace;
+  doc.getElementById('wsBtn').onclick = (e) => {
+    e?.stopPropagation?.();
+    if (typeof composer.toggleWsMenu === 'function') {
+      composer.toggleWsMenu();
+    } else {
+      actions.focusWorkspace?.();
+    }
+  };
+  if (composer.wsMenu) {
+    composer.wsMenu.onclick = (e) => {
+      const item = e?.target?.closest?.('[data-ws-value], [data-ws-custom]');
+      if (!item) return;
+      e.stopPropagation?.();
+      if (item.dataset.wsCustom) {
+        composer.focusCustomWorkspace(false);
+      } else {
+        composer.setWorkspace(item.dataset.wsValue || '');
+        composer.closeWsMenu();
+      }
+    };
+  }
+  doc.addEventListener?.('click', (e) => {
+    if (!composer.wsMenu || composer.wsMenu.classList.contains('hidden')) return;
+    if (!e?.target?.closest?.('.ws-picker-wrap')) composer.closeWsMenu();
+  });
+  doc.getElementById('mOpenGuide')?.addEventListener('click', () => {
+    void composer.ensureCatalogs?.(false);
+  });
+  for (const sel of [composer.deviceSel, composer.mDeviceSel, composer.mWsSelect]) {
+    sel?.addEventListener('focus', () => { void composer.ensureCatalogs?.(false); });
+    sel?.addEventListener('pointerdown', () => { void composer.ensureCatalogs?.(false); });
+  }
+  composer.deviceSel?.addEventListener('change', () => {
+    composer.setDevice(composer.deviceSel.value);
+  });
+  composer.mDeviceSel?.addEventListener('change', () => {
+    composer.setDevice(composer.mDeviceSel.value);
+  });
+  composer.mWsSelect?.addEventListener('change', () => {
+    const val = composer.mWsSelect.value;
+    if (val === '__custom__') {
+      composer.focusCustomWorkspace(true);
+      return;
+    }
+    composer.setWorkspace(val);
+  });
   composer.wsInput.addEventListener('keydown', (e) => {
     if (isImeComposing(e)) return;
     if (e.key === 'Enter') {

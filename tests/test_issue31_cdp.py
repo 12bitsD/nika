@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -674,7 +675,9 @@ async def _run_cdp_suite() -> None:
             idle_icon = await tab2.eval(
                 "document.querySelector('link[rel=\"icon\"]').getAttribute('href')"
             )
-            assert idle_icon == "/static/icon.svg"
+            assert re.fullmatch(
+                r"/static/_v/[0-9a-f]{16}/icon\.svg", idle_icon
+            )
 
             await _ctl(
                 port,
@@ -742,7 +745,9 @@ async def _run_cdp_suite() -> None:
             restored_icon = await tab2.eval(
                 "document.querySelector('link[rel=\"icon\"]').getAttribute('href')"
             )
-            assert restored_icon == "/static/icon.svg"
+            assert re.fullmatch(
+                r"/static/_v/[0-9a-f]{16}/icon\.svg", restored_icon
+            )
 
             # ---------------- P21: Unread divider, scroll, 304, /read
             seeded = (await _ctl(

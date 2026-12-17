@@ -14,6 +14,7 @@ export function captureSubmitSnapshot({
   rawInput,
   specialist,
   workspace,
+  device = 'local',
   sendMode,
   mentionAgent = null,
   mentionPrevSpec = 'main',
@@ -27,6 +28,7 @@ export function captureSubmitSnapshot({
     text: String(rawInput ?? '').trim(),
     specialist: String(specialist || 'main'),
     workspace: String(workspace || ''),
+    device: String(device || 'local').trim() || 'local',
     sendMode: String(sendMode || ''),
     mentionAgent,
     mentionPrevSpec,
@@ -355,3 +357,56 @@ export function stepComposerWave2Old(state, event) {
     queueGuard: false,
   });
 }
+
+// Single source of truth for send-mode affordances (N4):
+// toggle label, toggle tooltip, send button tooltip/aria, and the submitted
+// send_mode are all derived together so the UI can never promise "queue"
+// while describing or performing "steer".
+export function describeSendUi({
+  sendMode = 'steer',
+  isRunning = false,
+  targetSpecialist = 'main',
+  targetStatus = '',
+} = {}) {
+  const mode = sendMode === 'queue' ? 'queue' : 'steer';
+  const isQueue = mode === 'queue';
+  const running = Boolean(isRunning);
+  const spec = String(targetSpecialist || 'main').trim() || 'main';
+  const otherLabel = isQueue ? '立即插话' : '排队';
+  const modeLabel = isQueue ? '模式：排队 ▾' : '模式：立即插话 ▾';
+  const modeTitle =
+    `当前：${isQueue ? '排队（等当前任务收尾执行）' : '立即插话（运行中立即注入）'}` +
+    ` · Enter 发送，Cmd/Ctrl+Enter 切换为${otherLabel}发送`;
+  let sendTitle = '发送 (Enter)';
+  let sendAriaLabel = '发送消息';
+  const awaitingDecision =
+    targetStatus === 'need_decision' || targetStatus === 'waiting';
+  if (isQueue && running) {
+    sendTitle = `发送（加入 ${spec} 队列） (Enter)`;
+    sendAriaLabel = `发送（加入 ${spec} 队列）`;
+  } else if (!isQueue && running) {
+    sendTitle = `发送（立即插话 ${spec}） (Enter)`;
+    sendAriaLabel = `发送（立即插话 ${spec}）`;
+  } else if (awaitingDecision) {
+    sendTitle = `发送（${spec} 待拍板 · 消息将排队） (Enter)`;
+    sendAriaLabel = `发送消息（${spec} 待拍板，消息将排队）`;
+  } else if (isQueue) {
+    sendTitle = `发送（排队模式 · ${spec} 空闲时立即执行） (Enter)`;
+    sendAriaLabel = `发送消息（排队模式）`;
+  }
+  const statusHint = awaitingDecision
+    ? `${spec} 正在等待拍板，建议先在上方拍板栏处理${!isQueue && running ? '，或切换为排队模式发送' : ''}`
+    : '';
+  return {
+    sendMode: mode,
+    isQueue,
+    modeLabel,
+    modeTitle,
+    modeAriaPressed: isQueue ? 'true' : 'false',
+    sendTitle,
+    sendAriaLabel,
+    awaitingDecision,
+    statusHint,
+  };
+}
+

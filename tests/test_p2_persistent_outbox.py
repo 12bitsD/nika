@@ -138,9 +138,7 @@ def _make_deps(home: Path, provider: Any, transport: Any) -> tuple[Any, Any]:
     register_plan_tools(runtime, storage.ledger)
     register_session_tools(runtime, storage.store, storage.ledger)
     deps = make_scheduler_deps(storage, provider, runtime)
-    deps.packs = make_minimal_packs(
-        SpecialistId.MAIN, SpecialistId.CODER
-    )
+    deps.packs = make_minimal_packs(SpecialistId.MAIN, SpecialistId.CODER)
     for pack in deps.packs.values():
         object.__setattr__(
             pack,
@@ -225,9 +223,7 @@ def _child_approval_window(home_str: str, mode: str) -> None:
                 ToolCall(
                     "c_plan",
                     "submit_plan",
-                    json.dumps(
-                        {"goal": "Ship outbox", "steps": ["s1", "s2"]}
-                    ),
+                    json.dumps({"goal": "Ship outbox", "steps": ["s1", "s2"]}),
                     operation_id="op_plan",
                 ),
             )
@@ -265,16 +261,12 @@ def _child_approval_window(home_str: str, mode: str) -> None:
             responses.append(
                 ModelResponse(
                     content="",
-                    tool_calls=(
-                        ToolCall("c_never", "never_called", "{}"),
-                    ),
+                    tool_calls=(ToolCall("c_never", "never_called", "{}"),),
                     finish_reason=FinishReason.TOOL_CALLS,
                 )
             )
         tx = RecordedFeishuTransport()
-        storage, deps = _make_deps(
-            home, StaticModelProvider(*responses), tx
-        )
+        storage, deps = _make_deps(home, StaticModelProvider(*responses), tx)
 
         async def _kill_before_deliver(self: Any, message: Any) -> None:
             del self, message
@@ -298,6 +290,8 @@ def _child_approval_window(home_str: str, mode: str) -> None:
         sched = NikaScheduler(deps)
         tk = f"feishu_dm:{mode}"
         invalidate_plan_cache(tk)
+        if is_plan:
+            await storage.ledger.set_thread_execution_mode(tk, "plan")
         await sched.ingest(
             IngressEnvelope(
                 f"ev_{mode}",
@@ -412,9 +406,7 @@ def _child_mid_send_uuid(home_str: str) -> None:
         tx = _ServerDedupTransport()
         assert isinstance(tx, IdempotentCardTransport)
         long_text = "【分片测试】" + ("A" * 2600) + "B" * 2600
-        storage, deps = _make_deps(
-            home, StaticModelProvider(long_text), tx
-        )
+        storage, deps = _make_deps(home, StaticModelProvider(long_text), tx)
         sched = NikaScheduler(deps)
         await sched.ingest(
             IngressEnvelope(
@@ -745,10 +737,10 @@ def test_v16_to_v17_migration_creates_outbox_and_peer_reply_idx(
         for _ in range(2):
             upgraded = NikaLedger(db_file)
             try:
-                ver = upgraded._conn.execute(
-                    "PRAGMA user_version"
-                ).fetchone()[0]
-                assert SCHEMA_VERSION == 18 and ver == 18
+                ver = upgraded._conn.execute("PRAGMA user_version").fetchone()[
+                    0
+                ]
+                assert SCHEMA_VERSION >= 20 and ver == SCHEMA_VERSION
                 names = {
                     r[0]
                     for r in upgraded._conn.execute(
@@ -819,17 +811,13 @@ async def test_outbox_intent_lifecycle_and_atomic_settle_ack(
         assert r1.outbox_id == r2.outbox_id
         assert r1.status == "pending"
 
-        assert await ledger.mark_outbox_attempt_failed(
-            r1.outbox_id, "timeout"
-        )
+        assert await ledger.mark_outbox_attempt_failed(r1.outbox_id, "timeout")
         pending = await ledger.list_pending_outbox()
         assert len(pending) == 1
         assert pending[0].attempts == 1
         assert pending[0].last_error == "timeout"
 
-        assert await ledger.mark_outbox_sent(
-            r1.outbox_id, external_id="om_1"
-        )
+        assert await ledger.mark_outbox_sent(r1.outbox_id, external_id="om_1")
         assert await ledger.list_pending_outbox() == ()
 
         # Forbidden store/network access inside ledger write transactions.
@@ -931,6 +919,7 @@ async def test_submit_plan_emits_web_need_decision_once(
     storage = build_ledger_store(tmp_path / "plan_ev.db")
     ledger = storage.ledger
     try:
+        await ledger.set_thread_execution_mode("feishu_dm:plan_ev", "plan")
         dec = await ledger.accept_ingress(
             IngressEnvelope(
                 "ev_plan_ev", "feishu_dm", "feishu_dm:plan_ev", "plan", RT_CARD
@@ -1140,8 +1129,7 @@ def test_sigkill_mid_send_uses_stable_uuid_and_never_duplicates_chunks(
     async def _recover() -> None:
         # Reuse the same server-dedup transport without the kill switch.
         rows_seen: dict[str, str] = {
-            str(r["uuid"]): str(r["card_id"])
-            for r in before_creates
+            str(r["uuid"]): str(r["card_id"]) for r in before_creates
         }
 
         class _HealthyDedupTransport:
@@ -1307,9 +1295,7 @@ def test_sigkill_cross_turn_ghost_redelivery_never_poisons_new_task(
     assert task1["status"] == "done"
     assert task2["status"] == "done"
     assert task2["summary"] == "SECOND_TURN_REPLY"
-    old_text = (
-        "TURN1_OLD_APPROVAL" if mode == "nd" else "TURN1_OLD_FINAL"
-    )
+    old_text = "TURN1_OLD_APPROVAL" if mode == "nd" else "TURN1_OLD_FINAL"
     assert old_text not in task2["summary"]
     task2_finals = [
         e
@@ -1354,9 +1340,7 @@ def test_sigkill_async_reply_wake_recovers_interrupted_wake_once(
             assert len(wakes) == 1
             assert wakes[0].status == TaskStatus.DONE
             assert "MAIN_WOKEN_REPLY" in wakes[0].summary
-            coder = next(
-                t for t in tasks if t.specialist == SpecialistId.CODER
-            )
+            coder = next(t for t in tasks if t.specialist == SpecialistId.CODER)
             assert coder.reply_delivered_at is not None
             assert await storage.ledger.list_unwoken_detached_children() == ()
         finally:
@@ -1395,9 +1379,7 @@ class _SlowParentProvider:
         if tool_texts:
             await asyncio.sleep(15)
             if cancel.is_set():
-                return ModelResponse(
-                    finish_reason=FinishReason.CANCELLED
-                )
+                return ModelResponse(finish_reason=FinishReason.CANCELLED)
             return ModelResponse(
                 content="PARENT_DONE", finish_reason=FinishReason.STOP
             )
@@ -1438,12 +1420,9 @@ def _child_async_parent_running(home_str: str) -> None:
             *a: Any,
             **kw: Any,
         ) -> Any:
-            res = await orig_append(
-                session_id, epoch, seq, events, *a, **kw
-            )
+            res = await orig_append(session_id, epoch, seq, events, *a, **kw)
             if any(
-                getattr(e, "event_type", None)
-                == EventType.DELIVERY_COMMITTED
+                getattr(e, "event_type", None) == EventType.DELIVERY_COMMITTED
                 for e in events
             ):
                 _sigkill()
@@ -1473,9 +1452,7 @@ def test_sigkill_async_reply_wakes_interrupted_parent_once(
     home.mkdir()
     _spawn_and_kill(_child_async_parent_running, (str(home),))
     before = _read_db(home / "nika.storage.db", "feishu_dm:async_c5")
-    main_before = next(
-        t for t in before["tasks"] if t["specialist"] == "main"
-    )
+    main_before = next(t for t in before["tasks"] if t["specialist"] == "main")
     assert main_before["status"] == "running"
 
     async def _recover() -> None:
@@ -1545,9 +1522,7 @@ async def test_steer_accepted_input_dedup_prevents_duplicate_wake(
         )
         await ledger.set_task_status(child.task_id, TaskStatus.DONE)
         reply_id = f"peer_reply_{child.task_id}"
-        epoch, seq, _ = await store.attach_writer(
-            parent.session_id, force=True
-        )
+        epoch, seq, _ = await store.attach_writer(parent.session_id, force=True)
         await store.append(
             parent.session_id,
             epoch,
@@ -1775,9 +1750,7 @@ async def test_redeliver_running_with_native_approval_becomes_need_decision(
         ]
         await store.append(task.session_id, epoch, seq + 1, events)
         assert (
-            pending_final_messages(
-                await store.load_recovery(task.session_id)
-            )
+            pending_final_messages(await store.load_recovery(task.session_id))
             == ()
         )
 
@@ -1797,6 +1770,7 @@ async def test_redeliver_running_with_native_approval_becomes_need_decision(
         assert any("待拍板" in t for t in tx.final_card_texts)
     finally:
         await storage.close()
+
 
 # ---------------------------------------------------------------------------
 # 5. eval R1 regressions (uuid wire format, pre-persisted chunks, reject)
@@ -1821,9 +1795,7 @@ def test_lark_uuid_serialized_in_json_body_over_real_transport() -> None:
                 b'{"code":0,"tenant_access_token":"t_fake","expire":7200}'
             )
             return resp
-        raw = (
-            JSON.marshal(request.body).encode(UTF_8) if request.body else b""
-        )
+        raw = JSON.marshal(request.body).encode(UTF_8) if request.body else b""
         captured.append(
             {
                 "uri": str(request.uri),
@@ -2103,9 +2075,7 @@ async def test_recovered_native_approval_reject_cancels_without_model_call(
             assert pending_approval(hist) is None
             kinds = [str(e.event_type.value) for e in hist]
             assert "approval/cancelled" in kinds
-            assert not await ledger.has_pending_native_approval(
-                task.session_id
-            )
+            assert not await ledger.has_pending_native_approval(task.session_id)
         finally:
             await sched.close()
     finally:
@@ -2214,9 +2184,7 @@ async def test_notify_failure_twice_creates_distinct_intents_and_retries_reuse(
         ).fetchall()
         assert len(all_rows) == 2
         assert all(r["status"] == "sent" for r in all_rows)
-        assert (
-            all_rows[0]["idempotency_key"] != all_rows[1]["idempotency_key"]
-        )
+        assert all_rows[0]["idempotency_key"] != all_rows[1]["idempotency_key"]
         assert len(tx.final_card_texts) == 2
     finally:
         await sched.close()
@@ -2235,9 +2203,7 @@ async def test_decided_or_interrupted_approval_never_sends_ghost_card(
 
     for mode in ("approve", "interrupted"):
         tx = _FlakyTransport(fail=True)
-        storage, deps = _make_deps(
-            tmp_path / mode, StaticModelProvider(), tx
-        )
+        storage, deps = _make_deps(tmp_path / mode, StaticModelProvider(), tx)
         ledger = storage.ledger
         sched = NikaScheduler(deps)
         try:
@@ -2506,7 +2472,9 @@ async def test_recover_native_approval_backfills_outbox_when_web_event_exists(
         try:
             await sched.recover()
             assert await ledger.list_pending_outbox() == ()
-            assert any("待拍板" in t or "批准" in t for t in tx.final_card_texts)
+            assert any(
+                "待拍板" in t or "批准" in t for t in tx.final_card_texts
+            )
             evs = await ledger.list_output_events(task.thread_key)
             assert len([e for e in evs if e.kind == "need_decision"]) == 1
         finally:
@@ -2689,6 +2657,7 @@ async def test_async_reply_checks_accepted_input_without_latest_agent(
         )
         sched = NikaScheduler(deps)
         try:
+
             async def _none_agent(*_a: Any, **_kw: Any) -> None:
                 return None
 
@@ -2812,9 +2781,7 @@ async def test_async_reply_claim_serializes_steer_vs_wake(
         await storage.close()
 
 
-async def _make_async_pair(
-    storage: Any, tag: str
-) -> tuple[Any, Any]:
+async def _make_async_pair(storage: Any, tag: str) -> tuple[Any, Any]:
     ledger = storage.ledger
     dec = await ledger.accept_ingress(
         IngressEnvelope(
@@ -2871,7 +2838,9 @@ async def test_async_reply_claim_survives_kill_and_cancel(
                 child.task_id, f"peer_reply_{child.task_id}"
             )
             assert wake is not None and wake.status in (
-                TaskStatus.QUEUED, TaskStatus.RUNNING, TaskStatus.DONE
+                TaskStatus.QUEUED,
+                TaskStatus.RUNNING,
+                TaskStatus.DONE,
             )
         finally:
             await sched.close()
@@ -2940,9 +2909,7 @@ async def test_outbox_drain_lock_serializes_and_supersedes_orphans(
             max_in_flight = max(max_in_flight, in_flight)
             await asyncio.sleep(0.05)
             in_flight -= 1
-            return await super().send_action_card(
-                channel_id, text, meta=meta
-            )
+            return await super().send_action_card(channel_id, text, meta=meta)
 
     tx = _SlowTransport()
     storage, deps = _make_deps(tmp_path, StaticModelProvider(), tx)
@@ -3045,7 +3012,9 @@ async def test_fork_session_clears_copied_peer_reply_call_id(
                     },
                 ),
                 NewEvent(
-                    EventType.STEP_END, turn=1, step=1,
+                    EventType.STEP_END,
+                    turn=1,
+                    step=1,
                     payload={"status": "next_step"},
                 ),
                 NewEvent(EventType.STEP_START, turn=1, step=2),
@@ -3056,7 +3025,9 @@ async def test_fork_session_clears_copied_peer_reply_call_id(
                     payload={"final_message_id": "fm_fw", "content": "done"},
                 ),
                 NewEvent(
-                    EventType.STEP_END, turn=1, step=2,
+                    EventType.STEP_END,
+                    turn=1,
+                    step=2,
                     payload={"status": "finalize"},
                 ),
                 NewEvent(
@@ -3235,9 +3206,7 @@ async def test_pre_settle_crash_redeliver_preserves_persisted_footer(
     tx = RecordedFeishuTransport()
     try:
         dec = await ledger.accept_ingress(
-            IngressEnvelope(
-                "ev_pf", "feishu_dm", "feishu_dm:pf", "hi", RT_CARD
-            )
+            IngressEnvelope("ev_pf", "feishu_dm", "feishu_dm:pf", "hi", RT_CARD)
         )
         assert dec.task is not None
         task = dec.task

@@ -60,13 +60,25 @@ def _finite_number(value: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def cache_hit_rate(input_tokens: Any, cached_tokens: Any) -> float | None:
-    """Clamp cached/input ratio to [0, 1]; None when unavailable."""
+def cache_hit_rate(
+    input_tokens: Any,
+    cached_tokens: Any,
+    *,
+    includes_cached: bool = True,
+) -> float | None:
+    """Clamp cached/input ratio to [0, 1]; None when unavailable.
+
+    OpenAI prompt_tokens include cached tokens (includes_cached=True), while
+    Anthropic input_tokens exclude cache read/creation tokens.
+    """
     inp = _finite_number(input_tokens)
     cached = _finite_number(cached_tokens)
-    if inp is None or inp <= 0 or cached is None:
+    if inp is None or inp < 0 or cached is None:
         return None
-    return round(min(1.0, max(0.0, cached / inp)), 3)
+    denom = inp if includes_cached else inp + max(0.0, cached)
+    if denom <= 0:
+        return None
+    return round(min(1.0, max(0.0, cached / denom)), 3)
 
 
 def message_wire_bytes(data: Mapping[str, Any]) -> int:
@@ -108,6 +120,8 @@ class SessionContextMeter:
         self.total_output = 0
         self.total_cached = 0
         self.has_cache_data = False
+        self._uncached_addon = 0
+        self._last_call_includes_cached = True
         self.steps = 0
         self.turns = 0
         self.max_turn_started = 0
@@ -158,34 +172,50 @@ class SessionContextMeter:
         model = payload.get("model")
         if isinstance(model, str) and model:
             self.last_model = model
-        if payload.get("status") != "success":
-            return
         usage = payload.get("usage")
         if not isinstance(usage, Mapping):
             return
         inp = _nonneg_int(usage.get("input_tokens"))
         out = _nonneg_int(usage.get("output_tokens"))
+        if payload.get("status") != "success" and inp == 0 and out == 0:
+            return
         cached = self._consume_totals(
             inp, out, usage.get("cached_input_tokens")
         )
+        if isinstance(usage, Mapping):
+            raw_inc = usage.get("input_includes_cached")
+        else:
+            raw_inc = getattr(usage, "input_includes_cached", None)
+        if raw_inc is None:
+            raw_inc = payload.get("input_includes_cached", True)
+        includes_cached = raw_inc is not False
+        if not includes_cached and cached:
+            self._uncached_addon += cached
         self._folded_attempts.add((event.turn, event.step, event.attempt))
-        if payload.get("purpose") != "inference" or event.seq < self.epoch_seq:
+        if (
+            payload.get("status") != "success"
+            or payload.get("purpose") != "inference"
+            or event.seq < self.epoch_seq
+        ):
             return
         self.anchor_input = inp
         self.anchor_bytes = self.surface_bytes
         self.last_call_input = inp
         self.last_call_output = out
         self.last_call_cached = cached
+        self._last_call_includes_cached = includes_cached
         self.last_attempt_seq = event.seq
 
     def _consume_compaction(self, event: Event) -> None:
-        if event.seq > self.last_compaction_seq:
-            self.compactions += 1
-            self.last_compaction_seq = event.seq
+        is_clear = event.payload.get("trigger") == "clear"
+        if not is_clear:
+            if event.seq > self.last_compaction_seq:
+                self.compactions += 1
+                self.last_compaction_seq = event.seq
+            coord = (event.turn, event.step)
+            if coord >= self._latest_compaction_coord:
+                self._latest_compaction_coord = coord
         self.epoch_seq = max(self.epoch_seq, event.seq)
-        coord = (event.turn, event.step)
-        if coord >= self._latest_compaction_coord:
-            self._latest_compaction_coord = coord
         summary = str(event.payload.get("summary") or "")
         content = compaction_message(event.payload).content
         self.surface_bytes = 96 + len(content.encode("utf-8"))
@@ -294,6 +324,7 @@ class SessionContextMeter:
         step: int = 0,
         attempt: int = 1,
         model: str | None = None,
+        includes_cached: bool = True,
     ) -> None:
         """Anchor watermark and advance totals on ATTEMPT_ENDED in O(1)."""
         with self._lock:
@@ -309,6 +340,8 @@ class SessionContextMeter:
             cached = self._consume_totals(
                 inp, out, usage.cached_input_tokens
             )
+            if not includes_cached and cached:
+                self._uncached_addon += cached
             self.anchor_input = inp
             self.anchor_bytes = self._invoke_bytes.get(
                 (turn, step), self.surface_bytes
@@ -316,6 +349,7 @@ class SessionContextMeter:
             self.last_call_input = inp
             self.last_call_output = out
             self.last_call_cached = cached
+            self._last_call_includes_cached = includes_cached
             if model:
                 self.last_model = model
 
@@ -400,11 +434,16 @@ class SessionContextMeter:
                     "output_tokens": self.last_call_output,
                     "cached_input_tokens": self.last_call_cached,
                     "cache_hit_rate": cache_hit_rate(
-                        self.last_call_input, self.last_call_cached
+                        self.last_call_input,
+                        self.last_call_cached,
+                        includes_cached=self._last_call_includes_cached,
                     ),
                 }
             total_rate = (
-                cache_hit_rate(self.total_input, self.total_cached)
+                cache_hit_rate(
+                    self.total_input + self._uncached_addon,
+                    self.total_cached,
+                )
                 if self.has_cache_data
                 else None
             )

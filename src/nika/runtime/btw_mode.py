@@ -54,7 +54,7 @@ from nika.core.tool_provenance import TOOL_PROVENANCE, ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime, PreToolHook
 from nika.core.wish_mode import render_context_snapshot
 from nika.error_view import redact_display_text
-from nika.models.models import USAGE_LINEAGE
+from nika.models.models import USAGE_CONTEXT, USAGE_LINEAGE
 from nika.redaction import redact_secrets
 from nika.workspace.plan_mode import check_readonly_bash, classify_plan_bash
 
@@ -517,7 +517,12 @@ class BtwRunner:
         return BtwToolView(outer, self._runtime), loop_cfg
 
     async def _run(self, handle: BtwHandle) -> None:
-        lineage_token = USAGE_LINEAGE.set(("", "", ""))
+        lineage_token = USAGE_LINEAGE.set(
+            (handle.thread_key, handle.btw_id, "")
+        )
+        context_token = USAGE_CONTEXT.set(
+            {"session_id": handle.session_id, "purpose": "btw"}
+        )
         mem_store = InMemoryEventStore()
         delivery = _QueueDelivery(handle.events)
         try:
@@ -589,6 +594,7 @@ class BtwRunner:
                 }
             )
         finally:
+            USAGE_CONTEXT.reset(context_token)
             USAGE_LINEAGE.reset(lineage_token)
             TOOL_PROVENANCE.evict(handle.session_id)
             _BTW_SESSIONS.discard(handle.session_id)

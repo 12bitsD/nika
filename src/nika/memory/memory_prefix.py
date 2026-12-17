@@ -21,6 +21,7 @@ from typing import Any
 from .memory_store import (
     SCOPE_TAG_RE,
     list_all_atoms,
+    memory_md_is_hand_edited,
     render_l0,
     sanitize_l0_text,
     scope_visible,
@@ -39,6 +40,7 @@ class SoftAwareness:
     workspace: str = ""
     elapsed_seconds: float = 0.0
     step_count: int = 0
+    device: str = "local"
 
 
 def format_soft_awareness(info: SoftAwareness) -> str:
@@ -50,7 +52,17 @@ def format_soft_awareness(info: SoftAwareness) -> str:
         parts.append(f"steps={info.step_count}")
     if info.elapsed_seconds > 0:
         parts.append(f"elapsed={int(info.elapsed_seconds)}s")
-    return f"[RuntimeContext: {' | '.join(parts)}]"
+    device = (info.device or "local").strip() or "local"
+    if device != "local":
+        parts.append(f"device={device}")
+    line = f"[RuntimeContext: {' | '.join(parts)}]"
+    if device != "local":
+        line += (
+            f" | bash 默认在远端设备 {device} 执行，"
+            "read/write/edit/grep 与工作区面板仍操作本机工作区，"
+            "显式传 device='local' 回本机执行"
+        )
+    return line
 
 
 def _read_scoped_memory(
@@ -62,9 +74,28 @@ def _read_scoped_memory(
 ) -> str:
     if path.is_symlink() or not path.is_file():
         return ""
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return _filter_scoped_lines(
+        raw_lines,
+        specialist=specialist,
+        max_lines=max_lines,
+        max_bytes=max_bytes,
+    )
+
+
+def _filter_scoped_lines(
+    raw_lines: Sequence[str],
+    *,
+    specialist: str,
+    max_lines: int,
+    max_bytes: int,
+) -> str:
     out: list[str] = []
     used_bytes = 0
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in raw_lines:
         if len(out) >= max_lines:
             break
         match = SCOPE_TAG_RE.search(raw_line)
@@ -163,6 +194,12 @@ class FrozenPrefixAssembler:
             and dom_dir.is_dir()
             and any(dom_dir.glob("*.md"))
         ):
+            if mem_path.is_file():
+                canonical = render_l0(root, specialist="main", write=False)
+                if memory_md_is_hand_edited(root, canonical):
+                    manual = _read_scoped_memory(mem_path, specialist=role)
+                    if manual:
+                        return manual
             rendered = render_l0(root, specialist=role, write=False)
             lines = [
                 SCOPE_TAG_RE.sub("", ln).rstrip()
