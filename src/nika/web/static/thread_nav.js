@@ -1243,7 +1243,6 @@ export class ThreadNavigator {
     // session.open() -> begin() resets lastSeq to 0; capture the pre-open
     // cursor/epoch here so onHistory can detect a server-side log reset.
     const prevSessionSeq = session?.lastSeq || 0;
-    const prevFeedEpoch = feed?.historyMeta?.epoch || '';
     return {
       isHistoryStale: () => Boolean(
         feed.historyMeta?.epoch
@@ -1269,14 +1268,15 @@ export class ThreadNavigator {
           && !retired
         );
         const latestSeq = Number(data.latest_seq) || 0;
+        const feedEpoch = feed?.historyMeta?.epoch || '';
         const epochSwitched = Boolean(
-          data?.epoch && prevFeedEpoch && data.epoch !== prevFeedEpoch,
+          data?.epoch && feedEpoch && data.epoch !== feedEpoch,
         );
         // Server event log reset/rewind (fresh DB with a new epoch and lower
         // cursor, or same-DB rollback below the pre-request cursor): reset the
         // SSE cursor and do a clean full reload instead of in-place backfill.
         const rewound = !retired && (
-          (epochSwitched && latestSeq < prevSessionSeq)
+          (epochSwitched && latestSeq < Math.max(prevSessionSeq, session.lastSeq))
           || (baseSeq > 0 && latestSeq < baseSeq)
         );
         if (rewound) {

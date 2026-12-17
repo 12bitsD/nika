@@ -2137,7 +2137,9 @@ process.stdout.write(JSON.stringify({
     ]
 
 
-def test_new_epoch_with_rewound_cursor_resets_lastseq_and_full_reloads() -> None:
+def test_new_epoch_with_rewound_cursor_resets_lastseq_and_full_reloads() -> (
+    None
+):
     """R3-2: switching to a fresh DB (E2, latest_seq=80) while session.lastSeq=500
     must reset session.lastSeq to 80 and do a clean full reload (no stale E1 DOM)."""
     out = _run_node(
