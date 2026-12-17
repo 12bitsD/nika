@@ -66,8 +66,8 @@ $$\min_{\pi \in \mathcal{A},\ \pi \models \mathcal{I}} J(\pi) \quad \text{s.t.} 
 - **环境非确定性输出字母表 $\mathcal{O}$**（10 个核心类别 + 1 个门禁阈值边界探针）：
   $$\mathcal{O} = \{\text{VALID\_FULL},\ \text{LENGTH\_TRUNCATED\_WITH\_HEADER},\ \text{LENGTH\_BEFORE\_SUMMARY},\ \text{BLANK\_LEDGER\_BODY},\ \text{EXPLICIT\_NONE},\ \text{MISSING\_LEDGER\_HEADER},\ \text{MISSING\_OPEN\_HANDLE},\ \text{DROPPED\_CONSTRAINT\_WITHOUT\_REVOKED},\ \text{PROVIDER\_EXCEPTION},\ \text{CANCELLED},\ \text{PARTIAL\_CONSTRAINT\_REMOVED}\}$$
 - **转移关系 $\delta$**：**不重写模拟逻辑，直接调用线上真实函数**：
-  - 手动路径：`run_compaction_v2`（`compaction_v2.py:931`）+ 真实 `ModelCaller` + `storage_ledger` + 内核 `valid_compaction` + `compaction_events` + `InMemoryEventStore`；
-  - 自动路径：真实 `ModelCaller` 包裹 `CompactionV2Provider`（`compaction_v2.py:1147`）+ 内核 `make_compaction_request` / `parse_compaction_output` / `valid_compaction` + `InMemoryEventStore`。
+  - 手动路径：`run_compaction_v2`（`compaction_v2.py:1208`）+ 真实 `ModelCaller` + `storage_ledger` + 内核 `valid_compaction` + `compaction_events` + `InMemoryEventStore`；
+  - 自动路径：真实 `ModelCaller` 包裹 `CompactionV2Provider`（`compaction_v2.py:1445`）+ 内核 `make_compaction_request` / `parse_compaction_output` / `valid_compaction` + `InMemoryEventStore`。
 
 **穷举结果（`model_check_v2.py` 实测，`rc=0`）**：
 - 探索抽象状态数：**1024**；抽象转移数：**1016**；
@@ -99,35 +99,35 @@ $$\min_{\pi \in \mathcal{A},\ \pi \models \mathcal{I}} J(\pi) \quad \text{s.t.} 
 **证明**：
 
 1. **INV-A 成立**：
-   - 门禁 $G$（`validate_compaction_output`，`compaction_v2.py:794-870`）在以下任一情况向 `issues` 追加错误，使 `gate.ok = False`：
-     - `finish_reason == "length"`（`:806-808`）；
-     - 缺 `[Task summary]`、缺 `[Constraint ledger]` 或 summary 为空（`:809-814`）；
-     - 任一 $h \in H_{\text{open}} = \text{task\_ids} \cup \text{job\_ids}$ 未出现在 `parsed.summary` 中（`:816-828`）。
-   - 提交充要条件：手动路径要求 `v2_outcome.ok`（`run_compaction_v2:1024` 要求 `last_error is None and gate.ok`）且通过内核 `valid_compaction`（`compact_ops.py:492-525`）；自动路径要求 `accepted = gate.ok and retry_error is None and not cancelled`（`:1312`），否则返回 `content=""`，被内核 `valid_compaction` 拒绝（`:1336-1343`）。
+   - 门禁 $G$（`validate_compaction_output`，`compaction_v2.py:1071-1150`）在以下任一情况向 `issues` 追加错误，使 `gate.ok = False`：
+     - `finish_reason == "length"`（`:1083-1086`）；
+     - 缺 `[Task summary]`、缺 `[Constraint ledger]` 或 summary 为空（`:1087-1092`）；
+     - 任一 $h \in H_{\text{open}} = \text{task\_ids} \cup \text{job\_ids}$ 未出现在 `parsed.summary` 中（`:1093-1105`）。
+   - 提交充要条件：手动路径要求 `v2_outcome.ok`（`run_compaction_v2:1308` 要求 `last_error is None and gate.ok`）且通过内核 `valid_compaction`（`compact_ops.py:561-568`）；自动路径要求 `accepted = gate.ok and retry_error is None and not cancelled`（`:1635`），否则返回 `content=""`，被内核 `valid_compaction` 拒绝（`:1667-1669`）。
    - 因此任何被提交的结果必满足 `finish_reason != LENGTH`、双标题齐全、非空且 $H_{\text{open}}$ 全召回。模型检验器在全部 566 条提交轨迹上验证通过。
 
 2. **INV-B 成立（对 epoch 数 $k$ 归纳）**：
-   - **基例**：当模型显式输出 `- (none)`（由 `_is_none_ledger_body` 识别，`:212-217`），`_resolve_ledger` 返回 `""`（`:926-927`），随后 `storage_ledger`（`:758-762`）与 `normalize_compaction_output`（`:770-771`）将其统一物化为非空字符串哨兵 `"- (none)"` 写入 `payload["ledger"]`。
-   - **归纳步**：内核 `latest_ledger`（`nextloop/events/project.py:95-102`）从最新 `COMPACTION` 事件向前扫描，返回**第一个非空字符串** `ledger.strip()`。由于 `"- (none)".strip()` 非空，扫描在 epoch $k$ 终止，不可能越过它读到 epoch $j < k$ 的旧台账。同时 `number_ledger`（`:233`）与 `extract_prior_ledger_from_messages`（`:509,514`）显式将 `- (none)` 归一化为空集合，注入给下一轮模型的先验台账为空。
+   - **基例**：当模型显式输出 `- (none)`（由 `_is_none_ledger_body` 识别，`:298-304`），`_resolve_ledger` 返回 `""`（`:1203-1204`），随后 `storage_ledger`（`:1029-1033`）与 `normalize_compaction_output`（`:1044-1045`）将其统一物化为非空字符串哨兵 `"- (none)"` 写入 `payload["ledger"]`。
+   - **归纳步**：内核 `latest_ledger`（`nextloop/events/project.py:95-102`）从最新 `COMPACTION` 事件向前扫描，返回**第一个非空字符串** `ledger.strip()`。由于 `"- (none)".strip()` 非空，扫描在 epoch $k$ 终止，不可能越过它读到 epoch $j < k$ 的旧台账。同时 `number_ledger`（`:310`）与 `extract_prior_ledger_from_messages`（`:750`）显式将 `- (none)` 归一化为空集合，注入给下一轮模型的先验台账为空。
    - 22 组三 epoch 链式检查（先写活跃约束 → 再写 `- (none)` → 第三轮遍历全部 11 种输出）证实旧约束零复活。
 
 3. **INV-C 成立**：
-   - 当 $L_{k-1}$ 含活跃条目时，若模型输出空白台账段（`has_ledger_header=True` 且 `ledger=""` 且 `ledger_explicitly_empty=False`），`validate_compaction_output:832-849` 强制追加 `"blank [Constraint ledger] section with active prior ledger"` 错误，门禁拒绝提交。
-   - 即便在缺标题/空段的防御性归一化分支（`normalize_compaction_output:774-778` 与 `_resolve_ledger:920-925`），代码也只回填 `numbered_prior_ledger or raw_prior`，绝不会回退为 `EMPTY_LEDGER_SENTINEL`。
+   - 当 $L_{k-1}$ 含活跃条目时，若模型输出空白台账段（`has_ledger_header=True` 且 `ledger=""` 且 `ledger_explicitly_empty=False`），`validate_compaction_output:1119-1135` 强制追加 `"blank [Constraint ledger] section with active prior ledger"` 错误，门禁拒绝提交。
+   - 即便在缺标题/空段的防御性归一化分支（`normalize_compaction_output:1048-1052` 与 `_resolve_ledger:1197-1202`），代码也只回填 `numbered_prior_ledger or raw_prior`，绝不会回退为 `EMPTY_LEDGER_SENTINEL`。
    - 检验器验证：所有 `prior_ledger` 非空且最终落盘 `- (none)` 的轨迹，其最后一次成功尝试**当且仅当**为 `EXPLICIT_NONE`。
 
 4. **INV-D 成立**：
-   - **手动路径**：`compact_ops.py:489-502` 在 `v2_outcome` 为 `None`、取消或 `not ok` 时直接返回 `_fail(...)`，位于任何写事务之前；整个生成阶段对事件存储零写入（402 条失败轨迹中手动路径 `writes == 0`）。
-   - **自动路径**：`CompactionV2Provider._dispatch` 在第 2 次重试仍不过门、重试抛异常（`:1307-1309` 捕获）或用户取消时，返回 `replace(response, content="")`（`:1343`）。空摘要使 `valid_compaction` 返回 `False`，内核不会写入未验证的 LLM 摘要。
-   - **精确边界说明（诚实区分软/硬触发）**：在**软触发**下，内核 `driver.py:1015-1018` 直接沿用原投影，原上下文分毫不动；在**硬触发**且 `graceful_fallback=True` 下，由于 v2 返回空串，内核会执行其内置的 `deterministic_compaction_events`（SQLite 原始事件流在 `load_recovery` 中完整保留，但 surface 头部会被确定性截断折叠并保留旧台账）。v2 已实现的更丰富降级快照 `build_fallback_compaction_event`（`compaction_v2.py:1047`）目前尚未接入内核驱动。因此 INV-D 在自动硬触发下的严格含义是：**绝不提交未通过校验的 LLM 输出，原始恢复日志完整不丢**。
+   - **手动路径**：`compact_ops.py:532-545` 在 `v2_outcome` 为 `None`、取消或 `not ok` 时直接返回 `_fail(...)`，位于任何写事务之前；整个生成阶段对事件存储零写入（402 条失败轨迹中手动路径 `writes == 0`）。
+   - **自动路径**：`CompactionV2Provider._dispatch` 在第 2 次重试仍不过门、重试抛异常（`:1630-1632` 捕获）或用户取消时，返回 `replace(response, content="")`（`:1669`）。空摘要使 `valid_compaction` 返回 `False`，内核不会写入未验证的 LLM 摘要。
+   - **精确边界说明（诚实区分软/硬触发）**：在**软触发**下，内核 `driver.py:1015-1018` 直接沿用原投影，原上下文分毫不动；在**硬触发**且 `graceful_fallback=True` 下，由于 v2 返回空串，内核会执行其内置的 `deterministic_compaction_events`（SQLite 原始事件流在 `load_recovery` 中完整保留，但 surface 头部会被确定性截断折叠并保留旧台账）。v2 已实现的更丰富降级快照 `build_fallback_compaction_event`（`compaction_v2.py:1338`）目前尚未接入内核驱动。因此 INV-D 在自动硬触发下的严格含义是：**绝不提交未通过校验的 LLM 输出，原始恢复日志完整不丢**。
 
 5. **INV-E 成立（门禁层调用上界）**：
-   - `run_compaction_v2:967` 的循环为 `for attempt in range(2)`，最多调用 `caller.call` 2 次；一旦 `gate.ok` 或 `cancelled` 立即 `break`（`:1008-1019`）。
-   - `CompactionV2Provider._dispatch:1278-1310` 执行 1 次首次调用 + 至多 1 次门禁重试，且首轮 `cancelled` 时不重试。
+   - `run_compaction_v2:1250` 的循环为 `for attempt in range(2)`，最多调用 `caller.call` 2 次；一旦 `gate.ok` 或 `cancelled` 立即 `break`（`:1292-1303`）。
+   - `CompactionV2Provider._dispatch:1563-1634` 执行 1 次首次调用 + 至多 1 次门禁重试，且首轮 `cancelled` 时不重试。
    - **边界说明**：此处的 $N_{\text{LLM}} \le 2$ 指**单次压缩决策的门禁/应用层调用**。若底层网络抛出显式标记为可重试的 `ProviderError(retryable=True)`，外层 `ModelCaller`（`nextloop/execute/model.py:61`）还有独立的传输层重试预算 `max_provider_attempts`（默认 3），二者属于不同抽象层。
 
 6. **语义边界声明（门禁不越权承诺的部分）**：
-   - $g_4$ 检查的是**旧条目编号覆盖率**：无 `- (none)` 时，若旧活跃编号全部消失（覆盖率 $0\% < 50\%$）则硬拒绝；若覆盖率 $\ge 50\%$（例如 2 条中移除 1 条）或模型显式声明 `- (none)`，门禁放行——这是为了配合 SP「已完成的一次性子任务要求直接移出台账，不留墓碑」的设计（`COMPACTION_V2_SYSTEM_PROMPT:79`）。
+   - $g_4$ 检查的是**旧条目编号覆盖率**：无 `- (none)` 时，若旧活跃编号全部消失（覆盖率 $0\% < 50\%$）则硬拒绝；若覆盖率 $\ge 50\%$（例如 2 条中移除 1 条）或模型显式声明 `- (none)`，门禁放行——这是为了配合 SP「已完成的一次性子任务要求直接移出台账，不留墓碑」的设计（`COMPACTION_V2_SYSTEM_PROMPT:165`）。
    - 「被移除的那一条究竟是一次性已完成事项，还是仍生效的禁令」属于自然语言语义判断，由 LLM + SP 负责，无法由有限正则门禁完全判定。本文将 `PARTIAL_CONSTRAINT_REMOVED` 显式纳入模型检验字母表，正是为了公开、精确地刻画这一代码与语义的分工边界。
 
 综上，定理 1 成立。$\blacksquare$
@@ -194,6 +194,7 @@ $$\min_{\pi \in \mathcal{A},\ \pi \models \mathcal{I}} J(\pi) \quad \text{s.t.} 
    - **自动路径的输入投影**：内核在触发自动压缩前可能已按 `tool_result_fold_bytes` 折叠早期工具输出；自动路径的句柄索引当前基于内核投影消息扫描，手动 `/compact` 与离线评测则完全展开。若后续内核开放官方 `compaction_runner` 钩子，可将 N0 完全展开下沉至自动路径。
    - **条目级语义保留**：门禁硬拦截空白台账段与覆盖率 $<50\%$ 的静默丢弃，但允许模型移除已完成的一次性任务条目（覆盖率 $\ge 50\%$ 或显式 `- (none)`）；具体哪一条可移除由 LLM 按 SP 判断（实测 Judge 约束保真 4.55/5，仍有 C05 一例残留旧路径禁令）。
    - **传输层重试**：INV-E 的 $\le 2$ 为应用/门禁层调用上界；底层网络可重试异常受 `ModelCaller.max_provider_attempts`（默认 3）独立约束。
+   - **死句柄过滤不在穷举模型内**：`scripts/verify_compaction_v2_formal.py` 未对 `alive_task_ids` 过滤与 `prune_terminal_handles` 建模（这两项由单测覆盖，如 `tests/test_compaction_v2.py` 的 `test_manual_retry_uses_same_alive_filtered_index_and_gate`、`test_alive_filtered_index_prompt_and_gate_exclude_dead_task_ids`、`test_dead_peer_task_pruned_and_auto_tool_error_propagated`）。因此 INV-A~E 的不变量结论以过滤后的在途句柄集合为条件。
 5. **可证伪与持续扩展**：模型检验器与评测集均可随看板「收录为 Eval Case」持续纳入新失败模式（扩展 $\mathcal{O}$ 与 $\hat{\mathcal{D}}$），以可证伪方式不断检验并收紧上述边界。
 
 ---
