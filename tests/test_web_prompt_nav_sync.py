@@ -5871,3 +5871,138 @@ process.stdout.write(JSON.stringify({
     assert out["balanceAfterEcho"] == 0, out
     assert out["afterLocal"] == 2, out
     assert out["prompts"].count("继续") == 2, out
+
+
+def test_replayed_own_steer_echo_shadows_the_local_line_once() -> None:
+    """R26-1: our own echo can be replayed by /history before the POST response
+    appends the optimistic line. It must leave the same -1 shadow a live early
+    echo does, so the local line is claimed (no duplicate bubble, no leftover
+    +1 balance that no later frame would ever consume)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 120 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 120, activity_seq: 120, turns: [running], events: [],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+w.feed.noteLocalSend('req-early');
+w.feed.reconcileHistory({
+  latest_seq: 300,
+  turns: [{ ...running, last_seq: 300 }],
+  events: [{
+    seq: 300, thread_key: TK, kind: 'state_sync',
+    task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+    payload: {
+      state: 'steered', text: '补充一下',
+      origin_event_id: 'web:' + TK + ':req-early',
+    },
+  }],
+  has_more_turns: false,
+}, {});
+const afterReplay = v.userInputs.filter(
+  (i) => i.isSteer && i.text === '补充一下',
+).length;
+const balanceAfterReplay = v.steerBalance?.get('补充一下') || 0;
+w.feed.appendUserMessage('补充一下', 'task_ingress_main', { isSteer: true });
+const afterLocal = v.userInputs.filter(
+  (i) => i.isSteer && i.text === '补充一下',
+).length;
+process.stdout.write(JSON.stringify({
+  afterReplay,
+  balanceAfterReplay,
+  afterLocal,
+  balanceAfterLocal: v.steerBalance?.get('补充一下') || 0,
+}));
+"""
+    )
+    assert out["afterReplay"] == 1
+    assert out["balanceAfterReplay"] < 0, out
+    assert out["afterLocal"] == 1, out
+    assert out["balanceAfterLocal"] == 0, out
+
+
+def test_failed_steer_post_undoes_the_echo_shadow() -> None:
+    """R26-2: our echo lands while the POST is in flight (shadow -1), then the
+    POST fails. The shadow must be undone, otherwise a later local steer with
+    the same text is silently swallowed."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 120 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 120, activity_seq: 120, turns: [running], events: [],
+});
+await p0;
+await settle();
+const v = w.feed.turns.get('task_ingress_main');
+w.feed.noteLocalSend('req-timeout');
+w.feed.applyEvent({
+  seq: 310, thread_key: TK, kind: 'state_sync',
+  task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main',
+  created_at: '2026-12-16T16:45:00Z',
+  payload: {
+    state: 'steered', text: '继续',
+    origin_event_id: 'web:' + TK + ':req-timeout',
+  },
+});
+await settle();
+const balanceAfterEcho = v.steerBalance?.get('继续') || 0;
+w.feed.clearLocalSend('req-timeout');
+const balanceAfterFail = v.steerBalance?.get('继续') || 0;
+w.feed.appendUserMessage('继续', 'task_ingress_main', { isSteer: true });
+await settle();
+process.stdout.write(JSON.stringify({
+  balanceAfterEcho,
+  balanceAfterFail,
+  lines: v.userInputs.filter((i) => i.isSteer && i.text === '继续').length,
+}));
+"""
+    )
+    assert out["balanceAfterEcho"] < 0, out
+    assert out["balanceAfterFail"] == 0, out
+    assert out["lines"] == 2, out
+
+
+def test_reconcile_history_does_not_claim_unapplied_taskless_event_seq() -> None:
+    """R26-3: reconcile skips task-less events (thread-level state_sync). Their
+    seq must stay outside the applied ceiling, so the session cursor is not
+    advanced past a system line that was never rendered."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const running = { ...HIST.turns[0], status: 'running', last_seq: 120 };
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 120, activity_seq: 120, turns: [running], events: [],
+});
+await p0;
+await settle();
+const applied = w.feed.reconcileHistory({
+  latest_seq: 133,
+  turns: [{ ...running, last_seq: 132 }],
+  events: [
+    {
+      seq: 132, thread_key: TK, kind: 'state_sync',
+      task_id: 'task_ingress_main', session_id: 'sess_main_1',
+      specialist: 'main', payload: { state: 'running' },
+    },
+    {
+      seq: 133, thread_key: TK, kind: 'state_sync',
+      task_id: '', session_id: '', specialist: 'main',
+      payload: { state: 'stopped' },
+    },
+  ],
+  has_more_turns: false,
+}, {});
+process.stdout.write(JSON.stringify({ applied }));
+"""
+    )
+    assert out["applied"] == 132, out

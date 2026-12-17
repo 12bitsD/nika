@@ -295,10 +295,6 @@ export class ThreadNavigator {
         return;
       }
       const histSeq = Number(data?.activity_seq ?? data?.latest_seq) || 0;
-      session?.noteSeq?.(data.latest_seq || 0);
-      for (const ev of data.events || []) {
-        session?.noteSeq?.(ev.seq);
-      }
       if (data?.thread?.thread_key) {
         threadStore.bindRows([data.thread]);
         model?.applyHistoryThread?.(data.thread);
@@ -311,9 +307,13 @@ export class ThreadNavigator {
       ) {
         agentBar.refreshAgents(data.agents, histSeq);
       }
-      feed.reconcileHistory?.(data, {
+      const appliedSeq = Number(feed.reconcileHistory?.(data, {
         onLoadEarlier: (tid) => this.loadEarlier(tid),
-      });
+      })) || 0;
+      // Only advance the SSE cursor over events the feed actually consumed:
+      // reconcile skips task-less events (system lines), so their seq has to
+      // stay below the cursor and be replayed on the next SSE reconnect.
+      session?.noteSeq?.(appliedSeq);
       if (data?.thread_activity && merged.applied) {
         this.syncRunningUi(feed.activeTasks.size > 0, '');
         if (!this.deps.sidebar?.dragTk) {

@@ -135,6 +135,8 @@ export class FeedView {
     // Client request ids of steers this page posted, so a racing SSE echo can
     // be told apart from another client's steer of the same text.
     this.pendingLocalSends = new Set();
+    this.ownSteerReqs = new Set();
+    this.steerShadows = new Map();
     this.sysLines = [];
     this._sysSeqs?.clear();
     this.lastTaskId = '';
@@ -1638,7 +1640,7 @@ export class FeedView {
 
   reconcileHistory(data, meta = {}) {
     if (!data || typeof data !== 'object') {
-      return;
+      return 0;
     }
     const tk = this.eventThreadKey();
     const live = this.hooks;
@@ -1649,6 +1651,17 @@ export class FeedView {
     const prevPreKeys = this._preHistoryKeys;
     const turns = Array.isArray(data.turns) ? data.turns : [];
     const events = Array.isArray(data.events) ? data.events : [];
+    // Highest seq this reconcile actually consumed. Task-less events (thread
+    // level state_sync → system lines) are skipped below, so the caller must
+    // not advance the session cursor past them or the next SSE reconnect would
+    // never replay the missing line.
+    let appliedMaxSeq = 0;
+    let unappliedSeq = 0;
+    const markApplied = (seq) => {
+      if (seq > 0 && !unappliedSeq) {
+        appliedMaxSeq = Math.max(appliedMaxSeq, seq);
+      }
+    };
     const keepPagination = this.hasEarlierThanSnapshot(turns);
     const preSeqs = new Map();
     for (const v of new Set(this.turns.values())) {
@@ -1763,11 +1776,18 @@ export class FeedView {
       for (const rawEv of events) {
         let ev = rawEv;
         const id = ev?.task_id || '';
-        if (!id || (ev.kind === 'state_sync' && ev.payload?.state === 'switched')) {
+        const seq = Number(ev?.seq) || 0;
+        if (!id) {
+          if (seq > 0 && !unappliedSeq) {
+            unappliedSeq = seq;
+          }
+          continue;
+        }
+        markApplied(seq);
+        if (ev.kind === 'state_sync' && ev.payload?.state === 'switched') {
           continue;
         }
         const view = this.turns.get(id);
-        const seq = Number(ev.seq) || 0;
         const isTerm = Boolean(terminalEventStatus(ev));
         const preSeq = view ? (preSeqs.get(view) ?? 0) : 0;
         if (view && preSeqs.has(view) && seq > 0 && seq <= preSeq) {
@@ -1935,6 +1955,9 @@ export class FeedView {
       });
       this.hooks.onPromptIndex?.();
     }
+    return unappliedSeq && (!appliedMaxSeq || unappliedSeq <= appliedMaxSeq)
+      ? unappliedSeq - 1
+      : appliedMaxSeq;
   }
 
   findPriorSessionTurn(sessionId, excludeTaskId = '') {
@@ -3572,27 +3595,57 @@ export class FeedView {
 
   clearLocalSend(clientRequestId) {
     const req = String(clientRequestId || '').trim();
-    if (req) {
-      this.pendingLocalSends.delete(req);
+    if (!req) {
+      return;
+    }
+    this.pendingLocalSends.delete(req);
+    const shadow = this.steerShadows.get(req);
+    if (!shadow) {
+      return;
+    }
+    this.steerShadows.delete(req);
+    const view = this.turns.get(shadow.taskId);
+    // Undo exactly the -1 this request's early echo wrote; other pending
+    // requests for the same text keep their own shadow.
+    if (view && (Number(view.steerBalance?.get(shadow.text)) || 0) < 0) {
+      view.claimSteerLine(shadow.text, false);
     }
   }
 
-  isOwnSteerEcho(p) {
+  matchLocalSend(originId) {
     // The server stamps a steer echo with the ingress event id
-    // (`web:<thread>:<client_request_id>`). Frames without it are legacy /
-    // replayed and keep the shadow behaviour; with it, only a steer this page
-    // still has in flight counts as our own.
-    const originId = String(p?.origin_event_id || '');
-    if (!originId) {
-      return true;
-    }
-    for (const req of Array.from(this.pendingLocalSends)) {
-      if (originId === req || originId.endsWith(':' + req)) {
-        this.pendingLocalSends.delete(req);
-        return true;
+    // (`web:<thread>:<client_request_id>`).
+    for (const source of [this.pendingLocalSends, this.ownSteerReqs]) {
+      for (const req of Array.from(source)) {
+        if (originId === req || originId.endsWith(':' + req)) {
+          return { req, pending: source === this.pendingLocalSends };
+        }
       }
     }
-    return false;
+    return null;
+  }
+
+  consumeLocalSend(req, taskId, text, view = null) {
+    if (!req) {
+      return;
+    }
+    this.pendingLocalSends.delete(req);
+    this.ownSteerReqs.delete(req);
+    this.ownSteerReqs.add(req);
+    while (this.ownSteerReqs.size > 16) {
+      const oldest = this.ownSteerReqs.values().next().value;
+      this.ownSteerReqs.delete(oldest);
+    }
+    const target = view || this.turns.get(taskId);
+    if (
+      target
+      && (Number(target.steerBalance?.get(text)) || 0) < 0
+      && !this.steerShadows.has(req)
+    ) {
+      // Remember the negative balance this request's echo wrote so a failed
+      // POST can undo it instead of swallowing a later local steer.
+      this.steerShadows.set(req, { taskId, text });
+    }
   }
 
   onSteerEcho(id, specialist, sessionId, text, meta = {}, opts = {}) {
@@ -3812,15 +3865,24 @@ export class FeedView {
       return false;
     }
     const view = this.turns.get(id);
+    const originId = String(p.origin_event_id || '');
+    const match = originId ? this.matchLocalSend(originId) : null;
+    // Frames without an origin id are legacy / replayed and keep the shadow
+    // behaviour; with one, only a steer this page posted is ours.
+    const own = !originId || Boolean(match);
+    const req = match?.pending ? match.req : '';
     // Claim a locally rendered optimistic steer line so replay never
-    // duplicates it. Only decrement the balance when a local optimistic line
-    // is actually pending; otherwise render the server echo without ever
-    // driving steerBalance negative.
-    const own = this.isOwnSteerEcho(p);
+    // duplicates it; only a pending local line may be claimed.
     if (this.replaying && view) {
       const pendingSteer = Number(view.steerBalance?.get(p.text)) || 0;
       if (pendingSteer > 0 && !view.claimSteerLine(p.text, true)) {
+        this.consumeLocalSend(req, id, p.text, view);
         return true;
+      }
+      if (req && pendingSteer <= 0) {
+        // Our own echo replayed before the POST response appended the local
+        // line: shadow it now so that line is claimed instead of duplicated.
+        view.claimSteerLine(p.text, true);
       }
     }
     if (view?.approval) {
@@ -3833,6 +3895,7 @@ export class FeedView {
     this.onSteerEcho(id, ev.specialist, sessionId, p.text, p, {
       keepBalance: !this.replaying && !own,
     });
+    this.consumeLocalSend(req, id, p.text, view);
     return true;
   }
 
