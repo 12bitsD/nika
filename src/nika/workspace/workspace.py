@@ -21,6 +21,7 @@ import shlex
 import shutil
 import stat
 import tempfile
+import uuid
 from collections import deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
@@ -1362,8 +1363,38 @@ async def _run_bash_command(
     cwd: Path,
     clean_env: Mapping[str, str],
     limit: _BashLimit,
+    *,
+    local_jobs: LocalJobManager | None = None,
+    thread_key: str = "",
 ) -> ToolOutcome:
     """Execute bash in a new session; kill its process tree on early exit."""
+    job_id = f"fg-{uuid.uuid4().hex[:12]}" if local_jobs is not None else ""
+
+    async def _on_start(proc: asyncio.subprocess.Process) -> None:
+        if local_jobs is not None:
+            await local_jobs.register_foreground(
+                job_id,
+                proc,
+                command=command,
+                cwd=str(cwd),
+                thread_key=thread_key,
+            )
+
+    async def _on_finish(result: BoundedProcessResult | None) -> None:
+        if local_jobs is None:
+            return
+        status = "killed"
+        if result is not None:
+            if result.timed_out:
+                status = "timeout"
+            elif not result.cancelled:
+                status = "exited"
+        await local_jobs.finish_foreground(
+            job_id,
+            status=status,
+            exit_code=result.returncode if result is not None else None,
+        )
+
     result = await run_bounded_process(
         [_bash_executable(), "-c", command],
         cwd=cwd,
@@ -1372,6 +1403,8 @@ async def _run_bash_command(
         cancel=limit.cancel,
         max_output_bytes=_BASH_MAX_CAPTURE_BYTES,
         spill_output=True,
+        on_start=_on_start if local_jobs is not None else None,
+        on_finish=_on_finish if local_jobs is not None else None,
     )
     if result.cancelled:
         return Cancelled(
@@ -1851,6 +1884,7 @@ class _WorkspaceToolSet:
         cwd = await asyncio.to_thread(_resolve_bash_cwd, raw_cwd)
         if not cwd.is_dir():
             return Completed(f"cwd is not a directory: {cwd}", is_error=True)
+        thread_key = await self._session_thread_key(ledger, ctx.session_id)
         if args.get("detach"):
             if self._local_jobs is None:
                 return Completed(
@@ -1859,7 +1893,6 @@ class _WorkspaceToolSet:
                     is_error=True,
                 )
             raw_timeout = args.get("timeout_seconds")
-            thread_key = await self._session_thread_key(ledger, ctx.session_id)
             job = await self._local_jobs.start(
                 str(args["command"]),
                 cwd=str(cwd),
@@ -1888,10 +1921,20 @@ class _WorkspaceToolSet:
             with tempfile.TemporaryDirectory(prefix="nika-watch-gh-") as gh_dir:
                 env = isolated_watch_env(self._env, gh_dir)
                 return await _run_bash_command(
-                    str(args["command"]), cwd, env, limit
+                    str(args["command"]),
+                    cwd,
+                    env,
+                    limit,
+                    local_jobs=self._local_jobs,
+                    thread_key=thread_key,
                 )
         return await _run_bash_command(
-            str(args["command"]), cwd, self._env, limit
+            str(args["command"]),
+            cwd,
+            self._env,
+            limit,
+            local_jobs=self._local_jobs,
+            thread_key=thread_key,
         )
 
 

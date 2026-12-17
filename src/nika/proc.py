@@ -9,7 +9,7 @@ import signal
 import subprocess
 import tempfile
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -181,8 +181,105 @@ async def _collect_process_output(
     return out_cap, err_cap, await proc.wait()
 
 
+def _posix_ps_table() -> str:
+    if os.name == "nt":
+        return ""
+    try:
+        return subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,pgid=,rss="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _seed_posix_tree(
+    table: str, root_pid: int
+) -> tuple[dict[int, list[tuple[int, int, int]]], list[tuple[int, int, int]]]:
+    children: dict[int, list[tuple[int, int, int]]] = {}
+    seeds: list[tuple[int, int, int]] = []
+    for line in table.splitlines():
+        try:
+            pid_s, ppid_s, pgid_s, rss_s = line.split()[:4]
+            pid, ppid, pgid, rss_kib = (
+                int(pid_s),
+                int(ppid_s),
+                int(pgid_s),
+                int(rss_s),
+            )
+        except ValueError:
+            continue
+        children.setdefault(ppid, []).append((pid, pgid, rss_kib))
+        if pid == root_pid or (root_pid > 1 and pgid == root_pid):
+            seeds.append((pid, pgid, rss_kib))
+    return children, seeds
+
+
+def _posix_tree(root_pid: int) -> tuple[list[tuple[int, int]], float]:
+    """Return ((pid, pgid), rss_mb) for root_pid, its group, and descendants.
+
+    Walking PPID links catches children that escaped into new sessions/pgroups;
+    seeding with surviving members of root_pid's process group also covers
+    orphaned groups whose original leader already exited.
+    """
+    children, queue = _seed_posix_tree(_posix_ps_table(), root_pid)
+    seen: set[int] = set()
+    found: list[tuple[int, int]] = []
+    total_rss_kib = 0
+    while queue:
+        pid, pgid, rss_kib = queue.pop()
+        if pid <= 1 or pid in seen:
+            continue
+        seen.add(pid)
+        found.append((pid, pgid))
+        total_rss_kib += rss_kib
+        queue.extend(children.get(pid, ()))
+    return found, total_rss_kib / 1024.0
+
+
+def process_tree_rss_mb(root_pid: int) -> float:
+    """Sum RSS (MiB) of root_pid's process group and all descendant trees."""
+    if os.name == "nt" or root_pid <= 1:
+        return 0.0
+    _, rss_mb = _posix_tree(root_pid)
+    return rss_mb
+
+
+def _descendant_pgids(
+    found: list[tuple[int, int]], root_pid: int, own_pgid: int
+) -> set[int]:
+    return {
+        pgid
+        for pid, pgid in found
+        if pid != root_pid and pgid > 1 and pgid not in (root_pid, own_pgid)
+    }
+
+
+def kill_process_tree(root_pid: int) -> None:
+    """SIGKILL descendants (even setsid escapees), then root_pid's group."""
+    own_pid = os.getpid()
+    own_pgid = os.getpgrp() if os.name != "nt" else -1
+    if os.name == "nt" or root_pid <= 1 or root_pid in (own_pid, own_pgid):
+        return
+    found, _ = _posix_tree(root_pid)
+    for pgid in _descendant_pgids(found, root_pid, own_pgid):
+        with suppress(OSError):
+            os.killpg(pgid, signal.SIGKILL)
+    for pid, _ in reversed(found):
+        if pid > 1 and pid not in (root_pid, own_pid):
+            with suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+    with suppress(OSError):
+        os.killpg(root_pid, signal.SIGKILL)
+    with suppress(OSError):
+        os.kill(root_pid, signal.SIGKILL)
+
+
 async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
-    """SIGKILL the child process group (or taskkill tree) and reap the child."""
+    """SIGKILL the child process tree (or taskkill tree) and reap the child."""
     if os.name == "nt":
         completed: subprocess.CompletedProcess[bytes] | None = None
         with suppress(OSError):
@@ -205,11 +302,7 @@ async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
             with suppress(OSError):
                 proc.kill()
     else:
-        with suppress(OSError):
-            killpg = getattr(os, "killpg", None)
-            sigkill = getattr(signal, "SIGKILL", None)
-            if killpg is not None and sigkill is not None:
-                killpg(proc.pid, sigkill)
+        await asyncio.to_thread(kill_process_tree, proc.pid)
     with suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=_POST_KILL_WAIT_SECONDS)
 
@@ -265,6 +358,10 @@ async def run_bounded_process(
     cancel: asyncio.Event | None = None,
     max_output_bytes: int = 65_536,
     spill_output: bool = False,
+    on_start: Callable[[asyncio.subprocess.Process], Awaitable[None]]
+    | None = None,
+    on_finish: Callable[[BoundedProcessResult | None], Awaitable[None]]
+    | None = None,
 ) -> BoundedProcessResult:
     """Run a process with capped pipes and kill its process tree on early exit."""
     proc = await asyncio.create_subprocess_exec(
@@ -284,21 +381,25 @@ async def run_bounded_process(
     cancel_task = (
         asyncio.create_task(cancel.wait()) if cancel is not None else None
     )
+    result: BoundedProcessResult | None = None
     try:
+        if on_start is not None:
+            await on_start(proc)
         status = await _wait_for_completion(
             comm, cancel, cancel_task, max_seconds
         )
         if status != "done":
             await _kill_and_reap(proc, comm)
-            return BoundedProcessResult(
+            result = BoundedProcessResult(
                 returncode=None,
                 stdout="",
                 stderr="",
                 timed_out=status == "timeout",
                 cancelled=status == "cancelled",
             )
+            return result
         out_cap, err_cap, returncode = await comm
-        return BoundedProcessResult(
+        result = BoundedProcessResult(
             returncode=returncode,
             stdout=out_cap.data.decode("utf-8", errors="replace"),
             stderr=err_cap.data.decode("utf-8", errors="replace"),
@@ -311,7 +412,8 @@ async def run_bounded_process(
             stdout_spill_path=out_cap.spill_path,
             stderr_spill_path=err_cap.spill_path,
         )
-    except asyncio.CancelledError:
+        return result
+    except BaseException:
         await _kill_and_reap(proc, comm)
         raise
     finally:
@@ -319,3 +421,5 @@ async def run_bounded_process(
             cancel_task.cancel()
             with suppress(asyncio.CancelledError):
                 await cancel_task
+        if on_finish is not None:
+            await on_finish(result)

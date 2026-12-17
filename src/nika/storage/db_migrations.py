@@ -943,6 +943,11 @@ def init_or_migrate(
             "ALTER TABLE local_jobs ADD COLUMN "
             "thread_key TEXT NOT NULL DEFAULT ''"
         )
+    if "kind" not in job_cols:
+        conn.execute(
+            "ALTER TABLE local_jobs ADD COLUMN "
+            "kind TEXT NOT NULL DEFAULT 'detached'"
+        )
     ingress_cols = {
         str(r["name"])
         for r in conn.execute("PRAGMA table_info(ingress_events)")

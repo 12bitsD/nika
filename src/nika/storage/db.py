@@ -262,7 +262,8 @@ _LOCAL_JOBS_TABLE_BODY = (
     "status TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, "
     "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
     "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
-    "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '')"
+    "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '', "
+    "kind TEXT NOT NULL DEFAULT 'detached')"
 )
 
 SCHEMA_SQL = f"""
@@ -1387,7 +1388,7 @@ class NikaLedger:
             lambda conn: conn.execute(
                 "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
                 "created_at, log_path, started_token, timeout_seconds, "
-                "thread_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "thread_key, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record["job_id"],
                     record["pgid"],
@@ -1399,6 +1400,7 @@ class NikaLedger:
                     record.get("started_token", ""),
                     record.get("timeout_seconds"),
                     record.get("thread_key", ""),
+                    record.get("kind", "detached"),
                 ),
             )
         )
@@ -1422,7 +1424,8 @@ class NikaLedger:
             row = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds, thread_key FROM local_jobs WHERE job_id = ?",
+                "timeout_seconds, thread_key, kind "
+                "FROM local_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -1436,7 +1439,7 @@ class NikaLedger:
             rows = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds, thread_key FROM local_jobs "
+                "timeout_seconds, thread_key, kind FROM local_jobs "
                 "WHERE status = 'running' ORDER BY created_at ASC"
             ).fetchall()
             return tuple(dict(row) for row in rows)

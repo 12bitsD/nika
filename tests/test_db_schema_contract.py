@@ -15,10 +15,11 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # ingress_events.actor_id/is_owner and dreamed_sessions via additive ALTER in
 # init_or_migrate, keeping user_version=18); refreshed for user_version=21
 # (v19 observability, v20 wake_retries + outbox failed, v21 tasks.workspace
-# and tasks.device route snapshots). Intentional schema changes must
-# regenerate this digest deliberately.
+# and tasks.device route snapshots); refreshed for additive local_jobs.kind
+# (foreground orphan reaping vs detached adoption). Intentional schema changes
+# must regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "32a565972a436477d41048508b7888557bb9670c78b46a3ce13c398d39d3b78b"
+    "648bc397fd4e06c07a538a5542901ca4c09e739e92ab0b7b7e3d84f8677aff67"
 )
 
 
