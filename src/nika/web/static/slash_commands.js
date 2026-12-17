@@ -103,6 +103,10 @@ export class SlashCommandRouter {
     this.hooks.openPalette('agent');
   }
 
+  clear(arg) {
+    this.hooks.clearContext?.(arg || '');
+  }
+
   model(arg) {
     if (arg && this.hooks.switchModel) {
       this.hooks.switchModel(arg);

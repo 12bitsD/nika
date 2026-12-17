@@ -171,6 +171,7 @@ class PeerMessageRequest:
     acceptance: str = ""
     wait: bool = False
     cancel_task_id: str = ""
+    clear_context: bool = False
 
     def __post_init__(self) -> None:
         message = self.message.strip()
@@ -258,6 +259,7 @@ class ControlActionKind(StrEnum):
     QUEUE_DELETE = "queue_delete"
     QUEUE_STEER = "queue_steer"
     COMPACT = "compact"
+    CLEAR = "clear"
 
 
 def normalize_source(raw: IngressSource | str) -> str:
@@ -506,6 +508,7 @@ RESERVED_SLASH_NAMES = frozenset({
     "theme",
     "sessions",
     "dashboard",
+    "clear",
 })
 
 _BTW_SESSIONS: set[str] = set()
