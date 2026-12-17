@@ -336,11 +336,6 @@ def process_tree_snapshot(
     return _posix_tree(root_pid, extra_seeds)
 
 
-def process_tree_rss_mb(root_pid: int) -> float:
-    """Sum RSS (MiB) of root_pid's process group and all descendant trees."""
-    return _posix_tree(root_pid).rss_mb
-
-
 def _sigkill_root(root_pid: int) -> None:
     if root_pid > 1 and root_pid not in (os.getpid(), os.getpgrp()):
         with suppress(OSError):
