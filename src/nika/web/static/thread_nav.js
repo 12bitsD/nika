@@ -1335,7 +1335,12 @@ export class ThreadNavigator {
         // True server log rewind (never use global threadSeq, which can be
         // polluted by other threads' activity cursor or lead a lagging snapshot
         // during normal streaming): compare snapshot-to-snapshot cursors.
-        const knownCursor = Math.max(prevSessionSeq, session.lastSeq);
+        const knownCursor = Math.max(
+          Number(prevSessionSeq) || 0,
+          Number(session.lastSeq) || 0,
+          Number(feed?.historyMeta?.latestSeq) || 0,
+          Number(threadStore.threadSeq(tk)) || 0,
+        );
         // Compare each view's watermark against the max last_seq across ALL
         // snapshot task_ids folded into it (T1@20 + resumed T2@45 share a view).
         const maxSeqByView = new Map();

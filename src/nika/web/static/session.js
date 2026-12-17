@@ -365,6 +365,11 @@ export class ThreadSession {
   async openHistory(ctx, isRetry) {
     const requestBaseSeq = Number(ctx.handlers.requestBaseSeq?.())
       || Number(this.lastSeq) || 0;
+    const currentBaseSeq = () => Math.max(
+      requestBaseSeq,
+      Number(ctx.handlers.requestBaseSeq?.()) || 0,
+      Number(this.lastSeq) || 0,
+    );
     if (!this.source) {
       ctx.handlers.onConnState('connecting…');
     }
@@ -374,10 +379,7 @@ export class ThreadSession {
       if (this.applyCached(ctx, mem, requestBaseSeq)) {
         // Cache render advances the applied cursor (e.g. cold open from E1
         // cache at 500): the revalidate request's baseline must include it.
-        const revalBaseSeq = Math.max(
-          requestBaseSeq, Number(this.lastSeq) || 0,
-        );
-        await this.revalidate(ctx, signal, mem.etag, revalBaseSeq);
+        await this.revalidate(ctx, signal, mem.etag, currentBaseSeq());
       }
       return;
     }
@@ -438,7 +440,7 @@ export class ThreadSession {
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
-        this._deliverRevalidated(ctx, data, requestBaseSeq);
+        this._deliverRevalidated(ctx, data, currentBaseSeq());
         return;
       }
       this.noteHistory(data);

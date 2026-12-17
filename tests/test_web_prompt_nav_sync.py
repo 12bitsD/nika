@@ -4492,3 +4492,142 @@ def test_tool_only_step_keeps_ttft_on_compaction() -> None:
     assert step2
     assert step2[-1].payload.get("ttft_ms") == 420
     assert step2[-1].payload.get("turn_ttft_ms") == 380
+
+
+def test_idb_cold_cache_older_db_rollback_resets_feed() -> None:
+    """R13-1: memory LRU empty, IDB has E1@500; server swaps to older DB
+    E2@400. The IDB cold path must still reset feed (not in-place keep E1)."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+const entry = {
+  threadKey: TK, etag: '"etag-e1"', cachedAt: Date.now(),
+  data: { epoch: 'E1', activity_seq: 500, latest_seq: 500, turns: [t1], events: [] },
+  earlierTurns: [], earlierEvents: [], hasMoreTurns: false,
+};
+const cache = w.session.cache;
+cache.getMemory = () => null;
+cache._getIdb = () => ({});
+cache.get = async () => entry;
+const p0 = w.nav.open(TK);
+await settle();
+const oldView = w.feed.turns.get('T1');
+if (w.pendingHist.length > 0) {
+  w.pendingHist[0].resolve({
+    ...HIST, epoch: 'E2', latest_seq: 400,
+    turns: [{ ...t1, prompt: 'new db q', last_seq: 400 }], events: [],
+  });
+}
+await p0;
+await settle();
+const newView = w.feed.turns.get('T1');
+process.stdout.write(JSON.stringify({
+  replaced: newView !== oldView,
+  lastSeq: newView?.lastSeq || 0,
+  prompt: newView?.promptText || '',
+}));
+"""
+    )
+    assert out["replaced"] is True
+    assert out["lastSeq"] == 400
+
+
+def test_memory_cache_fromcache_older_db_rollback_resets_feed() -> None:
+    """R13-1b: memory cache E1@500 with global stamp bump (hasNewerLive) and
+    fromCache keeping session.lastSeq low; E2@400 must still reset."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+threadStore.noteLifecycle('web:A', 210);
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: 'q1', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 495, last_seq: 500,
+};
+w.session.cache.put(TK, {
+  epoch: 'E1', activity_seq: 500, latest_seq: 500, turns: [t1], events: [],
+}, '"etag-e1"');
+const p0 = w.nav.open(TK);
+await settle();
+const oldView = w.feed.turns.get('T1');
+if (w.pendingHist.length > 0) {
+  w.pendingHist[0].resolve({
+    ...HIST, epoch: 'E2', latest_seq: 400,
+    turns: [{ ...t1, prompt: 'new db q', last_seq: 400 }], events: [],
+  });
+}
+await p0;
+await settle();
+const newView = w.feed.turns.get('T1');
+process.stdout.write(JSON.stringify({
+  replaced: newView !== oldView,
+  lastSeq: newView?.lastSeq || 0,
+}));
+"""
+    )
+    assert out["replaced"] is True
+    assert out["lastSeq"] == 400
+
+
+def test_tool_only_step_inherits_ttft_without_prev_state_step() -> None:
+    """R13-2: tool_call delta@10 carries ttft=150; settled tools step@12 arrives
+    with no prior state_step. Compaction must inherit ttft from tool_steps."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t_tool", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    evs = [
+        _ev(10, "step", {"step": 2, "attempt": 1, "channel": "tool_call", "index": 0, "tool": "bash", "status": "running", "ttft_ms": 150}),
+        _ev(12, "step", {"step": 2, "attempt": 1, "status": "done", "tools": [{"name": "bash", "status": "done"}]}),
+    ]
+    compacted = compact_history_events(evs)
+    step2 = [e for e in compacted if e.kind == "step" and int(e.payload.get("step") or 0) == 2]
+    assert step2
+    assert max(s.payload.get("ttft_ms") or 0 for s in step2) == 150
+
+
+def test_retry_attempt2_ttft_not_overwritten_by_attempt1() -> None:
+    """R13-3: attempt 1 step has ttft=150/turn=400/status=retry; attempt 2 step
+    carries ttft=900. Compaction must not overwrite attempt 2's 900 with 150."""
+    from nika.contracts import OutputEvent, OutputEventKind
+    from nika.runtime.history_view import compact_history_events
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key="web:t", task_id="t_retry", session_id="s1",
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    evs = [
+        _ev(10, "step", {"step": 2, "attempt": 1, "status": "retry", "ttft_ms": 150, "turn_ttft_ms": 400}),
+        _ev(12, "step", {"step": 2, "attempt": 2, "status": "running", "ttft_ms": 900}),
+        _ev(14, "step", {"step": 3, "attempt": 1, "status": "running", "ttft_ms": 222}),
+        _ev(16, "step", {"step": 3, "attempt": 2, "status": "running"}),
+    ]
+    compacted = compact_history_events(evs)
+    step2 = [e for e in compacted if e.kind == "step" and int(e.payload.get("step") or 0) == 2]
+    assert step2
+    assert step2[-1].payload.get("attempt") == 2
+    assert step2[-1].payload.get("ttft_ms") == 900
+    # attempt 1's turn_ttft_ms (400) must NOT bleed into attempt 2.
+    assert step2[-1].payload.get("turn_ttft_ms") != 400
+    step3 = [e for e in compacted if e.kind == "step" and int(e.payload.get("step") or 0) == 3]
+    assert step3
+    # attempt 2 has no ttft of its own -> must NOT inherit attempt 1's 222.
+    assert step3[-1].payload.get("ttft_ms") is None

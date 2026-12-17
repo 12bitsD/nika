@@ -193,8 +193,8 @@ class _EventCompactor:
         self, *, live_task_ids: frozenset[str] = frozenset()
     ) -> None:
         self.kept: list[OutputEvent] = []
-        self.tool_steps: dict[tuple[str, int, int], OutputEvent] = {}
-        self.state_steps: dict[tuple[str, int], OutputEvent] = {}
+        self.tool_steps: dict[tuple[str, int, int, int], OutputEvent] = {}
+        self.state_steps: dict[tuple[str, int, int], OutputEvent] = {}
         self.deltas: dict[
             tuple[str, int, int],
             tuple[OutputEvent, OutputEvent, list[str]],
@@ -207,30 +207,38 @@ class _EventCompactor:
     def add_step(self, ev: OutputEvent) -> None:
         p = ev.payload
         snum = int(p.get("step") or 0)
+        attempt = int(p.get("attempt") or 0)
         if p.get("channel") == "tool_call" and not p.get("tools"):
             idx = int(p.get("index") or 0)
-            self.tool_steps[(ev.task_id, snum, idx)] = ev
-        else:
-            key = (ev.task_id, snum)
-            prev = self.state_steps.get(key)
-            if prev is not None:
-                merged_payload = {**prev.payload, **p}
-                if prev.payload.get("tools") and not p.get("tools"):
-                    merged_payload["tools"] = prev.payload["tools"]
-                # Carry TTFT metrics forward when a later settled-tools step
-                # omits them (first-token timing lands on earlier step events).
-                for field in ("ttft_ms", "turn_ttft_ms"):
-                    if p.get(field) is None:
-                        inherited = prev.payload.get(field)
-                        if inherited is None:
-                            for (tid2, snum2, _idx), tool_ev in self.tool_steps.items():
-                                if tid2 == ev.task_id and snum2 == snum and tool_ev.payload.get(field) is not None:
-                                    inherited = tool_ev.payload.get(field)
-                                    break
-                        if inherited is not None:
-                            merged_payload[field] = inherited
-                ev = replace(ev, payload=merged_payload)
-            self.state_steps[key] = ev
+            self.tool_steps[(ev.task_id, snum, attempt, idx)] = ev
+            return
+        key = (ev.task_id, snum, attempt)
+        prev = self.state_steps.get(key)
+        merged_payload = dict(p)
+        if prev is not None:
+            if prev.payload.get("tools") and not p.get("tools"):
+                merged_payload["tools"] = prev.payload["tools"]
+        # Inherit TTFT metrics only within the same (task, step, attempt) and
+        # only when this event carries none of its own (never overwrite).
+        for field in ("ttft_ms", "turn_ttft_ms"):
+            if p.get(field) is not None:
+                continue
+            inherited = prev.payload.get(field) if prev is not None else None
+            if inherited is None:
+                for (tid2, snum2, att2, _idx), tool_ev in self.tool_steps.items():
+                    if (
+                        tid2 == ev.task_id
+                        and snum2 == snum
+                        and att2 == attempt
+                        and tool_ev.payload.get(field) is not None
+                    ):
+                        inherited = tool_ev.payload.get(field)
+                        break
+            if inherited is not None:
+                merged_payload[field] = inherited
+        if merged_payload != dict(p):
+            ev = replace(ev, payload=merged_payload)
+        self.state_steps[key] = ev
 
     def add_delta(self, ev: OutputEvent) -> None:
         snum = int(ev.payload.get("step") or 0)
@@ -266,8 +274,8 @@ class _EventCompactor:
 
     def finish(self) -> list[OutputEvent]:
         out = list(self.kept)
-        for (tid, snum, _idx), ev in self.tool_steps.items():
-            state_ev = self.state_steps.get((tid, snum))
+        for (tid, snum, attempt, _idx), ev in self.tool_steps.items():
+            state_ev = self.state_steps.get((tid, snum, attempt))
             if state_ev is None or ev.seq > state_ev.seq:
                 out.append(ev)
         out.extend(_merged_deltas(self.deltas))
