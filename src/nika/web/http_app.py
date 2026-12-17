@@ -33,6 +33,7 @@ from nika.im.webhook_ingress import _parse_ascii_uint as _parse_ascii_uint
 from nika.runtime.events import OutputEventBus
 from nika.runtime.scheduler import NikaScheduler
 from nika.storage.db import NikaLedger
+from nika.workspace.device_link import DeviceDirectory, DeviceLinkRunner
 
 from .auth import SingleUserAuth
 from .http_attachments import AttachmentApi
@@ -119,6 +120,7 @@ class HttpDaemonDeps:
     scratch_root: Path | None = None
     home_dir: Path | None = None
     trusted_proxies: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+    device_link: DeviceLinkRunner | None = None
 
 
 def _if_none_match_hit(request: Request, etag: str) -> bool:
@@ -182,6 +184,7 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
             media_type="application/javascript",
         )
 
+    device_directory = DeviceDirectory(deps.device_link)
     routes: list[BaseRoute] = [
         Route("/", handle_index, methods=["GET"]),
         Route(
@@ -197,8 +200,8 @@ def create_http_app(deps: HttpDaemonDeps) -> Starlette:
         Route("/webhooks/pocket", _build_pocket_route(deps), methods=["POST"]),
         *_auth_routes(deps),
         *AttachmentApi(deps).routes(),
-        *WorkspaceApi(deps).routes(),
-        *ClientThreadApi(deps).routes(),
+        *WorkspaceApi(deps, devices=device_directory).routes(),
+        *ClientThreadApi(deps, devices=device_directory).routes(),
         *ModelCatalogApi(deps).routes(),
         *ChatGPTAuthApi(deps).routes(),
         *ImSettingsApi(deps).routes(),

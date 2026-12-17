@@ -2456,3 +2456,61 @@ def test_need_decision_resume_reconcile_history_uses_task_scoped_delta_prefixes(
     assert out["before"] == "Asking...\n\n---\n\nAns", out
     assert out["after"] == "Asking...\n\n---\n\nAnswer.", out
     assert out["prefixes"] == {"t2:1:1": "Answer."}, out
+
+
+async def test_history_etag_v5_misses_on_workspace_device_or_epoch_change(
+    tmp_path: Path,
+) -> None:
+    """Switching workspace/device or rotating DB epoch must invalidate an old /history ETag (200, not 304)."""
+    app, ledger, auth = _make_app(tmp_path / "etag_v5.db")
+    try:
+        tk = "web:etag_v5"
+        await ledger.accept_ingress(
+            IngressEnvelope(
+                "ev_etag5", "web", tk, "hi", ReplyTarget(ReplyKind.WEB_ONLY)
+            )
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            r0 = await client.get(f"/api/threads/{tk}/history")
+            assert r0.status_code == 200
+            etag0 = r0.headers["etag"]
+            assert (
+                await client.get(
+                    f"/api/threads/{tk}/history",
+                    headers={"If-None-Match": etag0},
+                )
+            ).status_code == 304
+
+            # Workspace change -> 200 with a fresh ETag.
+            await ledger.set_thread_workspace(tk, "alpha")
+            r_ws = await client.get(
+                f"/api/threads/{tk}/history",
+                headers={"If-None-Match": etag0},
+            )
+            assert r_ws.status_code == 200
+            etag_ws = r_ws.headers["etag"]
+            assert etag_ws != etag0
+
+            # Device change -> 200 with a fresh ETag.
+            await ledger.set_thread_device(tk, "node1")
+            r_dev = await client.get(
+                f"/api/threads/{tk}/history",
+                headers={"If-None-Match": etag_ws},
+            )
+            assert r_dev.status_code == 200
+            etag_dev = r_dev.headers["etag"]
+            assert etag_dev != etag_ws
+
+            # DB epoch rotation (restart / restore) -> 200 with a fresh ETag.
+            ledger._epoch = "ep_rotated_test"
+            r_ep = await client.get(
+                f"/api/threads/{tk}/history",
+                headers={"If-None-Match": etag_dev},
+            )
+            assert r_ep.status_code == 200
+            assert r_ep.headers["etag"] != etag_dev
+    finally:
+        await ledger.close()

@@ -367,6 +367,7 @@ CREATE TABLE IF NOT EXISTS threads (
     last_output_seq INTEGER NOT NULL DEFAULT 0,
     updated_at      TEXT NOT NULL,
     focus_specialist TEXT NOT NULL DEFAULT 'main',
+    device          TEXT NOT NULL DEFAULT 'local',
     custom_title    TEXT NOT NULL DEFAULT '',
     execution_mode  TEXT NOT NULL DEFAULT 'normal' CHECK (execution_mode IN ('normal','plan')),
     group_id        TEXT REFERENCES thread_groups(group_id) ON DELETE SET NULL,
@@ -569,9 +570,10 @@ _INSERT_TASK_SQL = (
     "INSERT INTO tasks(task_id, session_id, parent_task_id, origin_event_id, "
     "origin_call_id, thread_key, kind, specialist, depth, status, report_status, "
     "prompt, reply_target_json, summary, final_message_id, created_at, "
-    "updated_at, async_wait, watch_id, plan_taint, granted_approval_scope) "
+    "updated_at, async_wait, watch_id, plan_taint, granted_approval_scope, "
+    "workspace, device) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, "
-    "?, ?, ?, ?, ?, ?) RETURNING *"
+    "?, ?, ?, ?, ?, ?, ?, ?) RETURNING *"
 )
 
 
@@ -1155,6 +1157,59 @@ class NikaLedger:
         """Run fn(conn, activity_seq) on one pinned WAL read snapshot."""
         return await self._read_fast(lambda conn: self._pin_snapshot(conn, fn))
 
+    def _resolve_task_route_locked(
+        self,
+        spec: ChildTaskSpec,
+        *,
+        inherit_from_task_id: str = "",
+        snapshot_thread: bool = True,
+    ) -> tuple[str, str]:
+        """Resolve the persisted (workspace, device) inside the insert tx."""
+        from nika.contracts import normalize_requested_device
+
+        eff_ws = (spec.workspace or "").strip()
+        eff_dev = normalize_requested_device(spec.device) or ""
+        src_id = inherit_from_task_id or (spec.parent_task_id or "")
+        inherited_predecessor = False
+        if src_id:
+            row = self._conn.execute(
+                "SELECT workspace, device FROM tasks WHERE task_id = ?",
+                (src_id,),
+            ).fetchone()
+            if row is not None:
+                cols = set(row.keys())
+                p_ws = (
+                    str(row["workspace"] or "") if "workspace" in cols else ""
+                )
+                p_dev = str(row["device"] or "") if "device" in cols else ""
+                if inherit_from_task_id:
+                    inherited_predecessor = True
+                    if spec.workspace is None:
+                        eff_ws = p_ws
+                    if spec.device is None:
+                        eff_dev = p_dev
+                else:
+                    if not eff_ws:
+                        eff_ws = p_ws
+                    if not eff_dev:
+                        eff_dev = p_dev
+        if snapshot_thread and not inherited_predecessor:
+            th = self._conn.execute(
+                "SELECT workspace, device FROM threads WHERE thread_key = ?",
+                (spec.thread_key,),
+            ).fetchone()
+            if th is not None:
+                cols = set(th.keys())
+                if (
+                    not eff_ws
+                    and spec.workspace is None
+                    and "workspace" in cols
+                ):
+                    eff_ws = str(th["workspace"] or "")
+                if not eff_dev and "device" in cols:
+                    eff_dev = str(th["device"] or "local")
+        return eff_ws, eff_dev
+
     def _insert_task_locked(
         self,
         spec: ChildTaskSpec,
@@ -1162,6 +1217,8 @@ class NikaLedger:
         *,
         session_id: str | None = None,
         granted_approval_scope: str = "",
+        inherit_from_task_id: str = "",
+        snapshot_thread: bool = True,
     ) -> TaskRecord:
         task_id = new_id("task")
         plan_taint = 0
@@ -1176,6 +1233,11 @@ class NikaLedger:
                 watch_id = (
                     str(parent["watch_id"]) if parent["watch_id"] else None
                 )
+        eff_ws, eff_dev = self._resolve_task_route_locked(
+            spec,
+            inherit_from_task_id=inherit_from_task_id,
+            snapshot_thread=snapshot_thread,
+        )
         row = self._conn.execute(
             _INSERT_TASK_SQL,
             (
@@ -1197,6 +1259,8 @@ class NikaLedger:
                 watch_id,
                 plan_taint,
                 granted_approval_scope,
+                eff_ws,
+                eff_dev,
             ),
         ).fetchone()
         if row is None:
@@ -1220,6 +1284,7 @@ class NikaLedger:
         source: str | None = None,
         workspace: str | None = None,
         focus_specialist: str | None = None,
+        device: str | None = None,
         bind_active: bool = True,
     ) -> None:
         src = source or "feishu"
@@ -1229,8 +1294,8 @@ class NikaLedger:
         self._conn.execute(
             "INSERT INTO threads("
             "thread_key, source, workspace, active_task_id, updated_at, "
-            "focus_specialist"
-            ") VALUES (?, ?, ?, ?, ?, ?) "
+            "focus_specialist, device"
+            ") VALUES (?, ?, ?, ?, ?, ?, COALESCE(?, 'local')) "
             "ON CONFLICT(thread_key) DO UPDATE SET "
             f"{active_sql}"
             "workspace = COALESCE(excluded.workspace, threads.workspace), "
@@ -1239,7 +1304,8 @@ class NikaLedger:
             "exported_at = NULL, "
             "purged_at = NULL, "
             "updated_at = excluded.updated_at, "
-            "focus_specialist = COALESCE(?, threads.focus_specialist)",
+            "focus_specialist = COALESCE(?, threads.focus_specialist), "
+            "device = COALESCE(?, threads.device)",
             (
                 thread_key,
                 src,
@@ -1247,7 +1313,9 @@ class NikaLedger:
                 task_id if bind_active else None,
                 now,
                 focus_specialist or "main",
+                device,
                 focus_specialist,
+                device,
             ),
         )
 
@@ -1259,6 +1327,7 @@ class NikaLedger:
         source: str | None = None,
         workspace: str | None = None,
         focus_specialist: str | None = None,
+        device: str | None = None,
     ) -> None:
         """Update thread metadata without hijacking threads.active_task_id."""
         self._bind_active_thread_locked(
@@ -1268,6 +1337,7 @@ class NikaLedger:
             source=source,
             workspace=workspace,
             focus_specialist=focus_specialist,
+            device=device,
             bind_active=False,
         )
 
@@ -1960,6 +2030,7 @@ class NikaLedger:
                     src=normalize_source(source),
                     session_id=str(row["session_id"]),
                     granted_approval_scope=granted_scope,
+                    inherit_from_task_id=approval_task_id,
                 )
                 result = {"ok": True, "action": action}
                 if decision == "revise":
@@ -2055,6 +2126,7 @@ class NikaLedger:
                 now=now,
                 src=src,
                 session_id=str(row["session_id"]),
+                inherit_from_task_id=str(row["task_id"]),
             )
 
         return await self._run_write(_resume)
@@ -2145,6 +2217,7 @@ class NikaLedger:
         session_id: str | None = None,
         bind_active: bool = True,
         granted_approval_scope: str = "",
+        inherit_from_task_id: str = "",
     ) -> TaskRecord:
         created = self._insert_task_locked(
             ChildTaskSpec(
@@ -2157,10 +2230,13 @@ class NikaLedger:
                 depth=0,
                 prompt=envelope.prompt,
                 reply_target=envelope.reply_target,
+                workspace=envelope.requested_workspace,
+                device=envelope.requested_device,
             ),
             now,
             session_id=session_id,
             granted_approval_scope=granted_approval_scope,
+            inherit_from_task_id=inherit_from_task_id,
         )
         if not created.plan_taint and str(specialist) != WISH_SPECIALIST:
             mode_row = self._conn.execute(
@@ -2186,13 +2262,16 @@ class NikaLedger:
                 source=src,
                 workspace=envelope.requested_workspace,
                 focus_specialist=focus,
+                device=envelope.requested_device,
             )
         else:
+            # Queued task: keep the running turn's workspace/device intact.
+            # Its requested route is staged on the runtime and applied when
+            # this task actually starts executing.
             self._touch_thread_locked(
                 envelope.thread_key,
                 now,
                 source=src,
-                workspace=envelope.requested_workspace,
                 focus_specialist=focus,
             )
         return created
@@ -2281,8 +2360,13 @@ class NikaLedger:
             elif active_row is not None:
                 active = _row_to_task(active_row)
                 self._record_ingress_event_locked(envelope, active.task_id, now)
+                # Steering joins the active turn; never switch its workspace or
+                # device out from under in-flight tool calls.
                 return IngressDecision(IngressAction.STEER_ACTIVE, active)
         status = str(agent_row["status"])
+        superseded_tid = (
+            str(agent_row["task_id"]) if status == "need_decision" else ""
+        )
         if status == "need_decision":
             self._conn.execute(
                 "UPDATE tasks SET status = ?, report_status = NULL, "
@@ -2303,7 +2387,9 @@ class NikaLedger:
             if status == "need_decision"
             else IngressAction.START_NEW
         )
-        return IngressDecision(action, created)
+        return IngressDecision(
+            action, created, superseded_task_id=superseded_tid
+        )
 
     async def create_child_task(self, spec: ChildTaskSpec) -> TaskRecord:
         """Insert a dispatch or idempotent consult child task atomically."""
@@ -3392,7 +3478,8 @@ class NikaLedger:
             if cur.rowcount <= 0:
                 return False, ""
             grant_row = conn.execute(
-                "SELECT granted_approval_scope FROM tasks WHERE task_id = ?",
+                "SELECT thread_key, kind, granted_approval_scope, workspace, "
+                "device FROM tasks WHERE task_id = ?",
                 (task_id,),
             ).fetchone()
             granted = (
@@ -3400,6 +3487,51 @@ class NikaLedger:
                 if grant_row is not None
                 else ""
             )
+            if grant_row is not None:
+                cols = set(grant_row.keys())
+                t_ws = (
+                    str(grant_row["workspace"] or "")
+                    if "workspace" in cols
+                    else ""
+                )
+                t_dev = (
+                    str(grant_row["device"] or "")
+                    if "device" in cols
+                    else ""
+                )
+                tk_row = str(grant_row["thread_key"])
+                is_ingress = str(grant_row["kind"]) == TaskKind.INGRESS.value
+                eff_ws, eff_dev = t_ws, t_dev
+                if not eff_dev:
+                    # Fill only unset route fields from the thread at start;
+                    # never overwrite an already-persisted workspace.
+                    th = conn.execute(
+                        "SELECT workspace, device FROM threads "
+                        "WHERE thread_key = ?",
+                        (tk_row,),
+                    ).fetchone()
+                    th_cols = set(th.keys()) if th is not None else set()
+                    if not eff_ws:
+                        eff_ws = (
+                            str(th["workspace"] or "")
+                            if th is not None and "workspace" in th_cols
+                            else ""
+                        )
+                    eff_dev = (
+                        str(th["device"] or "local")
+                        if th is not None and "device" in th_cols
+                        else "local"
+                    )
+                conn.execute(
+                    "UPDATE tasks SET workspace = ?, device = ? WHERE task_id = ?",
+                    (eff_ws, eff_dev, task_id),
+                )
+                if is_ingress:
+                    conn.execute(
+                        "UPDATE threads SET workspace = ?, device = ? "
+                        "WHERE thread_key = ?",
+                        (eff_ws or None, eff_dev, tk_row),
+                    )
             if granted:
                 tk_row = conn.execute(
                     "SELECT thread_key, substr(prompt, 1, 240) AS title "
@@ -4588,29 +4720,82 @@ class NikaLedger:
 
         return await self._run_write(_mark)
 
-    async def set_thread_workspace(
-        self, thread_key: str, workspace: str
+    async def set_thread_route(
+        self,
+        thread_key: str,
+        *,
+        workspace: str | None = None,
+        device: str | None = None,
     ) -> None:
-        """Persist (or clear with ``""``) the workspace label for one thread."""
-        cleaned = workspace.strip()
+        """Atomically persist the requested route columns in one transaction.
+
+        ``None`` leaves that column unchanged; pass ``""`` to clear workspace.
+        """
+        if workspace is None and device is None:
+            return
         prefix = thread_key.split(":", 1)[0].strip()
         source = (
             normalize_source(prefix)
             if prefix and prefix != thread_key
             else "feishu"
         )
+        columns = ["thread_key", "source", "updated_at"]
+        now = utc_now()
+        values: list[Any] = [thread_key, source, now]
+        updates: list[str] = []
+        if workspace is not None:
+            cleaned_ws = workspace.strip() or None
+            columns.append("workspace")
+            values.append(cleaned_ws)
+            updates.append("workspace = excluded.workspace")
+        if device is not None:
+            from nika.contracts import normalize_requested_device
+
+            cleaned_dev = normalize_requested_device(device) or "local"
+            columns.append("device")
+            values.append(cleaned_dev)
+            updates.append("device = excluded.device")
+        placeholders = ", ".join("?" for _ in columns)
+        sql = (
+            f"INSERT INTO threads({', '.join(columns)}) "
+            f"VALUES ({placeholders}) "
+            f"ON CONFLICT(thread_key) DO UPDATE SET {', '.join(updates)}"
+        )
 
         def _upd(conn: sqlite3.Connection) -> None:
-            now = utc_now()
-            conn.execute(
-                "INSERT INTO threads(thread_key, source, workspace, updated_at) "
-                "VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(thread_key) DO UPDATE SET "
-                "workspace = excluded.workspace, updated_at = excluded.updated_at",
-                (thread_key, source, cleaned or None, now),
-            )
+            conn.execute(sql, tuple(values))
 
         await self._run_write(_upd)
+
+    async def set_thread_workspace(
+        self, thread_key: str, workspace: str | None
+    ) -> None:
+        """Persist the workspace label without bumping sidebar updated_at."""
+        cleaned = workspace.strip() if isinstance(workspace, str) else ""
+        await self.set_thread_route(thread_key, workspace=cleaned)
+
+    async def set_thread_device(
+        self, thread_key: str, device: str | None
+    ) -> None:
+        """Persist default bash device without touching updated_at."""
+        await self.set_thread_route(thread_key, device=device or "local")
+
+    async def list_recent_thread_workspaces(
+        self, *, limit: int = 20
+    ) -> list[tuple[str, str]]:
+        """Return (workspace, last_used_at) ordered by most recent activity."""
+
+        def _query(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+            rows = conn.execute(
+                "SELECT workspace, MAX(updated_at) AS last_used_at "
+                "FROM threads WHERE workspace IS NOT NULL "
+                "AND trim(workspace) != '' GROUP BY workspace "
+                "ORDER BY last_used_at DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+            return [(str(r["workspace"]), str(r["last_used_at"])) for r in rows]
+
+        return await self._read_fast(_query)
 
     async def resolve_dm_thread_key(self, chat_id: str) -> str:
         """Return the latest unarchived DM topic, or mint a fresh one after /new."""

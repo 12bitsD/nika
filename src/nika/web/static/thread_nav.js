@@ -133,6 +133,8 @@ export class ThreadNavigator {
         { resetOrder, prependFresh: !scrolled },
       );
       this.syncTitlebar();
+      const curRow = model.byKey.get(this.curThread);
+      if (curRow) this.deps.composer?.syncThreadMeta?.(this.curThread, curRow);
       if (palette?.isOpen?.()) {
         palette.render();
       }
@@ -1240,6 +1242,9 @@ export class ThreadNavigator {
     const baseStamp = threadStore.threadStamp(tk);
     const startStamp = threadStore.stamp;
     return {
+      onThreadMeta: (data) => {
+        this.deps.composer?.syncThreadMeta?.(this.curThread, data);
+      },
       onHistory: (data, meta = {}) => {
         if (meta.missing) {
           this.renderedEpoch = '';
