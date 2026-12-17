@@ -598,6 +598,8 @@ async def test_reconcile_reaps_foreground_orphan_after_root_group_exits(
 async def test_empty_started_token_does_not_kill_recycled_pgid(
     tmp_path: Path,
 ) -> None:
+    from datetime import UTC, datetime, timedelta
+
     ledger = NikaLedger(tmp_path / "nika.db")
     home = tmp_path / "home"
     home.mkdir()
@@ -610,40 +612,37 @@ async def test_empty_started_token_does_not_kill_recycled_pgid(
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    dead = await asyncio.create_subprocess_exec(
-        sys.executable, "-c", "pass", start_new_session=True
-    )
-    await dead.wait()
+    stale_ts = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    job_ids = ("job_fg_empty", "job_det_empty")
     try:
-        for jid, kind, pid in (
-            ("job_fg_empty", "foreground", bystander.pid),
-            ("job_det_dead_empty", "detached", dead.pid),
-        ):
+        for jid, kind in zip(job_ids, ("foreground", "detached"), strict=True):
             await ledger.insert_local_job(
                 {
                     "job_id": jid,
-                    "pgid": pid,
+                    "pgid": bystander.pid,
                     "status": "running",
                     "command": "sleep 60",
                     "cwd": str(tmp_path),
-                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "created_at": stale_ts,
                     "exited_at": None,
                     "exit_code": None,
                     "log_path": str(home / f"{jid}.log"),
                     "started_token": "",
-                    "timeout_seconds": None,
+                    "timeout_seconds": 300,
                     "thread_key": "",
                     "kind": kind,
                 }
             )
         await manager.reconcile()
-        await manager.kill("job_fg_empty")
+        for jid in job_ids:
+            await manager.kill(jid)
         assert _pid_running(bystander.pid), (
-            "foreground empty started_token must never authorize killing"
+            "empty started_token must never authorize killing a live bystander"
         )
-        for jid in ("job_fg_empty", "job_det_dead_empty"):
+        for jid in job_ids:
             rec = await manager.get(jid)
-            assert rec is not None and rec.status == "lost"
+            assert rec is not None and rec.status == "lost", (jid, rec)
+            assert rec.started_token == "", (jid, rec)
     finally:
         _cleanup_pids([bystander.pid])
         await bystander.wait()
@@ -698,58 +697,51 @@ async def test_posix_group_start_tokens_uses_full_table_after_leader_exits(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
-async def test_reconcile_backfills_missing_detached_token_and_adopts(
+async def test_reconcile_empty_token_detached_never_adopts_recycled_pgid(
     tmp_path: Path,
 ) -> None:
+    from datetime import UTC, datetime, timedelta
+
     ledger = NikaLedger(tmp_path / "nika.db")
     home = tmp_path / "home"
     home.mkdir()
-    pid_file = tmp_path / "det_orphan_sleep.pid"
-    leader = await asyncio.create_subprocess_exec(
-        "/bin/bash",
+    bystander = await asyncio.create_subprocess_exec(
+        sys.executable,
         "-c",
-        f"sleep 60 &\necho $! > {pid_file}\nexit 0",
+        "import time; time.sleep(60)",
         start_new_session=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    pgid = leader.pid
-    await leader.wait()
     manager = LocalJobManager(home, ledger, base_env=_job_env())
+    stale_ts = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
     try:
-        child_pid = await _read_pid_file(pid_file)
-        assert child_pid is not None and _pid_running(child_pid)
-        assert not _pid_running(pgid)
         await ledger.insert_local_job(
             {
-                "job_id": "job_det_legacy",
-                "pgid": pgid,
+                "job_id": "job_det_stale",
+                "pgid": bystander.pid,
                 "status": "running",
-                "command": "sleep 60 &",
+                "command": "old exited job",
                 "cwd": str(tmp_path),
-                "created_at": "2026-01-01T00:00:00+00:00",
+                "created_at": stale_ts,
                 "exited_at": None,
                 "exit_code": None,
-                "log_path": str(home / "job_det_legacy.log"),
+                "log_path": str(home / "job_det_stale.log"),
                 "started_token": "",
-                "timeout_seconds": 300,
+                "timeout_seconds": 3600,
                 "thread_key": "",
                 "kind": "detached",
             }
         )
         await manager.reconcile()
-        adopted = await manager.get("job_det_legacy")
-        assert adopted is not None and adopted.status == "running", (
-            "live detached group with empty token must be adopted, not lost"
-        )
-        assert adopted.started_token != "", "token must be backfilled"
-        os.killpg(pgid, 0)
-
-        killed = await manager.kill("job_det_legacy")
-        assert killed is not None and killed.status == "killed"
-        assert await _wait_dead(child_pid)
+        rec = await manager.get("job_det_stale")
+        assert _pid_running(bystander.pid), "bystander must stay alive"
+        assert rec is not None and rec.status == "lost", rec
+        assert rec.started_token == "", "must not backfill recycled PGID token"
+        assert "job_det_stale" not in manager._waiters
     finally:
-        _cleanup_pids([pgid])
+        _cleanup_pids([bystander.pid])
+        await bystander.wait()
         await manager.close()
         await ledger.close()
 

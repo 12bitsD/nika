@@ -300,6 +300,7 @@ async def test_reconcile_keeps_orphan_group_alive_after_leader_exits(
     home = tmp_path / "home"
     manager = LocalJobManager(home, ledger, base_env=_job_env())
     rec = await manager.start("sleep 60 &", timeout_seconds=300)
+    assert rec.started_token != "", "start() must capture group lstart token"
     pgid = rec.pgid
     try:
         proc = manager._procs[rec.job_id]

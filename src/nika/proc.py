@@ -247,7 +247,7 @@ def posix_group_start_tokens(pgid: int) -> set[str]:
     return _leader_lstart_tokens(pgid) or _table_lstart_tokens(pgid)
 
 
-def posix_group_exists(pgid: int) -> bool:
+def _posix_group_exists(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
     except ProcessLookupError:
@@ -261,7 +261,7 @@ def posix_group_alive(pgid: int, started_token: str) -> bool:
     """True iff pgid exists and a non-empty started_token matches its lstart."""
     if os.name == "nt" or pgid <= 1 or not started_token:
         return False
-    if not posix_group_exists(pgid):
+    if not _posix_group_exists(pgid):
         return False
     return started_token in posix_group_start_tokens(pgid)
 
