@@ -217,13 +217,13 @@ async function runVariant(label, staticDir) {
         created_at: '2026-12-16T16:41:38Z', updated_at: '2026-12-16T16:41:38Z',
         completed_at: '2026-12-16T16:41:38Z', parent_task_id: '', first_seq: 20, last_seq: 24,
       });
-      if (foldD1 && !finished) turns.push({
+      turns.push({
         task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'consult',
         status: 'done', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval',
         created_at: '2026-12-16T16:40:10Z', updated_at: '2026-12-16T16:40:12Z',
         completed_at: '2026-12-16T16:40:12Z', parent_task_id: '', first_seq: 37, last_seq: 38,
       });
-      if (foldD1 && !finished) events.push(
+      events.push(
         { seq: 37, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'task_started', created_at: '2026-12-16T16:40:10Z', payload: { kind: 'consult', prompt: 'consult prompt', sender: 'consult', sender_specialist: 'eval' } },
         { seq: 38, thread_key: 'web:A', task_id: 'C1', session_id: 'S_ev', specialist: 'eval', kind: 'final', created_at: '2026-12-16T16:40:12Z', payload: { text: 'consult done' } },
       );
@@ -2252,7 +2252,7 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
                 "mutant_W2_sealed_segments_ignored",
                 ("I25_sealed_delta_aligned", "I20_idempotent_replay"),
             ),
-            ("mutant_W3_terminal_drops_late_steer", ("I23_late_terminal_steer_kept",)),
+            ("mutant_W3_terminal_drops_late_steer", ("I23_late_terminal_steer_kept", "I30_reconcile_terminal_late_events")),
             ("mutant_W4_no_inplace_retry_reopen", ("I24_inplace_retry_reopened",)),
             (
                 "mutant_W5_fold_ignores_parent_and_latch",
@@ -2324,7 +2324,7 @@ def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
                     "I27_consult_peer_indexed",
                 ),
             ),
-            ("mutant_V2_cross_step_prefix_strip", ("I26_cross_step_prefix_preserved",)),
+            ("mutant_V2_cross_step_prefix_strip", ("I26_cross_step_prefix_preserved", "I31_multistep_first_seq_aligned")),
             ("mutant_V3_no_history_seq_dedup", ("I20_idempotent_replay",)),
             ("mutant_V4_nav_ignores_peer_lines", ("I27_consult_peer_indexed",)),
         ),
