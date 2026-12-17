@@ -750,15 +750,32 @@ export class ComposerController {
 
   async postMessage(threadKey, body) {
     const timeout = globalThis.AbortSignal?.timeout?.(30000);
-    const r = await this.hooks.api(threadApiUrl(threadKey, '/messages'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      ...(timeout ? { signal: timeout } : {}),
-    });
+    // Register the request id before the POST: a steer echo can race ahead of
+    // the response and must still be recognised as this page's own send.
+    const reqId = String(body?.client_request_id || '').trim();
+    if (reqId) {
+      this.hooks.onSendStart?.({ threadKey, clientRequestId: reqId });
+    }
+    let r;
+    try {
+      r = await this.hooks.api(threadApiUrl(threadKey, '/messages'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        ...(timeout ? { signal: timeout } : {}),
+      });
+    } catch (err) {
+      if (reqId) {
+        this.hooks.onSendFailed?.({ threadKey, clientRequestId: reqId });
+      }
+      throw err;
+    }
     const data =
       typeof r.json === 'function' ? await r.json().catch(() => null) : null;
     const accepted = r.ok && Boolean(data) && data.ok !== false;
+    if (reqId && !accepted) {
+      this.hooks.onSendFailed?.({ threadKey, clientRequestId: reqId });
+    }
     return { accepted, status: r.status, data };
   }
 
@@ -1037,7 +1054,8 @@ export class ComposerController {
         return;
       }
       this.afterSend({
-        threadKey, isCurrent, text, atts, data: res.data, sendMode: snap.sendMode,
+        threadKey, isCurrent, text, atts, data: res.data,
+        sendMode: snap.sendMode, clientRequestId,
       });
       this.hooks.onSettled(threadKey);
     } catch (err) {
@@ -1054,18 +1072,61 @@ export class ComposerController {
     }
   }
 
-  afterSend({ threadKey, isCurrent, text, atts, data, sendMode = '' }) {
+  afterSend({
+    threadKey, isCurrent, text, atts, data, sendMode = '',
+    clientRequestId = '',
+  }) {
     this.failedRequestIds?.delete(threadKey);
     const sentIds = new Set(atts.map((a) => a.attachment_id));
     const rest = this.attachmentsFor(threadKey).filter((a) => {
       return !sentIds.has(a.attachment_id);
     });
     this.setAttachments(threadKey, rest);
+    const fallback = text || atts.map((a) => a.filename).join(', ');
+    const label = data.text || fallback;
+    if (data.duplicate === true) {
+      // A retried send (same client_request_id) the server already ingested:
+      // the message is in the log and was steered/queued by the first attempt,
+      // so never append a second user line or open a turn for it.
+      // The duplicate reply itself always reports steered=false, so the intent
+      // comes from the request's send mode; the retried request id must leave
+      // the pending set, otherwise its echo would later write a -1 shadow that
+      // no POST response will ever consume.
+      const mode = sendMode || (data.steered ? 'steer' : '');
+      if (clientRequestId) {
+        this.hooks.onSendSettled?.({ threadKey, clientRequestId });
+      }
+      this.renderAtts(threadKey);
+      if (isCurrent()) {
+        // `steer` only steered something if a turn was actually running: a
+        // duplicate of an idle-thread send created a new turn instead.
+        const steered = mode === 'steer'
+          && Boolean(this.hooks.hasRunningTurn?.());
+        this.hooks.onDuplicate?.({
+          threadKey,
+          text: label,
+          taskId: data.task_id || '',
+          steered,
+          queued: mode === 'queue',
+        });
+      }
+      return;
+    }
+    if (data.rewind === true) {
+      // /rewind reply is a server receipt, not a user message: always
+      // invalidate this thread's cache (even if the user switched away), and
+      // let the hook schedule reload + deferred receipt for the active thread.
+      this.renderAtts(threadKey);
+      this.hooks.onRewind?.({
+        threadKey,
+        text: data.text || label,
+        active: Boolean(isCurrent()),
+      });
+      return;
+    }
     if (!isCurrent()) {
       return;
     }
-    const fallback = text || atts.map((a) => a.filename).join(', ');
-    const label = data.text || fallback;
     this.hooks.onSent(label, Boolean(data.steered), data.task_id, {
       queued: Boolean(data.queued),
       sendMode,

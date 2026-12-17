@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
-from nextloop import ModelProvider, SQLiteEventStore
+from nextloop import EventStore, ModelProvider, SQLiteEventStore
 
 from nika.cli import run_cli
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import FeishuAdapter, RecordedFeishuTransport
 from nika.im.feishu_doc import register_feishu_doc_tools
@@ -44,7 +45,7 @@ from .runner import EvalCaseResult, run_cases_bounded
 class _DaemonCanaryEnv:
     db_path: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: EventStore
     pocket_client: httpx.AsyncClient
     pocket_srv: LocalPocketContractServer
     tx: RecordedFeishuTransport
@@ -63,7 +64,7 @@ class _DaemonCanaryEnv:
 
 def _build_canary_tools(
     tmp: Path,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     client: httpx.AsyncClient,
 ) -> NikaToolRuntime:
@@ -116,7 +117,9 @@ def _setup_daemon_canary(
     tmp: Path, provider: ModelProvider, repo_root: Path
 ) -> _DaemonCanaryEnv:
     ledger = NikaLedger(tmp / "nika.storage.db")
-    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
+    store: EventStore = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp / "nika.storage.db"))
+    )
     srv = LocalPocketContractServer(agent_token="pkt_tok")
     srv.seed_delivery("del_s4_canary", "cb_s4_tok")
     client = httpx.AsyncClient(

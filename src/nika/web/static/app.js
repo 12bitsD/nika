@@ -146,11 +146,11 @@ class NikaApp {
       activeAgent: () => this.agentBar.focus,
       activeSession: () => this.agentBar.activeSessionId(),
       onQueueEvent: (ev) => this.queueBar?.onEvent(ev),
-      onHistoryRendered: (isPrepend) => this.unread?.syncFromHistory(
+      onHistoryRendered: (info = {}) => this.unread?.syncFromHistory(
         this.nav?.curThread || '',
         this.feed.historyMeta || {},
         this.feed,
-        { isPrepend },
+        { isPrepend: Boolean(info?.prepend) },
       ),
       onRestoreUnreadScroll: () =>
         this.unread?.restoreScrollIfNeeded(this.feed),

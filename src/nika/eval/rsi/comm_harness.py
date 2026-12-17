@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 from nextloop import (
+    EventStore,
     EventType,
     ModelProvider,
     SQLiteEventStore,
@@ -32,6 +33,7 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import RecordedFeishuTransport
 from nika.runtime.delivery import SchedulerDeps
@@ -363,7 +365,7 @@ class _SettledTracker:
 
 async def _collect_comm_artifacts(
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     setup_meta: Mapping[str, str],
     *,
     marks: Mapping[str, float] | None = None,
@@ -516,7 +518,8 @@ async def execute_comm_case(
     script = json.loads(setup_meta.get("comm_script_json", "[]"))
     db_path = base_td / "comm_nika.db"
     ledger = NikaLedger(db_path)
-    store = SQLiteEventStore(str(db_path))
+    raw_store = SQLiteEventStore(str(db_path))
+    store = ProvenanceEventStore(raw_store)
     srv = LocalPocketContractServer(agent_token="pkt_tok")
     pending: list[asyncio.Task[Any]] = []
     subdir = setup_meta.get("workspace_subdir", "").strip()
@@ -579,5 +582,5 @@ async def execute_comm_case(
     finally:
         tracker.stop()
         await tracker_task
-        store.close()
+        raw_store.close()
         await ledger.close()

@@ -261,8 +261,9 @@ async def _rename_session(
         if task is None:
             raise ValueError("无法确定当前会话，请提供 target_title")
         tk = task.thread_key
-    if not await ledger.set_thread_title(tk, cleaned):
+    if await ledger.get_thread(tk) is None:
         raise ValueError(f"会话 {tk} 不存在")
+    await ledger.set_thread_title(tk, cleaned)
     return Completed(f'已将会话 {tk} 命名为「{cleaned}」（{len(cleaned)}/20 字）。')
 
 

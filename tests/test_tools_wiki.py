@@ -52,6 +52,7 @@ from nika.contracts import (
     TaskStatus,
 )
 from nika.core.markdown_sections import find_h2_indices, h2_outline
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.daemon.assembly import (
     ALL_DECLARED_TOOLS,
@@ -121,7 +122,7 @@ class _SlowProvider:
 @dataclass(frozen=True)
 class _TestHarness:
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     transport: RecordedFeishuTransport
     runtime: NikaToolRuntime
     scheduler: NikaScheduler
@@ -129,7 +130,7 @@ class _TestHarness:
 
     async def close(self) -> None:
         await self.scheduler.close()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -177,12 +178,12 @@ def _write_dispatch_packs(specs_dir: Path) -> None:
     (specs_dir / "SYSTEM.md").write_text("shared sp\n")
     (specs_dir / "main").mkdir()
     (specs_dir / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.3"\nevent_schema = "1.1"\ntools = ["message_peer"]\n'
     )
     (specs_dir / "main" / "AGENTS.md").write_text("main\n")
     (specs_dir / "coder").mkdir()
     (specs_dir / "coder" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "coder"\nmin_nextloop = "1.3.3"\nevent_schema = "1.1"\ntools = []\n'
     )
     (specs_dir / "coder" / "AGENTS.md").write_text("coder\n")
 
@@ -631,6 +632,12 @@ async def test_live_card_finalized_guard_and_skill_allowlist(
             "feishu_doc",
             "session_ctl",
             "shard_merge",
+            "lark_read",
+            "lark_full",
+            "watch_ctl",
+            "schedule_ctl",
+            "search_trace",
+            "git_host_push",
             *ORCHESTRATION_TOOLS,
         ),
         shared_skills_dir=extra_skills,
@@ -920,7 +927,7 @@ class _EchoProvider:
 @dataclass(frozen=True)
 class _PocketTestHarness:
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     client: httpx.AsyncClient
     tx: RecordedFeishuTransport
     adapter: PocketAdapter
@@ -929,7 +936,7 @@ class _PocketTestHarness:
     async def close(self) -> None:
         await self.sched.close()
         await self.client.aclose()
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 

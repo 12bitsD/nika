@@ -212,3 +212,62 @@ def test_decision_resume_sync_replace_preserves_prior_turn_body_and_steps() -> N
         assert "T1-reasoning-body" in out[case]["text"], out[case]
         assert "T2-resumed-answer" in out[case]["text"], out[case]
         assert out[case]["steps"] >= 1, out[case]
+
+
+def test_rewind_seen_through_swr_sync_reset_drops_pre_rewind_turns() -> None:
+    """A rewind that reaches the view through the SWR /history/sync route must
+    still take the full-reset path (main-side R24-1 behavior), not merge into
+    the stale snapshot: pre-rewind turns disappear and SSE resubscribes at the
+    rotated thread epoch from the new head."""
+    out = _run_node(
+        f"import {{ ThreadNavigator }} from '{_STATIC}thread_nav.js';\n"
+        f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
+        f"import {{ SessionSnapshotCache }} from '{_STATIC}session_cache.js';\n"
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        f"import {{ threadStore }} from '{_STATIC}thread_store.js';\n"
+        "globalThis.history = { replaceState() {} };\n"
+        "const cache = new SessionSnapshotCache({ idbFactory: null });\n"
+        "cache.putMemory('web:rw', {\n"
+        "  threadKey: 'web:rw', epoch: 'db-ep', threadEpoch: '1:ep1', thread_epoch: '1:ep1',\n"
+        "  latestSeq: 150, latest_seq: 150, taskRev: 7, task_rev: 7,\n"
+        "  turns: [{ task_id: 'T1', kind: 'ingress', specialist: 'main', status: 'done', prompt: 'rewound-away', first_seq: 121, last_seq: 150 }],\n"
+        "  events: [{ seq: 150, task_id: 'T1', kind: 'final', payload: { text: 'old' } }],\n"
+        "  oldestOrdinal: 0, totalTurns: 1,\n"
+        "});\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const sseUrls = [];\n"
+        "const session = new ThreadSession({\n"
+        "  cache,\n"
+        "  fetchImpl: async () => ({ ok: true, json: async () => ({\n"
+        "    epoch_mismatch: true, reset: true, unchanged: false,\n"
+        "    epoch: 'db-ep', thread_epoch: '2:ep2', task_rev: 8, latest_seq: 400,\n"
+        "    last_read_seq: 400,\n"
+        "    turns: [{ task_id: 'T2', kind: 'ingress', specialist: 'main', status: 'running', prompt: 'after-rewind', first_seq: 151, last_seq: 400 }],\n"
+        "    events: [{ seq: 400, task_id: 'T2', kind: 'text_delta', payload: { delta: 'new' } }],\n"
+        "    oldest_ordinal: 0, total_turns: 1, has_more_turns: false,\n"
+        "  }) }),\n"
+        "  eventSourceFactory: (url) => { sseUrls.push(url); return { close() {} }; },\n"
+        "});\n"
+        "const nav = new ThreadNavigator('web:rw', {\n"
+        "  doc: fakeDoc, feed, session, threadStore,\n"
+        "  model: { select() {}, byKey: new Map(), titleFor: () => '', sourceFilter: '', showArchived: false },\n"
+        "  sidebar: { renderContainer() {}, applyHistory() {}, setThreadActivity() {}, updateThreadTitle() {} },\n"
+        "  composer: { activateThread() {}, drafts: { saved: new Map(), failed: new Map() } },\n"
+        "  palette: { close() {} },\n"
+        "});\n"
+        "await nav.open('web:rw');\n"
+        "await new Promise((r) => setTimeout(r, 20));\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  hasT1: feed.turns.has('T1'),\n"
+        "  hasT2: feed.turns.has('T2'),\n"
+        "  renderedThreadEpoch: nav.renderedThreadEpoch,\n"
+        "  sseLast: sseUrls[sseUrls.length - 1] || '',\n"
+        "  lastSeq: session.lastSeq,\n"
+        "}));"
+    )
+    assert out["hasT1"] is False, out
+    assert out["hasT2"] is True, out
+    assert out["renderedThreadEpoch"] == "2:ep2", out
+    assert "thread_epoch=2%3Aep2" in out["sseLast"], out
+    assert "after_seq=400" in out["sseLast"], out
+    assert out["lastSeq"] == 400, out

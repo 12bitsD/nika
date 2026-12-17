@@ -16,6 +16,7 @@ import pytest
 from nextloop import (
     CandidateRequest,
     Event,
+    EventStore,
     EventType,
     FinishReason,
     Message,
@@ -26,7 +27,6 @@ from nextloop import (
     PreviewEvent,
     PreviewKind,
     ProviderError,
-    SQLiteEventStore,
     SurfaceOp,
 )
 from nextloop.events.codec import message_to_data
@@ -111,7 +111,7 @@ def _attempt_ev(
 
 
 async def _append(
-    store: SQLiteEventStore, sid: str, events: list[NewEvent]
+    store: EventStore, sid: str, events: list[NewEvent]
 ) -> tuple[Event, ...]:
     epoch, seq, _ = await store.attach_writer(sid, force=True)
     if events:
@@ -562,7 +562,8 @@ async def test_context_http_auth_isolation_cache_and_redaction(
             warm_times.sort()
             assert warm_times[8] <= 25.0, (cold_ms, warm_times)
 
-            plan = ls.store._connection.execute(
+            assert ls.raw_store is not None
+            plan = ls.raw_store._connection.execute(
                 "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(seq), 0) "
                 "FROM session_events WHERE session_id = ?",
                 (tasks[-1].session_id,),

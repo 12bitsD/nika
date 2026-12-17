@@ -8,6 +8,14 @@ import { HistoryCache, withEarlier } from './history_cache.js';
 import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
+const RECONNECT_MS = 1500;
+const MAX_SSE_RECONNECT_MS = 15000;
+// Per-context guard so retries cannot dispatch concurrent /history fetches;
+// requests arriving while in flight coalesce into one rerun after completion.
+const inFlightHistoryCtxs = new WeakSet();
+const pendingHistoryReruns = new WeakSet();
+const MAX_RETRY_MS = 30000;
+const MAX_HISTORY_RETRIES = 5;
 const HISTORY_TIMEOUT_MS = 15000;
 const SSE_CONNECT_TIMEOUT_MS = 15000;
 const SNAPSHOT_PERSIST_MS = 300;
@@ -44,11 +52,16 @@ export class ThreadSession {
     this.source = null;
     this.reconnectTimer = null;
     this.connectTimer = null;
+    this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this.transport = createTransportState();
     this._loadingCtx = null;
+    this._ctx = null;
   }
 
   _stepTransport(ctx, event) {
+    // Transport FSM owns the connection phase/status text; the retry counters
+    // below stay authoritative for scheduling intents (history vs SSE).
     const { state, effect } = stepTransport(this.transport, event);
     this.transport = state;
     if (effect.connState != null) {
@@ -112,6 +125,7 @@ export class ThreadSession {
     }
     this.generation += 1;
     this.threadKey = '';
+    this._ctx = null;
     if (this.abortController) {
       this.abortController.abort();
       this.abortController = null;
@@ -140,6 +154,8 @@ export class ThreadSession {
     this.lastSeq = 0;
     this.sseSeq = 0;
     this.epoch = '';
+    this.retryFailures = 0;
+    this.sseRetryFailures = 0;
     this.threadEpoch = '';
     this.taskRev = 0;
     this._stepTransport(null, { type: 'open' });
@@ -160,10 +176,16 @@ export class ThreadSession {
     this.epoch = ep;
   }
 
+  noteThreadEpoch(threadEpoch) {
+    const te = String(threadEpoch || '');
+    if (te) {
+      this.threadEpoch = te;
+    }
+  }
+
   noteHistory(data) {
     this.noteEpoch(data?.epoch);
-    const te = String(data?.thread_epoch || data?.threadEpoch || '');
-    if (te) this.threadEpoch = te;
+    this.noteThreadEpoch(data?.thread_epoch || data?.threadEpoch);
     const tr = Number(data?.task_rev ?? data?.taskRev);
     if (Number.isFinite(tr) && tr > 0) this.taskRev = Math.max(this.taskRev, tr);
     this.noteSeq(data?.latest_seq || 0);
@@ -176,22 +198,22 @@ export class ThreadSession {
     this.cache?.prependEarlier?.(threadKey, pageData, byteHint);
   }
 
-  scheduleHistoryRetry(ctx, message, isRetry) {
-    // Keep the initial loading indicator steady across the first few retries;
-    // after that, unblock the feed and keep retrying with capped backoff so
-    // the session self-heals once the server recovers.
-    const effect = this._stepTransport(ctx, {
-      type: 'history_error',
-      hasSeq: this.lastSeq > 0,
-    });
-    if (effect.exhaustedInitial) {
-      this._endLoading(ctx);
-      if (effect.firstExhausted) {
-        ctx.handlers.onError(message + '（将持续自动重连）');
-      }
-    } else if (!isRetry) {
-      ctx.handlers.onError(message);
-    }
+  _backoffDelay() {
+    const backoff = Math.min(Math.max(this.retryFailures - 1, 0), 3);
+    return Math.min(15000, RECONNECT_MS * 2 ** backoff);
+  }
+
+  _isHistoryStale(ctx) {
+    return Boolean(ctx.handlers.isHistoryStale?.());
+  }
+
+  isHistoryStale() {
+    return Boolean(
+      this._ctx && this.isCurrent(this._ctx) && this._isHistoryStale(this._ctx),
+    );
+  }
+
+  _scheduleRetry(ctx, delay, kind = 'sse') {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
     }
@@ -200,19 +222,67 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
-      const hasSeq = this.lastSeq > 0;
-      this._stepTransport(ctx, { type: 'retry_fire', hasSeq });
-      if (hasSeq) {
+      // Re-fetch /history on explicit revalidation, cold-open history retries,
+      // or while the last applied /history epoch is behind threadStore.epoch
+      // (even if a plain SSE reconnect grabbed this slot while openHistory flew).
+      const needHistory =
+        kind === 'revalidate'
+        || (kind === 'history-retry' && (this.lastSeq === 0 || this._isHistoryStale(ctx)))
+        || (this.retryFailures <= MAX_HISTORY_RETRIES && this._isHistoryStale(ctx));
+      if (needHistory) {
+        void this.openHistory(ctx, true);
+      } else if (!this.source) {
         this._endLoading(ctx);
-        if (!this.source) {
-          this.connect(ctx);
+        if (this._syncInFlight) {
+          // A /history/sync delta is still in flight: resubscribe from its
+          // `finally` instead of racing a second SSE stream.
+          this._reconnectAfterSync = true;
+          return;
         }
-        return;
+        this._stepTransport(ctx, { type: 'retry_fire', hasSeq: true });
+        this.connect(ctx);
       }
-      // Internal history retry: reuse ctx so transport historyFailures and
-      // backoff keep advancing instead of being reset by open()/begin().
-      void this.openHistory(ctx, true);
-    }, effect.retry.delayMs);
+    }, delay);
+  }
+
+  scheduleHistoryRetry(ctx, message, isRetry) {
+    // Keep the initial loading indicator steady across the first few retries;
+    // after that, unblock the feed. Cold offline keeps retrying forever;
+    // already-loaded / stale revalidation shares the bounded retryFailures
+    // budget (<= MAX_HISTORY_RETRIES) and relies on SSE reconnect or the
+    // low-frequency activity poll to restart the cycle.
+    this.retryFailures += 1;
+    const retryingRevalidation = (
+      this.lastSeq > 0 || this._isHistoryStale(ctx)
+    );
+    const exhaustedInitial = (
+      this.lastSeq === 0 && this.retryFailures > MAX_HISTORY_RETRIES
+    );
+    const exhaustedBounded = (
+      retryingRevalidation && this.retryFailures > MAX_HISTORY_RETRIES
+    );
+    // A live SSE stream is not a disconnect: pass hasSeq so the transport
+    // keeps phase=retry instead of reporting offline while chunks still flow.
+    this._stepTransport(ctx, {
+      type: 'history_error',
+      hasSeq: this.lastSeq > 0 || Boolean(this.source),
+    });
+    if (exhaustedInitial || exhaustedBounded) {
+      this._endLoading(ctx);
+      if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
+        ctx.handlers.onError(
+          message + (exhaustedBounded ? '（等待自动恢复）' : '（将持续自动重连）'),
+        );
+      }
+    } else if (!isRetry) {
+      ctx.handlers.onError(message);
+    }
+    if (exhaustedBounded) {
+      return;
+    }
+    const backoff = Math.min(Math.max(this.retryFailures - 1, 0), 5);
+    const delay = Math.min(MAX_RETRY_MS, RECONNECT_MS * 2 ** backoff);
+    this._scheduleRetry(ctx, delay, 'history-retry');
   }
 
   open(threadKey, handlers) {
@@ -221,6 +291,7 @@ export class ThreadSession {
     const flatSnap = this.cache?.getMemory?.(threadKey);
     const skipSpinner = Boolean(handlers.onSnapshot && flatSnap && !flatSnap.data);
     this._loadingCtx = next;
+    this._ctx = next;
     if (!continuing && !skipSpinner) {
       handlers.onLoadingChange?.(true);
     }
@@ -259,7 +330,9 @@ export class ThreadSession {
     return this.fetchImpl(threadApiUrl(threadKey, '/history'), opt);
   }
 
-  applyCached(ctx, entry) {
+  applyCached(ctx, entry, requestBaseSeq = 0) {
+    // A cache hit is not a network success: never clear retryFailures here, or
+    // a retired-epoch cache entry would reset backoff on every revalidation.
     this._stepTransport(ctx, { type: 'history_ok' });
     const snap = entry?.data || entry;
     this._syncSnapshot = snap;
@@ -269,7 +342,7 @@ export class ThreadSession {
       ctx.handlers.onSnapshot(snap);
     } else {
       const view = entry?.data ? withEarlier(entry) : snap;
-      ctx.handlers.onHistory(view, { fromCache: true });
+      ctx.handlers.onHistory(view, { fromCache: true }, requestBaseSeq);
     }
     if (!this.isCurrent(ctx)) {
       return false;
@@ -295,8 +368,9 @@ export class ThreadSession {
     }
   }
 
-  _deliverRevalidated(ctx, data) {
+  _deliverRevalidated(ctx, data, requestBaseSeq = 0) {
     const prevEpoch = this.epoch;
+    const prevThreadEpoch = this.threadEpoch;
     const entry = this.cache?.getMemory?.(ctx.threadKey) || null;
     const sameEpoch = Boolean(
       entry
@@ -308,18 +382,26 @@ export class ThreadSession {
       hasMoreTurns: entry
         ? entry.hasMoreTurns
         : Boolean(data?.has_more_turns),
-    });
+    }, requestBaseSeq);
     if (!this.isCurrent(ctx)) {
       return;
     }
     const epochChanged = Boolean(
       data?.epoch && String(data.epoch) !== String(prevEpoch || ''),
     );
-    if (epochChanged) {
-      // DB epoch flipped while cached SSE was open on the old epoch's seq:
-      // drop the old stream and resubscribe at the fresh snapshot watermark.
+    // An external `/rewind` rotates the thread epoch without touching the DB
+    // epoch; the reset feed only renders up to the snapshot head, so the old
+    // stream must be replaced to replay whatever arrived after it.
+    const threadEpochChanged = Boolean(
+      data?.thread_epoch
+      && String(data.thread_epoch) !== String(prevThreadEpoch || ''),
+    );
+    if (epochChanged || threadEpochChanged) {
+      // Drop the old stream and resubscribe at the fresh snapshot watermark.
       this.lastSeq = 0;
-      this.epoch = '';
+      if (epochChanged) {
+        this.epoch = '';
+      }
       this.noteHistory(data);
       this.resubscribe(ctx);
     }
@@ -425,7 +507,7 @@ export class ThreadSession {
     }
   }
 
-  async revalidate(ctx, signal, etag) {
+  async revalidate(ctx, signal, etag, requestBaseSeq = 0) {
     const memEntry = this.cache?.getMemory?.(ctx.threadKey) || null;
     const snapData = memEntry?.data || memEntry;
     if (snapData && (snapData.thread_epoch || snapData.threadEpoch)) {
@@ -460,6 +542,12 @@ export class ThreadSession {
             missing: true,
             status: resp.status,
           });
+        } else if (this.isCurrent(ctx) && this._isHistoryStale(ctx)) {
+          this.scheduleHistoryRetry(
+            ctx,
+            '历史加载失败: ' + String(resp.status),
+            true,
+          );
         }
         return;
       }
@@ -478,7 +566,7 @@ export class ThreadSession {
       this.sseSeq = 0;
       this.cache.put(ctx.threadKey, data, nextEtag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
-      this._deliverRevalidated(ctx, data);
+      this._deliverRevalidated(ctx, data, requestBaseSeq);
     } finally {
       if (this.isCurrent(ctx)) {
         ctx.handlers.onRevalidateSettled?.();
@@ -501,11 +589,64 @@ export class ThreadSession {
   }
 
   async openHistory(ctx, isRetry) {
+    if (inFlightHistoryCtxs.has(ctx)) {
+      pendingHistoryReruns.add(ctx);
+      return;
+    }
+    inFlightHistoryCtxs.add(ctx);
+    try {
+      return await this._openHistory(ctx, isRetry);
+    } finally {
+      inFlightHistoryCtxs.delete(ctx);
+      if (pendingHistoryReruns.has(ctx)) {
+        pendingHistoryReruns.delete(ctx);
+        if (
+          this.isCurrent(ctx)
+          && this._isHistoryStale(ctx)
+          && this.reconnectTimer === null
+        ) {
+          // Respect backoff: reuse any already-armed retry timer; only arm a
+          // fresh backoff retry when none is pending. Successful refreshes
+          // (not stale) drop the coalesced rerun entirely.
+          this.revalidateHistory(ctx);
+          if (
+            this.reconnectTimer === null
+            && this.retryFailures > MAX_HISTORY_RETRIES
+            && !this.source
+          ) {
+            // Budget exhausted while no SSE stream is open: surface offline;
+            // the activity poll / SSE reconnect restarts revalidation.
+            this._stepTransport(ctx, { type: 'history_error', hasSeq: false });
+          }
+        }
+      }
+    }
+  }
+
+  async _openHistory(ctx, isRetry) {
+    const requestBaseSeq = Number(ctx.handlers.requestBaseSeq?.())
+      || Number(this.lastSeq) || 0;
+    // Snapshot the cursor right after a cache render (before the network
+    // response is awaited); SSE may legitimately advance views afterwards.
+    let cacheBaseSeq = 0;
+    const snapshotCacheBaseSeq = () => {
+      cacheBaseSeq = Math.max(
+        requestBaseSeq,
+        Number(ctx.handlers.requestBaseSeq?.()) || 0,
+        Number(this.lastSeq) || 0,
+      );
+      return cacheBaseSeq;
+    };
+    // Loading history is not a disconnect: no connState is emitted here, so a
+    // live session never degrades while a slow /history is in flight.
     const signal = this.abortController.signal;
     const mem = this.cache?.getMemory?.(ctx.threadKey) || null;
     if (mem) {
-      if (this.applyCached(ctx, mem)) {
-        await this.revalidate(ctx, signal, mem.etag);
+      if (this.applyCached(ctx, mem, requestBaseSeq)) {
+        // Cache render advances the applied cursor (e.g. cold open from E1
+        // cache at 500): snapshot it before the revalidate fetch starts.
+        const revalBaseSeq = snapshotCacheBaseSeq();
+        await this.revalidate(ctx, signal, mem.etag, revalBaseSeq);
       }
       return;
     }
@@ -529,7 +670,8 @@ export class ThreadSession {
       if (netSettled || usedCache || !entry || !this.isCurrent(ctx)) {
         return;
       }
-      usedCache = this.applyCached(ctx, entry);
+      usedCache = this.applyCached(ctx, entry, requestBaseSeq);
+      if (usedCache) snapshotCacheBaseSeq();
     });
 
     const settleCatchUp = () => {
@@ -551,7 +693,8 @@ export class ThreadSession {
         return false;
       }
       if (entry && this.isCurrent(ctx)) {
-        usedCache = this.applyCached(ctx, entry);
+        usedCache = this.applyCached(ctx, entry, requestBaseSeq);
+        if (usedCache) snapshotCacheBaseSeq();
       }
       return usedCache;
     };
@@ -571,14 +714,17 @@ export class ThreadSession {
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
-        this._deliverRevalidated(ctx, data);
+        this._deliverRevalidated(ctx, data, cacheBaseSeq);
         return;
       }
       this.noteHistory(data);
-      ctx.handlers.onHistory(data);
+      ctx.handlers.onHistory(data, undefined, requestBaseSeq);
       this._endLoading(ctx);
       if (!this.isCurrent(ctx)) {
         return;
+      }
+      if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
+        this.retryFailures = 0;
       }
       this.connect(ctx);
     };
@@ -598,7 +744,12 @@ export class ThreadSession {
           return;
         }
         // 304 without an IDB body (evicted / cleared): retry once without INM.
-        resp = await this.fetchHistory(ctx.threadKey, signal, '');
+        const retryReq = this._requestTimeout(signal);
+        try {
+          resp = await this.fetchHistory(ctx.threadKey, retryReq.signal, '');
+        } finally {
+          retryReq.dispose();
+        }
         if (!this.isCurrent(ctx)) {
           return;
         }
@@ -655,8 +806,32 @@ export class ThreadSession {
     }
   }
 
+  revalidateHistory(ctx = this._ctx) {
+    if (!ctx || ctx !== this._ctx) {
+      ctx = this._ctx;
+    }
+    if (
+      !ctx
+      || !this.isCurrent(ctx)
+      || this.reconnectTimer !== null
+      || this.retryFailures > MAX_HISTORY_RETRIES
+    ) {
+      return;
+    }
+    this.retryFailures += 1;
+    if (this.retryFailures > MAX_HISTORY_RETRIES) {
+      return;
+    }
+    this._scheduleRetry(ctx, this._backoffDelay(), 'revalidate');
+  }
+
   connect(ctx) {
     this._clearConnectTimer();
+    if (this.source) {
+      const previous = this.source;
+      this.source = null;
+      previous.close();
+    }
     let path = '/events?after_seq=' + this.lastSeq;
     if (this.threadEpoch) {
       const ep = encodeURIComponent(this.threadEpoch);
@@ -671,16 +846,16 @@ export class ThreadSession {
       }
       source.close();
       this.source = null;
-      const effect = this._stepTransport(ctx, { type: 'sse_timeout' });
-      this.scheduleReconnect(ctx, effect.retry.delayMs);
+      this._stepTransport(ctx, { type: 'sse_timeout' });
+      this.scheduleReconnect(ctx);
     }, SSE_CONNECT_TIMEOUT_MS);
     this.connectTimer?.unref?.();
     source.onopen = () => {
       if (this.isCurrent(ctx) && source === this.source) {
         this._clearConnectTimer();
-        if (this.reconnectTimer !== null) {
-          clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = null;
+        this.sseRetryFailures = 0;
+        if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
+          this.retryFailures = 0;
         }
         this._stepTransport(ctx, { type: 'sse_open' });
       }
@@ -715,11 +890,13 @@ export class ThreadSession {
       const wasCurrent = source === this.source;
       this._clearConnectTimer();
       source.close();
+      if (wasCurrent) {
+        this.source = null;
+        this._stepTransport(ctx, { type: 'sse_error' });
+      }
       if (!wasCurrent || !this.isCurrent(ctx)) {
         return;
       }
-      this.source = null;
-      const effect = this._stepTransport(ctx, { type: 'sse_error' });
       if (this._syncInFlight) {
         this._reconnectAfterSync = true;
         return;
@@ -732,20 +909,24 @@ export class ThreadSession {
           );
         }
       }
-      this.scheduleReconnect(ctx, effect.retry.delayMs);
+      this.scheduleReconnect(ctx);
     };
   }
 
-  scheduleReconnect(ctx, delayMs) {
+  scheduleReconnect(ctx) {
     if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
+      // Reuse the in-flight history revalidation/retry timer.
+      return;
     }
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.isCurrent(ctx) && !this.source && !this._syncInFlight) {
-        this._stepTransport(ctx, { type: 'retry_fire', hasSeq: true });
-        this.connect(ctx);
-      }
-    }, delayMs);
+    // A fresh SSE reconnect cycle opens one new bounded revalidation window
+    // when the last applied /history epoch is still behind, so slow rolling
+    // restarts (>35s) still self-heal once the server catches up.
+    if (this._isHistoryStale(ctx) && this.retryFailures > MAX_HISTORY_RETRIES) {
+      this.retryFailures = 0;
+    }
+    const backoff = Math.min(this.sseRetryFailures, 4);
+    this.sseRetryFailures += 1;
+    const delay = Math.min(MAX_SSE_RECONNECT_MS, RECONNECT_MS * 2 ** backoff);
+    this._scheduleRetry(ctx, delay);
   }
 }

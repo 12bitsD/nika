@@ -31,6 +31,7 @@ from nextloop import (
     TurnContext,
 )
 
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.workspace.rsi_sandbox import SandboxProfile, bash_wrapper_for
 
 from .harness_tools import (
@@ -611,7 +612,8 @@ async def execute_rsi_case(
                 turn_timeout=case_timeout,
             )
             return artifacts, case.verify(ws, artifacts)
-        store = SQLiteEventStore(str(base_td / "eval_events.db"))
+        raw_store = SQLiteEventStore(str(base_td / "eval_events.db"))
+        store = ProvenanceEventStore(raw_store)
         trace: list[str] = []
         reports: list[dict[str, str]] = []
         main_state = MainSandboxState([], [], [], [], [])
@@ -726,4 +728,4 @@ async def execute_rsi_case(
             probe_report = await asyncio.to_thread(case.verify, ws, artifacts)
             return artifacts, probe_report
         finally:
-            store.close()
+            raw_store.close()

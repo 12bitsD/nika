@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -17,12 +18,14 @@ from typing import Any
 
 from nextloop import utc_now
 
+from nika import proc as _proc
 from nika.proc import (
+    ProcessTable,
     kill_and_reap_group,
     kill_process_tree,
     posix_group_alive,
     posix_group_start_tokens,
-    process_tree_snapshot,
+    shared_process_table,
 )
 from nika.storage.db import NikaLedger
 
@@ -41,11 +44,21 @@ from .job_ctl import (
     trim_log,
 )
 from .job_ctl import register_local_job_tools as register_local_job_tools
+from .memory_gate import (
+    DEFAULT_JOB_RSS_LIMIT_MB as DEFAULT_JOB_RSS_LIMIT_MB,
+)
+from .memory_gate import (
+    MemoryGate,
+    MemoryLease,
+    get_memory_gate,
+    job_rss_limit_mb,
+)
 from .workspace import _sanitize_env
+
+_rss_limit_mb = job_rss_limit_mb
 
 DEFAULT_LOCAL_JOB_TIMEOUT = 3600
 MAX_LOCAL_JOB_TIMEOUT = 86400
-DEFAULT_JOB_RSS_LIMIT_MB = 8192.0
 _FOREGROUND_RETENTION_HOURS = 24
 _ADOPTED_POLL_SECONDS = 2.0
 
@@ -174,12 +187,15 @@ async def _leader_token(pid: int) -> str:
 
 
 def _job_tree_alive(
-    rec: LocalJobRecord, known_pgids: Mapping[int, str]
+    rec: LocalJobRecord,
+    known_pgids: Mapping[int, str],
+    *,
+    table: ProcessTable | None = None,
 ) -> bool:
-    if posix_group_alive(rec.pgid, rec.started_token):
+    if posix_group_alive(rec.pgid, rec.started_token, table=table):
         return True
     return any(
-        posix_group_alive(pgid, token)
+        posix_group_alive(pgid, token, table=table)
         for pgid, token in (*rec.tracked_pgids, *known_pgids.items())
     )
 
@@ -196,18 +212,6 @@ def _job_deadline(rec: LocalJobRecord) -> float | None:
         return None
     created = datetime.fromisoformat(rec.created_at.replace("Z", "+00:00"))
     return created.timestamp() + rec.timeout_seconds
-
-
-def _rss_limit_mb() -> float | None:
-    """Return NIKA_JOB_RSS_LIMIT_MB in MiB, or None when disabled (<= 0)."""
-    raw = os.environ.get("NIKA_JOB_RSS_LIMIT_MB", "").strip()
-    if not raw:
-        return DEFAULT_JOB_RSS_LIMIT_MB
-    try:
-        value = float(raw)
-    except ValueError:
-        return DEFAULT_JOB_RSS_LIMIT_MB
-    return value if value > 0 else None
 
 
 def _append_log_note(path: Path, note: str) -> None:
@@ -242,14 +246,19 @@ class LocalJobManager:
         ledger: NikaLedger,
         *,
         base_env: Mapping[str, str],
+        gate: MemoryGate | None = None,
     ) -> None:
         self._jobs_dir = home_dir.expanduser() / "jobs"
         self._ledger = ledger
         self._env = _sanitize_env(base_env)
+        self._gate = gate if gate is not None else get_memory_gate()
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._waiters: dict[str, asyncio.Task[None]] = {}
+        self._leases: dict[str, MemoryLease] = {}
         self._pgids: dict[str, dict[int, str]] = {}
         self._killed: set[str] = set()
+        self._pressure_killed: set[str] = set()
+        self._pressure_lock = threading.Lock()
         self._closed = False
 
     def _on_waiter_done(
@@ -272,37 +281,89 @@ class LocalJobManager:
         self._jobs_dir.mkdir(parents=True, exist_ok=True)
         job_id = f"job_{uuid.uuid4().hex[:12]}"
         log_path = self._jobs_dir / f"{job_id}.log"
-        with log_path.open("ab", buffering=0) as log_fp:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                cwd=cwd or None,
-                env=self._env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=log_fp,
-                stderr=log_fp,
-                start_new_session=True,
+        lease = await self._gate.acquire(job_id)
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            with log_path.open("ab", buffering=0) as log_fp:
+                proc = await asyncio.create_subprocess_shell(
+                    command,
+                    cwd=cwd or None,
+                    env=self._env,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=log_fp,
+                    start_new_session=True,
+                )
+            max_seconds = _clamp_timeout(timeout_seconds)
+            record = LocalJobRecord(
+                job_id=job_id,
+                pgid=proc.pid,
+                status="running",
+                command=command,
+                cwd=cwd,
+                created_at=utc_now(),
+                exited_at=None,
+                exit_code=None,
+                log_path=str(log_path),
+                started_token=await _leader_token(proc.pid),
+                timeout_seconds=max_seconds,
+                thread_key=thread_key,
             )
-        max_seconds = _clamp_timeout(timeout_seconds)
-        record = LocalJobRecord(
-            job_id=job_id,
-            pgid=proc.pid,
-            status="running",
-            command=command,
-            cwd=cwd,
-            created_at=utc_now(),
-            exited_at=None,
-            exit_code=None,
-            log_path=str(log_path),
-            started_token=await _leader_token(proc.pid),
-            timeout_seconds=max_seconds,
-            thread_key=thread_key,
+            await self._ledger.insert_local_job(record.to_dict())
+            self._procs[job_id] = proc
+            self._leases[job_id] = lease
+            lease.bind(
+                root_pid=proc.pid,
+                kill=self._owned_pressure_kill(job_id, record, proc),
+            )
+            waiter = asyncio.create_task(self._watch(proc, record))
+            self._waiters[job_id] = waiter
+            waiter.add_done_callback(self._on_waiter_done(job_id))
+            return record
+        except BaseException:
+            if proc is not None:
+                with suppress(Exception):
+                    await kill_and_reap_group(proc)
+            lease.release()
+            raise
+
+    def _release_lease(self, job_id: str) -> None:
+        lease = self._leases.pop(job_id, None)
+        if lease is not None:
+            lease.release()
+
+    def _owned_pressure_kill(
+        self,
+        job_id: str,
+        rec: LocalJobRecord,
+        proc: asyncio.subprocess.Process,
+    ) -> Callable[[], None]:
+        def _kill() -> None:
+            with self._pressure_lock:
+                self._pressure_killed.add(job_id)
+            known = dict(self._pgids.get(job_id) or rec.pgid_token_map())
+            kill_process_tree(proc.pid, tracked_pgids=known)
+
+        return _kill
+
+    def _consume_pressure_kill(self, job_id: str) -> bool:
+        with self._pressure_lock:
+            if job_id not in self._pressure_killed:
+                return False
+            self._pressure_killed.discard(job_id)
+            return True
+
+    def _record_pressure_kill(self, rec: LocalJobRecord) -> None:
+        memory = _proc.system_memory_snapshot()
+        detail = (
+            f"available {memory.free_pct:.1f}% of {memory.total_mb:.0f} MB"
+            if memory is not None
+            else "available memory unknown"
         )
-        await self._ledger.insert_local_job(record.to_dict())
-        self._procs[job_id] = proc
-        waiter = asyncio.create_task(self._watch(proc, record))
-        self._waiters[job_id] = waiter
-        waiter.add_done_callback(self._on_waiter_done(job_id))
-        return record
+        _append_log_note(
+            Path(rec.log_path),
+            f"\nJob killed: system memory pressure ({detail})\n",
+        )
 
     def _known_pgids(self, rec: LocalJobRecord) -> dict[int, str]:
         return self._pgids.setdefault(rec.job_id, rec.pgid_token_map())
@@ -339,12 +400,14 @@ class LocalJobManager:
             [{"pgid": pgid, "started_token": tok} for pgid, tok in new.items()],
         )
 
-    async def _poll_tree_rss(self, rec: LocalJobRecord) -> float | None:
+    async def _poll_tree_rss(
+        self, rec: LocalJobRecord, *, table: ProcessTable | None = None
+    ) -> float | None:
         if os.name == "nt":
             return None
         known = self._known_pgids(rec)
-        snap = await asyncio.to_thread(
-            process_tree_snapshot,
+        current = table if table is not None else await shared_process_table()
+        snap = current.tree(
             rec.pgid,
             extra_seeds=tuple(known) + tuple(p for p, _ in rec.tracked_pgids),
         )
@@ -354,19 +417,29 @@ class LocalJobManager:
             return snap.rss_mb
         return None
 
+    async def _tree_alive(self, rec: LocalJobRecord) -> bool:
+        """Liveness from the shared table, confirming death with a fresh scan."""
+        known = self._known_pgids(rec)
+        if _job_tree_alive(rec, known, table=await shared_process_table()):
+            return True
+        fresh = await shared_process_table(fresh=True)
+        return _job_tree_alive(rec, known, table=fresh)
+
     async def _poll_once(
         self,
         rec: LocalJobRecord,
         deadline: float | None,
         wait_task: asyncio.Task[int] | None,
     ) -> tuple[str, float] | None:
-        if wait_task is None and not await asyncio.to_thread(
-            _job_tree_alive, rec, self._known_pgids(rec)
+        table = await shared_process_table()
+        if wait_task is None and not _job_tree_alive(
+            rec, self._known_pgids(rec), table=table
         ):
-            return "exited", 0.0
+            if not await self._tree_alive(rec):
+                return "exited", 0.0
         if deadline is not None and time.time() >= deadline:
             return "timeout", 0.0
-        rss_mb = await self._poll_tree_rss(rec)
+        rss_mb = await self._poll_tree_rss(rec, table=table)
         if rss_mb is not None:
             return "memory_exceeded", rss_mb
         if wait_task is None and rec.log_path:
@@ -429,20 +502,24 @@ class LocalJobManager:
     ) -> None:
         job_id = rec.job_id
         final_status = status
+        observed_rss_mb = rss_mb
         if job_id in self._killed:
             self._killed.discard(job_id)
             final_status = "killed"
+        elif self._consume_pressure_kill(job_id):
+            final_status = "memory_exceeded"
+            self._record_pressure_kill(rec)
+            observed_rss_mb = 0.0
         if self._closed:
             return
-        if final_status == "memory_exceeded":
-            self._record_rss_kill(rec, rss_mb)
+        if final_status == "memory_exceeded" and observed_rss_mb > 0.0:
+            self._record_rss_kill(rec, observed_rss_mb)
         current = await self._backfill_token(rec, proc)
         if (
             final_status == "exited"
+            and observed_rss_mb <= 0.0
             and os.name != "nt"
-            and await asyncio.to_thread(
-                _job_tree_alive, current, self._known_pgids(current)
-            )
+            and await self._tree_alive(current)
         ):
             await self._watch_adopted(
                 current, leader_exit_code=proc.returncode
@@ -470,6 +547,7 @@ class LocalJobManager:
                 await self._stop_owned_proc(proc, rec)
         finally:
             self._procs.pop(rec.job_id, None)
+            self._release_lease(rec.job_id)
         await self._finish_watch(proc, rec, status, rss_mb)
 
     async def get(self, job_id: str) -> LocalJobRecord | None:
@@ -485,16 +563,19 @@ class LocalJobManager:
         return await asyncio.to_thread(read_log_tail, path, tail_lines)
 
     async def _kill_adopted(self, rec: LocalJobRecord) -> None:
+        # Stop the supervisor before killing so it cannot race the final
+        # "killed" status with an "exited" write of its own.
+        adopted = self._waiters.pop(rec.job_id, None)
+        if adopted is not None:
+            adopted.cancel()
+            await asyncio.gather(adopted, return_exceptions=True)
         await asyncio.to_thread(_kill_adopted_tree, rec)
+        self._release_lease(rec.job_id)
         trim_log(Path(rec.log_path))
         self._pgids.pop(rec.job_id, None)
         await self._ledger.finish_local_job(
             rec.job_id, status="killed", exited_at=utc_now(), exit_code=-9
         )
-        adopted = self._waiters.pop(rec.job_id, None)
-        if adopted is not None:
-            adopted.cancel()
-            await asyncio.gather(adopted, return_exceptions=True)
 
     async def kill(self, job_id: str) -> LocalJobRecord | None:
         rec = await self.get(job_id)
@@ -567,6 +648,7 @@ class LocalJobManager:
                 rec.job_id,
                 rec.pgid,
             )
+        self._release_lease(rec.job_id)
         self._pgids.pop(rec.job_id, None)
         await self._ledger.finish_local_job(
             rec.job_id, status="lost", exited_at=utc_now(), exit_code=None
@@ -611,17 +693,37 @@ class LocalJobManager:
     async def _watch_adopted(
         self, rec: LocalJobRecord, *, leader_exit_code: int | None = None
     ) -> None:
-        status, rss_mb = await self._supervise(rec)
-        if status in ("timeout", "memory_exceeded"):
-            latest = await self.get(rec.job_id) or rec
-            await asyncio.to_thread(_kill_adopted_tree, latest)
-        if status == "memory_exceeded":
+        lease = self._gate.adopt(rec.job_id, root_pid=rec.pgid)
+        if lease is not None:
+            self._leases[rec.job_id] = lease
+
+            def _kill(
+                job_id: str = rec.job_id, record: LocalJobRecord = rec
+            ) -> None:
+                with self._pressure_lock:
+                    self._pressure_killed.add(job_id)
+                _kill_adopted_tree(record)
+
+            lease.bind(root_pid=rec.pgid, kill=_kill)
+        status = "exited"
+        rss_mb = 0.0
+        try:
+            status, rss_mb = await self._supervise(rec)
+            if status in ("timeout", "memory_exceeded"):
+                latest = await self.get(rec.job_id) or rec
+                await asyncio.to_thread(_kill_adopted_tree, latest)
+        finally:
+            self._release_lease(rec.job_id)
+        if status == "memory_exceeded" and rss_mb > 0.0:
             self._record_rss_kill(rec, rss_mb)
         trim_log(Path(rec.log_path))
         self._pgids.pop(rec.job_id, None)
         if rec.job_id in self._killed:
             self._killed.discard(rec.job_id)
             status = "killed"
+        elif self._consume_pressure_kill(rec.job_id):
+            status = "memory_exceeded"
+            self._record_pressure_kill(rec)
         await self._ledger.finish_local_job(
             rec.job_id,
             status=status,
@@ -637,5 +739,7 @@ class LocalJobManager:
         for waiter in waiters:
             waiter.cancel()
         await asyncio.gather(*waiters, return_exceptions=True)
+        for job_id in list(self._leases):
+            self._release_lease(job_id)
         self._procs.clear()
         self._pgids.clear()

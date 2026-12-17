@@ -27,7 +27,7 @@ from tests.support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 _FRONTEND_TOML = """schema = "nika.specialist/v1"
 name = "frontend"
-min_nextloop = "1.3.2"
+min_nextloop = "1.3.3"
 event_schema = "1.1"
 tools = ["read", "grep", "write", "edit", "report_task"]
 skills = []
@@ -171,10 +171,16 @@ async def test_dynamic_peer_enums_and_custom_specialist_dispatch(
             )
         )
         by_name = {s.name: s for s in runtime.catalog()}
-        for tool_name in ("message_peer", "consult_peer", "team_ctl"):
+        for tool_name in ("message_peer", "consult_peer"):
             props = by_name[tool_name].parameters["properties"]
             enum = props["specialist"]["enum"]
             assert "frontend" in enum, tool_name
+        team_branches = {
+            branch["properties"]["action"]["const"]: branch["properties"]
+            for branch in by_name["team_ctl"].parameters["oneOf"]
+        }
+        assert "frontend" in team_branches["queue"]["specialist"]["enum"]
+        assert "frontend" in team_branches["clear"]["specialist"]["enum"]
 
         bad = await runtime.invoke_direct(
             "message_peer", {"specialist": "nonexistent", "message": "hi"}

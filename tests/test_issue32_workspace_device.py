@@ -522,7 +522,9 @@ async def test_t32_7_workspaces_bounded_timeout_and_symlink_safety(
 
     async def _slow_status(self: Any, eff: Any, **kw: Any) -> Any:
         if eff.root_path.name == "repo-9":
-            await asyncio.sleep(10.0)
+            # Far beyond any plausible CI jitter so "bounded by the 2.8s
+            # budget" stays a binary signal, not a race.
+            await asyncio.sleep(30.0)
         return await orig_status(self, eff, **kw)
 
     monkeypatch.setattr(WorkspaceGitReader, "status", _slow_status)
@@ -545,7 +547,10 @@ async def test_t32_7_workspaces_bounded_timeout_and_symlink_safety(
             )
             elapsed = time.monotonic() - t0
             assert r1.status_code == 200 and r2.status_code == 200
-            assert elapsed <= 3.5, elapsed
+            # `_WORKSPACES_BUDGET_SECONDS` is 2.8s and the stalled probe sleeps
+            # 30s, so the endpoint must return soon after 2.8s: local ~= 2.8s,
+            # 6s still rejects "waited for the probe" by 5x.
+            assert elapsed <= 6.0, elapsed
             assert len(r1.content) <= 256 * 1024
             items = r1.json()["workspaces"]
             by_name = {w["name"]: w for w in items}
@@ -556,7 +561,11 @@ async def test_t32_7_workspaces_bounded_timeout_and_symlink_safety(
             assert by_name["repo-0"]["branch"]
             assert by_name["repo-9"]["dirty"] is None
             assert by_name["plain-0"]["is_repo"] is False
-        assert lag < 0.05, lag
+        # Heartbeat lag while the endpoint waits on the stalled git probe: a
+        # blocking call on the loop would freeze it for the whole 30s sleep.
+        # Local ~= 7ms, so 0.2s keeps a 28x margin over CI jitter and still
+        # catches any in-loop git call (seconds).
+        assert lag < 0.2, lag
     finally:
         stop.set()
         await hb
@@ -594,14 +603,17 @@ async def test_t32_8_devices_degrades_and_marks_offline(
                 assert r.json()["degraded"] is True
                 assert [d["name"] for d in r.json()["devices"]] == ["local"]
 
-        slow_fake = _FakeDl(delay=5.0)
+        slow_fake = _FakeDl(delay=15.0)
         app_s, auth_s = _make_app(
             tmp_path, ledger, runner=_runner(slow_fake, tmp_path)
         )
         async with _authed_client(app_s, auth_s) as client:
             t0 = time.monotonic()
             r = await client.get("/api/devices")
-            assert time.monotonic() - t0 <= 3.0
+            # DEVICE_LS_TIMEOUT_SECONDS is 2.5s and the fake probe sleeps 15s:
+            # local ~= 2.7s, so 6s proves the endpoint stopped at its budget
+            # instead of awaiting the probe, with room for CI jitter.
+            assert time.monotonic() - t0 <= 6.0
             assert r.status_code == 200 and r.json()["degraded"] is True
 
         ok_fake = _FakeDl(

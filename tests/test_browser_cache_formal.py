@@ -99,9 +99,18 @@ export async function runTrace(trace, staticBase) {{
   feed.reset();
   const session = new ThreadSession({{
     cache,
-    fetchImpl: (url) => new Promise((resolve) => {{
-      net.pending.push({{ url, settled: false, resolve: (r) => {{ net.pending.at(-1).settled = true; resolve(r); }} }});
-    }}),
+    fetchImpl: (url, opts) => {{
+      // B's seeded cache entry is fresh (ETag "vB"): its background revalidate
+      // returns 304 immediately, leaving A's in-flight /history as the pending
+      // request exercised by net_* actions (including after switching to B).
+      if (String(url).includes('/web%3Ab/history') || String(url).includes('/web:b/history')) {{
+        return Promise.resolve({{ ok: true, status: 304, headers: {{ get: () => '"vB"' }} }});
+      }}
+      return new Promise((resolve) => {{
+        const entry = {{ url, settled: false, resolve: (r) => {{ entry.settled = true; resolve(r); }} }};
+        net.pending.push(entry);
+      }});
+    }},
     eventSourceFactory: (url) => {{
       const s = {{ url, close() {{ this.closed = true; }} }};
       net.sources.push(s);
@@ -353,7 +362,8 @@ process.stdout.write(JSON.stringify({{ states, edges, hitCap, violations, traces
 
 
 def test_browser_cache_bfs_invariants() -> None:
-    out = run_web_module(_BFS_JS)
+    # Exhaustive BFS over ~2000 states: give a loaded CI runner room.
+    out = run_web_module(_BFS_JS, timeout=180)
     assert out["violations"] == {}, (out["violations"], out["traces"])
     assert out["hitCap"] is False, out
     assert out["states"] >= 28, out

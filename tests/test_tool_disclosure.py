@@ -144,7 +144,7 @@ def _build_runtime(
         extension_engine=FilesystemExtensionEngine(extensions_dir),
         env=merged_env,
         callback_http=http_client,
-        lark_cli_available=False,
+        lark_cli_available=True,
         feishu_doc_transport=doc_store or InMemoryFeishuDocStore(),
     )
 
@@ -391,7 +391,8 @@ async def test_missing_required_returns_only_missing_fields() -> None:
     inner.register(spec, _echo_handler)
     wrapped = DisclosureToolRuntime(inner)
     res = await _run_tool(wrapped, "rich_tool", {"command": "ls"})
-    assert res.is_error is False
+    assert res.is_error is True
+    assert "TOOL_ERROR code=MISSING_REQUIRED" in res.content
     assert "cwd" in res.content
     assert "timeout_seconds" not in res.content
 
@@ -654,8 +655,8 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
     large_tools = {t["name"]: t for t in payloads["large"]}
     assert "method" in small_tools["pocket"]["properties"]
     assert "command" in small_tools["bash"]["properties"]
-    assert large_tools["pocket"]["properties"] == ["refer"]
-    assert large_tools["wiki"]["properties"] == ["refer"]
+    assert large_tools["pocket"]["properties"] == ["method", "params"]
+    assert large_tools["wiki"]["properties"] == ["action"]
     assert "command" in large_tools["bash"]["properties"]
     assert "path" in large_tools["read"]["properties"]
 
@@ -830,7 +831,8 @@ async def test_pocket_action_schema_scopes_fields_and_missing() -> None:
             "pocket",
             {"method": "event.set", "params": {"event_date": "2026-11-29"}},
         )
-        assert missing.is_error is False
+        assert missing.is_error is True
+        assert "TOOL_ERROR code=MISSING_REQUIRED" in missing.content
         assert "start_hhmm" in missing.content
         assert srv.events == {}
         listed = await _run_tool(wrapped, "pocket", {"method": "todo.list"})
@@ -1795,7 +1797,8 @@ async def test_present_for_session_uses_registered_action_contracts() -> None:
         runtime.scope(ident, frozenset()), ident, "on"
     )
     outer = presented.catalog()[0]
-    assert list(outer.parameters["properties"]) == ["refer"]
+    assert list(outer.parameters["properties"]) == ["action"]
+    assert "oneOf" in outer.parameters
 
     _, issues = presented.validate(
         [

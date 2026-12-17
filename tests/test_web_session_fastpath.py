@@ -311,27 +311,47 @@ def test_sync_epoch_mismatch_applies_reset_without_refetch_loop() -> None:
 
 
 def test_sse_reconnect_uses_bounded_exponential_backoff() -> None:
+    """An armed reconnect timer is reused, and each fire grows the next delay.
+
+    The transport keeps one timer slot: a second onerror while a reconnect is
+    already scheduled must not arm a second timer, and every fired cycle bumps
+    the SSE backoff up to MAX_SSE_RECONNECT_MS.
+    """
     out = _run_node(
         f"import {{ ThreadSession }} from '{_STATIC}session.js';\n"
-        "const delays = [];\n"
-        "globalThis.setTimeout = (_fn, ms) => { delays.push(ms); return delays.length; };\n"
-        "globalThis.clearTimeout = () => {};\n"
+        "const timers = [];\n"
+        "globalThis.setTimeout = (fn, ms) => {\n"
+        "  const t = { fn, ms, live: true };\n"
+        "  timers.push(t);\n"
+        "  return t;\n"
+        "};\n"
+        "globalThis.clearTimeout = (t) => { if (t) t.live = false; };\n"
         "const session = new ThreadSession({\n"
         "  fetchImpl: async () => ({ ok: true, json: async () => ({ turns: [], events: [] }) }),\n"
         "  eventSourceFactory: () => ({ close() {} }),\n"
         "});\n"
         "const generation = session.begin('web:a');\n"
         "const ctx = { threadKey: 'web:a', generation, handlers: { onConnState() {}, onEvent() {} } };\n"
-        "for (let i = 0; i < 10; i++) {\n"
+        "const delays = [];\n"
+        "const liveCounts = [];\n"
+        "for (let i = 0; i < 6; i++) {\n"
         "  session.connect(ctx);\n"
         "  session.source.onerror();\n"
+        "  const live = timers.filter((t) => t.live);\n"
+        "  liveCounts.push(live.length);\n"
+        "  const reconnect = live[live.length - 1];\n"
+        "  delays.push(reconnect.ms);\n"
+        "  reconnect.live = false;\n"
+        "  reconnect.fn();\n"
         "}\n"
-        "const reconnectDelays = delays.filter((d) => d < 15000);\n"
-        "process.stdout.write(JSON.stringify({ delays: reconnectDelays }));"
+        "process.stdout.write(JSON.stringify({ delays, liveCounts }));"
     )
+    assert out["liveCounts"] == [1, 1, 1, 1, 1, 1]
+    assert out["delays"][0] == 1500
     assert out["delays"][1] > out["delays"][0]
     assert out["delays"][2] > out["delays"][1]
-    assert max(out["delays"]) <= 30000
+    assert max(out["delays"]) <= 15000
+    assert out["delays"] == sorted(out["delays"])
 
 
 def test_viewport_first_history_defers_offscreen_bodies_and_board_replay() -> None:

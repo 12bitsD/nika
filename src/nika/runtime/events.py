@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 
 _SUBSCRIBER_QUEUE_MAX = 256
 _SSE_REPLAY_PAGE_SIZE = 200
+_TOOL_DELTA_PERSIST_ENV = "NIKA_PERSIST_TOOL_DELTAS"
 _BRIDGE_BATCH_MAX = 128
 _BRIDGE_QUEUE_MAX = 4096
 _DELTA_FLUSH_INTERVAL_S = 0.05
@@ -57,6 +59,12 @@ _DANGLING_KV_RE = re.compile(
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _tool_delta_persist_enabled() -> bool:
+    """Rollback switch: `NIKA_PERSIST_TOOL_DELTAS=1` restores per-token rows."""
+    raw = os.environ.get(_TOOL_DELTA_PERSIST_ENV, "").strip().lower()
+    return raw not in ("", "0", "false", "no", "off")
 
 
 def _utf8_head(text: str, max_bytes: int) -> str:
@@ -374,10 +382,13 @@ class UnifiedPreviewBridge:
         self._store = store
         self._last_emitted_tool_step = 0
         self._requested_tool_step = 0
+        self._tool_frame_names: dict[tuple[int, int, int], str] = {}
         self._trace_task: asyncio.Task[None] | None = None
         self._surface_task: asyncio.Task[None] | None = None
         self._meter = CONTEXT_METERS.meter_for(session_id)
         self._ttft_sent_steps: set[int] = set()
+        self._step_attempt: dict[int, int] = {}
+        self._step_turn: dict[int, int] = {}
         self._last_ctx_mono = 0.0
         self._last_ctx_sig: tuple[int, int] = (-1, -1)
         self._loop = asyncio.get_running_loop()
@@ -761,17 +772,26 @@ class UnifiedPreviewBridge:
             else:
                 tools = _format_step_tools(items)
             await self._wait_pending_deltas()
+            settled_payload: dict[str, Any] = {
+                "step": step,
+                "attempt": self._step_attempt.get(step, 0),
+                "tools": tools,
+                "context": self._context_snapshot(),
+            }
+            step_ms, turn_ms = CONTEXT_METERS.ttft_for(
+                self._session_id, self._step_turn.get(step, 0), step
+            )
+            if step_ms is not None:
+                settled_payload["ttft_ms"] = step_ms
+            if turn_ms is not None:
+                settled_payload["turn_ttft_ms"] = turn_ms
             await self._bus.emit(
                 thread_key=self._thread_key,
                 task_id=self._task_id,
                 session_id=self._session_id,
                 specialist=self._specialist,
                 kind="step",
-                payload={
-                    "step": step,
-                    "tools": tools,
-                    "context": self._context_snapshot(),
-                },
+                payload=settled_payload,
             )
         self._last_emitted_tool_step = max(
             self._last_emitted_tool_step, upto_step
@@ -781,6 +801,16 @@ class UnifiedPreviewBridge:
         """Translate nextloop token deltas and step starts into OutputEvents."""
         if self.card_bridge is not None:
             self.card_bridge.publish(event)
+        if event.step > 0:
+            self._step_turn[event.step] = event.turn
+            prev_att = self._step_attempt.get(event.step, 0)
+            if event.kind == PreviewKind.ATTEMPT_STARTED:
+                self._step_attempt[event.step] = max(prev_att, event.attempt)
+            elif event.kind == PreviewKind.ATTEMPT_ENDED:
+                will_retry = bool(event.delta.get("will_retry"))
+                self._step_attempt[event.step] = max(
+                    prev_att, event.attempt + (1 if will_retry else 0)
+                )
         if event.kind == PreviewKind.ATTEMPT_STARTED:
             self._meter.record_live_step_start(event.turn, event.step)
             if event.step == 1:
@@ -808,11 +838,44 @@ class UnifiedPreviewBridge:
         if mapped is None:
             return
         kind, payload = mapped
+        if not self._keep_tool_delta_frame(event, kind, payload):
+            return
         self._enrich_preview(event, kind, payload)
         with self._lock:
             if self._closed:
                 return
             self._loop.call_soon_threadsafe(self._enqueue, kind, payload)
+
+    def _keep_tool_delta_frame(
+        self,
+        event: PreviewEvent,
+        kind: OutputEventKind,
+        payload: Mapping[str, Any],
+    ) -> bool:
+        """Persist/broadcast only the first frame of a streamed tool call.
+
+        Per-token `arguments_delta` fragments were ~97% of output_events
+        rows while history replay already drops them in favour of the
+        step-final `tools` snapshot. Emit one frame when a tool call starts
+        streaming (plus frames extending its name) so the live step label and
+        SSE cursor stay exact, and skip the rest.
+        `NIKA_PERSIST_TOOL_DELTAS=1` restores the old per-token rows.
+        """
+        if kind != "step" or payload.get("channel") != "tool_call":
+            return True
+        if _tool_delta_persist_enabled():
+            return True
+        key = (event.attempt, event.step, int(payload.get("index") or 0))
+        name = str(payload.get("name") or "")
+        with self._lock:
+            emitted = self._tool_frame_names.get(key)
+            if emitted is None:
+                self._tool_frame_names[key] = name
+                return True
+            if not name or emitted.endswith(name):
+                return False
+            self._tool_frame_names[key] = emitted + name
+            return True
 
     def _spawn_turn_surface(self) -> None:
         with self._lock:
@@ -880,6 +943,7 @@ class UnifiedPreviewBridge:
                 args_delta = str(event.delta.get("arguments_delta", ""))
                 return "step", {
                     "step": event.step,
+                    "attempt": event.attempt,
                     "channel": "tool_call",
                     "index": int(event.delta.get("index", 0)),
                     "name": name,
@@ -888,7 +952,11 @@ class UnifiedPreviewBridge:
                 }
             return None
         if event.kind == PreviewKind.ATTEMPT_STARTED:
-            return "step", {"step": event.step, "status": "running"}
+            return "step", {
+                "step": event.step,
+                "attempt": event.attempt,
+                "status": "running",
+            }
         is_retry = event.kind == PreviewKind.ATTEMPT_ENDED and event.delta.get(
             "will_retry"
         )
@@ -901,6 +969,7 @@ class UnifiedPreviewBridge:
         if event.snapshot is not None and event.snapshot.tool_calls:
             return "step", {
                 "step": event.step,
+                "attempt": event.attempt,
                 "tools": [
                     {
                         "index": idx,

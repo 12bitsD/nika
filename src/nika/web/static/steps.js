@@ -33,6 +33,7 @@ export class TurnSteps {
   constructor(doc) {
     this.doc = doc;
     this.byNum = new Map();
+    this.pendingTtft = new Map();
     this.toolByStep = new Map();
     this.settledToolsByStep = new Map();
     this.settled = false;
@@ -422,6 +423,7 @@ export class TurnSteps {
     this.toolByStep.clear();
     this.settledToolsByStep.clear();
     this.attemptByStep.clear();
+    this.pendingTtft.clear();
     this.phase = 'idle';
     this.phaseSince = 0;
     this.activeTool = '';
@@ -465,6 +467,7 @@ export class TurnSteps {
         info.settled = toolsSettled;
       }
       info.baseLabel = this.labelFor(stepNum, payload);
+      this.applyPendingTtft(stepNum, info, payload);
       if (
         (payload.status === 'running' || payload.status === 'retry') &&
         live &&
@@ -519,13 +522,42 @@ export class TurnSteps {
     return 0;
   }
 
-  recordTtft(stepNum, ms) {
+  applyPendingTtft(stepNum, info, payload) {
+    const pending = this.pendingTtft.get(stepNum);
+    if (!pending || info.ttftMs != null) {
+      return;
+    }
+    const rowAttempt = Math.max(
+      Number(payload?.attempt) || 0,
+      this.attemptByStep.get(stepNum) || 0,
+    );
+    this.pendingTtft.delete(stepNum);
+    // A retry restarts the clock: a delta from an earlier attempt must never
+    // pre-fill this row or hide its "waiting for first token" state.
+    if (pending.attempt && rowAttempt && pending.attempt !== rowAttempt) {
+      return;
+    }
+    info.ttftMs = pending.ms;
+    info.waitingSince = 0;
+    info.label = this.withTtft(info.baseLabel, pending.ms);
+  }
+
+  recordTtft(stepNum, ms, attempt = 0) {
     const num = Number(ms);
     if (!Number.isFinite(num) || num < 0) {
       return;
     }
     const info = this.byNum.get(stepNum);
     if (!info) {
+      // A compacted snapshot delta can carry ttft_ms while the matching `step`
+      // frame is outside the window: keep it for the same attempt until that
+      // row is created (or read it through firstTtft).
+      if (!this.pendingTtft.has(stepNum)) {
+        this.pendingTtft.set(stepNum, {
+          ms: num,
+          attempt: Number(attempt) || this.attemptByStep.get(stepNum) || 0,
+        });
+      }
       return;
     }
     if (info.ttftMs == null) {
@@ -543,6 +575,18 @@ export class TurnSteps {
     for (const info of this.byNum.values()) {
       if (info.ttftMs != null) {
         return info.ttftMs;
+      }
+    }
+    if (this.pendingTtft?.size) {
+      const entries = [...this.pendingTtft.entries()].sort(
+        (a, b) => a[0] - b[0],
+      );
+      for (const [stepNum, pending] of entries) {
+        const cur = this.attemptByStep.get(stepNum) || 0;
+        if (pending.attempt && cur && pending.attempt !== cur) {
+          continue;
+        }
+        return pending.ms;
       }
     }
     return null;
@@ -618,6 +662,9 @@ export class TurnSteps {
     const apply = () => {
       this.settled = true;
       const ttft = this.firstTtft();
+      // Settled turns never create another row: drop pending latencies so they
+      // cannot leak into a later resume of the same view.
+      this.pendingTtft.clear();
       const label =
         ttft == null ? stateLabel : formatTtft(ttft) + ' · ' + stateLabel;
       this.toggle.textContent = stepSummary(this.byNum.size, label);

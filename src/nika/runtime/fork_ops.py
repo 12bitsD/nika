@@ -62,9 +62,9 @@ from nika.storage.db import NikaLedger
 from nika.storage.ledger_records import (
     _row_to_output,
     _row_to_thread,
-    auto_title_from_prompt,
     display_thread_title,
     normalize_custom_title,
+    redacted_auto_title,
     truncate_thread_title,
 )
 
@@ -723,7 +723,7 @@ def prepare_fork(
                 parent_record = _row_to_thread(thread_row)
                 parent_title = (
                     display_thread_title(
-                        parent_record, auto_title_from_prompt(first_prompt)
+                        parent_record, redacted_auto_title(first_prompt)
                     )
                     or thread_key
                 )

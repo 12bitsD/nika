@@ -143,11 +143,15 @@ async def test_t2_idle_bridge_fast_path_preserves_ttft(
                     delta={"channel": "content", "delta": "first-token"},
                 )
             )
-            item = await asyncio.wait_for(sub.get(), timeout=0.05)
+            # The long wait_for budget only turns a stalled loop into a clear
+            # assertion diff instead of a bare TimeoutError; the discriminating
+            # bound is that an idle bridge beats its own 50ms coalescing window
+            # (_DELTA_FLUSH_INTERVAL_S). Local ~= 0.7ms, i.e. 57x headroom.
+            item = await asyncio.wait_for(sub.get(), timeout=1.0)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             assert item.kind == "text_delta"
             assert item.payload["delta"] == "first-token"
-            assert elapsed_ms < 50.0
+            assert elapsed_ms < 40.0
             stored = await storage.ledger.list_output_events(
                 task.thread_key, limit=10
             )

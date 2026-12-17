@@ -18,11 +18,11 @@ import httpx
 from nextloop import (
     CandidateRequest,
     Completed,
+    EventStore,
     EventType,
     FinishReason,
     LoopConfig,
     Message,
-    SQLiteEventStore,
     ToolCall,
     ToolSpec,
 )
@@ -162,7 +162,7 @@ def _packs(*tool_names: str) -> dict[SpecialistId, SpecialistPack]:
 
 
 async def _seed_killed_tool_turn(
-    store: SQLiteEventStore,
+    store: EventStore,
     sid: str,
     *,
     turn: int = 1,

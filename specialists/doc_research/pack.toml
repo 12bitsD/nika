@@ -1,6 +1,6 @@
 schema = "nika.specialist/v1"
 name = "doc_research"
-min_nextloop = "1.3.2"
+min_nextloop = "1.3.3"
 event_schema = "1.1"
 tools = [
   "wiki",
@@ -10,6 +10,8 @@ tools = [
   "device_link",
   "device_transfer",
   "feishu_doc",
+  "lark_read",
+  "lark_full",
   "consult_peer",
   "report_task",
 ]

@@ -19,7 +19,6 @@ from nextloop import (
     EventType,
     Message,
     NewEvent,
-    SQLiteEventStore,
     SurfaceOp,
     ToolCall,
     ToolContext,
@@ -55,6 +54,7 @@ from nika.core.history_boundary import (
     ForkBusyError,
     ForkNotFoundError,
 )
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.runtime.events import OutputEventBus
 from nika.runtime.fork_ops import commit_fork, fork_thread, prepare_fork
@@ -66,6 +66,7 @@ from nika.runtime.sessions import (
 )
 from nika.skills.trace_tools import purge_eligible_threads
 from nika.storage.db import ChildTaskSpec, NikaLedger
+from nika.storage.ledger_records import truncate_thread_title
 from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, create_http_app
 from tests.support import STATIC_URI as _STATIC
@@ -83,11 +84,11 @@ _PAGED_SPEC = ToolSpec(
 class _Env:
     db_path: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: ProvenanceEventStore
     attachments: AttachmentStore
 
     async def close(self) -> None:
-        self.store.close()
+        await self.store.close()
         await self.ledger.close()
 
 
@@ -183,7 +184,11 @@ async def _run_session_turn(
                 },
             )
         )
-        drafts.append(NewEvent(EventType.STEP_END, turn, 1, payload={"status": "next_step"}))
+        drafts.append(
+            NewEvent(
+                EventType.STEP_END, turn, 1, payload={"status": "next_step"}
+            )
+        )
         drafts.append(NewEvent(EventType.STEP_START, turn, 2))
         result = outcome_event(
             call,
@@ -199,7 +204,11 @@ async def _run_session_turn(
         drafts.extend(extra_after_assistant)
     step = 3 if tool_output else 2
     if not tool_output:
-        drafts.append(NewEvent(EventType.STEP_END, turn, 1, payload={"status": "next_step"}))
+        drafts.append(
+            NewEvent(
+                EventType.STEP_END, turn, 1, payload={"status": "next_step"}
+            )
+        )
         drafts.append(NewEvent(EventType.STEP_START, turn, 2))
     drafts.append(
         NewEvent(
@@ -218,7 +227,9 @@ async def _run_session_turn(
             payload={"final_message_id": f"fm_{turn}", "content": reply},
         )
     )
-    drafts.append(NewEvent(EventType.STEP_END, turn, step, payload={"status": "finalize"}))
+    drafts.append(
+        NewEvent(EventType.STEP_END, turn, step, payload={"status": "finalize"})
+    )
     if finish_turn:
         status = "interrupted" if extra_after_assistant else "succeeded"
         drafts.append(
@@ -281,7 +292,9 @@ async def _seed_ingress_turn(
                     "step": s,
                     "channel": "tool_call",
                     "index": 0,
-                    "tools": [{"name": "bash", "args_summary": "ls", "done": False}],
+                    "tools": [
+                        {"name": "bash", "args_summary": "ls", "done": False}
+                    ],
                 },
             )
         )
@@ -292,7 +305,9 @@ async def _seed_ingress_turn(
                     "step": s,
                     "channel": "tool_call",
                     "index": 0,
-                    "tools": [{"name": "bash", "args_summary": "`ls`", "done": True}],
+                    "tools": [
+                        {"name": "bash", "args_summary": "`ls`", "done": True}
+                    ],
                 },
             )
         )
@@ -312,6 +327,42 @@ async def _seed_ingress_turn(
     return tid, sid, paged_eid
 
 
+_FAKE_SK = "sk-" + "abcdefghijklmnopqrstuvwx"
+
+
+@pytest.mark.parametrize(
+    ("prompt", "leaks"),
+    (
+        (_FAKE_SK + " 帮我排查网关报错", (_FAKE_SK[:15],)),
+        ("Cookie: session=abcdef1234567890 打不开", ("abcdef1234567890", "session=abc")),
+        ("password=hunter2hunter2 登录失败", ("hunter2hunter2",)),
+    ),
+)
+async def test_fork_default_title_is_redacted_and_matches_list_title(
+    tmp_path: Path, prompt: str, leaks: tuple[str, ...]
+) -> None:
+    env = _make_env(tmp_path)
+    tk = "web:secret_parent"
+    try:
+        await _seed_ingress_turn(env, tk, 1, prompt=prompt)
+        list_auto = (await env.ledger.first_prompts_for_threads([tk]))[tk]
+        tip = await fork_thread(
+            env.ledger, env.store, env.attachments, thread_key=tk
+        )
+        assert len(tip.custom_title) <= 20
+        assert tip.custom_title.endswith("…") or tip.custom_title.endswith("(分支)")
+        # The default child name is derived from the same redacted auto title
+        # the sidebar list shows, never from the raw prompt.
+        assert tip.custom_title == truncate_thread_title(
+            (list_auto or tk) + " (分支)"
+        ), (tip.custom_title, list_auto)
+        for leak in leaks:
+            assert leak not in tip.custom_title, (leak, tip.custom_title)
+            assert leak not in list_auto, (leak, list_auto)
+    finally:
+        await env.close()
+
+
 async def test_tip_and_historical_anchor_fork_exclude_future(
     tmp_path: Path,
 ) -> None:
@@ -323,7 +374,9 @@ async def test_tip_and_historical_anchor_fork_exclude_future(
         t3, _, _ = await _seed_ingress_turn(env, tk, 3, prompt="第三轮秘密")
         await env.ledger.set_thread_title(tk, "原始会话")
 
-        tip = await fork_thread(env.ledger, env.store, env.attachments, thread_key=tk)
+        tip = await fork_thread(
+            env.ledger, env.store, env.attachments, thread_key=tk
+        )
         assert tip.thread_key.startswith("web:")
         assert tip.thread_key != tk
         assert tip.title.endswith("(分支)") or tip.title.endswith("…")
@@ -338,13 +391,19 @@ async def test_tip_and_historical_anchor_fork_exclude_future(
         assert child_thread.dreamed_at is not None
 
         hist = await fork_thread(
-            env.ledger, env.store, env.attachments, thread_key=tk, anchor_task_id=t1
+            env.ledger,
+            env.store,
+            env.attachments,
+            thread_key=tk,
+            anchor_task_id=t1,
         )
         child_tasks = await env.ledger.list_tasks_for_thread(hist.thread_key)
         assert [t.prompt for t in child_tasks] == ["第一轮问题"]
         assert child_tasks[0].task_id != t1
         assert child_tasks[0].session_id != sid
-        assert child_tasks[0].created_at == (await env.ledger.get_task(t1)).created_at  # type: ignore[union-attr]
+        parent_task = await env.ledger.get_task(t1)
+        assert parent_task is not None
+        assert child_tasks[0].created_at == parent_task.created_at
 
         child_sid = child_tasks[0].session_id
         surface = await env.store.load_surface(child_sid)
@@ -360,14 +419,18 @@ async def test_tip_and_historical_anchor_fork_exclude_future(
         epoch, last_seq, last_turn = await env.store.attach_writer(child_sid)
         assert (epoch, last_turn) == (1, 1)
         await _run_session_turn(
-            env, child_sid, last_turn + 1,
-            input_id="ev_child_next", prompt="分支继续", reply="分支回答",
+            env,
+            child_sid,
+            last_turn + 1,
+            input_id="ev_child_next",
+            prompt="分支继续",
+            reply="分支回答",
         )
         continued = await env.store.load_surface(child_sid)
         assert continued[-1].turn == 2
-        assert [e.seq for e in await env.store.load_recovery(child_sid)] == list(
-            range(1, last_seq + 11)
-        )
+        assert [
+            e.seq for e in await env.store.load_recovery(child_sid)
+        ] == list(range(1, last_seq + 11))
 
         # Cursor invariant I-10: last_output_seq matches local AUTOINCREMENT.
         evs = await env.ledger.list_output_events(hist.thread_key, limit=500)
@@ -455,13 +518,18 @@ async def test_interrupted_dangling_turn_steps_back_to_clean_boundary(
                     2,
                     1,
                     surface_op=SurfaceOp.APPEND,
-                    payload={"message": _msg("assistant", calls=(dangling_call,))},
+                    payload={
+                        "message": _msg("assistant", calls=(dangling_call,))
+                    },
                 ),
                 NewEvent(
                     EventType.INPUT_ACCEPTED,
                     2,
                     1,
-                    payload={"input_id": "steer_ghost", "content": "未消费steer"},
+                    payload={
+                        "input_id": "steer_ghost",
+                        "content": "未消费steer",
+                    },
                 ),
             ],
             finish_turn=True,
@@ -510,7 +578,9 @@ async def test_first_turn_dangling_raises_422_and_other_specialist_starts_empty(
         tid = dec.task.task_id
         sid = dec.task.session_id
         await env.ledger.mark_task_running(tid)
-        call = ToolCall(call_id="c1", name="bash", arguments="{}", operation_id="o1")
+        call = ToolCall(
+            call_id="c1", name="bash", arguments="{}", operation_id="o1"
+        )
         await _run_session_turn(
             env,
             sid,
@@ -576,7 +646,9 @@ async def test_first_turn_dangling_raises_422_and_other_specialist_starts_empty(
             kind="error",
             payload={"text": "interrupted"},
         )
-        await env.ledger.set_task_status(consult.task_id, TaskStatus.INTERRUPTED)
+        await env.ledger.set_task_status(
+            consult.task_id, TaskStatus.INTERRUPTED
+        )
         await env.ledger.append_output_event(
             thread_key=tk2,
             task_id=t_main,
@@ -597,11 +669,15 @@ async def test_first_turn_dangling_raises_422_and_other_specialist_starts_empty(
         await env.close()
 
 
-async def test_pagination_event_id_remapped_and_readable(tmp_path: Path) -> None:
+async def test_pagination_event_id_remapped_and_readable(
+    tmp_path: Path,
+) -> None:
     env = _make_env(tmp_path)
     tk = "web:paged"
     try:
-        big_output = "".join(f"line {i:04d}: payload-data-block\n" for i in range(300))
+        big_output = "".join(
+            f"line {i:04d}: payload-data-block\n" for i in range(300)
+        )
         _, sid, old_eid = await _seed_ingress_turn(
             env, tk, 1, prompt="读大日志", tool_output=big_output
         )
@@ -609,7 +685,9 @@ async def test_pagination_event_id_remapped_and_readable(tmp_path: Path) -> None
         res = await fork_thread(env.ledger, env.store, None, thread_key=tk)
         child_sid = res.session_map[sid]
         surface = await env.store.load_surface(child_sid)
-        tool_results = [e for e in surface if e.event_type == EventType.TOOL_RESULT]
+        tool_results = [
+            e for e in surface if e.event_type == EventType.TOOL_RESULT
+        ]
         assert len(tool_results) == 1
         new_eid = tool_results[0].event_id
         assert new_eid != old_eid
@@ -768,8 +846,12 @@ async def test_feishu_dm_fork_isolates_routing_cards_and_side_effects(
     target = ReplyTarget(ReplyKind.FEISHU_CARD, channel_id="oc_fork_test")
     try:
         tid, _, _ = await _seed_ingress_turn(
-            env, tk, 1, prompt="飞书私聊消息",
-            source=IngressSource.FEISHU, reply_target=target,
+            env,
+            tk,
+            1,
+            prompt="飞书私聊消息",
+            source=IngressSource.FEISHU,
+            reply_target=target,
         )
         await env.ledger.set_live_card_id(tid, "card_live_1")
         await env.ledger.record_report(
@@ -779,8 +861,12 @@ async def test_feishu_dm_fork_isolates_routing_cards_and_side_effects(
             handoff_target="coder",
         )
         conn = sqlite3.connect(env.db_path)
-        schedules_before = conn.execute("SELECT COUNT(*) FROM schedules").fetchone()[0]
-        ingress_before = conn.execute("SELECT COUNT(*) FROM ingress_events").fetchone()[0]
+        schedules_before = conn.execute(
+            "SELECT COUNT(*) FROM schedules"
+        ).fetchone()[0]
+        ingress_before = conn.execute(
+            "SELECT COUNT(*) FROM ingress_events"
+        ).fetchone()[0]
         conn.close()
 
         res = await fork_thread(env.ledger, env.store, None, thread_key=tk)
@@ -797,8 +883,14 @@ async def test_feishu_dm_fork_isolates_routing_cards_and_side_effects(
             assert t.handoff_target == ""
             assert t.origin_event_id is None
         conn = sqlite3.connect(env.db_path)
-        assert conn.execute("SELECT COUNT(*) FROM schedules").fetchone()[0] == schedules_before
-        assert conn.execute("SELECT COUNT(*) FROM ingress_events").fetchone()[0] == ingress_before
+        assert (
+            conn.execute("SELECT COUNT(*) FROM schedules").fetchone()[0]
+            == schedules_before
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM ingress_events").fetchone()[0]
+            == ingress_before
+        )
         conn.close()
     finally:
         await env.close()
@@ -815,8 +907,11 @@ async def test_concurrent_idempotent_and_distinct_forks(tmp_path: Path) -> None:
         same_key = await asyncio.gather(
             *(
                 fork_thread(
-                    env.ledger, env.store, None,
-                    thread_key=tk, idempotency_key="req-same",
+                    env.ledger,
+                    env.store,
+                    None,
+                    thread_key=tk,
+                    idempotency_key="req-same",
                 )
                 for _ in range(8)
             )
@@ -829,8 +924,11 @@ async def test_concurrent_idempotent_and_distinct_forks(tmp_path: Path) -> None:
         distinct = await asyncio.gather(
             *(
                 fork_thread(
-                    env.ledger, env.store, None,
-                    thread_key=tk, idempotency_key=f"req-distinct-{i}",
+                    env.ledger,
+                    env.store,
+                    None,
+                    thread_key=tk,
+                    idempotency_key=f"req-distinct-{i}",
                 )
                 for i in range(8)
             )
@@ -861,7 +959,9 @@ async def test_commit_fence_detects_concurrent_mutation(tmp_path: Path) -> None:
         with pytest.raises(ForkBusyError):
             await asyncio.to_thread(commit_fork, env.db_path, plan2)
         with pytest.raises(ForkNotFoundError):
-            await fork_thread(env.ledger, env.store, None, thread_key="web:missing")
+            await fork_thread(
+                env.ledger, env.store, None, thread_key="web:missing"
+            )
     finally:
         await env.close()
 
@@ -881,7 +981,10 @@ async def test_child_replay_dom_equals_parent_prefix_cold_and_hot_cache(
             for t in parent_tasks
             if t.updated_at <= anchor_updated
             and (
-                (t.kind == TaskKind.INGRESS and t.created_at <= ingress[0].created_at)
+                (
+                    t.kind == TaskKind.INGRESS
+                    and t.created_at <= ingress[0].created_at
+                )
                 or t.kind != TaskKind.INGRESS
             )
         ]
@@ -889,7 +992,11 @@ async def test_child_replay_dom_equals_parent_prefix_cold_and_hot_cache(
         raw_parent = list(await env.ledger.list_output_events(tk, limit=10000))
         max_seq = max(e.seq for e in raw_parent if e.task_id in kept_ids)
         compacted_parent = compact_history_events(
-            [e for e in raw_parent if e.seq <= max_seq and e.task_id in kept_ids],
+            [
+                e
+                for e in raw_parent
+                if e.seq <= max_seq and e.task_id in kept_ids
+            ],
             kept_task_ids=frozenset(kept_ids),
         )
         from nika.web.http_client_api import _turn_wire_dict
@@ -900,14 +1007,19 @@ async def test_child_replay_dom_equals_parent_prefix_cold_and_hot_cache(
         ) -> None:
             path.write_text(
                 json.dumps(
-                    {"turns": [_turn_wire_dict(t) for t in tasks], "events": evs}
+                    {
+                        "turns": [_turn_wire_dict(t) for t in tasks],
+                        "events": evs,
+                    }
                 ),
                 encoding="utf-8",
             )
 
         parent_payload = tmp_path / "parent_prefix.json"
         _write_payload(
-            parent_payload, kept_parent, [_event_wire_dict(e) for e in compacted_parent]
+            parent_payload,
+            kept_parent,
+            [_event_wire_dict(e) for e in compacted_parent],
         )
         script = f"""
         import {{ readFileSync }} from 'node:fs';
@@ -975,10 +1087,14 @@ async def test_attachments_hardlinked_and_survive_parent_purge(
     env = _make_env(tmp_path)
     tk = "web:with_att"
     try:
-        ref = env.attachments.save_bytes(tk, "design.txt", "text/plain", b"fork-attachment-bytes")
+        ref = env.attachments.save_bytes(
+            tk, "design.txt", "text/plain", b"fork-attachment-bytes"
+        )
         prompt = "看下这个附件\n\n" + format_attachments_block([ref])
         _, sid, _ = await _seed_ingress_turn(env, tk, 1, prompt=prompt)
-        res = await fork_thread(env.ledger, env.store, env.attachments, thread_key=tk)
+        res = await fork_thread(
+            env.ledger, env.store, env.attachments, thread_key=tk
+        )
         child_sid = res.session_map[sid]
         child_tasks = await env.ledger.list_tasks_for_thread(res.thread_key)
         assert ref.local_path not in child_tasks[0].prompt
@@ -990,20 +1106,27 @@ async def test_attachments_hardlinked_and_survive_parent_purge(
         assert child_file.is_file()
         assert _same_inode(parent_file, child_file)
         surface = await env.store.load_surface(child_sid)
-        user_msgs = [e for e in surface if e.event_type == EventType.USER_MESSAGE]
+        user_msgs = [
+            e for e in surface if e.event_type == EventType.USER_MESSAGE
+        ]
         assert child_rel in user_msgs[0].payload["message"]["content"]
 
         # Physically purge the parent thread; child attachment must survive.
         await env.ledger.archive_thread(tk)
         await env.ledger.mark_thread_dreamed(tk)
         await env.ledger.mark_thread_exported(tk)
-        purged = await purge_eligible_threads(env.ledger, env.store, env.attachments)
+        purged = await purge_eligible_threads(
+            env.ledger, env.store, env.attachments
+        )
         assert tk in purged
         assert not parent_file.exists()
         surviving = env.attachments.get_ref(ref.attachment_id)
         assert surviving is not None
         assert surviving.local_path == child_rel
-        assert env.attachments.resolve_path(surviving).read_bytes() == b"fork-attachment-bytes"
+        assert (
+            env.attachments.resolve_path(surviving).read_bytes()
+            == b"fork-attachment-bytes"
+        )
         assert child_sid in res.session_map.values()
     finally:
         await env.close()
@@ -1043,7 +1166,9 @@ async def test_http_fork_route_auth_statuses_and_wire_fields(
             body = ok.json()
             assert body["ok"] is True
             assert body["forked_from_thread_key"] == tk
-            again = await client.post(url, json={"idempotency_key": "http-req-1"})
+            again = await client.post(
+                url, json={"idempotency_key": "http-req-1"}
+            )
             assert again.json()["thread_key"] == body["thread_key"]
 
             threads = (await client.get("/api/threads")).json()["threads"]
@@ -1060,37 +1185,53 @@ async def test_http_fork_route_auth_statuses_and_wire_fields(
             bad_tk = "web:http_dirty"
             dec = await env.ledger.accept_ingress(
                 IngressEnvelope(
-                    event_id="ev_http_dirty", source=IngressSource.WEB,
-                    thread_key=bad_tk, prompt="脏轮次",
+                    event_id="ev_http_dirty",
+                    source=IngressSource.WEB,
+                    thread_key=bad_tk,
+                    prompt="脏轮次",
                     reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
                 )
             )
             assert dec.task is not None
             await env.ledger.mark_task_running(dec.task.task_id)
-            call = ToolCall(call_id="c9", name="bash", arguments="{}", operation_id="o9")
+            call = ToolCall(
+                call_id="c9", name="bash", arguments="{}", operation_id="o9"
+            )
             await _run_session_turn(
-                env, dec.task.session_id, 1, input_id="ev_http_dirty",
-                prompt="脏轮次", reply="",
+                env,
+                dec.task.session_id,
+                1,
+                input_id="ev_http_dirty",
+                prompt="脏轮次",
+                reply="",
                 extra_after_assistant=[
                     NewEvent(
-                        EventType.ASSISTANT_MESSAGE, 1, 1,
+                        EventType.ASSISTANT_MESSAGE,
+                        1,
+                        1,
                         surface_op=SurfaceOp.APPEND,
                         payload={"message": _msg("assistant", calls=(call,))},
                     )
                 ],
             )
-            await env.ledger.set_task_status(dec.task.task_id, TaskStatus.INTERRUPTED)
+            await env.ledger.set_task_status(
+                dec.task.task_id, TaskStatus.INTERRUPTED
+            )
             assert (
                 await client.post(f"/api/threads/{bad_tk}/fork", json={})
             ).status_code == 422
             assert (
-                await client.post(url, json={"title": "x" * 25, "anchor_task_id": "none"})
+                await client.post(
+                    url, json={"title": "x" * 25, "anchor_task_id": "none"}
+                )
             ).status_code in (400, 404)
     finally:
         await env.close()
 
 
-def test_cli_fork_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_fork_smoke(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     async def _seed() -> str:
         env = _make_env(tmp_path)
         try:
@@ -1102,8 +1243,14 @@ def test_cli_fork_smoke(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     tk = asyncio.run(_seed())
     rc = run_cli(
         [
-            "fork", tk, "--db", str(tmp_path / "fork.db"),
-            "--home", str(tmp_path), "--title", "CLI分支",
+            "fork",
+            tk,
+            "--db",
+            str(tmp_path / "fork.db"),
+            "--home",
+            str(tmp_path),
+            "--title",
+            "CLI分支",
         ],
         env_override={},
     )
@@ -1122,7 +1269,9 @@ async def test_session_ctl_fork_mid_turn_uses_latest_settled_anchor(
     tk = "web:ctl_src"
     try:
         t1, sid, _ = await _seed_ingress_turn(env, tk, 1, prompt="分身分叉首轮")
-        await _seed_ingress_turn(env, tk, 2, prompt="正在跑第二轮", settle=False)
+        await _seed_ingress_turn(
+            env, tk, 2, prompt="正在跑第二轮", settle=False
+        )
         spec = _refine_session_spec(SESSION_CTL_SPEC, {"action": "fork"})
         assert spec.mode == ToolExecutionMode.EXCLUSIVE
         assert spec.effect == ToolEffect.NON_IDEMPOTENT
@@ -1164,7 +1313,9 @@ async def test_session_ctl_fork_mid_turn_uses_latest_settled_anchor(
         await env.close()
 
 
-def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> None:
+def test_v8_schema_migrates_fork_columns_and_unique_index(
+    tmp_path: Path,
+) -> None:
     from nika.storage.ledger_records import SCHEMA_VERSION
 
     assert SCHEMA_VERSION == 22
@@ -1237,9 +1388,9 @@ def test_v8_schema_migrates_fork_columns_and_unique_index(tmp_path: Path) -> Non
         }
         assert {"async_wait", "reply_delivered_at"} <= task_cols
         assert (
-        ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        == SCHEMA_VERSION
-    )
+            ledger._conn.execute("PRAGMA user_version").fetchone()[0]
+            == SCHEMA_VERSION
+        )
         ledger._conn.execute(
             "INSERT INTO threads(thread_key, updated_at, fork_request_id) "
             "VALUES ('web:f1', '2026-01-01', 'req-1')"
@@ -1553,7 +1704,8 @@ async def test_real_dispatch_fork_copies_specialist_memory_and_tip_is_ingress(
             tip.thread_key, [child_main_t2.task_id]
         )
         assert any(
-            e.kind == "final" and "主会话T2最终回复" in str(e.payload.get("text"))
+            e.kind == "final"
+            and "主会话T2最终回复" in str(e.payload.get("text"))
             for e in t2_events
         )
 
@@ -1565,10 +1717,10 @@ async def test_real_dispatch_fork_copies_specialist_memory_and_tip_is_ingress(
             thread_key=tk,
             anchor_task_id=ingress[0].task_id,
         )
-        hist_coder = await env.store.load_surface(
-            hist.session_map[coder_sid]
+        hist_coder = await env.store.load_surface(hist.session_map[coder_sid])
+        hist_text = json.dumps(
+            [e.payload for e in hist_coder], ensure_ascii=False
         )
-        hist_text = json.dumps([e.payload for e in hist_coder], ensure_ascii=False)
         assert "coder第一轮真实结论" in hist_text
         assert "coder第二轮真实结论" not in hist_text
     finally:
@@ -1593,7 +1745,8 @@ async def test_child_card_anchor_rejected_and_never_slices_parent(
             del attempt, cancel
             if request.messages[-1].role == "tool":
                 return ModelResponse(
-                    content="盲审后主会话最终回复", finish_reason=FinishReason.STOP
+                    content="盲审后主会话最终回复",
+                    finish_reason=FinishReason.STOP,
                 )
             last_user = next(
                 (
@@ -1673,7 +1826,8 @@ async def test_child_card_anchor_rejected_and_never_slices_parent(
             tip.thread_key, [child_ingress.task_id]
         )
         assert any(
-            e.kind == "final" and "盲审后主会话最终回复" in str(e.payload.get("text"))
+            e.kind == "final"
+            and "盲审后主会话最终回复" in str(e.payload.get("text"))
             for e in evs
         )
         consult_surface = await env.store.load_surface(
@@ -1770,8 +1924,12 @@ async def test_attachment_clone_partial_failure_keeps_original_and_retry_heals(
     env = _make_env(tmp_path)
     tk = "web:att_partial"
     try:
-        ref_ok = env.attachments.save_bytes(tk, "ok.txt", "text/plain", b"ok-data")
-        ref_bad = env.attachments.save_bytes(tk, "bad.txt", "text/plain", b"bad-data")
+        ref_ok = env.attachments.save_bytes(
+            tk, "ok.txt", "text/plain", b"ok-data"
+        )
+        ref_bad = env.attachments.save_bytes(
+            tk, "bad.txt", "text/plain", b"bad-data"
+        )
         prompt = "两个附件\n\n" + format_attachments_block([ref_ok, ref_bad])
         await _seed_ingress_turn(env, tk, 1, prompt=prompt)
 
@@ -1791,8 +1949,11 @@ async def test_attachment_clone_partial_failure_keeps_original_and_retry_heals(
         monkeypatch.setattr(os, "link", _flaky_link)
         monkeypatch.setattr(shutil, "copy2", _flaky_copy)
         res = await fork_thread(
-            env.ledger, env.store, env.attachments,
-            thread_key=tk, idempotency_key="att-heal",
+            env.ledger,
+            env.store,
+            env.attachments,
+            thread_key=tk,
+            idempotency_key="att-heal",
         )
         parent_task = (await env.ledger.list_tasks_for_thread(tk))[0]
         child_sid = res.session_map[parent_task.session_id]
@@ -1810,14 +1971,19 @@ async def test_attachment_clone_partial_failure_keeps_original_and_retry_heals(
         monkeypatch.setattr(os, "link", real_link)
         monkeypatch.setattr(shutil, "copy2", real_copy)
         replay = await fork_thread(
-            env.ledger, env.store, env.attachments,
-            thread_key=tk, idempotency_key="att-heal",
+            env.ledger,
+            env.store,
+            env.attachments,
+            thread_key=tk,
+            idempotency_key="att-heal",
         )
         assert replay.reused is True
         assert replay.thread_key == res.thread_key
         surviving = env.attachments.get_ref(ref_ok.attachment_id)
         assert surviving is not None
-        assert env.attachments.resolve_path(surviving).read_bytes() == b"ok-data"
+        assert (
+            env.attachments.resolve_path(surviving).read_bytes() == b"ok-data"
+        )
     finally:
         await env.close()
 
@@ -1831,7 +1997,9 @@ async def test_session_ctl_fork_clones_attachments_and_survives_parent_purge(
     register_session_tools(runtime, env.store, env.ledger, env.attachments)
     tk = "web:ctl_att"
     try:
-        ref = env.attachments.save_bytes(tk, "spec.md", "text/markdown", b"# spec")
+        ref = env.attachments.save_bytes(
+            tk, "spec.md", "text/markdown", b"# spec"
+        )
         prompt = "读一下规格\n\n" + format_attachments_block([ref])
         await _seed_ingress_turn(env, tk, 1, prompt=prompt)
         task = (await env.ledger.list_tasks_for_thread(tk))[0]
@@ -1882,16 +2050,24 @@ async def test_unmatched_input_id_falls_back_to_causal_turn_order(
         )
         await env.ledger.mark_task_running(child.task_id)
         await _run_session_turn(
-            env, child.session_id, 1,
+            env,
+            child.session_id,
+            1,
             input_id="legacy_custom_input",
-            prompt="遗留派单任务", reply="coder遗留回复",
+            prompt="遗留派单任务",
+            reply="coder遗留回复",
         )
         await env.ledger.append_output_event(
-            thread_key=tk, task_id=child.task_id,
-            session_id=child.session_id, specialist="coder",
-            kind="final", payload={"text": "coder遗留回复"},
+            thread_key=tk,
+            task_id=child.task_id,
+            session_id=child.session_id,
+            specialist="coder",
+            kind="final",
+            payload={"text": "coder遗留回复"},
         )
-        await env.ledger.settle_delivered(child.task_id, "fm_leg", "coder遗留回复")
+        await env.ledger.settle_delivered(
+            child.task_id, "fm_leg", "coder遗留回复"
+        )
         # Bump main settle time so the child is inside main's causal window.
         await env.ledger.set_task_status(t_main, TaskStatus.DONE)
 
@@ -1958,7 +2134,10 @@ async def test_daemon_assembly_injects_attachment_store_into_session_ctl(
         await purge_eligible_threads(env.ledger, env.store, env.attachments)
         surviving = env.attachments.get_ref(ref.attachment_id)
         assert surviving is not None
-        assert env.attachments.resolve_path(surviving).read_bytes() == b"daemon-wired"
+        assert (
+            env.attachments.resolve_path(surviving).read_bytes()
+            == b"daemon-wired"
+        )
     finally:
         await env.close()
 
@@ -2009,7 +2188,9 @@ async def test_earlier_detached_turn_keeps_late_settled_children_at_later_anchor
             kind="final",
             payload={"text": "coder异步T1结论"},
         )
-        await env.ledger.settle_delivered(child.task_id, "fm_async_1", "coder异步T1结论")
+        await env.ledger.settle_delivered(
+            child.task_id, "fm_async_1", "coder异步T1结论"
+        )
         # Child settles at 10:02, after Turn 1 settled at 10:00.
         env.ledger._conn.execute(
             "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
@@ -2069,7 +2250,9 @@ async def test_consult_only_non_anchor_session_with_unmatched_input_id_forks(
             prompt="盲审一下这段代码",
             reply="盲审结论：没问题",
         )
-        await env.ledger.settle_delivered(consult.task_id, "fm_c", "盲审结论：没问题")
+        await env.ledger.settle_delivered(
+            consult.task_id, "fm_c", "盲审结论：没问题"
+        )
         await env.ledger.settle_delivered(t_main, "fm_m", "主会话回复")
 
         res = await fork_thread(env.ledger, env.store, None, thread_key=tk)
@@ -2099,13 +2282,21 @@ async def test_consult_only_non_anchor_session_with_unmatched_input_id_forks(
             )
         )
         await env.ledger.mark_task_running(c2.task_id)
-        call = ToolCall(call_id="cd", name="bash", arguments="{}", operation_id="od")
+        call = ToolCall(
+            call_id="cd", name="bash", arguments="{}", operation_id="od"
+        )
         await _run_session_turn(
-            env, c2.session_id, 1,
-            input_id="unmatched_dirty_consult", prompt="盲审中断场景", reply="",
+            env,
+            c2.session_id,
+            1,
+            input_id="unmatched_dirty_consult",
+            prompt="盲审中断场景",
+            reply="",
             extra_after_assistant=[
                 NewEvent(
-                    EventType.ASSISTANT_MESSAGE, 1, 1,
+                    EventType.ASSISTANT_MESSAGE,
+                    1,
+                    1,
                     surface_op=SurfaceOp.APPEND,
                     payload={"message": _msg("assistant", calls=(call,))},
                 )
@@ -2113,8 +2304,12 @@ async def test_consult_only_non_anchor_session_with_unmatched_input_id_forks(
         )
         await env.ledger.set_task_status(c2.task_id, TaskStatus.INTERRUPTED)
         await env.ledger.settle_delivered(t_m2, "fm_m2", "主会话第二轮回复")
-        res2 = await fork_thread(env.ledger, env.store, None, thread_key=tk_dirty)
-        assert await env.store.load_recovery(res2.session_map[c2.session_id]) == ()
+        res2 = await fork_thread(
+            env.ledger, env.store, None, thread_key=tk_dirty
+        )
+        assert (
+            await env.store.load_recovery(res2.session_map[c2.session_id]) == ()
+        )
     finally:
         await env.close()
 
@@ -2138,18 +2333,26 @@ async def test_concurrent_same_key_attachment_fork_leaves_no_orphan_dirs(
 
     monkeypatch.setattr(fork_mod, "commit_fork", _synced_commit)
     try:
-        ref = env.attachments.save_bytes(tk, "race.txt", "text/plain", b"race-data")
+        ref = env.attachments.save_bytes(
+            tk, "race.txt", "text/plain", b"race-data"
+        )
         prompt = "并发附件分叉\n\n" + format_attachments_block([ref])
         await _seed_ingress_turn(env, tk, 1, prompt=prompt)
 
         r1, r2 = await asyncio.gather(
             fork_thread(
-                env.ledger, env.store, env.attachments,
-                thread_key=tk, idempotency_key="race-same-key",
+                env.ledger,
+                env.store,
+                env.attachments,
+                thread_key=tk,
+                idempotency_key="race-same-key",
             ),
             fork_thread(
-                env.ledger, env.store, env.attachments,
-                thread_key=tk, idempotency_key="race-same-key",
+                env.ledger,
+                env.store,
+                env.attachments,
+                thread_key=tk,
+                idempotency_key="race-same-key",
             ),
         )
         assert r1.thread_key == r2.thread_key
@@ -2159,7 +2362,9 @@ async def test_concurrent_same_key_attachment_fork_leaves_no_orphan_dirs(
         assert len(dirs) == 2, [d.name for d in dirs]
         surviving = env.attachments.get_ref(ref.attachment_id)
         assert surviving is not None
-        assert env.attachments.resolve_path(surviving).read_bytes() == b"race-data"
+        assert (
+            env.attachments.resolve_path(surviving).read_bytes() == b"race-data"
+        )
     finally:
         await env.close()
 
@@ -2171,12 +2376,18 @@ async def test_idempotent_replay_preserves_multispecialist_session_map(
     env, tk, tasks = await _run_real_dispatch_thread(tmp_path, turns=1)
     try:
         first = await fork_thread(
-            env.ledger, env.store, None,
-            thread_key=tk, idempotency_key="replay-map",
+            env.ledger,
+            env.store,
+            None,
+            thread_key=tk,
+            idempotency_key="replay-map",
         )
         replay = await fork_thread(
-            env.ledger, env.store, None,
-            thread_key=tk, idempotency_key="replay-map",
+            env.ledger,
+            env.store,
+            None,
+            thread_key=tk,
+            idempotency_key="replay-map",
         )
         assert replay.reused is True
         assert replay.session_map == first.session_map
@@ -2192,8 +2403,10 @@ async def _seed_detached_handoff_timeline(
     from datetime import UTC, datetime, timedelta
 
     base = datetime.now(UTC)
+
     def ts(mins: float) -> str:
         return (base + timedelta(minutes=mins)).isoformat()
+
     t1, main_sid, _ = await _seed_ingress_turn(env, tk, 1, prompt="主会话T1")
     env.ledger._conn.execute(
         "UPDATE tasks SET report_status = 'dispatched', "
@@ -2215,18 +2428,30 @@ async def _seed_detached_handoff_timeline(
     )
     await env.ledger.mark_task_running(coder_child.task_id)
     await _run_session_turn(
-        env, coder_child.session_id, 1,
-        input_id="op_detached_t1", prompt="异步审查T1", reply="coder异步回复10点02",
+        env,
+        coder_child.session_id,
+        1,
+        input_id="op_detached_t1",
+        prompt="异步审查T1",
+        reply="coder异步回复10点02",
     )
     await env.ledger.append_output_event(
-        thread_key=tk, task_id=coder_child.task_id,
-        session_id=coder_child.session_id, specialist="coder",
-        kind="final", payload={"text": "coder异步回复10点02"},
+        thread_key=tk,
+        task_id=coder_child.task_id,
+        session_id=coder_child.session_id,
+        specialist="coder",
+        kind="final",
+        payload={"text": "coder异步回复10点02"},
     )
     await env.ledger.record_report(
-        coder_child.task_id, ReportStatus.HANDOFF, "转交主会话", handoff_target="main"
+        coder_child.task_id,
+        ReportStatus.HANDOFF,
+        "转交主会话",
+        handoff_target="main",
     )
-    await env.ledger.settle_delivered(coder_child.task_id, "fm_c1", "coder异步回复10点02")
+    await env.ledger.settle_delivered(
+        coder_child.task_id, "fm_c1", "coder异步回复10点02"
+    )
     env.ledger._conn.execute(
         "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
         (ts(2), coder_child.task_id),
@@ -2234,19 +2459,24 @@ async def _seed_detached_handoff_timeline(
 
     # Real ledger handoff helper creates the grandchild task on main's session.
     handoff_tid = await env.ledger._locked(
-        lambda: env.ledger._insert_handoff_child_locked(
-            coder_child, ts(2.5)
-        )
+        lambda: env.ledger._insert_handoff_child_locked(coder_child, ts(2.5))
     )
     await env.ledger.mark_task_running(handoff_tid)
     await _run_session_turn(
-        env, main_sid, 2,
+        env,
+        main_sid,
+        2,
         input_id=f"handoff_{coder_child.task_id}",
-        prompt="主会话T1", reply="handoff后主会话第二轮回复10点03",
+        prompt="主会话T1",
+        reply="handoff后主会话第二轮回复10点03",
     )
     await env.ledger.append_output_event(
-        thread_key=tk, task_id=handoff_tid, session_id=main_sid, specialist="main",
-        kind="final", payload={"text": "handoff后主会话第二轮回复10点03"},
+        thread_key=tk,
+        task_id=handoff_tid,
+        session_id=main_sid,
+        specialist="main",
+        kind="final",
+        payload={"text": "handoff后主会话第二轮回复10点03"},
     )
     await env.ledger.settle_delivered(
         handoff_tid, "fm_h2", "handoff后主会话第二轮回复10点03"
@@ -2258,20 +2488,31 @@ async def _seed_detached_handoff_timeline(
 
     dec2 = await env.ledger.accept_ingress(
         IngressEnvelope(
-            event_id="ev_user_t2", source=IngressSource.WEB, thread_key=tk,
-            prompt="用户第二轮10点05", reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
+            event_id="ev_user_t2",
+            source=IngressSource.WEB,
+            thread_key=tk,
+            prompt="用户第二轮10点05",
+            reply_target=ReplyTarget(ReplyKind.WEB_ONLY),
         )
     )
     assert dec2.task is not None
     t2 = dec2.task.task_id
     await env.ledger.mark_task_running(t2)
     await _run_session_turn(
-        env, main_sid, 3,
-        input_id="ev_user_t2", prompt="用户第二轮10点05", reply="用户T2回复10点05",
+        env,
+        main_sid,
+        3,
+        input_id="ev_user_t2",
+        prompt="用户第二轮10点05",
+        reply="用户T2回复10点05",
     )
     await env.ledger.append_output_event(
-        thread_key=tk, task_id=t2, session_id=main_sid, specialist="main",
-        kind="final", payload={"text": "用户T2回复10点05"},
+        thread_key=tk,
+        task_id=t2,
+        session_id=main_sid,
+        specialist="main",
+        kind="final",
+        payload={"text": "用户T2回复10点05"},
     )
     if settle_user_t2:
         await env.ledger.settle_delivered(t2, "fm_u2", "用户T2回复10点05")
@@ -2279,7 +2520,12 @@ async def _seed_detached_handoff_timeline(
             "UPDATE tasks SET updated_at = ? WHERE task_id = ?",
             (ts(5), t2),
         )
-    return {"t1": t1, "t2": t2, "main_sid": main_sid, "coder_sid": coder_child.session_id}
+    return {
+        "t1": t1,
+        "t2": t2,
+        "main_sid": main_sid,
+        "coder_sid": coder_child.session_id,
+    }
 
 
 async def test_historical_anchor_excludes_future_async_handoff_turns(
@@ -2296,8 +2542,12 @@ async def test_historical_anchor_excludes_future_async_handoff_turns(
         )
         t1_tasks = await env.ledger.list_tasks_for_thread(at_t1.thread_key)
         assert [t.prompt for t in t1_tasks] == ["主会话T1"]
-        surface_t1 = await env.store.load_surface(at_t1.session_map[ids["main_sid"]])
-        text_t1 = json.dumps([e.payload for e in surface_t1], ensure_ascii=False)
+        surface_t1 = await env.store.load_surface(
+            at_t1.session_map[ids["main_sid"]]
+        )
+        text_t1 = json.dumps(
+            [e.payload for e in surface_t1], ensure_ascii=False
+        )
         assert max(e.turn for e in surface_t1) == 1
         assert "handoff后主会话第二轮回复" not in text_t1
         assert "用户T2回复" not in text_t1
@@ -2306,18 +2556,28 @@ async def test_historical_anchor_excludes_future_async_handoff_turns(
         at_t2 = await fork_thread(
             env.ledger, env.store, None, thread_key=tk, anchor_task_id=ids["t2"]
         )
-        surface_t2 = await env.store.load_surface(at_t2.session_map[ids["main_sid"]])
-        text_t2 = json.dumps([e.payload for e in surface_t2], ensure_ascii=False)
+        surface_t2 = await env.store.load_surface(
+            at_t2.session_map[ids["main_sid"]]
+        )
+        text_t2 = json.dumps(
+            [e.payload for e in surface_t2], ensure_ascii=False
+        )
         assert "handoff后主会话第二轮回复10点03" in text_t2
         assert "用户T2回复10点05" in text_t2
-        coder_at_t2 = await env.store.load_surface(at_t2.session_map[ids["coder_sid"]])
+        coder_at_t2 = await env.store.load_surface(
+            at_t2.session_map[ids["coder_sid"]]
+        )
         assert "coder异步回复10点02" in json.dumps(
             [e.payload for e in coder_at_t2], ensure_ascii=False
         )
 
         tip = await fork_thread(env.ledger, env.store, None, thread_key=tk)
-        tip_surface = await env.store.load_surface(tip.session_map[ids["main_sid"]])
-        text_tip = json.dumps([e.payload for e in tip_surface], ensure_ascii=False)
+        tip_surface = await env.store.load_surface(
+            tip.session_map[ids["main_sid"]]
+        )
+        text_tip = json.dumps(
+            [e.payload for e in tip_surface], ensure_ascii=False
+        )
         assert "handoff后主会话第二轮回复10点03" in text_tip
         assert "用户T2回复10点05" in text_tip
     finally:
@@ -2333,7 +2593,9 @@ async def test_session_ctl_fork_anchors_top_level_turn_after_async_handoff(
     register_session_tools(runtime, env.store, env.ledger)
     tk = "web:ctl_handoff"
     try:
-        ids = await _seed_detached_handoff_timeline(env, tk, settle_user_t2=False)
+        ids = await _seed_detached_handoff_timeline(
+            env, tk, settle_user_t2=False
+        )
         out = await runtime.execute(
             ToolCall(call_id="c_ho", name="session_ctl", arguments="{}"),
             {"action": "fork"},
@@ -2504,9 +2766,7 @@ async def test_fork_remaps_structured_read_tool_calls_and_summary_variants(
                     EventType.STEP_END, 2, 1, payload={"status": "next_step"}
                 ),
                 NewEvent(EventType.STEP_START, 2, 2),
-                outcome_event(
-                    call, Completed("page body"), turn=2, step=2
-                ),
+                outcome_event(call, Completed("page body"), turn=2, step=2),
                 NewEvent(
                     EventType.ASSISTANT_MESSAGE,
                     2,
@@ -2558,7 +2818,10 @@ async def test_fork_remaps_structured_read_tool_calls_and_summary_variants(
                 (child_sid,),
             ).fetchall()
         events = [
-            SimpleEvent(event_type=str(r["event_type"]), payload=json.loads(r["payload_json"]))
+            SimpleEvent(
+                event_type=str(r["event_type"]),
+                payload=json.loads(r["payload_json"]),
+            )
             for r in rows
         ]
         tool_call_ev = next(
@@ -2570,7 +2833,10 @@ async def test_fork_remaps_structured_read_tool_calls_and_summary_variants(
             ),
             None,
         )
-        assert tool_call_ev is not None, (len(events), [(r["turn"], r["event_type"]) for r in rows[-12:]])
+        assert tool_call_ev is not None, (
+            len(events),
+            [(r["turn"], r["event_type"]) for r in rows[-12:]],
+        )
         remapped_args = json.loads(tool_call_ev.payload["arguments"])
         new_eid = remapped_args["event_id"]
         assert new_eid != paged_eid

@@ -35,8 +35,8 @@ from .ledger_records import (
     _row_to_watch,
     _row_to_watch_event,
     _watch_to_schedule,
-    auto_title_from_prompt,
     normalize_watch_target_source,
+    redacted_auto_title,
     truncate_thread_title,
 )
 from .watch_expr import validate_expr
@@ -365,9 +365,7 @@ def list_watches_enriched(
         wid = str(row["watch_id"])
         runs = []
         for r in conn.execute(recent_sql, (wid,)).fetchall():
-            title = auto_title_from_prompt(
-                redact_display_text(str(r["prompt"] or ""))
-            )
+            title = redacted_auto_title(str(r["prompt"] or ""))
             err = ""
             if str(r["status"]) in (
                 "failed",

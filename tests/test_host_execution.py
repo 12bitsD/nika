@@ -1268,7 +1268,7 @@ def test_custom_specialist_pack_and_default_compaction_prompt(
         pack_dir = root / name
         pack_dir.mkdir()
         (pack_dir / "pack.toml").write_text(
-            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
+            f'schema = "nika.specialist/v1"\nname = "{name}"\nmin_nextloop = "1.3.3"\nevent_schema = "1.1"\ntools = []\n'
         )
         (pack_dir / "AGENTS.md").write_text(f"{name} agents\n")
     packs = load_specialist_packs(root, available_tools=())
@@ -1289,7 +1289,7 @@ def test_load_specialist_packs_requires_system_and_agents_md(
     (root / "main").mkdir(parents=True)
     (root / "SYSTEM.md").write_text("shared sp\n")
     (root / "main" / "pack.toml").write_text(
-        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.2"\nevent_schema = "1.1"\ntools = []\n'
+        'schema = "nika.specialist/v1"\nname = "main"\nmin_nextloop = "1.3.3"\nevent_schema = "1.1"\ntools = []\n'
     )
     (root / "main" / "AGENTS.md").write_text("main agents\n")
     target = root if missing == "SYSTEM.md" else root / "main"
@@ -2829,17 +2829,42 @@ def test_device_tools_refiners_split_read_only_from_mutations(
     register_device_link_tools(runtime, runner)
     register_device_transfer_tools(runtime, runner)
 
+    link_args: dict[str, dict[str, Any]] = {
+        "ls": {},
+        "job_status": {"job_id": "j1"},
+        "job_logs": {"job_id": "j1"},
+        "invite": {"name": "dev1"},
+        "ttl": {"name": "dev1", "ttl": "24h"},
+        "rm": {"name": "dev1"},
+        "job_kill": {"job_id": "j1"},
+    }
     for action in ("ls", "job_status", "job_logs"):
-        spec = _refined_spec(runtime, "device_link", {"action": action})
+        spec = _refined_spec(
+            runtime, "device_link", {"action": action, **link_args[action]}
+        )
         assert spec.mode == ToolExecutionMode.PARALLEL
         assert spec.effect == ToolEffect.READ_ONLY
     for action in ("invite", "ttl", "rm", "job_kill"):
-        spec = _refined_spec(runtime, "device_link", {"action": action})
+        spec = _refined_spec(
+            runtime, "device_link", {"action": action, **link_args[action]}
+        )
         assert spec.mode == ToolExecutionMode.EXCLUSIVE
         assert spec.effect == ToolEffect.NON_IDEMPOTENT
-    status = _refined_spec(runtime, "device_transfer", {"action": "status"})
+    status = _refined_spec(
+        runtime,
+        "device_transfer",
+        {"action": "status", "transfer_id": "t1"},
+    )
     assert status.effect == ToolEffect.READ_ONLY
-    cp = _refined_spec(runtime, "device_transfer", {"action": "cp"})
+    cp = _refined_spec(
+        runtime,
+        "device_transfer",
+        {
+            "action": "cp",
+            "sources": ["/tmp/a"],
+            "target_dir": "/tmp/b",
+        },
+    )
     assert cp.mode == ToolExecutionMode.EXCLUSIVE
 
 

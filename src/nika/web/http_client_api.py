@@ -82,6 +82,7 @@ from nika.runtime.fork_ops import (
 from nika.runtime.history_view import (
     HISTORY_TURN_WINDOW,
     merge_windowed_events,
+    select_tail_turn_ids,
     select_turn_window,
     uncached_window_task_ids,
 )
@@ -91,8 +92,8 @@ from nika.storage.ledger_records import (
     ThreadActivity,
     _row_to_output,
     _row_to_thread,
-    auto_title_from_prompt,
     display_thread_title,
+    redacted_auto_title,
     task_prompt_preview,
 )
 from nika.storage.search_index import (
@@ -328,6 +329,25 @@ def _board_activity_wire(activity: ThreadActivity | None) -> dict[str, Any]:
         "waiting": act.waiting,
         "specs": list(act.running_specs),
     }
+
+
+def _auto_title_sync(conn: Any, thread: Any) -> str:
+    """First-prompt auto title for history payloads (list parity).
+
+    `/api/threads` derives the row title from the thread's first ingress
+    prompt. History responses must use the same source, otherwise a clicked
+    session falls back to its `web:<ts>` key and overwrites the sidebar row.
+    """
+    if thread is None or thread.custom_title:
+        return ""
+    first = conn.execute(
+        "SELECT prompt FROM tasks WHERE thread_key = ? "
+        "AND kind = 'ingress' ORDER BY created_at ASC, rowid ASC LIMIT 1",
+        (thread.thread_key,),
+    ).fetchone()
+    if first is None:
+        return ""
+    return redacted_auto_title(str(first["prompt"] or ""))
 
 
 def _thread_wire_dict(
@@ -1140,7 +1160,7 @@ class ClientThreadApi:
         title_by_tk = {
             r.thread_key: (
                 display_thread_title(
-                    r, auto_title_from_prompt(autos.get(r.thread_key, ""))
+                    r, redacted_auto_title(autos.get(r.thread_key, ""))
                 )
                 or r.thread_key
             )
@@ -1545,17 +1565,7 @@ class ClientThreadApi:
             (tk,),
         ).fetchall()
         queue_counts = {str(r["specialist"]): int(r["n"]) for r in q_rows}
-        auto_title = ""
-        if thread is not None and not thread.custom_title:
-            first = conn.execute(
-                "SELECT prompt FROM tasks WHERE thread_key = ? "
-                "AND kind = 'ingress' ORDER BY created_at ASC, rowid ASC LIMIT 1",
-                (tk,),
-            ).fetchone()
-            if first is not None:
-                auto_title = auto_title_from_prompt(
-                    redact_display_text(str(first["prompt"] or ""))
-                )
+        auto_title = _auto_title_sync(conn, thread)
         return {
             "thread": thread,
             "task_rev": read_task_rev_sync(conn, tk),
@@ -1699,7 +1709,9 @@ class ClientThreadApi:
                     "reset": True,
                     "thread": thread,
                     "thread_wire": (
-                        _thread_wire_dict(thread, "", act)
+                        _thread_wire_dict(
+                            thread, _auto_title_sync(conn, thread), act
+                        )
                         if thread is not None
                         else None
                     ),
@@ -1932,6 +1944,7 @@ class ClientThreadApi:
                     "latest_seq": latest_seq,
                     "task_rev": task_rev_snap,
                     "thread": snap_thread,
+                    "auto_title": _auto_title_sync(conn, snap_thread),
                     "thread_activity": thread_activity,
                     "win": win,
                     "older_turns": older_turns,
@@ -1966,7 +1979,9 @@ class ClientThreadApi:
                 "thread_exists": snap_thread is not None or bool(turns),
                 "thread": (
                     _thread_wire_dict(
-                        snap_thread, "", bundle["thread_activity"]
+                        snap_thread,
+                        bundle["auto_title"],
+                        bundle["thread_activity"],
                     )
                     if snap_thread is not None
                     else None
@@ -1977,6 +1992,14 @@ class ClientThreadApi:
                 "latest_seq": bundle["latest_seq"],
                 "total_turns": win.total_turns,
                 "has_more_turns": win.has_more,
+                # Window mode only (compact and no after_seq): ids of the fresh
+                # contiguous tail, excluding pinned ancient active turns, so the
+                # client anchors its window on the tail instead of the pinned rows.
+                "tail_turn_ids": select_tail_turn_ids(
+                    turns,
+                    turn_limit=turn_limit,
+                    before_turn=before_turn,
+                ),
                 "window_start_ordinal": win.window_start_ordinal,
                 "oldest_ordinal": win.window_start_ordinal,
                 "next_before_ordinal": win.next_before_ordinal,
@@ -2287,19 +2310,19 @@ class ClientThreadApi:
         payload, ok = _parse_json_object(raw_body)
         if not ok:
             return JSONResponse({"error": ERR_INVALID_JSON}, status_code=400)
-        tk = str(request.path_params["thread_key"])
+        tk = str(request.path_params["thread_key"]).strip()
+        if not tk:
+            return JSONResponse(
+                {"ok": False, "error": "invalid_thread_key"}, status_code=400
+            )
         raw_title = payload.get("title", "")
         if not isinstance(raw_title, str):
             return JSONResponse({"error": "invalid_title"}, status_code=400)
         try:
-            updated = await deps.ledger.set_thread_title(tk, raw_title)
+            await deps.ledger.set_thread_title(tk, raw_title)
         except ValueError as exc:
             return JSONResponse(
                 {"ok": False, "error": str(exc)}, status_code=400
-            )
-        if not updated:
-            return JSONResponse(
-                {"ok": False, "error": "thread_not_found"}, status_code=404
             )
         thread = await deps.ledger.get_thread(tk)
         assert thread is not None

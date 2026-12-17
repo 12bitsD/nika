@@ -151,7 +151,15 @@ export function withEarlier(entry) {
     if (key) seenEvents.add(key);
     events.push(ev);
   }
-  return { ...data, turns, events, has_more_turns: hasMoreTurns };
+  return {
+    ...data,
+    turns,
+    events,
+    has_more_turns: hasMoreTurns,
+    tailTurnIds: data.tail_turn_ids
+      || data.tailTurnIds
+      || (data.turns || []).map((t) => t?.task_id).filter(Boolean),
+  };
 }
 
 export class HistoryCache {

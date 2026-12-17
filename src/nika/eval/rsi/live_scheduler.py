@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 from nextloop import (
+    EventStore,
     EventType,
     ModelProvider,
     NewEvent,
@@ -28,6 +29,7 @@ from nika.contracts import (
     TaskKind,
     TaskStatus,
 )
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import RecordedFeishuTransport
 from nika.im.feishu_doc import register_feishu_doc_tools
@@ -65,7 +67,7 @@ def _link_host_tool_caches(base_td: Path) -> None:
 def _register_live_tools(
     ws: Path,
     base_td: Path,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     client: httpx.AsyncClient,
     *,
@@ -106,7 +108,7 @@ def _register_live_tools(
 
 async def _seed_prior_agent_session(
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     thread_key: str,
     raw_seed: str,
 ) -> None:
@@ -164,7 +166,7 @@ def _parse_json_args(raw: str) -> dict[str, Any]:
 
 async def _collect_live_artifacts(
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     thread_key: str,
     *,
     turns_out: list[dict[str, Any]],
@@ -278,7 +280,8 @@ async def execute_live_scheduler_case(
     """Run one RsiCase through real NikaScheduler with live sub-specialists."""
     db_path = base_td / "live_nika.db"
     ledger = NikaLedger(db_path)
-    store = SQLiteEventStore(str(db_path))
+    raw_store = SQLiteEventStore(str(db_path))
+    store = ProvenanceEventStore(raw_store)
     srv = LocalPocketContractServer(agent_token="pkt_tok")
     tx = RecordedFeishuTransport()
     thread_key = f"web:rsi_{case.case_id}"
@@ -288,7 +291,9 @@ async def execute_live_scheduler_case(
         async with httpx.AsyncClient(
             transport=srv.asgi_transport(), base_url="http://pocket.local"
         ) as client:
-            runtime = _register_live_tools(ws, base_td, store, ledger, client)
+            runtime = _register_live_tools(
+                ws, base_td, store, ledger, client
+            )
             packs = load_specialist_packs(
                 repo_root / "specialists",
                 available_tools=ALL_DECLARED_TOOLS,
@@ -364,5 +369,5 @@ async def execute_live_scheduler_case(
             finally:
                 await sched.close()
     finally:
-        store.close()
+        raw_store.close()
         await ledger.close()

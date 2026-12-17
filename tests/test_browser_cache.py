@@ -939,10 +939,13 @@ def test_revalidate_running_turn_sse_gap_not_dropped() -> None:
         """
     )
     assert out["seqAfterRevalidate"] == 12
-    assert out["beforeSseTerminal"] is False
+    # Unified replay watermark backfills final@15 from the fresh snapshot
+    # immediately; the subsequent SSE replay of seq 13/15 is deduped by the
+    # view watermark so the settled body is not duplicated.
+    assert out["beforeSseTerminal"] is True
     assert out["afterSseSeq"] == 15
     assert out["terminal"] is True
-    assert "finished!" in out["body"]
+    assert out["body"].count("finished!") == 1
 
 
 def test_revalidate_stale_agent_snapshot_does_not_clobber_live_sse() -> None:
@@ -2525,5 +2528,35 @@ async def test_history_etag_v5_misses_on_workspace_device_or_epoch_change(
             )
             assert r_ep.status_code == 200
             assert r_ep.headers["etag"] != etag_dev
+    finally:
+        await ledger.close()
+
+
+async def test_history_after_seq_omits_window_tail_turn_ids(tmp_path: Path) -> None:
+    """R12-2: /history?after_seq= returns an event-visible subset without
+    window semantics, so it must not carry tail_turn_ids."""
+    app, ledger, _auth = _make_app(tmp_path / "after_seq.db")
+    await ledger.accept_ingress(
+        IngressEnvelope(
+            "ev-after-1",
+            "web",
+            "web:after_chat",
+            "hello",
+            ReplyTarget(ReplyKind.WEB_ONLY),
+        )
+    )
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.post("/auth/login", json={"password": "pw"})
+            r_win = await client.get("/api/threads/web:after_chat/history")
+            assert r_win.status_code == 200
+            assert r_win.json().get("tail_turn_ids")
+            r_after = await client.get(
+                "/api/threads/web:after_chat/history?after_seq=5"
+            )
+            assert r_after.status_code == 200
+            assert "tail_turn_ids" not in r_after.json()
     finally:
         await ledger.close()
