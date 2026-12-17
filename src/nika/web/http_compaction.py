@@ -254,6 +254,7 @@ class CompactionDashboardApi:
         self._deps = deps
         self._cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
         self._cache_lock = threading.Lock()
+        self._cache_gen = 0
         self._archive_lock = threading.Lock()
 
     def _cases_dir(self) -> Path:
@@ -673,6 +674,7 @@ class CompactionDashboardApi:
                         os.unlink(tmp)
                     raise
         with self._cache_lock:
+            self._cache_gen += 1
             self._cache.clear()
         return entry
 
@@ -691,6 +693,7 @@ class CompactionDashboardApi:
         key = (str(ledger.path), days)
         now = time.monotonic()
         with self._cache_lock:
+            gen = self._cache_gen
             cached = self._cache.get(key)
             if cached is not None and now - cached[0] < _CACHE_TTL_SECONDS:
                 return JSONResponse(
@@ -700,6 +703,8 @@ class CompactionDashboardApi:
             lambda conn: self._build_summary(conn, days)
         )
         with self._cache_lock:
+            if self._cache_gen != gen:
+                return JSONResponse(payload, headers={"Cache-Control": CACHE_NO_CACHE})
             if len(self._cache) >= 16:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[key] = (now, payload)

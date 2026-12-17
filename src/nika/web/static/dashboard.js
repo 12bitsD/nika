@@ -844,6 +844,7 @@ export class DashboardController {
     }
     this.compactionsLoading = true;
     this.compactionsPendingReload = false;
+    const reqSeq = (this.compactionsReqSeq = (this.compactionsReqSeq || 0) + 1);
     const requestedDays = this.days;
     this.compactionsLoadingDays = requestedDays;
     let succeeded = false;
@@ -859,6 +860,10 @@ export class DashboardController {
         compRes.json(),
         casesRes && casesRes.ok ? casesRes.json().catch(() => null) : null,
       ]);
+      if (reqSeq < (this.compactionsAppliedSeq || 0)) {
+        return;
+      }
+      this.compactionsAppliedSeq = reqSeq;
       succeeded = true;
       if (requestedDays === this.days) {
         this.compactions = compPayload || {};
@@ -3239,6 +3244,7 @@ export class DashboardController {
       if (!data || !data.ok) {
         throw new Error('archive failed');
       }
+      this.compactionsAppliedSeq = this.compactionsReqSeq || 0;
       const requestedDays = this.days;
       const [compRes, casesRes] = await Promise.all([
         this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`).catch(() => null),

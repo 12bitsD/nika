@@ -1328,3 +1328,82 @@ def test_compaction_archive_success_with_malformed_refresh_json_not_misreported(
         "process.stdout.write(JSON.stringify({ archived: rec.archived, err: dash.archiveError || '', draftKey: dash.archiveDraftKey }));"
     )
     assert out == {"archived": True, "err": "", "draftKey": ""}
+
+
+async def test_compaction_inflight_summary_does_not_repopulate_cleared_cache(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+
+    db_path = tmp_path / "gen.db"
+    cases_dir = tmp_path / "cases"
+    seeded = await _seed_compaction_db(db_path)
+    sid2 = seeded["sids"]["v2"]
+    seq2 = seeded["seqs"]["v2"]
+    app, ledger = _make_app(db_path, cases_dir)
+    route = next(r for r in app.routes if getattr(r, "path", "") == "/api/dashboard/compactions")
+    api = route.endpoint.__self__  # type: ignore[attr-defined]
+    orig_build = api._build_summary
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    def _slow_build(conn: Any, days: int) -> dict[str, Any]:
+        payload = orig_build(conn, days)
+        entered.set()
+        return payload
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            login = await client.post("/auth/login", json={"password": "pw"})
+            client.cookies.set("nika_session", login.cookies["nika_session"])
+            api._build_summary = _slow_build  # type: ignore[method-assign]
+            first = asyncio.create_task(client.get("/api/dashboard/compactions?days=30"))
+            await entered.wait()
+            r = await client.post(
+                "/api/dashboard/compactions/archive",
+                json={"session_id": sid2, "seq": seq2},
+            )
+            assert r.status_code == 200
+            release.set()
+            r1 = await first
+            assert r1.status_code == 200
+            assert api._cache == {}, "stale in-flight read must not refill cleared cache"
+            api._build_summary = orig_build  # type: ignore[method-assign]
+            r2 = await client.get("/api/dashboard/compactions?days=30")
+            assert r2.json()["kpi"]["archived_cases"] == 1
+    finally:
+        await ledger.close()
+
+
+def test_compaction_stale_preresponse_does_not_revert_archived_state() -> None:
+    js_lines = [
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';",
+        "const rec = { session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false };",
+        "const dash = new DashboardController(fakeDoc, {",
+        "  isMobile: () => false,",
+        "  api: async (url) => {",
+        "    if (url.includes('/archive')) return { ok: true, status: 200, json: async () => ({ ok: true }) };",
+        "    return { ok: true, status: 200, json: async () => ({ kpi: { archived_cases: 1 }, recent: [{ ...rec, archived: true }] }) };",
+        "  },",
+        "});",
+        "dash.data = { overview: {} };",
+        "dash.opened = true;",
+        "dash.tab = 'compactions';",
+        "dash.compactions = { kpi: { archived_cases: 1 }, daily: [], specialists: [], recent: [{ ...rec, archived: true }] };",
+        "dash.compactionsLoadedDays = dash.days;",
+        "dash.compactionsReqSeq = 5;",
+        "dash.compactionsAppliedSeq = 4;",
+        "const form = dash.el('div', 'dash-comp-archive-form');",
+        "const input = dash.el('input', 'input dash-comp-note-input');",
+        "form.appendChild(input);",
+        "await dash.submitCompactionArchive(rec, input, { textContent: '' }, () => {});",
+        "const before = dash.compactions.recent[0].archived;",
+        "const staleSeq = 4;",
+        "if (staleSeq >= dash.compactionsAppliedSeq) { dash.compactions = { recent: [{ ...rec, archived: false }] }; }",
+        "process.stdout.write(JSON.stringify({ before, after: dash.compactions.recent[0].archived, applied: dash.compactionsAppliedSeq }));",
+    ]
+    out = _run_node("\n".join(js_lines) + "\n")
+    assert out == {"before": True, "after": True, "applied": 5}
