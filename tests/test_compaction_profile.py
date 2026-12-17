@@ -265,7 +265,7 @@ def test_legacy_and_improved_profiles_use_distinct_compaction_prompts(
 
 def test_pyproject_pins_nextloop_compatible_minor_range() -> None:
     pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert '"nextloop>=1.3.2,<1.4"' in pyproject
+    assert '"nextloop>=1.3.3,<1.4"' in pyproject
 
 
 def test_unknown_loop_key_fails_closed_on_typo() -> None:

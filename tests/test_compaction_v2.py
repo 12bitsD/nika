@@ -229,7 +229,7 @@ def test_profile_resolution_and_pack_registration(
     (packs_dir / "main" / "AGENTS.md").write_text("agent", encoding="utf-8")
     (packs_dir / "main" / "pack.toml").write_text(
         'schema = "nika.specialist/v1"\n'
-        'min_nextloop = "1.3.2"\n'
+        'min_nextloop = "1.3.3"\n'
         'event_schema = "1.1"\n'
         'name = "main"\n'
         "tools = []\n",

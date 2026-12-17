@@ -27,7 +27,7 @@ from tests.support import REPO_ROOT, build_ledger_store, make_scheduler_deps
 
 _FRONTEND_TOML = """schema = "nika.specialist/v1"
 name = "frontend"
-min_nextloop = "1.3.2"
+min_nextloop = "1.3.3"
 event_schema = "1.1"
 tools = ["read", "grep", "write", "edit", "report_task"]
 skills = []
