@@ -45,6 +45,7 @@ from nika.config import (
     DEFAULT_EVAL_MAX_TOKENS,
     DEFAULT_EVAL_MODEL,
     DEFAULT_EVAL_TIMEOUT,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL_ALIAS,
     ModelEntry,
@@ -58,6 +59,10 @@ from nika.config import (
 )
 from nika.contracts import UsageEvent as UsageEvent
 from nika.core.context_meter import CONTEXT_METERS
+from nika.core.request_scope import (
+    compaction_request_scope as compaction_request_scope,
+)
+from nika.core.request_scope import is_compaction_request
 from nika.core.tool_provenance import pair_with_provenance
 from nika.error_view import redact_error_text
 from nika.model_catalog import (
@@ -133,6 +138,7 @@ def _normalize_responses_params(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _REASONING_PARAM_KEYS = ("thinking", "reasoning_effort", "reasoning")
+_THINKING_PARAM_KEY = "thinking"
 _REASONING_400_HINTS = (
     "thinking",
     "reasoning_effort",
@@ -994,6 +1000,18 @@ def _output_drop_keys(
     ):
         return ("max_tokens",)
     return ()
+
+
+def _request_token_cap(protocol: str, request: CandidateRequest) -> int | None:
+    for key in _TOKEN_PARAM_KEYS:
+        if protocol == "anthropic" and key != "max_tokens":
+            continue
+        if protocol == "openai" and key == "max_output_tokens":
+            continue
+        raw = request.parameters.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+            return raw
+    return None
 
 
 class RoutingModelProvider:
@@ -2179,11 +2197,21 @@ class RoutingModelProvider:
             key = "max_tokens"
         elif protocol == "openai-responses":
             key = "max_output_tokens"
+        request_cap = _request_token_cap(protocol, request)
+        if request_cap is not None:
+            ceiling = model.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
+            cap = min(request_cap, ceiling)
         est_in = _estimate_input_tokens(request)
         raw_remaining = model.context_window - est_in - 512
         bucketed = (raw_remaining // _REMAINING_TOKEN_BUCKET) * (
             _REMAINING_TOKEN_BUCKET
         )
+        if is_compaction_request():
+            if raw_remaining >= 4096:
+                return {key: min(cap, bucketed)}
+            return {key: min(cap, max(_MIN_OUTPUT_CAP, raw_remaining))}
+        if request_cap is not None and raw_remaining < _MIN_OUTPUT_CAP:
+            return {key: cap}
         remaining = max(_MIN_OUTPUT_CAP, bucketed)
         return {key: min(cap, remaining)}
 
@@ -2346,6 +2374,30 @@ class RoutingModelProvider:
         _sync_injected_client(backend)
         protocol = self._backend_protocol(backend)
         budget = self._output_budget_params(model, backend, request)
+        if is_compaction_request():
+            # request.parameters overrides backend defaults on the wire; clamp
+            # explicit per-request token budgets to the safe window headroom.
+            wire_key = (
+                "max_output_tokens"
+                if protocol == "openai-responses"
+                else "max_tokens"
+            )
+            safe_cap = budget.get(wire_key)
+            if isinstance(safe_cap, int) and any(
+                k in request.parameters for k in _TOKEN_PARAM_KEYS
+            ):
+                request = replace(
+                    request,
+                    parameters={
+                        **request.parameters,
+                        "max_tokens": safe_cap,
+                        **(
+                            {"max_output_tokens": safe_cap}
+                            if "max_output_tokens" in request.parameters
+                            else {}
+                        ),
+                    },
+                )
         drop = _output_drop_keys(
             protocol,
             self._extra_parameters,
@@ -2401,6 +2453,39 @@ class RoutingModelProvider:
                 emit=emit,
             )
 
+    def _has_non_thinking_reasoning(
+        self, backend: ModelProvider, request: CandidateRequest
+    ) -> bool:
+        keys = ("reasoning_effort", "reasoning")
+        sources: list[Mapping[str, Any]] = [
+            request.parameters,
+            self._extra_parameters,
+        ]
+        raw_defaults = getattr(backend, "default_parameters", None)
+        if isinstance(raw_defaults, Mapping):
+            sources.append(raw_defaults)
+        if isinstance(backend, VisionModelProvider):
+            inner_defaults = getattr(backend._inner, "default_parameters", None)
+            if isinstance(inner_defaults, Mapping):
+                sources.append(inner_defaults)
+        return any(k in source for source in sources for k in keys)
+
+    def _has_thinking_param(
+        self, backend: ModelProvider, request: CandidateRequest
+    ) -> bool:
+        sources: list[Mapping[str, Any]] = [
+            request.parameters,
+            self._extra_parameters,
+        ]
+        raw_defaults = getattr(backend, "default_parameters", None)
+        if isinstance(raw_defaults, Mapping):
+            sources.append(raw_defaults)
+        if isinstance(backend, VisionModelProvider):
+            inner_defaults = getattr(backend._inner, "default_parameters", None)
+            if isinstance(inner_defaults, Mapping):
+                sources.append(inner_defaults)
+        return any(_THINKING_PARAM_KEY in source for source in sources)
+
     async def _retry_without_reasoning(
         self,
         backend: ModelProvider,
@@ -2412,6 +2497,42 @@ class RoutingModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
+        # Two-stage peel is only for compaction requests that actually send
+        # `thinking` alongside `reasoning_effort`: keep reasoning_effort="low"
+        # if the endpoint only rejects `thinking`. All other requests strip
+        # all reasoning params in one retry (no redundant 400 round-trip).
+        staged = (
+            is_compaction_request()
+            and self._has_thinking_param(backend, request)
+            and self._has_non_thinking_reasoning(backend, request)
+        )
+        if staged:
+            first_target = self._target_with_params(
+                backend, budget, drop=(*drop, _THINKING_PARAM_KEY)
+            )
+            first_request = replace(
+                request,
+                parameters={
+                    k: v
+                    for k, v in request.parameters.items()
+                    if k != _THINKING_PARAM_KEY
+                },
+            )
+            try:
+                return await self._call_target(
+                    first_target,
+                    first_request,
+                    attempt=attempt,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            except ProviderError as exc:
+                if (
+                    exc.partial_output
+                    or cancel.is_set()
+                    or not _is_reasoning_param_400(exc)
+                ):
+                    raise
         stripped = {
             k: v
             for k, v in request.parameters.items()

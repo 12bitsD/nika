@@ -2140,12 +2140,20 @@ class NikaScheduler:
             TOOL_PROVENANCE.set_bootstrap(
                 task.session_id, loop_cfg.bootstrap_messages
             )
+            from nika.core.compaction_v2 import wrap_provider_for_compaction_v2
+            from nika.runtime.compact_ops import make_alive_task_filter
+
+            turn_provider = wrap_provider_for_compaction_v2(
+                provider,
+                context_window=loop_cfg.context_window,
+                alive_task_ids=make_alive_task_filter(self._deps.ledger),
+            )
             ctx = TurnContext(
                 session_id=task.session_id,
                 initial_input=f"{skills_block}{initial_input}",
                 config=loop_cfg,
                 store=self._deps.store,
-                provider=provider,
+                provider=turn_provider,
                 tools=tools,
                 delivery=TaskDeliveryOwner(task, self._deps, bridge),
                 input_id=input_id or task.origin_event_id or task.task_id,
