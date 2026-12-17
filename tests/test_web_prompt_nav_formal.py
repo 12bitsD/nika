@@ -1065,12 +1065,12 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
         "      if (!this.hasRenderedTaskPrompt(view, taskId)) {",
         "      if (!view.promptRendered) {",
     )
-    # Mutant I: applyEvent drops need_decision on pre-existing provisional shells.
+    # Mutant I: applyEvent drops unshown need_decision on open backfill.
     mut_i = _copy_static(tmp_path / "mut_i")
     _replace_once(
         mut_i / "turns.js",
-        "        ev.kind === 'need_decision'\n",
-        "        ev.kind === '__never__'\n",
+        "      const unshownApproval =\n        ev.kind === 'need_decision'\n",
+        "      const unshownApproval =\n        ev.kind === '__never__'\n",
     )
     # Mutant J: SSE onerror clears and replaces the pending revalidation timer.
     mut_j = _copy_static(tmp_path / "mut_j")
@@ -1266,7 +1266,7 @@ def test_real_modules_bfs_convergence_and_r2_mutants_killed(
         (
             (
                 "mutant_K_no_open_turn_lifecycle_reconcile",
-                ("I10_open_turn_converges", "I6_shell_not_settled"),
+                ("I10_open_turn_converges", "I6_shell_not_settled", "I8_shell_approval_missing"),
             ),
             (
                 "mutant_L_loadTurns_reactivates_terminal",
