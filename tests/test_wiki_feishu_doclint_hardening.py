@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from nextloop import Cancelled, Completed, ToolCall, UncertainSettled
 
+from nika.contracts import SessionIdentity, SpecialistId, TaskKind
 from nika.core.doc_lint import lint_document_markdown
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu_doc import (
@@ -175,6 +176,14 @@ async def test_wiki_cancel_holds_lock_until_write_and_receipt_settle(
 
     runtime = NikaToolRuntime()
     register_wiki_tools(runtime, WikiMount(work=work, personal=personal))
+    runtime.bind_session(
+        SessionIdentity(
+            session_id="s-cancel",
+            task_id="t-cancel",
+            specialist=SpecialistId.MAIN,
+            kind=TaskKind.INGRESS,
+        )
+    )
 
     started = asyncio.Event()
     release = asyncio.Event()
@@ -223,7 +232,7 @@ async def test_wiki_cancel_holds_lock_until_write_and_receipt_settle(
             cancel=asyncio.Event(),
         )
     )
-    await started.wait()
+    await asyncio.wait_for(started.wait(), timeout=5.0)
     t1.cancel()
     await asyncio.sleep(0.01)
 
