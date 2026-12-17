@@ -443,6 +443,16 @@ class MemoryGate:
         while not self._monitor_stop.wait(interval):
             with suppress(Exception):
                 self.check_pressure_once()
+            with self._lock:
+                idle = (
+                    not self._holders
+                    and not self._waiters
+                    and not self._paused
+                    and not self._probe_failed
+                )
+                if idle:
+                    self._monitor_thread = None
+                    return
 
     def stop(self) -> None:
         self._monitor_stop.set()
