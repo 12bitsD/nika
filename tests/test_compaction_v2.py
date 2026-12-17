@@ -1651,3 +1651,38 @@ def test_summary_seed_ignores_conditional_prose_close_phrases() -> None:
     )
     carried = extract_handles_from_messages([env])
     assert "task_a1b2c3d4e5f6a7b8" in carried.task_ids
+
+
+
+def test_foreground_job_id_mentions_do_not_open_phantom_jobs() -> None:
+    from nika.core.compaction_v2 import extract_handles_from_messages
+
+    msgs = [
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(
+                ToolCall(call_id="c1", name="bash", arguments='{"command": "grep -rn job_id= tests/"}'),
+            ),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="c1",
+            name="bash",
+            content='tests/x.py: job_id=job_dead123456\nUse job_ctl(action="status").',
+        ),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(
+                ToolCall(call_id="c2", name="job_ctl", arguments='{"action": "status", "job_id": "job_stale999"}'),
+            ),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="c2",
+            name="job_ctl",
+            content='{"error": "job not found"}',
+        ),
+    ]
+    assert extract_handles_from_messages(msgs).job_ids == ()

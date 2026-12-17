@@ -406,12 +406,19 @@ class _HandleScanner:
             elif jid and action in ("status", "logs"):
                 parsed = _parse_json_args(text)
                 status = str(parsed.get("status") or "").lower()
-                if status in _TERMINAL_JOB_STATUSES:
+                if failed or status in _TERMINAL_JOB_STATUSES:
                     self.closed_jobs.add(jid)
-        elif name == "bash" or "Use job_ctl(" in text:
-            for jid in job_matches:
-                if jid not in self.open_jobs:
-                    self.open_jobs[jid] = seq
+        elif name == "bash":
+            detached = args.get("detach") is True or (
+                str(args.get("detach") or "").strip().lower() == "true"
+            )
+            looks_like_detach_receipt = "Use job_ctl" in text and (
+                "status=running" in text or "status=starting" in text
+            )
+            if (detached or not args) and looks_like_detach_receipt:
+                for jid in job_matches:
+                    if jid not in self.open_jobs:
+                        self.open_jobs[jid] = seq
 
     def scan_close_markers(self, text: str, *, machine_only: bool = False) -> None:
         regexes = _ASYNC_TASK_CLOSE_RES[:2] if machine_only else _ASYNC_TASK_CLOSE_RES
