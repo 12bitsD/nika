@@ -393,9 +393,18 @@ export class FeedView {
     if (wasHolding) {
       // Release the catch-up hold without wiping user gesture/settle state:
       // 'restore' keeps lastGesture and makes the new-message pill visible
-      // (whereas 'unpin' resets lastGesture to NONE).
-      const mode = this.scroller?.state?.mode || 'READING';
-      this.scroller.applyAction?.({ type: 'restore', mode });
+      // (whereas 'unpin' resets lastGesture to NONE). An active drag must stay
+      // DRAGGING so drag-end semantics still apply.
+      const state = this.scroller?.state;
+      const mode = state?.mode || 'READING';
+      if (mode === 'DRAGGING') {
+        if (state && !state.pillVisible) {
+          this.scroller.state = { ...state, pillVisible: true };
+          this.scroller.syncPill?.();
+        }
+      } else {
+        this.scroller.applyAction?.({ type: 'restore', mode });
+      }
     }
   }
 
@@ -404,8 +413,9 @@ export class FeedView {
       return;
     }
     const gesture = this.scroller.state?.lastGesture || 'NONE';
+    const dragging = this.scroller.state?.mode === 'DRAGGING';
     this.cancelCacheCatchUp();
-    if (gesture !== 'NONE') {
+    if (gesture !== 'NONE' || dragging) {
       return;
     }
     if (this.hooks.hasUnreadHistory?.()) {
@@ -1667,14 +1677,22 @@ export class FeedView {
         }
         if (this.turns.has(turn.task_id)) {
           const existing = this.turns.get(turn.task_id);
-          if (
-            existing
-            && String(turn.prompt || '')
-            && !this.hasRenderedTaskPrompt(existing, turn.task_id)
-          ) {
-            // Hydrate a missing prompt on an existing shell view without
-            // touching its lifecycle/watermark.
-            this.hydrateTurnPrompt(existing, turn, { refreshDispatch: true });
+          if (existing && String(turn.prompt || '')) {
+            const snapSeq = Number(turn.last_seq) || 0;
+            const staleRow = snapSeq > 0 && (Number(existing.lastSeq) || 0) > snapSeq;
+            const guarded = existing.terminal
+              || this.hasLocalDecision(existing, turn.task_id)
+              || staleRow;
+            if (
+              !guarded
+              && !existing.dispatchCard
+              && !this.hasRenderedTaskPrompt(existing, turn.task_id)
+            ) {
+              // Hydrate a missing prompt on an existing shell view without
+              // touching its lifecycle/watermark; dispatch cards and
+              // terminal/decided/stale rows keep their authoritative state.
+              this.hydrateTurnPrompt(existing, turn, { refreshDispatch: true });
+            }
           }
           continue;
         }
@@ -3738,9 +3756,15 @@ export class FeedView {
       return false;
     }
     const view = this.turns.get(id);
-    // Claim a locally rendered optimistic steer line so replay never duplicates it.
-    if (this.replaying && view && !view.claimSteerLine(p.text, true)) {
-      return true;
+    // Claim a locally rendered optimistic steer line so replay never
+    // duplicates it. Only decrement the balance when a local optimistic line
+    // is actually pending; otherwise render the server echo without ever
+    // driving steerBalance negative.
+    if (this.replaying && view) {
+      const pendingSteer = Number(view.steerBalance?.get(p.text)) || 0;
+      if (pendingSteer > 0 && !view.claimSteerLine(p.text, true)) {
+        return true;
+      }
     }
     if (view?.approval) {
       this.clearApproval(id);

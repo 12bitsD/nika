@@ -5523,3 +5523,103 @@ process.stdout.write(JSON.stringify({
     )
     assert out["prompts"] == ["用户真正的问题"]
     assert out["text"] == "partial"
+
+
+def test_reconcile_history_does_not_regress_terminal_or_decided_dispatch_card() -> None:
+    """R22-1: existing dispatch card finished/decided must not be refreshed back
+    to need_decision from a stale reconcileHistory snapshot row."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const mkDispatch = (status, lastSeq) => ({
+  task_id: 'D1', session_id: 'S_coder', specialist: 'coder', kind: 'dispatch',
+  status, prompt: 'dispatch goal text', sender: 'agent', sender_specialist: 'main',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 100, last_seq: lastSeq,
+  dispatch: { goal: 'dispatch goal text', mode: 'async' },
+});
+w.feed.applyHistory([mkDispatch('need_decision', 150)], [], { latestSeq: 160 });
+await settle();
+const v = w.feed.turns.get('D1');
+w.feed.applyEvent({
+  seq: 200, thread_key: TK, kind: 'final', task_id: 'D1', session_id: 'S_coder',
+  specialist: 'coder', payload: { text: 'dispatch done' },
+});
+await settle();
+const statusAfterFinal = v.dispatchCard?.state?.status;
+w.feed.reconcileHistory({
+  latest_seq: 210, turns: [mkDispatch('need_decision', 150)], events: [], has_more_turns: false,
+}, {});
+const statusAfterStaleReconcile = v.dispatchCard?.state?.status;
+process.stdout.write(JSON.stringify({
+  statusAfterFinal, statusAfterStaleReconcile,
+  promptLines: v.userInputs.length,
+}));
+"""
+    )
+    assert out["statusAfterFinal"] == "done"
+    assert out["statusAfterStaleReconcile"] == "done"
+    assert out["promptLines"] == 0
+
+
+def test_cancel_cache_catch_up_preserves_dragging_mode() -> None:
+    """R22-2: releasing catch-up hold during an active drag must keep DRAGGING
+    and never pin/scroll to bottom."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const feedEl = w.feed.feedEl;
+feedEl.clientHeight = 400;
+feedEl.scrollHeight = 2000;
+feedEl.scrollTop = 1600;
+w.feed.scroller.pinned = true;
+w.feed.beginCacheCatchUp();
+w.feed.scroller.applyAction({ type: 'drag-start' });
+feedEl.scrollTop = 900;
+let scrolledBottom = 0;
+const orig = w.feed.scroller.scrollToBottom.bind(w.feed.scroller);
+w.feed.scroller.scrollToBottom = (...a) => { scrolledBottom += 1; return orig(...a); };
+w.feed.finishCacheCatchUp();
+process.stdout.write(JSON.stringify({
+  mode: w.feed.scroller.state.mode,
+  pill: w.feed.scroller.state.pillVisible,
+  scrolledBottom,
+  scrollTop: feedEl.scrollTop,
+}));
+"""
+    )
+    assert out["mode"] == "DRAGGING"
+    assert out["pill"] is True
+    assert out["scrolledBottom"] == 0
+    assert out["scrollTop"] == 900
+
+
+def test_replayed_steer_echo_does_not_poison_steer_balance_for_future_steer() -> None:
+    """R22-3: replaying state_sync steered without a local optimistic line must
+    not drive steerBalance negative and swallow a later real steer of the same
+    text."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+const v = w.feed.turns.get('task_ingress_main');
+w.feed.reconcileHistory({
+  latest_seq: 300,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 300 }],
+  events: [
+    { seq: 300, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: '继续' } },
+  ],
+  has_more_turns: false,
+}, {});
+const afterReplay = v.userInputs.filter((i) => i.isSteer && i.text === '继续').length;
+const balanceAfterReplay = v.steerBalance?.get('继续') || 0;
+w.feed.appendUserMessage('继续', 'task_ingress_main', { isSteer: true, specialist: 'main' });
+const afterUserSteer = v.userInputs.filter((i) => i.isSteer && i.text === '继续').length;
+process.stdout.write(JSON.stringify({ afterReplay, balanceAfterReplay, afterUserSteer }));
+"""
+    )
+    assert out["afterReplay"] == 1
+    assert out["balanceAfterReplay"] == 0
+    assert out["afterUserSteer"] == 2
