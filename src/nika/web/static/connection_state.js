@@ -162,7 +162,7 @@ export function stepConnection(state, event, opts = {}) {
   }
 }
 
-export const MAX_HISTORY_RETRIES = 5;
+const MAX_HISTORY_RETRIES = 5;
 const RETRY_BASE_MS = 1500;
 const MAX_HISTORY_RETRY_MS = 30000;
 const MAX_SSE_RECONNECT_MS = 15000;
