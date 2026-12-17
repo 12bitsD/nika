@@ -113,7 +113,7 @@ async function runVariant(label, staticDir) {
   globalThis.history = { replaceState() {} };
   globalThis.location = { hash: '#web:A' };
 
-  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, headSeq = 45 } = {}) {
+  function threadData(full, { finished = false, forked = false, reapproved = false, resumed = false, steered = false, headSeq = 45 } = {}) {
     const u = {
       task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'ingress',
       status: finished ? 'done' : 'running', prompt: 'hi from user', sender: 'user', sender_specialist: '',
@@ -167,11 +167,17 @@ async function runVariant(label, staticDir) {
         );
       } else {
         events.unshift(
-          { seq: 503, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:34Z', payload: { step: 1, delta: 'thinking' } },
-          { seq: 505, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, status: 'running' } },
+          { seq: 503, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:34Z', payload: { step: 1, delta: 'Hello' } },
+          { seq: 504, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 2, delta: 'Hello\n\nWorld' } },
+          { seq: 505, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:36Z', payload: { step: 2, status: 'running' } },
           { seq: 534, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:39:46Z', payload: { approval_id: 'AP2', text: 'continue?' } },
         );
       }
+    }
+    if (full && steered && !finished) {
+      events.push(
+        { seq: 537, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'state_sync', created_at: '2026-12-16T16:42:22Z', payload: { state: 'steered', text: 'steer note' } },
+      );
     }
     if (full && reapproved && !finished) {
       u2.status = 'need_decision';
@@ -464,7 +470,7 @@ async function runVariant(label, staticDir) {
           seq,
           arg === 'step'
             ? { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:32Z', payload: { step: 1, status: 'running' } }
-            : { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, delta: 'thinking' } },
+            : { seq, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, delta: 'Hello' } },
         );
       } else if (type === 'live_decision') {
         if (sendLive(534, {
@@ -477,13 +483,12 @@ async function runVariant(label, staticDir) {
           u2LiveDecisionSeen = true;
         }
       } else if (type === 'live_steer_u2') {
-        if (532 > session.lastSeq) {
-          feed.appendUserMessage('steer note', 'U2', { isSteer: true, specialist: 'main', sessionId: 'S_main' });
-          feed.onSteerEcho('U2', 'main', 'S_main', 'steer note', {});
-          const v = feed.turns.get('U2');
-          if (v) feed.placeTurn(v, 532);
-          u2Steered = true;
-        }
+        // User sends an optimistic steer; the live echo is missed (offline), so
+        // view.lastSeq stays behind 532 until a snapshot backfills it.
+        feed.appendUserMessage('steer note', 'U2', { isSteer: true, specialist: 'main', sessionId: 'S_main' });
+        u2Steered = true;
+        u2ApprovalExpected = false;
+        serverHeadSeq = Math.max(serverHeadSeq, 537);
       } else if (type === 'decide_u2') {
         if (sendLive(535, {
           seq: 535, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main',
@@ -535,7 +540,7 @@ async function runVariant(label, staticDir) {
             : threadData(f.full, {
               finished: f.finished, forked: f.forked,
               reapproved: f.reapproved, resumed: f.resumed,
-              headSeq: serverHeadSeq,
+              steered: u2Steered, headSeq: serverHeadSeq,
             });
           if (!isB && !f.full && d1SettledLive) {
             d.latest_seq = Math.max(d.latest_seq, 520);
@@ -560,7 +565,7 @@ async function runVariant(label, staticDir) {
               uInHistory = true;
               if (f.reapproved) reapproveServed = true;
               if (f.resumed) resumeServed = true;
-              u2ApprovalExpected = !f.finished && !f.resumed && !u2DecidedLive;
+              u2ApprovalExpected = !f.finished && !f.resumed && !u2DecidedLive && !u2Steered;
               if (f.finished) {
                 uTerminalServed = true;
                 u2ClearedServed = true;
@@ -579,13 +584,9 @@ async function runVariant(label, staticDir) {
           const onA = nav.curThread === 'web:A';
           const uBefore = feed.turns.get('U');
           const u2Before = feed.turns.get('U2');
-          const uWasShell = Boolean(
-            uBefore && !uBefore.userInputs.some((i) => !i.isSteer),
-          );
-          const u2WasShell = Boolean(
-            u2Before && !u2Before.userInputs.some((i) => !i.isSteer),
-          );
-          const d = threadData(true, { finished: serverFinished, forked: false, headSeq: serverHeadSeq });
+          const uWasShell = !uBefore || !uBefore.userInputs.some((i) => !i.isSteer);
+          const u2WasShell = !u2Before || !u2Before.userInputs.some((i) => !i.isSteer);
+          const d = threadData(true, { finished: serverFinished, forked: false, steered: u2Steered, headSeq: serverHeadSeq });
           serverHeadSeq = Math.max(serverHeadSeq, d.latest_seq);
           const staleD1 = { ...d.turns.find((t) => t.task_id === 'D1'), status: 'running', report_status: '', last_seq: 35 };
           const u2Earlier = serverFinished
@@ -608,6 +609,7 @@ async function runVariant(label, staticDir) {
             }
             if (serverFinished && u2WasShell) {
               u2ApprovalExpected = false;
+              u2ClearedServed = true;
             }
           }
         } else if (arg === 'agents') {
@@ -833,10 +835,10 @@ async function runVariant(label, staticDir) {
       if (feed.domReady && feed.scroller.pinned) acts.push(['read']);
       if (esLive) acts.push(['sse_error']);
       if (onA && esLive && !pendH) {
-        if (!uTerminalServed) acts.push(['live_u', 'delta'], ['live_u', 'step']);
-        if (!u2ClearedServed && !u2DecidedLive) {
+        if (!serverFinished && !uTerminalServed) acts.push(['live_u', 'delta'], ['live_u', 'step']);
+        if (!serverFinished && !u2ClearedServed && !u2DecidedLive && !u2Steered) {
           acts.push(['live_decision']);
-          if (!uInHistory && !u2Steered && feed.scroller.pinned) acts.push(['live_steer_u2']);
+          if (!uInHistory && feed.scroller.pinned) acts.push(['live_steer_u2']);
         }
       }
       if (
@@ -1367,6 +1369,13 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
         "        || (this.historicalOnly && snapSeq > 0 && (view.lastSeq || 0) > snapSeq)\n",
         "",
     )
+    # Mutant Z6: live SSE events behind view.lastSeq (after loadEarlier) re-apply.
+    mut_z6 = _copy_static(tmp_path / "mut_z6")
+    _replace_once(
+        mut_z6 / "turns.js",
+        "        && liveSeq < (existing.lastSeq || 0)\n",
+        "        && false\n",
+    )
 
     results = _run_real_bfs(
         [
@@ -1376,6 +1385,7 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
             ("mutant_Z3_no_cross_step_delta_dedup", mut_z3.as_uri()),
             ("mutant_Z4_no_optimistic_steer_claim", mut_z4.as_uri()),
             ("mutant_Z5_loadTurns_ignores_view_watermark", mut_z5.as_uri()),
+            ("mutant_Z6_live_event_behind_view_cursor", mut_z6.as_uri()),
         ]
     )
     by_label = {r["label"]: r for r in results}
@@ -1404,6 +1414,10 @@ def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> Non
             (
                 "mutant_Z5_loadTurns_ignores_view_watermark",
                 ("I21_waiting_and_active_overlap", "I14_approval_resurrected_after_decide"),
+            ),
+            (
+                "mutant_Z6_live_event_behind_view_cursor",
+                ("I20_idempotent_replay",),
             ),
         ),
     )

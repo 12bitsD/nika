@@ -1185,6 +1185,10 @@ export class FeedView {
       !TERMINAL.has(turn.status)
       && (
         viewTurns.some((t) => this.hasLocalDecision(view, t.task_id))
+        || (
+          turn.status === 'need_decision'
+          && viewTurns.some((t) => this.activeTasks.has(t.task_id))
+        )
         || (ACTIVE_STATUSES.has(turn.status) && this.isStaleSnapshotTurn(turn))
       )
     ) {
@@ -1834,9 +1838,12 @@ export class FeedView {
           existing.settledAt =
             turn.completed_at || turn.updated_at || existing.settledAt || '';
         }
+        const snapSeq = Number(turn.last_seq) || 0;
         if (
           turn.status === 'need_decision'
           && !this.hasLocalDecision(existing, turn.task_id)
+          && !this.activeTasks.has(turn.task_id)
+          && !(this.historicalOnly && snapSeq > 0 && (existing.lastSeq || 0) > snapSeq)
         ) {
           this.advancePhase(turn.task_id, 'approval', {
             specialist: turn.specialist,
@@ -2061,7 +2068,10 @@ export class FeedView {
         !view
         || view.terminal
         || (this.historicalOnly && snapSeq > 0 && (view.lastSeq || 0) > snapSeq)
-        || (turn.status === 'need_decision' && this.hasLocalDecision(view, turn.task_id))
+        || (
+          turn.status === 'need_decision'
+          && (this.hasLocalDecision(view, turn.task_id) || this.activeTasks.has(turn.task_id))
+        )
         || (this.historicalOnly && this.isStaleSnapshotTurn(turn))
       ) {
         continue;
@@ -2233,6 +2243,8 @@ export class FeedView {
         && !existing.terminal
         && !existing.isHistorical
         && !existing.approval
+        && !this.activeTasks.has(key)
+        && existing.lastSeq !== Number.POSITIVE_INFINITY
         && !this.hasLocalDecision(existing, key);
       if (
         evSeq > 0

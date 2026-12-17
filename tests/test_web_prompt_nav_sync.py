@@ -2661,3 +2661,61 @@ process.stdout.write(JSON.stringify({
 """
     )
     assert out["text"] == "thinking"
+
+
+def test_optimistic_steer_does_not_resurrect_approval_on_stale_backfill() -> None:
+    """User steers while an approval is pending (clears approval, marks turn
+    active, sets lastSeq=Infinity). A background /history snapshot taken before
+    the steer reached the server still carries need_decision@534; replay must
+    not resurrect the approval bar."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+es.onmessage({
+  data: JSON.stringify({
+    seq: 534, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main',
+    session_id: 'sess_main_1', specialist: 'main',
+    payload: { approval_id: 'AP1', text: 'continue?' },
+  }),
+});
+await settle();
+const apView = () => [...new Set(w.feed.turns.values())].find((v) => v.approval);
+const ownerView = apView();
+const hadApproval = Boolean(ownerView);
+w.feed.appendUserMessage('steer note', 'task_ingress_main', {
+  isSteer: true, specialist: 'main',
+});
+const clearedBySteer = !apView();
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[1].resolve({
+  ...HIST,
+  latest_seq: 534,
+  turns: [{ ...HIST.turns[0], status: 'need_decision', last_seq: 534 }],
+  events: [
+    { seq: 534, thread_key: TK, kind: 'need_decision', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { approval_id: 'AP1', text: 'continue?' } },
+  ],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  hadApproval,
+  clearedBySteer,
+  resurrected: Boolean(apView()),
+}));
+"""
+    )
+    assert out["hadApproval"] is True
+    assert out["clearedBySteer"] is True
+    assert out["resurrected"] is False
