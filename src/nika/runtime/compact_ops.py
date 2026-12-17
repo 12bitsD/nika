@@ -69,13 +69,13 @@ COMPACT_ERROR_TEXT: dict[str, str] = {
     "interrupted_turn": "上次执行意外中断，请先续跑或发一条消息恢复后再整理",
     "unresolved_tools": "有未完成的工具调用，请先续跑恢复后再整理",
     "context_too_small": "上下文还很短，无需整理",
-    "compact_in_progress": "正在整理上下文，请稍候",
+    "maintenance_in_progress": "正在整理或清空上下文，请稍候",
     "not_shrinking": "整理失败：摘要为空或未能缩短上下文，已保留原文",
     "provider_error": "整理失败：模型调用出错，已保留原文",
     "concurrent_update": "会话已有新进展，已取消本次整理",
 }
 
-_COMPACT_LOCKS: dict[str, asyncio.Lock] = {}
+_MAINTENANCE_LOCKS: dict[str, asyncio.Lock] = {}
 _COMPACT_CANCELS: dict[str, asyncio.Event] = {}
 _SUBSTANTIVE_TYPES = frozenset(
     {
@@ -144,9 +144,21 @@ async def _never_steer() -> bool:
     return False
 
 
-def compact_lock_for(session_id: str) -> asyncio.Lock | None:
-    """Return the active per-session compaction lock, if one exists."""
-    return _COMPACT_LOCKS.get(session_id)
+def maintenance_lock_for(session_id: str) -> asyncio.Lock:
+    """Resident per-session lock shared by /compact, /clear, and turn startup.
+
+    One small lock per resident session (~64B), never evicted so no waiter can
+    ever be stranded on an orphaned lock object.
+    """
+    return _MAINTENANCE_LOCKS.setdefault(session_id, asyncio.Lock())
+
+
+async def wait_maintenance_idle(session_id: str) -> None:
+    """Wait for any in-flight /compact or /clear on session_id to finish."""
+    lock = maintenance_lock_for(session_id)
+    if lock.locked():
+        async with lock:
+            pass
 
 
 def cancel_compact_for_session(session_id: str) -> bool:
@@ -520,12 +532,10 @@ async def compact_for_action(
     if agent_task is None or not agent_task.session_id:
         return _fail("empty_session", specialist=role)
     sid = agent_task.session_id
-    existing = _COMPACT_LOCKS.get(sid)
-    if existing is not None and existing.locked():
-        return _fail("compact_in_progress", specialist=role)
-    lock = asyncio.Lock()
+    lock = maintenance_lock_for(sid)
+    if lock.locked():
+        return _fail("maintenance_in_progress", specialist=role)
     cancel_ev = asyncio.Event()
-    _COMPACT_LOCKS[sid] = lock
     _COMPACT_CANCELS[sid] = cancel_ev
     await lock.acquire()
     try:
@@ -534,7 +544,5 @@ async def compact_for_action(
         )
     finally:
         lock.release()
-        if _COMPACT_LOCKS.get(sid) is lock:
-            _COMPACT_LOCKS.pop(sid, None)
         if _COMPACT_CANCELS.get(sid) is cancel_ev:
             _COMPACT_CANCELS.pop(sid, None)

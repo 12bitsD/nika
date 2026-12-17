@@ -205,16 +205,6 @@ class SkillsConfig:
 
 
 @dataclass(frozen=True)
-class SkillRoutingConfig:
-    """Opt-in scene/workspace Skill routing and lightweight recommendations."""
-
-    enabled: bool = False
-    max_stable_skills: int = 10
-    max_recommendations: int = 3
-    inherit_on_dispatch: bool = True
-
-
-@dataclass(frozen=True)
 class WorkspaceConfig:
     roots: tuple[Path, ...] = ()
     scratch_root: Path = Path("~/.nika/scratch")
@@ -258,9 +248,6 @@ class NikaConfig:
     budget: BudgetConfig = field(default_factory=BudgetConfig)
     dreaming: DreamingConfig = field(default_factory=DreamingConfig)
     skills: SkillsConfig = field(default_factory=SkillsConfig)
-    skill_routing: SkillRoutingConfig = field(
-        default_factory=SkillRoutingConfig
-    )
     wikis: Mapping[str, WikiRepoConfig] = field(default_factory=dict)
     workspace: WorkspaceConfig = field(default_factory=WorkspaceConfig)
     specialists: Mapping[str, SpecialistRouteConfig] = field(
@@ -620,22 +607,6 @@ def _parse_skills(raw: Mapping[str, Any]) -> SkillsConfig:
     )
 
 
-def _parse_skill_routing(raw: Mapping[str, Any]) -> SkillRoutingConfig:
-    d = SkillRoutingConfig()
-    return SkillRoutingConfig(
-        enabled=bool(raw.get("enabled", d.enabled)),
-        max_stable_skills=max(
-            1, int(raw.get("max_stable_skills", d.max_stable_skills))
-        ),
-        max_recommendations=max(
-            0, int(raw.get("max_recommendations", d.max_recommendations))
-        ),
-        inherit_on_dispatch=bool(
-            raw.get("inherit_on_dispatch", d.inherit_on_dispatch)
-        ),
-    )
-
-
 def _parse_dreaming(raw: Mapping[str, Any]) -> DreamingConfig:
     d = DreamingConfig()
     return DreamingConfig(
@@ -773,7 +744,6 @@ def load_nika_config(path: Path | None = None) -> NikaConfig:
         ),
         dreaming=_parse_dreaming(_section(raw, "dreaming")),
         skills=_parse_skills(_section(raw, "skills")),
-        skill_routing=_parse_skill_routing(_section(raw, "skill_routing")),
         wikis=_parse_wikis(_section(raw, "wiki")),
         workspace=_parse_workspace(
             _section(raw, "workspace"), runtime.home_dir

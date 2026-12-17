@@ -491,21 +491,14 @@ async def test_kv_cache_prefix_freeze_and_role_isolation(
         )
         await sched.drain()
         assert len(provider.system_hashes) == 1
-        global_sp = (
-            (REPO_ROOT / "specialists" / "SYSTEM.md")
-            .read_text(encoding="utf-8")
-            .strip()
-        )
         main_agents = (
             (REPO_ROOT / "specialists" / "main" / "AGENTS.md")
             .read_text(encoding="utf-8")
             .strip()
         )
-        assert global_sp
-        assert main_agents
-        assert provider.system_texts[0].startswith(
-            f"{global_sp}\n\n{main_agents}"
-        )
+        main_pack_sp = packs[SpecialistId.MAIN].loop_config.system_prompt
+        assert main_pack_sp and "{{" not in main_pack_sp
+        assert provider.system_texts[0].startswith(main_pack_sp)
         assert "Main Role v1" not in provider.system_texts[0]
         assert "# Memory v1" in provider.system_texts[0]
         assert (
@@ -1512,9 +1505,7 @@ async def test_extension_hooks_live_chmod_veto_fail_open_and_dynamic_tools(
         ),
         lambda _a, _c: Completed("RAN_DANGER"),
     )
-    extension_engine = FilesystemExtensionEngine(
-        ext, timeout_seconds=2.0
-    )
+    extension_engine = FilesystemExtensionEngine(ext, timeout_seconds=2.0)
     extension_engine.bind_runtime(runtime)
     reg = extension_engine.register_dynamic_tools(runtime)
     assert reg == ["hello_extension"]
@@ -1889,7 +1880,9 @@ def test_workspace_grep_skips_files_over_two_mib(tmp_path: Path) -> None:
     oversized = tmp_path / "oversized.txt"
     oversized.write_bytes(b"x" * (2 * 1024 * 1024) + b"needle")
     result = workspace_module._run_grep_sync(tmp_path, "needle")
-    assert result.content == "No matches for pattern: needle"
+    assert result.content.startswith("No matches for pattern: needle")
+    assert "oversized.txt" in result.content
+    assert "skipped_large_files" in result.content
 
 
 def test_workspace_grep_stops_reading_after_sixty_hits(
@@ -1904,14 +1897,16 @@ def test_workspace_grep_stops_reading_after_sixty_hits(
 
     def _spy_grep(
         file_path: Path, rx: re.Pattern[str], *args: Any
-    ) -> list[str]:
+    ) -> list[Any]:
         scanned.append(file_path.name)
         return original(file_path, rx, *args)
 
     monkeypatch.setattr(workspace_module, "_grep_single_file", _spy_grep)
-    result = workspace_module._run_grep_sync(tmp_path, "needle")
+    result = workspace_module._run_grep_sync(tmp_path, "needle", limit=60)
     assert scanned == ["a.txt"]
-    assert len(result.content.splitlines()) == 60
+    hit_lines = [ln for ln in result.content.splitlines() if ":L" in ln]
+    assert len(hit_lines) == 60
+    assert "next_offset=60" in result.content
 
 
 async def test_workspace_bash_avoids_unbounded_communicate(
@@ -1935,7 +1930,10 @@ async def test_workspace_bash_avoids_unbounded_communicate(
     )
     assert isinstance(result, Completed)
     assert not result.is_error
-    assert len(result.content) == 64000
+    assert "truncated" not in result.content
+    assert "x" * 70000 in result.content
+    assert "e" * 70000 in result.content
+    assert len(result.content) > 140_000
 
 
 async def test_workspace_bash_kills_process_group_on_outer_cancellation(
@@ -2135,7 +2133,7 @@ def test_workspace_grep_skips_file_read_errors(
 
     def _skip_bad_read(
         file_path: Path, rx: re.Pattern[str], *args: Any
-    ) -> list[str]:
+    ) -> list[Any]:
         if file_path == bad:
             raise OSError("simulated unreadable file")
         return original(file_path, rx, *args)
@@ -2257,9 +2255,7 @@ async def test_outermost_runtime_rejects_duplicate_tool_names() -> None:
         parent.wrap_outermost(
             inner,
             _routing_identity(),
-            managed_runtimes=(
-                cast(Any, _ManagedRuntimeDouble("duplicate")),
-            ),
+            managed_runtimes=(cast(Any, _ManagedRuntimeDouble("duplicate")),),
         )
 
 
@@ -2387,9 +2383,7 @@ async def test_consult_scoped_runtime_blocks_refined_mutations_and_catalog(
         )
         return replace(spec, effect=effect)
 
-    runtime.register(
-        _tool_spec("dynamic"), _handler, refiner=_refine_dynamic
-    )
+    runtime.register(_tool_spec("dynamic"), _handler, refiner=_refine_dynamic)
     runtime.register(
         _tool_spec("custom_extension_write", ToolEffect.NON_IDEMPOTENT),
         _write_handler,
@@ -2464,8 +2458,9 @@ async def test_lark_document_mutations_require_read_back_before_writing(
     assert calls == []
 
 
-async def test_lark_read_back_mismatch_is_uncertain_after_successful_write(
-) -> None:
+async def test_lark_read_back_mismatch_is_uncertain_after_successful_write() -> (
+    None
+):
     calls: list[tuple[str, ...]] = []
 
     async def _runner(args: Sequence[str]) -> CliResult:
@@ -2491,8 +2486,9 @@ async def test_lark_read_back_mismatch_is_uncertain_after_successful_write(
     assert len(calls) == 2
 
 
-async def test_lark_read_back_exception_is_uncertain_after_successful_write(
-) -> None:
+async def test_lark_read_back_exception_is_uncertain_after_successful_write() -> (
+    None
+):
 
     async def _runner(args: Sequence[str]) -> CliResult:
         if "+update" in args:
@@ -2515,8 +2511,9 @@ async def test_lark_read_back_exception_is_uncertain_after_successful_write(
     assert "read-back timed out" in result.content
 
 
-async def test_lark_reads_and_non_document_writes_do_not_need_verification(
-) -> None:
+async def test_lark_reads_and_non_document_writes_do_not_need_verification() -> (
+    None
+):
     calls: list[tuple[str, ...]] = []
 
     async def _runner(args: Sequence[str]) -> CliResult:
@@ -2667,9 +2664,7 @@ class _FakeDlProcess:
         max_output_bytes: int,
     ) -> BoundedProcessResult:
         del cancel, max_output_bytes
-        self.calls.append(
-            _RecordedDlCall(tuple(argv), dict(env), max_seconds)
-        )
+        self.calls.append(_RecordedDlCall(tuple(argv), dict(env), max_seconds))
         return self._responses.pop(0)
 
 
@@ -2718,9 +2713,7 @@ async def test_device_link_ls_parses_devices_and_scopes_token_env(
             "last_seen": "2026-12-01T08:00:00Z",
         }
     ]
-    fake = _FakeDlProcess(
-        [BoundedProcessResult(0, json.dumps(devices), "")]
-    )
+    fake = _FakeDlProcess([BoundedProcessResult(0, json.dumps(devices), "")])
     runtime = NikaToolRuntime()
     register_device_link_tools(runtime, _dl_runner(fake, tmp_path))
 
@@ -2955,15 +2948,17 @@ async def test_device_transfer_cp_and_lifecycle(tmp_path: Path) -> None:
         "node-b:/srv/out",
     )
     assert fake.calls[2].argv[1:] == (
-        "transfer", "status", *ctrl, "--json", "t2"
+        "transfer",
+        "status",
+        *ctrl,
+        "--json",
+        "t2",
     )
     assert fake.calls[3].argv[1:] == ("transfer", "cancel", *ctrl, "t2")
 
 
 async def test_bash_remote_sync_waits_for_full_timeout(tmp_path: Path) -> None:
-    fake = _FakeDlProcess(
-        [BoundedProcessResult(0, "Linux dev-pod\n", "")]
-    )
+    fake = _FakeDlProcess([BoundedProcessResult(0, "Linux dev-pod\n", "")])
     runtime = NikaToolRuntime()
     register_workspace_tools(
         runtime,

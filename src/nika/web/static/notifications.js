@@ -447,6 +447,10 @@ export class NotificationController {
     this.lastFocusInteractionAt = 0;
     this.appliedTitle = '';
     this.appliedFavicon = '';
+    this.defaultFavicon = (
+      this.doc.querySelector?.('link[rel="icon"]')?.getAttribute?.('href')
+      || DEFAULT_FAVICON
+    );
     this.epoch = 0;
     this.enabled = this.readEnabled();
   }
@@ -696,8 +700,10 @@ export class NotificationController {
     const epoch = ++this.epoch;
     this.lockRole = 'LEADER';
     const stored = this.readStoredSeq();
-    const warm = this.cursor > 0 || this.isWarmTakeover();
-    const startCursor = warm
+    // Only replay on a recent leader handoff (<15s). After sleep or a cold
+    // start, activity_snapshot already resyncs all open tasks; replaying a
+    // stale cursor forces the server to scan millions of step events.
+    const startCursor = this.isWarmTakeover()
       ? advanceLeaderCursor(this.cursor, stored)
       : 0;
     this.cursor = advanceLeaderCursor(this.cursor, stored);
@@ -865,7 +871,7 @@ export class NotificationController {
     const notice = new this.win.Notification(copy.title, {
       body: copy.body,
       tag,
-      icon: DEFAULT_FAVICON,
+      icon: this.defaultFavicon || DEFAULT_FAVICON,
     });
     notice.onclick = () => {
       this.win.focus?.();
@@ -887,11 +893,14 @@ export class NotificationController {
       this.doc.title = badge.title;
       this.appliedTitle = badge.title;
     }
-    if (this.appliedFavicon !== badge.favicon) {
+    const nextFavicon = badge.kind === 'idle'
+      ? (this.defaultFavicon || DEFAULT_FAVICON)
+      : badge.favicon;
+    if (this.appliedFavicon !== nextFavicon) {
       const link = this.doc.querySelector?.('link[rel="icon"]');
       if (link) {
-        link.setAttribute('href', badge.favicon);
-        this.appliedFavicon = badge.favicon;
+        link.setAttribute('href', nextFavicon);
+        this.appliedFavicon = nextFavicon;
       }
     }
   }

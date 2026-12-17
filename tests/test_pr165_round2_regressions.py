@@ -99,7 +99,7 @@ async def test_r2_1_purged_thread_blocks_projection_reads_and_backfills(
             )
         )
         assert rebuilt == (0, 0) or rebuilt[1] == 0
-        _, win = await ledger.read_snapshot_locked(
+        _, win = await ledger.read_snapshot(
             lambda conn, _a: read_projected_window_sync(conn, tk, turn_limit=40)
         )
         assert win.pending == []
@@ -169,7 +169,7 @@ async def test_r2_3_metadata_only_updates_do_not_bump_rev_or_duplicate_replace_e
     try:
         tasks = [await _seed(ledger, tk, f"q{i}", i) for i in range(3)]
         await ledger.drain_projection_tasks()
-        _, snap = await ledger.read_snapshot_locked(
+        _, snap = await ledger.read_snapshot(
             lambda conn, _a: (
                 read_task_rev_sync(conn, tk),
                 int(

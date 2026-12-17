@@ -15,7 +15,7 @@ from types import ModuleType
 from typing import Any
 
 import httpx
-import jsonschema  # type: ignore[import-untyped]
+import jsonschema
 import pytest
 from nextloop import (
     CandidateRequest,

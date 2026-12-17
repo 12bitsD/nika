@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS delivery_outbox (
     alert_reason        TEXT NOT NULL DEFAULT '',
     status              TEXT NOT NULL DEFAULT 'pending' CHECK (
                         status IN (
-                            'pending', 'sent', 'acked', 'superseded'
+                            'pending', 'sent', 'acked', 'superseded', 'failed'
                         )),
     claimed_at          TEXT NOT NULL DEFAULT '',
     attempts            INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +204,9 @@ _TASKS_TABLE_BODY = """(
     stop_reason     TEXT NOT NULL DEFAULT '',
     granted_approval_scope TEXT NOT NULL DEFAULT '',
     waiting_approval_json TEXT NOT NULL DEFAULT '',
+    wake_retries   INTEGER NOT NULL DEFAULT 0,
+    workspace       TEXT NOT NULL DEFAULT '',
+    device          TEXT NOT NULL DEFAULT 'local',
     rev INTEGER NOT NULL DEFAULT 0
 )"""
 
@@ -766,8 +769,12 @@ THREAD_EPOCH_ROTATE_EXPR = (
 )
 
 
-def migrate_v20(conn: sqlite3.Connection) -> None:
-    """Persist versioned thread epochs, task revisions, and turn projections."""
+def migrate_v22(conn: sqlite3.Connection) -> None:
+    """Persist versioned thread epochs, task revisions, and turn projections.
+
+    Idempotent across v19, draft v20/v21, and main v21 layouts.
+    """
+    migrate_v21(conn)
     thread_cols = {
         str(row["name"]) for row in conn.execute("PRAGMA table_info(threads)")
     }
@@ -791,13 +798,6 @@ def migrate_v20(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0"
         )
-    # turn_projections, watermarks, indexes, and triggers are created by
-    # SCHEMA_SQL right after legacy column migrations.
-
-
-def migrate_v21(conn: sqlite3.Connection) -> None:
-    """Upgrade early draft v20 databases lacking tasks.rev / versioned epochs."""
-    migrate_v20(conn)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS thread_task_watermarks (\n"
         "    thread_key TEXT PRIMARY KEY,\n"
@@ -813,6 +813,91 @@ def migrate_v21(conn: sqlite3.Connection) -> None:
         "UPDATE tasks SET rev = COALESCE((SELECT w.rev FROM thread_task_watermarks w "
         "WHERE w.thread_key = tasks.thread_key), 1) WHERE rev = 0"
     )
+
+def _copy_orphan_outbox_v20(conn: sqlite3.Connection) -> None:
+    """Recover rows from delivery_outbox_v19 left by an interrupted copy."""
+    cols = [
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(delivery_outbox)")
+    ]
+    col_list = ", ".join(cols)
+    conn.execute(
+        f"INSERT OR IGNORE INTO delivery_outbox ({col_list}) "
+        f"SELECT {col_list} FROM delivery_outbox_v19"
+    )
+    conn.execute("DROP TABLE delivery_outbox_v19")
+
+
+def migrate_v20(conn: sqlite3.Connection) -> None:
+    """Add tasks.wake_retries and widen delivery_outbox.status CHECK."""
+    cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")
+    }
+    if cols and "wake_retries" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN wake_retries "
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'delivery_outbox'"
+    ).fetchone()
+    orphan = conn.execute(
+        "SELECT 1 FROM sqlite_master "
+        "WHERE type = 'table' AND name = 'delivery_outbox_v19'"
+    ).fetchone()
+    if row is None or "'failed'" in str(row[0]):
+        if orphan is not None and row is not None:
+            _copy_orphan_outbox_v20(conn)
+        return
+    for idx in (
+        "idx_delivery_outbox_status",
+        "idx_delivery_outbox_task",
+        "idx_delivery_outbox_gc",
+    ):
+        conn.execute(f"DROP INDEX IF EXISTS {idx}")
+    conn.execute(
+        "ALTER TABLE delivery_outbox RENAME TO delivery_outbox_v19"
+    )
+    for stmt in _OUTBOX_TABLE_SQL.split(";"):
+        if stmt.strip():
+            conn.execute(stmt)
+    _copy_orphan_outbox_v20(conn)
+
+
+def migrate_v21(conn: sqlite3.Connection) -> None:
+    """Persist per-task routes and ensure threads.device exists."""
+    th_cols = {
+        str(r["name"]) for r in conn.execute("PRAGMA table_info(threads)")
+    }
+    if th_cols:
+        if "workspace" not in th_cols:
+            conn.execute("ALTER TABLE threads ADD COLUMN workspace TEXT")
+        if "device" not in th_cols:
+            conn.execute(
+                "ALTER TABLE threads ADD COLUMN device "
+                "TEXT NOT NULL DEFAULT 'local'"
+            )
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(tasks)")}
+    if not cols:
+        return
+    if "workspace" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN workspace TEXT NOT NULL DEFAULT ''"
+        )
+    if "device" not in cols:
+        conn.execute(
+            "ALTER TABLE tasks ADD COLUMN device TEXT NOT NULL DEFAULT 'local'"
+        )
+    conn.execute(
+        "UPDATE tasks SET "
+        "workspace = COALESCE((SELECT t.workspace FROM threads t "
+        "WHERE t.thread_key = tasks.thread_key), ''), "
+        "device = COALESCE((SELECT t.device FROM threads t "
+        "WHERE t.thread_key = tasks.thread_key), 'local')"
+
+    )
+
 
 
 
@@ -891,6 +976,8 @@ def _run_legacy_migrations(conn: sqlite3.Connection, version: int) -> None:
         migrate_v20(conn)
     if version < 21:
         migrate_v21(conn)
+    if version < 22:
+        migrate_v22(conn)
 
 
 def init_or_migrate(
@@ -952,9 +1039,22 @@ def init_or_migrate(
         migrate_v18(conn)
     if version < 19:
         migrate_v19(conn)
-    if version < 20:
-        migrate_v20(conn)
-    if version < 21:
-        migrate_v21(conn)
-    if version < schema_version:
-        conn.execute(f"PRAGMA user_version = {schema_version}")
+    owns_tx = not conn.in_transaction
+    if owns_tx:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        if version < 20:
+            migrate_v20(conn)
+        if version < 21:
+            migrate_v21(conn)
+        if version < 22:
+            migrate_v22(conn)
+        if version < schema_version:
+            conn.execute(f"PRAGMA user_version = {schema_version}")
+        if owns_tx:
+            conn.execute("COMMIT")
+    except BaseException:
+        if owns_tx and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
