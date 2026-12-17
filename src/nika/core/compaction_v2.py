@@ -389,25 +389,36 @@ class _HandleScanner:
         is_error: bool = False,
     ) -> None:
         name, args = self.call_names.get(call_id, (fallback_name, {}))
-        for regex in _ASYNC_TASK_OPEN_RES:
-            for m in regex.finditer(text):
-                self.open_tasks[m.group(1)] = seq
-        self.scan_close_markers(text)
+        if name == "message_peer":
+            for regex in _ASYNC_TASK_OPEN_RES:
+                for m in regex.finditer(text):
+                    self.open_tasks[m.group(1)] = seq
+            self.scan_close_markers(text)
 
-        job_matches = [m.group(1) for m in _JOB_OPEN_RE.finditer(text)]
-        if not job_matches:
-            job_matches = [m.group(1) for m in _JOB_JSON_RE.finditer(text)]
         if name == "job_ctl":
             jid = str(args.get("job_id") or "").strip()
             action = str(args.get("action") or "").strip()
-            failed = is_error or "not found" in text.lower()
-            if jid and action == "kill" and not failed:
+            if jid and action == "kill" and not is_error:
                 self.closed_jobs.add(jid)
-            elif jid and action in ("status", "logs"):
+            elif jid and action == "status":
                 parsed = _parse_json_args(text)
                 status = str(parsed.get("status") or "").lower()
-                if failed or status in _TERMINAL_JOB_STATUSES:
+                err = str(parsed.get("error") or "").lower()
+                missing = "not found" in err or (
+                    not parsed
+                    and len(text.strip()) < 160
+                    and "not found" in text.lower()
+                )
+                if is_error or missing or status in _TERMINAL_JOB_STATUSES:
                     self.closed_jobs.add(jid)
+            elif jid and action == "logs":
+                parsed = _parse_json_args(text)
+                status = str(parsed.get("status") or "").lower()
+                if status in _TERMINAL_JOB_STATUSES:
+                    self.closed_jobs.add(jid)
+        job_matches = [m.group(1) for m in _JOB_OPEN_RE.finditer(text)]
+        if not job_matches:
+            job_matches = [m.group(1) for m in _JOB_JSON_RE.finditer(text)]
         elif name == "bash":
             detached = args.get("detach") is True or (
                 str(args.get("detach") or "").strip().lower() == "true"
@@ -469,24 +480,29 @@ _HANDLE_OPEN_LINE_RE = re.compile(
 )
 
 
-def _open_handles_section(summary: str) -> str:
-    lines = summary.splitlines()
-    sec_start: int | None = None
-    sec_end = len(lines)
-    for i, ln in enumerate(lines):
-        if (
-            re.match(r"^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:[-*]\s*)?3[.、)]\s*\S", ln)
-            or "活跃外部句柄" in ln
-        ) and sec_start is None:
-            sec_start = i
-        elif sec_start is not None and re.match(
-            r"^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:[-*]\s*)?4[.、)]\s*\S", ln
-        ):
-            sec_end = i
-            break
-    if sec_start is not None:
-        return "\n".join(lines[sec_start:sec_end])
-    return "\n".join(ln for ln in lines if _HANDLE_OPEN_LINE_RE.search(ln))
+_CLAUSE_BOUNDARY_RE = re.compile(r"[；;。\n（）()]")
+_PROGRESS_SECTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:[-*]\s*)?2[.、)]\s*\S"
+)
+_NUMBERED_SECTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:[-*]\s*)?[1345][.、)]\s*\S"
+)
+_FUTURE_COND_PREFIX_RE = re.compile(r"(?:^|[\s:：*\-，,])(?:待|等|如果|若)\s*$")
+
+
+def _handle_clause_is_open(clause: str, before_id: str, *, in_progress: bool) -> bool:
+    has_open = bool(_HANDLE_OPEN_OVERRIDE_RE.search(clause))
+    has_close = bool(
+        _HANDLE_CLOSED_WORD_RE.search(clause)
+        or "已完成" in clause
+        or "已合并" in clause
+        or "已合入" in clause
+    )
+    if in_progress:
+        return has_open and not has_close
+    if has_open:
+        return True
+    return not (has_close and not _FUTURE_COND_PREFIX_RE.search(before_id))
 
 
 def _seed_handles_from_compaction(
@@ -509,23 +525,43 @@ def _seed_handles_from_compaction(
                 if isinstance(jid, str) and jid:
                     scanner.open_jobs.setdefault(jid, seq)
     if not seeded and summary:
-        section = _open_handles_section(summary)
-        line_starts = [0]
-        for idx, ch in enumerate(section):
-            if ch == "\n":
-                line_starts.append(idx + 1)
+        in_progress = False
+        spans: list[tuple[int, bool]] = []
+        pos = 0
+        for ln in summary.splitlines(keepends=True):
+            if _PROGRESS_SECTION_RE.match(ln):
+                in_progress = True
+            elif _NUMBERED_SECTION_RE.match(ln):
+                in_progress = False
+            spans.append((pos, in_progress))
+            pos += len(ln)
+
+        def _is_progress_at(offset: int) -> bool:
+            flag = False
+            for start_off, flag in spans:
+                if start_off > offset:
+                    break
+                in_prog = flag
+            return in_prog
+
         for regex, target in (
             (_HANDLE_CARRY_TASK_RE, scanner.open_tasks),
             (_HANDLE_CARRY_JOB_RE, scanner.open_jobs),
         ):
-            for m in regex.finditer(section):
-                lo = max(pos for pos in line_starts if pos <= m.start())
-                nl = section.find("\n", m.end())
-                hi = len(section) if nl < 0 else nl
-                window = section[max(lo, m.start() - 32) : min(hi, m.end() + 32)]
-                if _HANDLE_OPEN_OVERRIDE_RE.search(
-                    window
-                ) or not _HANDLE_CLOSED_WORD_RE.search(window):
+            for m in regex.finditer(summary):
+                c_lo = m.start()
+                while c_lo > 0 and not _CLAUSE_BOUNDARY_RE.match(summary[c_lo - 1]):
+                    c_lo -= 1
+                c_hi = m.end()
+                while c_hi < len(summary) and not _CLAUSE_BOUNDARY_RE.match(
+                    summary[c_hi]
+                ):
+                    c_hi += 1
+                clause = summary[c_lo:c_hi]
+                before_id = summary[c_lo : m.start()]
+                if _handle_clause_is_open(
+                    clause, before_id, in_progress=_is_progress_at(m.start())
+                ):
                     target.setdefault(m.group(0), seq)
 
 

@@ -846,7 +846,7 @@ async def test_auto_compaction_agent_loop_uses_v2_index_gate_retry_and_no_tools(
                     tool_calls=(
                         ToolCall(
                             call_id="call_disp",
-                            name="dispatch_stub",
+                            name="message_peer",
                             arguments="{}",
                             operation_id="op_disp",
                         ),
@@ -866,7 +866,7 @@ async def test_auto_compaction_agent_loop_uses_v2_index_gate_retry_and_no_tools(
     tools = ToolRegistry()
     tools.register(
         ToolSpec(
-            "dispatch_stub",
+            "message_peer",
             "dispatch stub",
             {"type": "object", "properties": {}},
             mode=ToolExecutionMode.PARALLEL,
@@ -1686,3 +1686,63 @@ def test_foreground_job_id_mentions_do_not_open_phantom_jobs() -> None:
         ),
     ]
     assert extract_handles_from_messages(msgs).job_ids == ()
+
+
+
+def test_handle_scanner_ignores_read_grep_and_logs_noise_and_clauses() -> None:
+    from nika.core.compaction_v2 import extract_handles_from_messages
+
+    tid_open = "task_0123456789abcdef0123456789abcdef"
+    tid_dead = "task_deadbeefdeadbeefdeadbeefdeadbeef"
+    msgs = [
+        # Grep of source code with receipts must NOT register phantom tasks.
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="g1", name="grep", arguments='{"pattern": "execution_receipt"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="g1",
+            name="grep",
+            content='test_x.py: "[execution_receipt: task_id=task_ffffffffffffffffffffffffffffffff | status=running_async]"',
+        ),
+        # Logs containing "404 not found" must NOT close a running job.
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="b1", name="bash", arguments='{"command": "pytest", "detach": true}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="b1",
+            name="bash",
+            content="job_id=job_running123\nstatus=running\nUse job_ctl(action='status').",
+        ),
+        Message(
+            role="assistant",
+            content="",
+            tool_calls=(ToolCall(call_id="l1", name="job_ctl", arguments='{"action": "logs", "job_id": "job_running123"}'),),
+        ),
+        Message(
+            role="tool",
+            tool_call_id="l1",
+            name="job_ctl",
+            content="HTTP 404 not found while fetching fixture",
+        ),
+    ]
+    h = extract_handles_from_messages(msgs)
+    assert h.task_ids == ()
+    assert h.job_ids == ("job_running123",)
+
+    summary = (
+        f"2. 已验证进展\n- 已完成任务 {tid_dead} 的评审。\n"
+        f"3. 活跃外部句柄与待决事项：当前无在途句柄（{tid_dead} 已回包）；等待 {tid_open} 回包\n"
+        f"4. 下一步动作\n- 待 {tid_open} 已回包后合并 PR"
+    )
+    env = Message(
+        role="user",
+        content="[Constraint ledger]\n- (none)\n\n[Task summary]\n" + summary,
+    )
+    carried = extract_handles_from_messages([env])
+    assert carried.task_ids == (tid_open,)
