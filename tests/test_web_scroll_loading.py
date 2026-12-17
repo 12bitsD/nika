@@ -450,10 +450,12 @@ def test_history_retry_backs_off_and_terminates_after_max_attempts() -> None:
     assert out["visibleBeforeRetry"] is True
     assert out["visibleAfterSettle"] is False
     assert out["events"] == [True, False]
-    assert out["delays"] == [1500, 3000, 6000, 12000, 12000]
+    assert out["delays"] == [
+        1500, 3000, 6000, 12000, 24000, 30000, 30000, 30000,
+    ]
     assert out["terminalLoadingVisible"] is False
-    assert out["remainingRetryTimers"] == 0
-    assert "已停止自动重试" in out["lastError"]
+    assert out["remainingRetryTimers"] == 1
+    assert "将持续自动重连" in out["lastError"]
 
 
 def test_loading_css_uses_shared_token_and_single_reduced_motion_block() -> None:

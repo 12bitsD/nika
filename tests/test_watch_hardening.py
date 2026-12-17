@@ -404,9 +404,8 @@ async def test_idle_poll_sql_budget_and_index_usage(tmp_path: Path) -> None:
                 prompt="daily",
                 next_run_at="2099-01-01T09:00:00Z",
             )
-        for conn in (storage.ledger._conn, storage.ledger._read_conn):
-            if conn is not None:
-                conn.set_trace_callback(statements.append)
+        for conn in (storage.ledger._conn, *storage.ledger._read_conns):
+            conn.set_trace_callback(statements.append)
         fired = await runner.poll_due(
             now=datetime(2026, 12, 11, 10, 0, tzinfo=UTC)
         )
