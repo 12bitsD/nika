@@ -41,6 +41,7 @@ export class ThreadSession {
     this.connectTimer = null;
     this.retryFailures = 0;
     this.sseRetryFailures = 0;
+    this.threadEpoch = '';
     this.transport = createTransportState();
     this._loadingCtx = null;
     this._ctx = null;
@@ -116,6 +117,7 @@ export class ThreadSession {
     this.epoch = '';
     this.retryFailures = 0;
     this.sseRetryFailures = 0;
+    this.threadEpoch = '';
     this._stepTransport(null, { type: 'open' });
     this.abortController = new AbortController();
     return this.generation;
@@ -134,8 +136,16 @@ export class ThreadSession {
     this.epoch = ep;
   }
 
+  noteThreadEpoch(threadEpoch) {
+    const te = String(threadEpoch || '');
+    if (te) {
+      this.threadEpoch = te;
+    }
+  }
+
   noteHistory(data) {
     this.noteEpoch(data?.epoch);
+    this.noteThreadEpoch(data?.thread_epoch);
     this.noteSeq(data?.latest_seq || 0);
     for (const ev of data?.events || []) {
       this.noteSeq(ev?.seq);
@@ -302,6 +312,7 @@ export class ThreadSession {
 
   _deliverRevalidated(ctx, data, requestBaseSeq = 0) {
     const prevEpoch = this.epoch;
+    const prevThreadEpoch = this.threadEpoch;
     const entry = this.cache?.getMemory?.(ctx.threadKey) || null;
     const sameEpoch = Boolean(
       entry
@@ -320,11 +331,19 @@ export class ThreadSession {
     const epochChanged = Boolean(
       data?.epoch && String(data.epoch) !== String(prevEpoch || ''),
     );
-    if (epochChanged) {
-      // DB epoch flipped while cached SSE was open on the old epoch's seq:
-      // drop the old stream and resubscribe at the fresh snapshot watermark.
+    // An external `/rewind` rotates the thread epoch without touching the DB
+    // epoch; the reset feed only renders up to the snapshot head, so the old
+    // stream must be replaced to replay whatever arrived after it.
+    const threadEpochChanged = Boolean(
+      data?.thread_epoch
+      && String(data.thread_epoch) !== String(prevThreadEpoch || ''),
+    );
+    if (epochChanged || threadEpochChanged) {
+      // Drop the old stream and resubscribe at the fresh snapshot watermark.
       this.lastSeq = 0;
-      this.epoch = '';
+      if (epochChanged) {
+        this.epoch = '';
+      }
       this.noteHistory(data);
       this.resubscribe(ctx);
     }

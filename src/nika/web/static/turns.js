@@ -2518,7 +2518,14 @@ export class FeedView {
     this.cancelCacheCatchUp();
     const isSteer = Boolean(opts?.isSteer);
     const id = taskId || 'pending:' + String(++pendingMsgSeq);
-    const spec = opts?.specialist || 'main';
+    // A steer lands in a turn that already exists: keep that turn's specialist
+    // (never re-badge a running coder turn as main, which would hide it and the
+    // steer line on every tab focused elsewhere).
+    const spec = opts?.specialist || (
+      isSteer
+        ? (this.turns.get(id)?.spec || this.hooks.activeAgent?.() || 'main')
+        : 'main'
+    );
     const view = this.ensureTurn(id, spec, opts?.sessionId);
     const resumesDecision = !isSteer || Boolean(view.approval);
     if (resumesDecision && id !== SYS_TURN && !view.terminal) {

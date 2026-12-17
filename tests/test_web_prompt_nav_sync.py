@@ -5115,6 +5115,115 @@ process.stdout.write(JSON.stringify({
     assert out["domReady"] is True
 
 
+def test_rewound_reset_resubscribes_sse_to_replay_inflight_events() -> None:
+    """R24-1: a revalidate that detects a server rewind must not drop events
+    already delivered on the old stream after the snapshot head. Resetting the
+    feed wipes them, so the session re-subscribes from the snapshot cursor and
+    the server replays the gap into the fresh feed."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: '被回退的问题', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 121, last_seq: 150,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, epoch: 'ep1', thread_epoch: 'te1', latest_seq: 150,
+  activity_seq: 150, turns: [t1], events: [],
+});
+await p0;
+await settle();
+const firstSource = w.sseSources.filter((s) => !s.closed).at(-1);
+firstSource.onopen?.();
+// In-flight SSE after the external /rewind: a post-rewind message at 601 has
+// already rendered on this page before the revalidate response lands.
+w.session.noteSeq(601);
+w.feed.applyEvent({
+  seq: 601, thread_key: TK, task_id: 'T2', session_id: 'S_main',
+  specialist: 'main', created_at: '2026-12-16T16:50:10Z',
+  kind: 'text_delta', payload: { step: 1, delta: '回退后的新消息' },
+});
+await settle();
+const t2 = {
+  task_id: 'T2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'running', prompt: '回退后的新问题', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:50:00Z', first_seq: 151, last_seq: 400,
+};
+const p1 = w.session.revalidate(
+  w.session._ctx, new AbortController().signal, '', 601,
+);
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'ep1', thread_epoch: 'te2', latest_seq: 400,
+  activity_seq: 400, turns: [t2], events: [],
+});
+await p1;
+await settle();
+const newSource = w.sseSources.filter((s) => s !== firstSource && !s.closed).at(-1);
+const replayUrl = newSource ? newSource.url : '';
+newSource?.onmessage?.({ data: JSON.stringify({
+  seq: 601, thread_key: TK, task_id: 'T2', session_id: 'S_main',
+  specialist: 'main', created_at: '2026-12-16T16:50:10Z',
+  kind: 'text_delta', payload: { step: 1, delta: '回退后的新消息' },
+}) });
+await settle();
+const view = w.feed.turns.get('T2');
+process.stdout.write(JSON.stringify({
+  hasT1: w.feed.turns.has('T1'),
+  replayUrl,
+  lastSeq: w.session.lastSeq,
+  text: view ? view.composeText() : '',
+}));
+"""
+    )
+    assert out["hasT1"] is False
+    assert "after_seq=400" in out["replayUrl"], out
+    assert out["lastSeq"] == 601, out
+    assert "回退后的新消息" in out["text"], out
+
+
+def test_steer_keeps_running_turn_specialist_visible_on_focused_tab() -> None:
+    """R24-2: steering a running coder turn while the coder tab is focused must
+    not re-badge the turn as main — that hides it (and the steer line) from the
+    feed and PromptNavigator until the server re-labels it."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const coderTurn = {
+  task_id: 'TC1', session_id: 'S_coder', specialist: 'coder', kind: 'ingress',
+  status: 'running', prompt: '实现新接口', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:39:31Z', first_seq: 100, last_seq: 120,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 120, activity_seq: 120, turns: [coderTurn],
+  agents: [{ ...HIST.agents[0], session_id: 'S_coder', task_id: 'TC1', status: 'running', specialist: 'coder' }],
+  events: [],
+});
+await p0;
+await settle();
+w.agentBar.focus = 'coder';
+w.feed.applyFilter();
+w.feed.appendUserMessage('补充：先看这个用例', 'TC1', { isSteer: true });
+await settle();
+const view = w.feed.turns.get('TC1');
+process.stdout.write(JSON.stringify({
+  spec: view ? view.spec : '',
+  visible: view ? view.root.classList.contains('hidden') === false : false,
+  inputs: view ? view.userInputs.map((i) => i.text) : [],
+  prompts: w.promptNav.items.map((e) => e.input.text),
+}));
+"""
+    )
+    assert out["spec"] == "coder"
+    assert out["visible"] is True
+    assert "补充：先看这个用例" in out["inputs"]
+    assert "补充：先看这个用例" in out["prompts"]
+
+
 def test_in_place_apply_history_preserves_reading_anchor() -> None:
     """R16-3: in-place applyHistory with preserveScroll while reading must
     capture/restore the scroll anchor (like reconcileHistory)."""
