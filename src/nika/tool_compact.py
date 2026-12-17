@@ -29,7 +29,10 @@ from nextloop import (
 
 MAX_OUTER_DESC_CHARS = 60
 AUTO_TOOL_COUNT_THRESHOLD = 30
-AUTO_SCHEMA_BYTES_THRESHOLD = 12_000
+# Recalibrated for discriminated-union oneOf schemas: the small real main
+# catalog (~13KB compact) must stay 'compact', while oversized probe catalogs
+# (15 tools x ~1KB = ~17.7KB) still switch to 'pinned_disclosure'.
+AUTO_SCHEMA_BYTES_THRESHOLD = 16_000
 DEFAULT_CORE_PINNED = frozenset({"read", "write", "edit", "grep", "bash"})
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.。!！?？])\s+|\n+")

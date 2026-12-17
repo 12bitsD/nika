@@ -480,12 +480,19 @@ export class ThreadStore {
       && Number.isFinite(evMs0)
       && evMs0 < settledMs0
     );
+    // A run-start needs its own clock (`started_at`) or a `task_started` event:
+    // a bare state_sync 'running' after a final is a stale echo, not a restart.
     const explicitRestart =
       ev?.kind === 'task_started'
-      || p.state === 'running'
-      || p.status === 'running'
-      || p.status === 'queued'
-      || p.state === 'queued';
+      || (
+        Boolean(p.started_at)
+        && (
+          p.state === 'running'
+          || p.status === 'running'
+          || p.status === 'queued'
+          || p.state === 'queued'
+        )
+      );
     if (explicitRestart && notBeforeSettle && seq && latch?.seq && seq > latch.seq) {
       return true;
     }

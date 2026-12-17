@@ -199,6 +199,7 @@ extensions_dir = "~/.nika/extensions"
 attachments_dir = "~/.nika/attachments"
 attachments_ttl_days = 14
 archive_purge_retention_days = 30
+output_events_retention_days = 14   # 仅清理非活跃会话的过期 output_events；0 关闭
 host = "127.0.0.1"
 port = 8787
 

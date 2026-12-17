@@ -45,6 +45,7 @@ from nika.config import (
     DEFAULT_EVAL_MAX_TOKENS,
     DEFAULT_EVAL_MODEL,
     DEFAULT_EVAL_TIMEOUT,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MODEL_ALIAS,
     ModelEntry,
@@ -58,6 +59,11 @@ from nika.config import (
 )
 from nika.contracts import UsageEvent as UsageEvent
 from nika.core.context_meter import CONTEXT_METERS
+from nika.core.request_scope import (
+    compaction_request_scope as compaction_request_scope,
+)
+from nika.core.request_scope import is_compaction_request
+from nika.core.tool_provenance import pair_with_provenance
 from nika.error_view import redact_error_text
 from nika.model_catalog import (
     DEFAULT_CONTEXT_WINDOW,
@@ -105,9 +111,7 @@ _RESPONSES_LEGACY_TOKEN_KEYS = ("max_completion_tokens", "max_tokens")
 def _strip_reserved_transport_keys(
     raw: Mapping[str, Any],
 ) -> dict[str, Any]:
-    return {
-        k: v for k, v in raw.items() if k not in _RESERVED_TRANSPORT_KEYS
-    }
+    return {k: v for k, v in raw.items() if k not in _RESERVED_TRANSPORT_KEYS}
 
 
 def _normalize_responses_params(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -134,6 +138,7 @@ def _normalize_responses_params(raw: Mapping[str, Any]) -> dict[str, Any]:
 
 
 _REASONING_PARAM_KEYS = ("thinking", "reasoning_effort", "reasoning")
+_THINKING_PARAM_KEY = "thinking"
 _REASONING_400_HINTS = (
     "thinking",
     "reasoning_effort",
@@ -170,65 +175,29 @@ def _normalize_request_parameters(
     return params
 
 
-_INTERRUPTED_TOOL_RESULT = (
-    "[interrupted: tool result was not recorded before process restart]"
-)
-
-
-def _interrupted_tool_results(pending: Mapping[str, str]) -> list[Message]:
-    return [
-        Message(
-            role="tool",
-            content=_INTERRUPTED_TOOL_RESULT,
-            name=name,
-            tool_call_id=call_id,
-        )
-        for call_id, name in pending.items()
-    ]
-
-
 def _ensure_tool_response_pairing(
     messages: tuple[Message, ...],
 ) -> tuple[Message, ...]:
-    """Pair dangling assistant tool_calls with explicit interrupted outputs.
-
-    OpenAI Chat Completions and Responses both reject the whole request with
-    HTTP 400 when any assistant tool_call lacks a matching tool response (e.g.
-    a turn interrupted mid-tool-batch). Healthy transcripts are returned as the
-    exact same tuple so canonical bytes and KV-cache prefixes are untouched.
-    """
-    out: list[Message] = []
-    pending: dict[str, str] = {}
-    for msg in messages:
-        if msg.role == "tool":
-            if msg.tool_call_id:
-                pending.pop(msg.tool_call_id, None)
-        else:
-            out.extend(_interrupted_tool_results(pending))
-            pending.clear()
-            if msg.role == "assistant":
-                pending.update(
-                    (call.call_id, call.name)
-                    for call in msg.tool_calls
-                    if call.call_id
-                )
-        out.append(msg)
-    out.extend(_interrupted_tool_results(pending))
-    return tuple(out) if len(out) != len(messages) else messages
+    """Store-less pairing guard (see nika.core.tool_provenance for F*)."""
+    return pair_with_provenance("", messages)
 
 
 def _with_paired_tool_responses(
     request: CandidateRequest, *, purpose: str = "request"
 ) -> CandidateRequest:
-    paired = _ensure_tool_response_pairing(request.messages)
+    paired = pair_with_provenance(
+        request.session_id, request.messages, turn=request.turn
+    )
     if paired is request.messages:
         return request
     logger.warning(
-        "Synthesized %d missing tool response(s) for %s in session %s turn %s",
-        len(paired) - len(request.messages),
+        "Repaired tool_call/response pairing for %s in session %s turn %s "
+        "(%d -> %d messages)",
         purpose,
         request.session_id,
         request.turn,
+        len(request.messages),
+        len(paired),
     )
     return replace(request, messages=paired)
 
@@ -296,7 +265,9 @@ def _is_chatgpt_provider(entry: ProviderEntry) -> bool:
 
 
 def _is_chatgpt_backend(backend: ModelProvider) -> bool:
-    inner = backend._inner if isinstance(backend, VisionModelProvider) else backend
+    inner = (
+        backend._inner if isinstance(backend, VisionModelProvider) else backend
+    )
     return isinstance(inner, ChatGPTResponsesProvider)
 
 
@@ -384,9 +355,7 @@ async def _default_remote_fetcher(
             url, headers={"Authorization": f"Bearer {api_key}"}
         )
     if resp.status_code >= 400:
-        raise ValueError(
-            f"gateway /models returned HTTP {resp.status_code}"
-        )
+        raise ValueError(f"gateway /models returned HTTP {resp.status_code}")
     data = resp.json().get("data", [])
     if not isinstance(data, list):
         return []
@@ -418,9 +387,7 @@ def _build_backend(
     raw_params = getattr(backend, "default_parameters", None)
     params = dict(raw_params) if isinstance(raw_params, Mapping) else None
     proto = (
-        "openai-responses"
-        if _is_chatgpt_provider(entry)
-        else entry.protocol
+        "openai-responses" if _is_chatgpt_provider(entry) else entry.protocol
     )
     return VisionModelProvider(
         backend,
@@ -475,20 +442,19 @@ class _GraphState:
     remote_fetcher: RemoteModelFetcher = _default_remote_fetcher
     default_alias: str = DEFAULT_MODEL_ALIAS
     base_default: str = DEFAULT_MODEL_ALIAS
+    daily_warn_usd: float = 0.0
     configured_aliases: dict[str, str] = field(default_factory=dict)
     catalog_pricing: dict[str, dict[str, float | None]] = field(
         default_factory=dict
     )
-    learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = (
-        field(default_factory=dict)
+    learned_output_limits: dict[tuple[str, str, str], tuple[str, int]] = field(
+        default_factory=dict
     )
     learned_output_limit_expiry: dict[tuple[str, str, str], float] = field(
         default_factory=dict
     )
     responses_routes: set[tuple[str, str]] = field(default_factory=set)
-    upgraded_backends: dict[str, ModelProvider] = field(
-        default_factory=dict
-    )
+    upgraded_backends: dict[str, ModelProvider] = field(default_factory=dict)
     home_dir: Path | None = None
     auth_store: ChatGPTAuthStore | None = None
     login_manager: ChatGPTLoginManager | None = None
@@ -597,7 +563,6 @@ def _classify_provider_error(exc: ProviderError) -> str:
     return "provider_error"
 
 
-
 @dataclass(frozen=True)
 class _ProtocolUsage(ModelUsage):
     """ModelUsage carrying cache-inclusion semantics across event payloads."""
@@ -630,9 +595,7 @@ def estimate_cost_usd(
     raw_in = max(0, int(usage.input_tokens or 0))
     out = max(0, int(usage.output_tokens or 0))
     cached = max(0, int(usage.cached_input_tokens or 0))
-    uncached = (
-        raw_in if protocol == "anthropic" else max(0, raw_in - cached)
-    )
+    uncached = raw_in if protocol == "anthropic" else max(0, raw_in - cached)
     if model.cached_input_cost_per_1m is None:
         mult = 0.1 if protocol == "anthropic" else 1.0
         cache_rate = model.input_cost_per_1m * mult
@@ -730,9 +693,7 @@ def _build_responses_backend(
 def _sync_injected_client(backend: ModelProvider) -> None:
     """Honor http_client assigned onto a backend after construction."""
     target = (
-        backend._inner
-        if isinstance(backend, VisionModelProvider)
-        else backend
+        backend._inner if isinstance(backend, VisionModelProvider) else backend
     )
     client = getattr(target, "http_client", None)
     owner = getattr(target, "_clients", None)
@@ -987,9 +948,9 @@ def _parse_400_output_adjustment(
         if scoped is None:
             return None
         return _OutputAdjustment(key, scoped, True, False, context_scoped=True)
-    temporary = any(
-        hint in lowered for hint in _TEMPORARY_CAP_HINTS
-    ) or bool(_TEMPORARY_WORD_RE.search(lowered))
+    temporary = any(hint in lowered for hint in _TEMPORARY_CAP_HINTS) or bool(
+        _TEMPORARY_WORD_RE.search(lowered)
+    )
     if (
         protocol != "anthropic"
         and key == "max_tokens"
@@ -1007,12 +968,14 @@ def _parse_400_output_adjustment(
     if limit is not None:
         # "capacity" with an explicit numeric ceiling is a hard model limit.
         explicit_tmp = (
-            temporary and "capacity" not in lowered
-        ) or any(
-            hint in lowered
-            for hint in _TEMPORARY_CAP_HINTS
-            if hint != "capacity"
-        ) or bool(_TEMPORARY_WORD_RE.search(lowered))
+            (temporary and "capacity" not in lowered)
+            or any(
+                hint in lowered
+                for hint in _TEMPORARY_CAP_HINTS
+                if hint != "capacity"
+            )
+            or bool(_TEMPORARY_WORD_RE.search(lowered))
+        )
         return _OutputAdjustment(
             key, limit, True, not explicit_tmp, explicit_tmp
         )
@@ -1037,6 +1000,18 @@ def _output_drop_keys(
     ):
         return ("max_tokens",)
     return ()
+
+
+def _request_token_cap(protocol: str, request: CandidateRequest) -> int | None:
+    for key in _TOKEN_PARAM_KEYS:
+        if protocol == "anthropic" and key != "max_tokens":
+            continue
+        if protocol == "openai" and key == "max_output_tokens":
+            continue
+        raw = request.parameters.get(key)
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+            return raw
+    return None
 
 
 class RoutingModelProvider:
@@ -1078,7 +1053,7 @@ class RoutingModelProvider:
         self._model_alias = model_alias
         self._route_store = route_store
         self._usage_recorder = usage_recorder
-        self._daily_warn_usd = daily_warn_usd
+        self._graph.daily_warn_usd = float(daily_warn_usd)
         self._budget_alert = budget_alert
         self._extra_parameters = dict(extra_parameters or {})
         self._model_pinned = False
@@ -1115,6 +1090,7 @@ class RoutingModelProvider:
                 role: configured_model_alias(config, role)
                 for role in {*config.specialists, "main", "dreaming"}
             },
+            daily_warn_usd=config.budget.daily_warn_usd,
             home_dir=home_dir,
             auth_store=auth_store,
         )
@@ -1166,6 +1142,15 @@ class RoutingModelProvider:
         if self._graph.catalog_store is not None:
             return self._graph.catalog_store.path.parent
         return Path("~/.nika").expanduser()
+
+    @property
+    def _daily_warn_usd(self) -> float:
+        """Live daily budget alert line shared through the provider graph."""
+        return self._graph.daily_warn_usd
+
+    @_daily_warn_usd.setter
+    def _daily_warn_usd(self, value: float) -> None:
+        self._graph.daily_warn_usd = float(value)
 
     @property
     def auth_store(self) -> ChatGPTAuthStore:
@@ -1296,7 +1281,8 @@ class RoutingModelProvider:
             "model_id": entry.model_id if entry is not None else cur,
             "vision": bool(entry and entry.vision),
             "context_window": (
-                entry.context_window if entry is not None
+                entry.context_window
+                if entry is not None
                 else DEFAULT_CONTEXT_WINDOW
             ),
             "override": overridden,
@@ -1338,8 +1324,7 @@ class RoutingModelProvider:
                     f"provider '{cleaned}' 尚未登录 ChatGPT，请先在设置中登录"
                 )
             raise ValueError(
-                f"provider '{cleaned}' missing API key "
-                f"({p_entry.api_key_env})"
+                f"provider '{cleaned}' missing API key ({p_entry.api_key_env})"
             )
         return p_entry, api_key
 
@@ -1371,9 +1356,7 @@ class RoutingModelProvider:
                     "name": p.name,
                     "protocol": p.protocol,
                     "base_url": p.base_url,
-                    "has_api_key": bool(
-                        _provider_key_or_token(p, self._graph)
-                    ),
+                    "has_api_key": bool(_provider_key_or_token(p, self._graph)),
                     "auth": p.auth,
                 }
                 for p in self._graph.providers.values()
@@ -1393,6 +1376,7 @@ class RoutingModelProvider:
                 raise ValueError("invalid cost_per_1m")
             return max(0.0, float(incoming))
         return prior if prior is not None else default
+
     def _overlay_provider_names(self) -> set[str]:
         if self._graph.catalog_store is None:
             return set()
@@ -1405,9 +1389,7 @@ class RoutingModelProvider:
         out: list[dict[str, Any]] = []
         for p in self._graph.providers.values():
             is_chatgpt = _is_chatgpt_provider(p)
-            has_key = bool(
-                self._graph.env.get(p.api_key_env, "").strip()
-            )
+            has_key = bool(self._graph.env.get(p.api_key_env, "").strip())
             connected = (
                 self.auth_store.has_credentials() if is_chatgpt else has_key
             )
@@ -1482,24 +1464,19 @@ class RoutingModelProvider:
             parameters = (
                 dict(existing.parameters) if existing is not None else {}
             )
-        env_key = (
-            (api_key_env or "").strip()
-            or (existing.api_key_env if existing is not None else "")
+        env_key = (api_key_env or "").strip() or (
+            existing.api_key_env if existing is not None else ""
         )
         clean_auth = auth.strip().lower()
         if clean_auth != "chatgpt":
             if not env_key:
                 slug = (
-                    re.sub(r"[^A-Za-z0-9]+", "_", clean_name)
-                    .strip("_")
-                    .upper()
+                    re.sub(r"[^A-Za-z0-9]+", "_", clean_name).strip("_").upper()
                 )
                 digest = hashlib.sha256(clean_name.encode("utf-8")).hexdigest()[
                     :8
                 ]
-                env_key = (
-                    f"NIKA_PROVIDER_{slug or 'CUSTOM'}_{digest}_API_KEY"
-                )
+                env_key = f"NIKA_PROVIDER_{slug or 'CUSTOM'}_{digest}_API_KEY"
             if api_key is not None and api_key.strip():
                 upsert_secret_env(self.secrets_path, env_key, api_key)
                 self._graph.env = {
@@ -1535,17 +1512,13 @@ class RoutingModelProvider:
         )
         await self._rebuild_provider_backends(clean.name)
         return next(
-            item
-            for item in self.list_providers()
-            if item["name"] == clean.name
+            item for item in self.list_providers() if item["name"] == clean.name
         )
 
     async def remove_provider(self, name: str) -> None:
         cleaned = name.strip()
         used_by = sorted(
-            alias
-            for alias, m in self._models.items()
-            if m.provider == cleaned
+            alias for alias, m in self._models.items() if m.provider == cleaned
         )
         if used_by:
             raise ValueError(
@@ -1604,7 +1577,11 @@ class RoutingModelProvider:
         self._graph.providers[name] = p_entry
         token = _provider_key_or_token(p_entry, self._graph)
         for alias, m_entry in self._models.items():
-            if m_entry.provider == name and alias not in self._backends and token:
+            if (
+                m_entry.provider == name
+                and alias not in self._backends
+                and token
+            ):
                 self._backends[alias] = _build_backend(
                     p_entry,
                     m_entry,
@@ -1649,12 +1626,8 @@ class RoutingModelProvider:
         prior_cached = (
             prior.cached_input_cost_per_1m if prior is not None else None
         )
-        resolved_in = self._resolve_rate(
-            input_cost_per_1m, prior_in, 0.0
-        )
-        resolved_out = self._resolve_rate(
-            output_cost_per_1m, prior_out, 0.0
-        )
+        resolved_in = self._resolve_rate(input_cost_per_1m, prior_in, 0.0)
+        resolved_out = self._resolve_rate(output_cost_per_1m, prior_out, 0.0)
         resolved_cached = self._resolve_rate(
             cached_input_cost_per_1m, prior_cached, None
         )
@@ -1790,7 +1763,9 @@ class RoutingModelProvider:
                     "id": model_id,
                     "display_name": model_id,
                     "context_window": (
-                        existing.context_window if existing is not None else None
+                        existing.context_window
+                        if existing is not None
+                        else None
                     ),
                     "vision": bool(existing and existing.vision),
                 }
@@ -1809,9 +1784,7 @@ class RoutingModelProvider:
         if m_entry is None:
             raise ValueError(f"unknown model alias '{alias}'")
         if cleaned not in self._backends:
-            raise ValueError(
-                f"模型 '{cleaned}' 所属的连接尚未配置凭证或登录"
-            )
+            raise ValueError(f"模型 '{cleaned}' 所属的连接尚未配置凭证或登录")
         token_param: dict[str, Any] = {}
         if not _is_chatgpt_backend(self._backends[cleaned]):
             token_param = (
@@ -2224,11 +2197,21 @@ class RoutingModelProvider:
             key = "max_tokens"
         elif protocol == "openai-responses":
             key = "max_output_tokens"
+        request_cap = _request_token_cap(protocol, request)
+        if request_cap is not None:
+            ceiling = model.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS
+            cap = min(request_cap, ceiling)
         est_in = _estimate_input_tokens(request)
         raw_remaining = model.context_window - est_in - 512
         bucketed = (raw_remaining // _REMAINING_TOKEN_BUCKET) * (
             _REMAINING_TOKEN_BUCKET
         )
+        if is_compaction_request():
+            if raw_remaining >= 4096:
+                return {key: min(cap, bucketed)}
+            return {key: min(cap, max(_MIN_OUTPUT_CAP, raw_remaining))}
+        if request_cap is not None and raw_remaining < _MIN_OUTPUT_CAP:
+            return {key: cap}
         remaining = max(_MIN_OUTPUT_CAP, bucketed)
         return {key: min(cap, remaining)}
 
@@ -2308,8 +2291,7 @@ class RoutingModelProvider:
                     if channel in ("content", "refusal")
                     else channel == "tool_call"
                     and bool(
-                        chunk.get("name_delta")
-                        or chunk.get("arguments_delta")
+                        chunk.get("name_delta") or chunk.get("arguments_delta")
                     )
                 )
                 if visible:
@@ -2392,6 +2374,30 @@ class RoutingModelProvider:
         _sync_injected_client(backend)
         protocol = self._backend_protocol(backend)
         budget = self._output_budget_params(model, backend, request)
+        if is_compaction_request():
+            # request.parameters overrides backend defaults on the wire; clamp
+            # explicit per-request token budgets to the safe window headroom.
+            wire_key = (
+                "max_output_tokens"
+                if protocol == "openai-responses"
+                else "max_tokens"
+            )
+            safe_cap = budget.get(wire_key)
+            if isinstance(safe_cap, int) and any(
+                k in request.parameters for k in _TOKEN_PARAM_KEYS
+            ):
+                request = replace(
+                    request,
+                    parameters={
+                        **request.parameters,
+                        "max_tokens": safe_cap,
+                        **(
+                            {"max_output_tokens": safe_cap}
+                            if "max_output_tokens" in request.parameters
+                            else {}
+                        ),
+                    },
+                )
         drop = _output_drop_keys(
             protocol,
             self._extra_parameters,
@@ -2447,6 +2453,39 @@ class RoutingModelProvider:
                 emit=emit,
             )
 
+    def _has_non_thinking_reasoning(
+        self, backend: ModelProvider, request: CandidateRequest
+    ) -> bool:
+        keys = ("reasoning_effort", "reasoning")
+        sources: list[Mapping[str, Any]] = [
+            request.parameters,
+            self._extra_parameters,
+        ]
+        raw_defaults = getattr(backend, "default_parameters", None)
+        if isinstance(raw_defaults, Mapping):
+            sources.append(raw_defaults)
+        if isinstance(backend, VisionModelProvider):
+            inner_defaults = getattr(backend._inner, "default_parameters", None)
+            if isinstance(inner_defaults, Mapping):
+                sources.append(inner_defaults)
+        return any(k in source for source in sources for k in keys)
+
+    def _has_thinking_param(
+        self, backend: ModelProvider, request: CandidateRequest
+    ) -> bool:
+        sources: list[Mapping[str, Any]] = [
+            request.parameters,
+            self._extra_parameters,
+        ]
+        raw_defaults = getattr(backend, "default_parameters", None)
+        if isinstance(raw_defaults, Mapping):
+            sources.append(raw_defaults)
+        if isinstance(backend, VisionModelProvider):
+            inner_defaults = getattr(backend._inner, "default_parameters", None)
+            if isinstance(inner_defaults, Mapping):
+                sources.append(inner_defaults)
+        return any(_THINKING_PARAM_KEY in source for source in sources)
+
     async def _retry_without_reasoning(
         self,
         backend: ModelProvider,
@@ -2458,6 +2497,42 @@ class RoutingModelProvider:
         cancel: asyncio.Event,
         emit: Callable[[Mapping[str, Any]], None] | None,
     ) -> ModelResponse:
+        # Two-stage peel is only for compaction requests that actually send
+        # `thinking` alongside `reasoning_effort`: keep reasoning_effort="low"
+        # if the endpoint only rejects `thinking`. All other requests strip
+        # all reasoning params in one retry (no redundant 400 round-trip).
+        staged = (
+            is_compaction_request()
+            and self._has_thinking_param(backend, request)
+            and self._has_non_thinking_reasoning(backend, request)
+        )
+        if staged:
+            first_target = self._target_with_params(
+                backend, budget, drop=(*drop, _THINKING_PARAM_KEY)
+            )
+            first_request = replace(
+                request,
+                parameters={
+                    k: v
+                    for k, v in request.parameters.items()
+                    if k != _THINKING_PARAM_KEY
+                },
+            )
+            try:
+                return await self._call_target(
+                    first_target,
+                    first_request,
+                    attempt=attempt,
+                    cancel=cancel,
+                    emit=emit,
+                )
+            except ProviderError as exc:
+                if (
+                    exc.partial_output
+                    or cancel.is_set()
+                    or not _is_reasoning_param_400(exc)
+                ):
+                    raise
         stripped = {
             k: v
             for k, v in request.parameters.items()
@@ -2615,10 +2690,7 @@ def _read_image_data(mime: str, raw_path: str) -> tuple[str, str] | None:
 
     path = Path(raw_path.strip())
     try:
-        if (
-            path.stat().st_size > _VISION_MAX_IMAGE_BYTES
-            or not path.is_file()
-        ):
+        if path.stat().st_size > _VISION_MAX_IMAGE_BYTES or not path.is_file():
             return None
         encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     except OSError:
@@ -2983,7 +3055,8 @@ class VisionModelProvider:
             headers["x-api-key"] = self._api_key
             headers["anthropic-version"] = "2023-06-01"
             params = {
-                k: v for k, v in self.default_parameters.items()
+                k: v
+                for k, v in self.default_parameters.items()
                 if k != "stream_options"
             }
             body: dict[str, Any] = {
@@ -3023,7 +3096,8 @@ class VisionModelProvider:
             return endpoint, body, headers
         headers["Authorization"] = f"Bearer {self._api_key}"
         params = {
-            k: v for k, v in self.default_parameters.items()
+            k: v
+            for k, v in self.default_parameters.items()
             if k != "stream_options"
         }
         body = {
@@ -3098,6 +3172,7 @@ class VisionModelProvider:
                     cancel=cancel,
                     emit=emit,
                 )
+
             def _json_fallback(raw: Any) -> ModelResponse:
                 parsed = _parse_responses_vision(raw)
                 if emit is not None and parsed.content:
@@ -3129,21 +3204,29 @@ class VisionModelProvider:
             return ModelResponse(
                 content="", finish_reason=FinishReason.CANCELLED
             )
-        # Pair dangling tool_calls first: synthesized tool messages shift
-        # message indices, so image lookup must run on the paired request.
-        prepared = _with_paired_tool_responses(
-            request, purpose="vision request"
-        )
-        idx, images = (
-            await self._extract_images(prepared) if self._vision else (-1, [])
-        )
+        # Non-vision requests were already paired in _call_target; only pair
+        # here when the multimodal _payload branch actually needs indices.
+        if not self._vision:
+            return await self._delegate(
+                request, attempt=attempt, cancel=cancel, emit=emit
+            )
+        idx, images = await self._extract_images(request)
         if cancel.is_set():
             return ModelResponse(
                 content="", finish_reason=FinishReason.CANCELLED
             )
         if idx < 0 or not self._base_url or not self._model_id:
             return await self._delegate(
-                prepared, attempt=attempt, cancel=cancel, emit=emit
+                request, attempt=attempt, cancel=cancel, emit=emit
+            )
+        prepared = _with_paired_tool_responses(
+            request, purpose="vision request"
+        )
+        if prepared is not request:
+            target = request.messages[idx]
+            idx = next(
+                (k for k, m in enumerate(prepared.messages) if m is target),
+                idx,
             )
         url, body, headers = self._payload(prepared, idx, images)
         if self._protocol == "openai-responses":

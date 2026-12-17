@@ -5,8 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
-from nextloop import ModelProvider, SQLiteEventStore
+from nextloop import EventStore, ModelProvider, SQLiteEventStore
 
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import (
     FeishuAdapter,
@@ -54,7 +55,7 @@ SEED_PRD = (
 @dataclass(frozen=True)
 class _Stage2Env:
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: EventStore
     http_client: httpx.AsyncClient
     transport: RecordedFeishuTransport
     doc_store: InMemoryFeishuDocStore
@@ -71,7 +72,7 @@ class _Stage2Env:
 
 def _build_stage2_runtime(
     tmp: Path,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     http_client: httpx.AsyncClient,
 ) -> tuple[NikaToolRuntime, InMemoryFeishuDocStore]:
@@ -98,7 +99,9 @@ def _setup_stage2_env(
     )
     init_git_repo(tmp / "personal", {"notes/n.md": "# N\n"})
     ledger = NikaLedger(tmp / "nika.storage.db")
-    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
+    store: EventStore = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp / "nika.storage.db"))
+    )
     client = httpx.AsyncClient(
         transport=pocket_srv.asgi_transport(), base_url="http://pocket.local"
     )

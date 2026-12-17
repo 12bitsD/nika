@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import httpx
-from nextloop import ModelProvider, SQLiteEventStore, ToolConfig
+from nextloop import EventStore, ModelProvider, ToolConfig
 
 from nika.config import NikaConfig
 from nika.contracts import ALL_DECLARED_TOOLS as ALL_DECLARED_TOOLS
@@ -523,6 +523,7 @@ def _build_serve_http(
     worktree_root: Path | None = None,
     scratch_root: Path | None = None,
     home_dir: Path | None = None,
+    config_path: Path | None = None,
 ) -> NikaHttpServer:
     if pocket_adapter is not None:
         pocket_adapter.bind_scheduler(sched)
@@ -566,6 +567,7 @@ def _build_serve_http(
             scratch_root=scratch_root,
             device_link=getattr(sched._deps.runtime, "device_link", None),
             home_dir=home_dir,
+            config_path=config_path,
         )
     )
 
@@ -680,7 +682,10 @@ def _register_configured_wiki_tools(
     *,
     skill_admin: SkillAdmin | None = None,
 ) -> None:
-    if cfg.wikis:
+    has_kb_source = bool(
+        cfg.wikis or cfg.runtime.memory_dir.is_dir() or skill_admin is not None
+    )
+    if has_kb_source:
         register_wiki_tool(
             runtime,
             WikiMount(
@@ -701,7 +706,17 @@ def _register_configured_wiki_tools(
                 cache_dir=cfg.runtime.home_dir / "cache" / "kb_search",
             ),
         )
-    if wiki_registry is not None:
+    explicit_tools = {
+        tool for route in cfg.specialists.values() for tool in route.tools
+    }
+    wiki_legacy_tools = {
+        "wiki_locate",
+        "wiki_read",
+        "wiki_propose_or_write",
+    }
+    if wiki_registry is not None and (
+        cfg.dreaming.runtime_ops or bool(explicit_tools & wiki_legacy_tools)
+    ):
         register_wiki_registry_tools(runtime, wiki_registry)
 
 
@@ -764,7 +779,7 @@ def _configured_device_link_runner(
 def _assemble_serve_tool_runtime(
     *,
     cfg: NikaConfig,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     wiki_registry: WikiRegistry | None,
     extension_engine: FilesystemExtensionEngine,
@@ -791,7 +806,13 @@ def _assemble_serve_tool_runtime(
     spec_dirs = specialist_dirs or (cfg.runtime.home_dir / "specialists",)
     register_bash_guard(runtime, specialist_dirs=spec_dirs)
     register_watch_tools(runtime, ledger)
-    register_lark_cli_tools(runtime)
+    lark_ok = (
+        _lark_cli_available()
+        if lark_cli_available is None
+        else lark_cli_available
+    )
+    if lark_ok:
+        register_lark_cli_tools(runtime)
     register_host_git_tools(
         runtime,
         workspace_roots=cfg.workspace.roots,
@@ -804,10 +825,12 @@ def _assemble_serve_tool_runtime(
     jobs = local_jobs or LocalJobManager(
         cfg.runtime.home_dir, ledger, base_env=env
     )
+    wiki_repos = {name: repo.root_path for name, repo in cfg.wikis.items()}
     mount = WorkspaceMount(
         roots=cfg.workspace.roots,
         scratch_roots=scratch_roots,
         denied_write_roots=(cfg.runtime.home_dir / "specialists",),
+        wiki_repos=wiki_repos,
     )
     register_workspace_tools(
         runtime,
@@ -847,7 +870,7 @@ def _assemble_serve_tool_runtime(
         runtime,
         read_roots=(*cfg.workspace.roots, *scratch_roots),
         scratch_roots=scratch_roots,
-        wiki_repos={name: repo.root_path for name, repo in cfg.wikis.items()},
+        wiki_repos=wiki_repos,
     )
     _register_configured_wiki_tools(
         runtime, cfg, wiki_registry, skill_admin=skill_admin
@@ -953,11 +976,16 @@ def _tool_backend_hint(tool: str) -> str:
     if tool in {"write", "edit", "grep", "bash"}:
         return "configure workspace.roots"
     if tool == "wiki":
-        return "configure at least one [wiki.<name>] repository"
+        return (
+            "searches Memory/Skill out of the box; configure "
+            "[wiki.<name>] to also search/write Git Wiki"
+        )
     if tool in {"wiki_locate", "wiki_read", "wiki_propose_or_write"}:
         return "configure at least one [wiki.<name>] repository"
     if tool == "feishu_doc":
         return "install and authenticate lark-cli"
+    if tool in {"lark_read", "lark_full"}:
+        return "install lark-cli to enable Lark doc tools"
     if tool == "pocket":
         return "set both NIKA_POCKET_BASE_URL and NIKA_POCKET_TOKEN"
     if tool in {"device_link", "device_transfer"}:
@@ -995,7 +1023,7 @@ def build_configured_serve_runtime(
     *,
     repo_root: Path,
     cfg: NikaConfig,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     extension_engine: FilesystemExtensionEngine,
     env: Mapping[str, str],

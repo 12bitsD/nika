@@ -11,6 +11,7 @@ Spec / Ownership:
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import logging
 import queue
@@ -20,12 +21,12 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import IO, Any, TypeVar
 from uuid import uuid4
 
 from nextloop import new_id, utc_now
@@ -75,6 +76,7 @@ from .db_migrations import (
     _OUTBOX_TABLE_SQL,
     _TASKS_TABLE_BODY,
     _THREAD_GROUPS_TABLE_SQL,
+    THREAD_EPOCH_ROTATE_EXPR,
 )
 from .ledger_records import (
     APPROVAL_SCOPES as APPROVAL_SCOPES,
@@ -154,10 +156,10 @@ from .ledger_records import (
     _row_to_watch,
     _validated_approval_scope,
     _watch_to_schedule,
-    auto_title_from_prompt,
     display_thread_title,
     normalize_custom_title,
     normalize_group_name,
+    redacted_auto_title,
 )
 from .search_index import (
     SEARCH_SCHEMA_SQL,
@@ -165,6 +167,13 @@ from .search_index import (
     index_search_backlog,
     query_search_docs,
     search_backlog_size,
+)
+from .turn_projection_store import (
+    PendingProjection,
+    backfill_thread_projections_sync,
+    compute_terminal_projections_sync,
+    persist_computed_projections_sync,
+    persist_pending_projections_sync,
 )
 from .watch_store import _UNSET, _WATCH_LEASE_SECONDS, _Unset
 
@@ -262,7 +271,9 @@ _LOCAL_JOBS_TABLE_BODY = (
     "status TEXT NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL, "
     "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
     "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
-    "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '')"
+    "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '', "
+    "kind TEXT NOT NULL DEFAULT 'detached', "
+    "tracked_pgids TEXT NOT NULL DEFAULT '[]')"
 )
 
 SCHEMA_SQL = f"""
@@ -375,7 +386,8 @@ CREATE TABLE IF NOT EXISTS threads (
     forked_from_thread_key TEXT,
     forked_from_task_id TEXT,
     fork_request_id TEXT,
-    last_read_seq INTEGER NOT NULL DEFAULT 0
+    last_read_seq INTEGER NOT NULL DEFAULT 0,
+    epoch TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS tasks_thread_specialist_idx
     ON tasks(thread_key, specialist) WHERE kind != 'consult';
@@ -394,6 +406,90 @@ CREATE INDEX IF NOT EXISTS tasks_async_unwoken_idx
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_peer_reply_call_idx
     ON tasks (parent_task_id, origin_call_id)
     WHERE origin_call_id LIKE 'peer_reply_%';
+CREATE INDEX IF NOT EXISTS tasks_thread_open_idx
+    ON tasks(thread_key, created_at)
+    WHERE status NOT IN ('done', 'failed', 'interrupted', 'blocked');
+
+CREATE TABLE IF NOT EXISTS _projection_dirty_tasks (
+    thread_key TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    PRIMARY KEY (thread_key, task_id)
+);
+CREATE TABLE IF NOT EXISTS turn_projections (
+    thread_key      TEXT NOT NULL,
+    turn_ordinal    INTEGER NOT NULL,
+    task_id         TEXT NOT NULL UNIQUE,
+    last_seq        INTEGER NOT NULL,
+    task_updated_at TEXT NOT NULL,
+    is_terminal     INTEGER NOT NULL,
+    turn_json       TEXT NOT NULL,
+    events_json     TEXT NOT NULL,
+    PRIMARY KEY (thread_key, turn_ordinal)
+);
+CREATE INDEX IF NOT EXISTS turn_projections_tail_idx
+    ON turn_projections(thread_key, turn_ordinal DESC);
+
+CREATE TRIGGER IF NOT EXISTS threads_epoch_init
+AFTER INSERT ON threads
+WHEN NEW.epoch = ''
+BEGIN
+    UPDATE threads SET epoch = '1:' || lower(hex(randomblob(16)))
+    WHERE rowid = NEW.rowid;
+END;
+
+CREATE TABLE IF NOT EXISTS thread_task_watermarks (
+    thread_key TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS task_delete_log (
+    thread_key TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    PRIMARY KEY (thread_key, task_id)
+);
+CREATE INDEX IF NOT EXISTS task_delete_log_rev_idx
+    ON task_delete_log(thread_key, rev);
+CREATE INDEX IF NOT EXISTS tasks_thread_rev_idx
+    ON tasks(thread_key, rev);
+
+CREATE TRIGGER IF NOT EXISTS tasks_rev_ai
+AFTER INSERT ON tasks
+BEGIN
+    INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (NEW.thread_key, 1)
+    ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
+    UPDATE tasks SET rev = (
+        SELECT rev FROM thread_task_watermarks WHERE thread_key = NEW.thread_key
+    ) WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS tasks_rev_au
+AFTER UPDATE ON tasks
+WHEN NEW.rev = OLD.rev AND (
+    NEW.status IS NOT OLD.status
+    OR NEW.summary IS NOT OLD.summary
+    OR NEW.report_status IS NOT OLD.report_status
+    OR NEW.updated_at IS NOT OLD.updated_at
+    OR NEW.prompt IS NOT OLD.prompt
+    OR NEW.specialist IS NOT OLD.specialist
+    OR NEW.parent_task_id IS NOT OLD.parent_task_id
+    OR NEW.async_wait IS NOT OLD.async_wait
+)
+BEGIN
+    INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (NEW.thread_key, 1)
+    ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
+    UPDATE tasks SET rev = (
+        SELECT rev FROM thread_task_watermarks WHERE thread_key = NEW.thread_key
+    ) WHERE rowid = NEW.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS tasks_rev_ad
+AFTER DELETE ON tasks
+BEGIN
+    INSERT INTO thread_task_watermarks(thread_key, rev) VALUES (OLD.thread_key, 1)
+    ON CONFLICT(thread_key) DO UPDATE SET rev = rev + 1;
+    INSERT OR REPLACE INTO task_delete_log(thread_key, task_id, rev)
+    VALUES (OLD.thread_key, OLD.task_id, (
+        SELECT rev FROM thread_task_watermarks WHERE thread_key = OLD.thread_key
+    ));
+END;
 
 {_OUTBOX_TABLE_SQL}
 
@@ -413,6 +509,9 @@ CREATE INDEX IF NOT EXISTS output_events_thread_seq_idx
     ON output_events(thread_key, seq);
 CREATE INDEX IF NOT EXISTS output_events_thread_task_seq_idx
     ON output_events(thread_key, task_id, seq);
+CREATE INDEX IF NOT EXISTS output_events_task_started_idx
+    ON output_events(thread_key, task_id, seq)
+    WHERE kind = 'task_started';
 
 CREATE TABLE IF NOT EXISTS schedules (
     schedule_id   TEXT PRIMARY KEY,
@@ -846,6 +945,24 @@ def _undreamed_session_refs(
 
 
 _READ_POOL_SIZE = 4
+# SQLite checkpoints the WAL itself every this many pages after COMMIT; we
+# only add an explicit TRUNCATE in idle housekeeping for large WAL files.
+WAL_AUTOCHECKPOINT_PAGES = 256
+# Hourly housekeeping only pays for a blocking TRUNCATE above this size.
+WAL_TRUNCATE_THRESHOLD_BYTES = 64 * 1024 * 1024
+_TERMINAL_TASK_STATUSES = ("done", "failed", "interrupted", "blocked")
+
+
+@dataclass(frozen=True)
+class OutputEventsPruneReport:
+    """Outcome of one ``prune_output_events`` run."""
+
+    deleted: int = 0
+    archived: int = 0
+    threads: tuple[str, ...] = ()
+    cutoff: str = ""
+    dry_run: bool = False
+    truncated: bool = False
 
 
 class NikaLedger:
@@ -873,6 +990,7 @@ class NikaLedger:
         self._pending_reads_lock = threading.Lock()
         self._read_closed = False
         self._daily_cost_cache: dict[str, float] = {}
+        self._dirty_terminal_tasks: set[tuple[str, str]] = set()
         epoch_token = uuid4().hex[:16]
         if str(path) != ":memory:":
             with suppress(OSError):
@@ -883,10 +1001,19 @@ class NikaLedger:
         try:
             with self._lock:
                 self._conn.execute("PRAGMA journal_mode=WAL")
-                self._conn.execute("PRAGMA synchronous=FULL")
+                # WAL + synchronous=NORMAL: every COMMIT is durable across a
+                # process crash (frames are written to the WAL before COMMIT
+                # returns). Only an OS/power loss can drop the tail frames
+                # that were not yet checkpointed, and Nika's event capture is
+                # replayable from the WAL on next open.
+                self._conn.execute("PRAGMA synchronous=NORMAL")
+                self._conn.execute(
+                    f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}"
+                )
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._conn.execute("PRAGMA busy_timeout=5000")
                 self._init_or_migrate_locked()
+                self._init_projection_tracking_locked()
                 self._secure_db_files()
                 first_reader = self._open_fast_reader()
                 if first_reader is not None:
@@ -928,6 +1055,39 @@ class NikaLedger:
             raise
         return conn
 
+    def wal_size_bytes(self) -> int:
+        """Current size of the -wal sidecar in bytes (0 for :memory:)."""
+        if str(self.path) == ":memory:":
+            return 0
+        with suppress(OSError):
+            return Path(f"{self.path}-wal").stat().st_size
+        return 0
+
+    def _wal_checkpoint_locked(self, mode: str) -> tuple[int, int, int]:
+        """Run PRAGMA wal_checkpoint(mode); returns (busy, log, checkpointed)."""
+        if str(self.path) == ":memory:":
+            return (0, 0, 0)
+        row = self._conn.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
+        if row is None:
+            return (0, 0, 0)
+        return (int(row[0]), int(row[1]), int(row[2]))
+
+    async def checkpoint_wal(
+        self, *, mode: str = "PASSIVE"
+    ) -> tuple[int, int, int]:
+        """Checkpoint the WAL on the writer connection.
+
+        PASSIVE never blocks readers/writers and is safe to run inline;
+        TRUNCATE (idle maintenance only) also shrinks the -wal file once every
+        reader has released its snapshot.
+        """
+        normalized = mode.upper()
+        if normalized not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
+            raise ValueError(f"invalid wal_checkpoint mode: {mode}")
+        return await self._locked(
+            lambda: self._wal_checkpoint_locked(normalized)
+        )
+
     def _secure_db_files(self) -> None:
         if str(self.path) == ":memory:":
             return
@@ -945,14 +1105,106 @@ class NikaLedger:
     def _init_or_migrate_locked(self) -> None:
         db_migrations.init_or_migrate(self._conn, SCHEMA_SQL, SCHEMA_VERSION)
 
+    def _init_projection_tracking_locked(self) -> None:
+        """Track terminal task transitions via main-schema triggers.
+
+        Unqualified table names inside a trigger resolve to the triggered
+        table's schema (main), which works on every SQLite version; older
+        SQLite rejects `temp.` schema qualifiers inside trigger bodies.
+        Rows are harvested and cleared inside the same write transaction.
+        """
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS _projection_dirty_tasks ("
+            "thread_key TEXT NOT NULL, task_id TEXT NOT NULL, "
+            "PRIMARY KEY (thread_key, task_id))"
+        )
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS _trg_terminal_task_dirty "
+            "AFTER UPDATE OF status, summary, prompt, report_status ON tasks "
+            "WHEN NEW.status IN ('done', 'failed', 'interrupted', 'blocked') "
+            "BEGIN "
+            "INSERT OR IGNORE INTO _projection_dirty_tasks(thread_key, task_id) "
+            "VALUES (NEW.thread_key, NEW.task_id); END"
+        )
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS _trg_terminal_task_insert "
+            "AFTER INSERT ON tasks "
+            "WHEN NEW.status IN ('done', 'failed', 'interrupted', 'blocked') "
+            "BEGIN "
+            "INSERT OR IGNORE INTO _projection_dirty_tasks(thread_key, task_id) "
+            "VALUES (NEW.thread_key, NEW.task_id); END"
+        )
+
+    def _harvest_terminal_tasks_locked(self) -> None:
+        rows = self._conn.execute(
+            "SELECT thread_key, task_id FROM _projection_dirty_tasks"
+        ).fetchall()
+        if rows:
+            self._conn.execute("DELETE FROM _projection_dirty_tasks")
+            self._dirty_terminal_tasks.update(
+                (str(r["thread_key"]), str(r["task_id"])) for r in rows
+            )
+
+    def _materialize_dirty_terminal_on_worker(self) -> None:
+        """Compact newly terminal turns on the ledger thread (off event loop).
+
+        Runs after the triggering write tx committed, holding the SQLite write
+        lock only for the short final upsert.
+        """
+        batch = sorted(self._dirty_terminal_tasks)
+        self._dirty_terminal_tasks.clear()
+        try:
+            computed = compute_terminal_projections_sync(self._conn, batch)
+            if computed:
+                with self._write_tx() as conn:
+                    persist_computed_projections_sync(conn, computed)
+        except Exception:  # noqa: BLE001
+            logger.warning("Turn projection materialization failed", exc_info=True)
+
+    async def drain_projection_tasks(self) -> None:
+        """Barrier: wait for all previously queued ledger-thread writes."""
+        await self._submit(lambda: None)
+
+    def schedule_projection_persistence(
+        self, items: Sequence[PendingProjection]
+    ) -> None:
+        """Persist read-through projections on the ledger worker thread."""
+        if not items or self._close_task is not None:
+            return
+        copied = list(items)
+
+        def _write() -> None:
+            try:
+                with self._write_tx() as conn:
+                    persist_pending_projections_sync(conn, copied)
+            except Exception:  # noqa: BLE001
+                logger.warning("Read-through projection write failed", exc_info=True)
+
+        # If the executor is already shutting down, the derived cache is
+        # rebuilt lazily on the next read.
+        with suppress(RuntimeError):
+            self._executor.submit(_write)
+
+    async def backfill_thread_projections(
+        self, thread_key: str, *, only_missing: bool = True
+    ) -> tuple[int, int]:
+        """Materialize one thread's terminal turns in batches off the read path."""
+        return await self._run_write(
+            lambda conn: backfill_thread_projections_sync(
+                conn, thread_key, only_missing=only_missing
+            )
+        )
+
     @contextmanager
     def _write_tx(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 yield self._conn
+                self._harvest_terminal_tasks_locked()
                 self._conn.execute("COMMIT")
             except BaseException:
+                self._conn.execute("DELETE FROM _projection_dirty_tasks")
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
@@ -994,6 +1246,8 @@ class NikaLedger:
             except BaseException as exc:
                 loop.call_soon_threadsafe(_deliver, (False, exc))
             else:
+                if self._dirty_terminal_tasks:
+                    self._materialize_dirty_terminal_on_worker()
                 loop.call_soon_threadsafe(_deliver, (True, res))
 
         cfut = executor.submit(_work)
@@ -1387,7 +1641,8 @@ class NikaLedger:
             lambda conn: conn.execute(
                 "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
                 "created_at, log_path, started_token, timeout_seconds, "
-                "thread_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "thread_key, kind, tracked_pgids) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record["job_id"],
                     record["pgid"],
@@ -1399,6 +1654,8 @@ class NikaLedger:
                     record.get("started_token", ""),
                     record.get("timeout_seconds"),
                     record.get("thread_key", ""),
+                    record.get("kind", "detached"),
+                    record.get("tracked_pgids", "[]"),
                 ),
             )
         )
@@ -1406,12 +1663,81 @@ class NikaLedger:
     async def finish_local_job(
         self, job_id: str, *, status: str, exited_at: str, exit_code: int | None
     ) -> None:
-        """Record terminal state for a local background job."""
+        """Record terminal state for a local job; scrub foreground commands."""
         await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE local_jobs SET status = ?, exited_at = ?, "
-                "exit_code = ? WHERE job_id = ?",
+                "exit_code = ?, "
+                "command = CASE WHEN kind = 'foreground' THEN '' "
+                "ELSE command END WHERE job_id = ?",
                 (status, exited_at, exit_code, job_id),
+            )
+        )
+
+    async def update_local_job_token(
+        self, job_id: str, started_token: str
+    ) -> None:
+        """Backfill a missing started_token once the process group is seen."""
+        if not started_token:
+            return
+        await self._run_write(
+            lambda conn: conn.execute(
+                "UPDATE local_jobs SET started_token = ? "
+                "WHERE job_id = ? AND started_token = ''",
+                (started_token, job_id),
+            )
+        )
+
+    async def append_local_job_pgids(
+        self, job_id: str, entries: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Merge newly discovered descendant PGIDs into tracked_pgids."""
+        if not entries:
+            return
+
+        def _write(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT tracked_pgids FROM local_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            try:
+                current = json.loads(str(row["tracked_pgids"] or "[]"))
+            except ValueError:
+                current = []
+            items = current if isinstance(current, list) else []
+            known = {
+                int(item["pgid"])
+                for item in items
+                if isinstance(item, dict) and "pgid" in item
+            }
+            changed = False
+            for entry in entries:
+                pgid = int(entry["pgid"])
+                token = str(entry.get("started_token") or "")
+                if pgid > 1 and token and pgid not in known:
+                    known.add(pgid)
+                    items.append({"pgid": pgid, "started_token": token})
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE local_jobs SET tracked_pgids = ? WHERE job_id = ?",
+                    (json.dumps(items), job_id),
+                )
+
+        await self._run_write(_write)
+
+    async def prune_finished_foreground_jobs(self, cutoff_iso: str) -> int:
+        """Delete settled foreground job rows older than cutoff_iso."""
+        return await self._run_write(
+            lambda conn: (
+                conn.execute(
+                    "DELETE FROM local_jobs WHERE kind = 'foreground' "
+                    "AND status != 'running' AND exited_at IS NOT NULL "
+                    "AND exited_at < ?",
+                    (cutoff_iso,),
+                ).rowcount
             )
         )
 
@@ -1422,7 +1748,8 @@ class NikaLedger:
             row = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds, thread_key FROM local_jobs WHERE job_id = ?",
+                "timeout_seconds, thread_key, kind, tracked_pgids "
+                "FROM local_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
             return dict(row) if row is not None else None
@@ -1436,7 +1763,8 @@ class NikaLedger:
             rows = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds, thread_key FROM local_jobs "
+                "timeout_seconds, thread_key, kind, tracked_pgids "
+                "FROM local_jobs "
                 "WHERE status = 'running' ORDER BY created_at ASC"
             ).fetchall()
             return tuple(dict(row) for row in rows)
@@ -2934,6 +3262,38 @@ class NikaLedger:
         }
         return by_thread, group_active
 
+    def _read_thread_activity_sync(
+        self,
+        conn: sqlite3.Connection,
+        thread_key: str,
+    ) -> ThreadActivity:
+        """Single-card open-task activity via tasks_thread_open_idx."""
+        rows = conn.execute(
+            "SELECT specialist, status FROM tasks "
+            f"WHERE thread_key = ? AND kind != 'consult' "
+            f"AND status IN ({_OPEN_STATUS_IN})",
+            (thread_key,),
+        ).fetchall()
+        running = 0
+        queued = 0
+        waiting = 0
+        specs: set[str] = set()
+        for row in rows:
+            status = str(row["status"])
+            if status == "running":
+                running += 1
+                specs.add(str(row["specialist"]))
+            elif status == "queued":
+                queued += 1
+            else:
+                waiting += 1
+        return ThreadActivity(
+            running=running,
+            queued=queued,
+            waiting=waiting,
+            running_specs=tuple(sorted(specs)),
+        )
+
     async def get_open_activity(
         self,
     ) -> tuple[dict[str, ThreadActivity], dict[str, int]]:
@@ -4073,6 +4433,14 @@ class NikaLedger:
                         created_at=now,
                     )
                 )
+            if task_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO _projection_dirty_tasks(thread_key, task_id) "
+                    "SELECT ?, ? WHERE EXISTS (SELECT 1 FROM tasks "
+                    "WHERE task_id = ? AND status IN "
+                    "('done', 'failed', 'interrupted', 'blocked'))",
+                    (thread_key, task_id, task_id),
+                )
             if touch_updated_at:
                 conn.execute(
                     "UPDATE threads SET last_output_seq = ?, updated_at = ? "
@@ -4108,6 +4476,182 @@ class NikaLedger:
             items=((kind, payload),),
         )
         return batch[0]
+
+    async def _output_events_prune_candidates(
+        self, cutoff: str
+    ) -> tuple[str, ...]:
+        """Thread keys whose events predate cutoff and are not live sessions."""
+
+        def _select(conn: sqlite3.Connection) -> tuple[str, ...]:
+            placeholders = ", ".join("?" for _ in _TERMINAL_TASK_STATUSES)
+            rows = conn.execute(
+                "SELECT th.thread_key FROM threads th "
+                "WHERE th.updated_at < ? "
+                "AND COALESCE(th.active_task_id, '') = '' "
+                "AND NOT EXISTS ("
+                "  SELECT 1 FROM tasks t WHERE t.thread_key = th.thread_key "
+                f"  AND t.status NOT IN ({placeholders})"
+                ") "
+                "AND EXISTS ("
+                "  SELECT 1 FROM output_events oe "
+                "  WHERE oe.thread_key = th.thread_key AND oe.created_at < ?"
+                ") ORDER BY th.thread_key",
+                (cutoff, *_TERMINAL_TASK_STATUSES, cutoff),
+            ).fetchall()
+            return tuple(str(r[0]) for r in rows)
+
+        return await self._locked(lambda: _select(self._conn))
+
+    async def prune_output_events(
+        self,
+        *,
+        retention_days: int,
+        batch_size: int = 5_000,
+        max_batches: int = 200,
+        dry_run: bool = False,
+        archive_path: Path | None = None,
+    ) -> OutputEventsPruneReport:
+        """Delete expired ``output_events`` rows of inactive threads.
+
+        Safety: rows are only touched for threads with no active task, no
+        non-terminal task, and ``threads.updated_at`` older than the cutoff
+        (which every appended event bumps), so active sessions never lose
+        history. Work is batched per thread (existing thread_key index) to
+        keep write transactions short; ``archive_path`` streams the deleted
+        rows as gzip JSONL before removal.
+        """
+        if retention_days <= 0:
+            return OutputEventsPruneReport(
+                cutoff="", dry_run=dry_run
+            )
+        cutoff = (
+            datetime.now(UTC) - timedelta(days=retention_days)
+        ).isoformat()
+        candidates = await self._output_events_prune_candidates(cutoff)
+        if not candidates:
+            return OutputEventsPruneReport(
+                cutoff=cutoff, dry_run=dry_run
+            )
+        threads: list[str] = []
+        deleted = 0
+        archived = 0
+        truncated = False
+        if dry_run:
+            for key in candidates:
+                count = await self._locked(
+                    partial(
+                        self._count_expired_thread_events, key, cutoff
+                    )
+                )
+                if count:
+                    threads.append(key)
+                    deleted += count
+            return OutputEventsPruneReport(
+                deleted=deleted,
+                threads=tuple(threads),
+                cutoff=cutoff,
+                dry_run=True,
+            )
+
+        with ExitStack() as archive_stack:
+            archive_fp: IO[str] | None = None
+            if archive_path is not None:
+                archive_path.parent.mkdir(parents=True, exist_ok=True)
+                archive_fp = archive_stack.enter_context(
+                    gzip.open(archive_path, "at", encoding="utf-8")
+                )
+            for key in candidates:
+                key_deleted, key_archived, key_truncated = (
+                    await self._prune_thread_events(
+                        key,
+                        cutoff=cutoff,
+                        batch_size=batch_size,
+                        max_batches=max_batches,
+                        archive_fp=archive_fp,
+                    )
+                )
+                truncated = truncated or key_truncated
+                if key_deleted:
+                    threads.append(key)
+                    deleted += key_deleted
+                    archived += key_archived
+        return OutputEventsPruneReport(
+            deleted=deleted,
+            archived=archived,
+            threads=tuple(threads),
+            cutoff=cutoff,
+            truncated=truncated,
+        )
+
+    def _count_expired_thread_events(
+        self, thread_key: str, cutoff: str
+    ) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM output_events "
+            "WHERE thread_key = ? AND created_at < ?",
+            (thread_key, cutoff),
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    async def _prune_thread_events(
+        self,
+        thread_key: str,
+        *,
+        cutoff: str,
+        batch_size: int,
+        max_batches: int,
+        archive_fp: IO[str] | None,
+    ) -> tuple[int, int, bool]:
+        deleted = 0
+        archived = 0
+        for _ in range(max_batches):
+            batch_deleted, batch_archived = await self._run_write(
+                lambda conn: self._prune_thread_batch(
+                    conn,
+                    thread_key,
+                    cutoff=cutoff,
+                    batch_size=batch_size,
+                    archive_fp=archive_fp,
+                )
+            )
+            deleted += batch_deleted
+            archived += batch_archived
+            if batch_deleted < batch_size:
+                return deleted, archived, False
+        return deleted, archived, deleted > 0
+
+    @staticmethod
+    def _prune_thread_batch(
+        conn: sqlite3.Connection,
+        thread_key: str,
+        *,
+        cutoff: str,
+        batch_size: int,
+        archive_fp: IO[str] | None,
+    ) -> tuple[int, int]:
+        rows = conn.execute(
+            "SELECT seq, thread_key, task_id, session_id, specialist, kind, "
+            "payload_json, created_at FROM output_events "
+            "WHERE thread_key = ? AND created_at < ? ORDER BY seq LIMIT ?",
+            (thread_key, cutoff, batch_size),
+        ).fetchall()
+        if not rows:
+            return 0, 0
+        archived = 0
+        if archive_fp is not None:
+            for row in rows:
+                archive_fp.write(
+                    json.dumps(dict(row), ensure_ascii=False) + "\n"
+                )
+            archive_fp.flush()
+            archived = len(rows)
+        seqs = [int(row["seq"]) for row in rows]
+        placeholders = ", ".join("?" for _ in seqs)
+        cur = conn.execute(
+            f"DELETE FROM output_events WHERE seq IN ({placeholders})",
+            seqs,
+        )
+        return int(cur.rowcount), archived
 
     async def list_output_events(
         self, thread_key: str, *, after_seq: int = 0, limit: int = 200
@@ -4898,8 +5442,45 @@ class NikaLedger:
                         "DELETE FROM search_docs WHERE session_id = ?",
                         (sid,),
                     )
+                conn.execute(
+                    "DELETE FROM turn_projections WHERE thread_key = ?",
+                    (thread_key,),
+                )
+                now = utc_now()
+                conn.execute(
+                    f"UPDATE threads SET epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
+                    "purged_at = COALESCE(purged_at, ?), updated_at = ? "
+                    "WHERE thread_key = ?",
+                    (now, now, thread_key),
+                )
 
         await self._submit(_delete)
+
+    async def delete_thread_data(self, thread_key: str) -> None:
+        """Clear all card-local rows and rotate threads.epoch atomically."""
+
+        def _delete(conn: sqlite3.Connection) -> None:
+            for table in (
+                "_projection_dirty_tasks",
+                "turn_projections",
+                "output_events",
+                "tasks",
+                "task_delete_log",
+                "delivery_outbox",
+                "search_docs",
+                "ingress_events",
+            ):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE thread_key = ?", (thread_key,)
+                )
+            conn.execute(
+                f"UPDATE threads SET epoch = {THREAD_EPOCH_ROTATE_EXPR}, "
+                "active_task_id = NULL, last_output_seq = 0 "
+                "WHERE thread_key = ?",
+                (thread_key,),
+            )
+
+        await self._run_write(_delete)
 
     async def list_undreamed_threads(
         self, *, limit: int | None = 50
@@ -5471,22 +6052,33 @@ class NikaLedger:
         for row in rows:
             tk = str(row["thread_key"])
             if tk not in titles:
-                titles[tk] = auto_title_from_prompt(str(row["prompt"]))
+                titles[tk] = redacted_auto_title(str(row["prompt"]))
         return titles
 
     async def set_thread_title(self, thread_key: str, title: str) -> bool:
-        """Persist a user-defined title (<=20 chars; empty clears override)."""
+        """Persist a user-defined title (<=20 chars; empty clears override).
+
+        Upserts: a web session created from a group's "new chat" entry exists
+        only as an optimistic client row until its first message lands, and
+        renaming it must not be lost to a missing thread row.
+        """
         cleaned = normalize_custom_title(title)
-        return await self._run_write(
-            lambda conn: (
-                conn.execute(
-                    "UPDATE threads SET custom_title = ?, updated_at = ? "
-                    "WHERE thread_key = ?",
-                    (cleaned, utc_now(), thread_key),
-                ).rowcount
-                > 0
+        key = str(thread_key).strip()
+        if not key:
+            raise ValueError("invalid_thread_key")
+
+        def _set(conn: sqlite3.Connection) -> bool:
+            conn.execute(
+                "INSERT INTO threads(thread_key, source, custom_title, "
+                "updated_at) VALUES (?, 'web', ?, ?) "
+                "ON CONFLICT(thread_key) DO UPDATE SET "
+                "custom_title = excluded.custom_title, "
+                "updated_at = excluded.updated_at",
+                (key, cleaned, utc_now()),
             )
-        )
+            return True
+
+        return await self._run_write(_set)
 
     async def mark_thread_read(self, thread_key: str, seq: int) -> int:
         """Monotonically advance last_read_seq clamped to last_output_seq."""
@@ -5628,7 +6220,7 @@ class NikaLedger:
             out: list[ThreadTitleMatch] = []
             for row in rows:
                 th = _row_to_thread(row)
-                auto = auto_title_from_prompt(str(row["first_prompt"] or ""))
+                auto = redacted_auto_title(str(row["first_prompt"] or ""))
                 out.append(
                     ThreadTitleMatch(
                         thread=th,

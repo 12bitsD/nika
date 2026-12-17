@@ -572,6 +572,107 @@ export function renderSpecialistAvatar(specialist) {
   );
 }
 
+export function renderCompactionDailyChart(dailyRows) {
+  const rows = Array.isArray(dailyRows) ? dailyRows : [];
+  const W = 720;
+  const H = 220;
+  const pad = { top: 16, right: 14, bottom: 30, left: 48 };
+  const pw = W - pad.left - pad.right;
+  const ph = H - pad.top - pad.bottom;
+  const baseY = pad.top + ph;
+  const n = rows.length;
+  const inputs = rows.map((r) => num(r?.input_tokens));
+  const outputs = rows.map((r) => num(r?.output_tokens));
+  const maxVal = niceCeil(Math.max(4, ...inputs, ...outputs) * 1.08);
+  const xAt = (i) => (n <= 1 ? pad.left + pw / 2 : pad.left + (i / (n - 1)) * pw);
+  const yAt = (v) => baseY - (Math.min(maxVal, Math.max(0, v)) / maxVal) * ph;
+
+  const grid = [];
+  for (let t = 0; t <= 4; t++) {
+    const y = yAt((maxVal / 4) * t);
+    grid.push(
+      `<line x1="${pad.left}" y1="${fmt(y)}" x2="${W - pad.right}" y2="${fmt(y)}" ` +
+        'stroke="var(--line)" stroke-width="1" stroke-dasharray="3 4"/>',
+      `<text x="${pad.left - 8}" y="${fmt(y + 3.5)}" text-anchor="end" ` +
+        'fill="var(--muted)" font-size="10.5" style="font-variant-numeric:tabular-nums">' +
+        `${formatCompactTokens((maxVal / 4) * t)}</text>`,
+    );
+  }
+
+  const bars = [];
+  const slotW = n > 0 ? pw / Math.max(n, 1) : pw;
+  const inW = Math.max(2, Math.min(10, slotW * 0.32));
+  rows.forEach((_, i) => {
+    const cx = xAt(i);
+    const hi = (inputs[i] / maxVal) * ph;
+    const ho = (outputs[i] / maxVal) * ph;
+    if (hi > 0.4) {
+      bars.push(
+        `<rect x="${fmt(cx - inW - 1)}" y="${fmt(baseY - hi)}" width="${fmt(inW)}" height="${fmt(hi)}" ` +
+          'rx="1.5" fill="var(--accent)" opacity="0.85"/>',
+      );
+    }
+    if (ho > 0.4) {
+      bars.push(
+        `<rect x="${fmt(cx + 1)}" y="${fmt(baseY - ho)}" width="${fmt(inW)}" height="${fmt(ho)}" ` +
+          'rx="1.5" fill="var(--accent-2)" opacity="0.85"/>',
+      );
+    }
+  });
+
+  const labels = [];
+  const tickCount = Math.min(n, 7);
+  if (n === 1) {
+    labels.push(
+      `<text x="${fmt(xAt(0))}" y="${H - 8}" text-anchor="middle" fill="var(--muted)" font-size="10.5">${escHtml(String(rows[0]?.day || '').slice(5).replace('-', '/'))}</text>`,
+    );
+  } else if (tickCount > 1) {
+    for (let k = 0; k < tickCount; k++) {
+      const idx = Math.round((k / (tickCount - 1)) * (n - 1));
+      const d = String(rows[idx]?.day || '').slice(5).replace('-', '/');
+      const anchor = k === 0 ? 'start' : k === tickCount - 1 ? 'end' : 'middle';
+      labels.push(
+        `<text x="${fmt(xAt(idx))}" y="${H - 8}" text-anchor="${anchor}" fill="var(--muted)" font-size="10.5">${escHtml(d)}</text>`,
+      );
+    }
+  }
+
+  const hits = rows.map((r, i) => {
+    const cx = xAt(i);
+    const w = n > 1 ? pw / (n - 1) : pw;
+    const hx = n > 1 ? Math.max(pad.left, cx - w / 2) : pad.left;
+    const hw = n > 1 ? Math.min(w, W - pad.right - hx) : pw;
+    const peakY = Math.min(yAt(inputs[i]), yAt(outputs[i]));
+    return (
+      `<rect class="dash-hit" data-idx="${i}" data-day="${escHtml(r?.day || '')}" ` +
+      `data-in="${inputs[i]}" data-out="${outputs[i]}" ` +
+      `data-cached="${num(r?.cached_input_tokens)}" data-cost="0" ` +
+      `data-x="${fmt(cx)}" data-y="${fmt(peakY)}" ` +
+      `x="${fmt(hx)}" y="${pad.top}" width="${fmt(hw)}" height="${ph}" ` +
+      'fill="transparent" tabindex="0" role="img" aria-label="' +
+      `${escHtml(r?.day || '')}: ${num(r?.count)} compactions"/>`
+    );
+  });
+
+  const hasAny = inputs.some((v) => v > 0) || outputs.some((v) => v > 0);
+  const empty = !hasAny
+    ? `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" fill="var(--muted)" font-size="12">该时间范围内暂无压缩消耗</text>`
+    : '';
+
+  return (
+    `<svg class="dash-chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="压缩 Token 趋势">` +
+    grid.join('') +
+    bars.join('') +
+    labels.join('') +
+    hits.join('') +
+    empty +
+    '<g class="dash-crosshair" visibility="hidden">' +
+    '<line class="dash-crosshair-line" x1="0" y1="16" x2="0" y2="190" stroke="var(--muted)" stroke-dasharray="3 3"/>' +
+    '<circle class="dash-crosshair-dot" cx="0" cy="0" r="3.5" fill="var(--accent)"/>' +
+    '</g></svg>'
+  );
+}
+
 export function renderCommitGraph(count) {
   const n = Math.max(0, Math.min(15, Math.trunc(num(count))));
   if (!n) {

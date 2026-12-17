@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
-from nextloop import ModelProvider, SQLiteEventStore
+from nextloop import EventStore, ModelProvider, SQLiteEventStore
 
 from nika.contracts import SpecialistId, TaskKind, TaskStatus
+from nika.core.tool_provenance import ProvenanceEventStore
 from nika.core.tools import NikaToolRuntime
 from nika.im.feishu import (
     FeishuAdapter,
@@ -50,7 +51,7 @@ class _Stage3Env:
     ws: Path
     scratch: Path
     ledger: NikaLedger
-    store: SQLiteEventStore
+    store: EventStore
     client: httpx.AsyncClient
     pocket_srv: LocalPocketContractServer
     transport: RecordedFeishuTransport
@@ -65,7 +66,7 @@ class _Stage3Env:
 
 def _build_stage3_tools(
     tmp: Path,
-    store: SQLiteEventStore,
+    store: EventStore,
     ledger: NikaLedger,
     client: httpx.AsyncClient,
 ) -> NikaToolRuntime:
@@ -103,7 +104,9 @@ def _setup_stage3_env(
     init_git_repo(tmp / "work", {"projects/a.md": "# A\n"})
     init_git_repo(tmp / "personal", {"notes/n.md": "# N\n"})
     ledger = NikaLedger(tmp / "nika.storage.db")
-    store = SQLiteEventStore(str(tmp / "nika.storage.db"))
+    store: EventStore = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp / "nika.storage.db"))
+    )
     srv = LocalPocketContractServer(agent_token="pkt_tok")
     client = httpx.AsyncClient(
         transport=srv.asgi_transport(), base_url="http://pocket.local"

@@ -806,7 +806,13 @@ class NikaApp {
     byId(this.doc, IDS.appView).classList.remove('hidden');
     this.resolveInitialRoute();
     void this.nav.refresh().then(() => this.finalizeQueryRoute());
-    this.syncConnectionChrome();
+    // Entering the app without a live SSE arms the >2s connecting banner
+    // clock here rather than downgrading on every session switch.
+    if (this.connState.status !== 'live') {
+      this.handleConnState('connecting');
+    } else {
+      this.syncConnectionChrome();
+    }
     void this.loadStatus();
     void this.syncModelChip();
     this.slashSkills?.list();

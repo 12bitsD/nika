@@ -896,6 +896,10 @@ async def test_top_talent_repo_read_message_and_backend_hint(
         "read", {"path": "work:g.md"}, session_id=tt_sid
     )
     assert res.is_error
-    assert res.content == "top_talent read is limited to scratch directories"
+    assert res.content.startswith(
+        "[TOOL_ERROR code=PATH_OUTSIDE_ROOTS] "
+        "top_talent read is limited to scratch directories"
+    )
+    assert "allowed_roots=" in res.content
     hint = _tool_backend_hint("read")
     assert "scratch" in hint and "workspace.roots" in hint

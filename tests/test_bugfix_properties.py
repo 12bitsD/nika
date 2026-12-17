@@ -123,7 +123,13 @@ async def test_prop_fts_query_never_crashes_and_snippets_match_content(
                 store,
                 dec.task.session_id,
                 1,
-                [(EventType.USER_MESSAGE, 0, chat_message_payload("user", prompt))],
+                [
+                    (
+                        EventType.USER_MESSAGE,
+                        0,
+                        chat_message_payload("user", prompt),
+                    )
+                ],
                 input_id=f"ev_{idx}",
                 input_content=prompt,
             )
@@ -147,11 +153,11 @@ async def test_prop_fts_query_never_crashes_and_snippets_match_content(
         for cjk in ("词", "分词", "数据库"):
             cjk_hits, _ = await ledger.search_messages(cjk)
             assert isinstance(cjk_hits, list)
-        scoped, _ = await ledger.search_messages(
-            "分词", thread_key="web:k_2"
-        )
+        scoped, _ = await ledger.search_messages("分词", thread_key="web:k_2")
         assert len(scoped) == 1 and scoped[0].thread_key == "web:k_2"
-        feishu_hits, _ = await ledger.search_messages("payload", source="feishu")
+        feishu_hits, _ = await ledger.search_messages(
+            "payload", source="feishu"
+        )
         assert all(
             h.source == "feishu" or h.source.startswith("feishu_")
             for h in feishu_hits
@@ -792,7 +798,10 @@ async def test_prop_skill_random_lifecycle_matches_reference_model(
             )
             exists = sname in ref_user or sname in builtin_defaults
             valid = exists and sname not in ref_corrupt
-            tools_ok = role in ("main", "doc_research") or sname != "wiki"
+            tools_ok = (
+                role in ("main", "doc_research", "coder", "eval", "top_talent")
+                or sname != "wiki"
+            )
             auth_ok = caller == "main" or caller == role
             expect_ok = auth_ok and (
                 op == "disable" and exists or (valid and tools_ok)
@@ -848,7 +857,17 @@ async def test_prop_skill_random_lifecycle_matches_reference_model(
                 active = {
                     r
                     for r in eff
-                    if r in ("main", "doc_research") or name != "wiki"
+                    if (
+                        r
+                        in (
+                            "main",
+                            "doc_research",
+                            "coder",
+                            "eval",
+                            "top_talent",
+                        )
+                        or name != "wiki"
+                    )
                 }
                 assert set(item["active_roles"]) == active
             else:
@@ -972,9 +991,7 @@ def test_prop_clip_utf8_bounded_and_redaction_idempotent() -> None:
     rng = random.Random(141516)
     alphabet = string.ascii_letters + string.digits + " \n\t=:\"'&?#你好🦆"
     for _ in range(60):
-        token_tail = _rand_str(
-            rng, string.ascii_letters + "0123456789", 20, 32
-        )
+        token_tail = _rand_str(rng, string.ascii_letters + "0123456789", 20, 32)
         secret = "sk-" + token_tail
         text = (
             _rand_str(rng, alphabet, 0, 3000)

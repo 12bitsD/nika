@@ -703,7 +703,9 @@ async def test_delivery_entry_survives_compaction_and_zero_sql_scan(
         )
 
         scanned: list[int] = []
-        orig_read = store._read_rows_locked
+        raw_store = storage.raw_store
+        assert raw_store is not None
+        orig_read = raw_store._read_rows_locked
 
         def _spy(sql: str, params: tuple = ()) -> list:
             rows = orig_read(sql, params)
@@ -711,7 +713,7 @@ async def test_delivery_entry_survives_compaction_and_zero_sql_scan(
                 scanned.append(len(rows))
             return rows
 
-        store._read_rows_locked = _spy  # type: ignore[method-assign, assignment]
+        raw_store._read_rows_locked = _spy  # type: ignore[method-assign, assignment]
         brief = await build_approval_brief(row, store)
         assert scanned == []
         assert brief.scope == "git_host_push"
@@ -977,8 +979,10 @@ async def test_v15_to_v16_migration_and_legacy_empty_snapshot_fallback(
 
     upgraded = build_ledger_store(db_file)
     try:
-        ver = upgraded.ledger._conn.execute("PRAGMA user_version").fetchone()[0]
-        assert SCHEMA_VERSION >= 20 and ver == SCHEMA_VERSION
+        ver = upgraded.ledger._conn.execute(
+            "PRAGMA user_version"
+        ).fetchone()[0]
+        assert SCHEMA_VERSION == 22 and ver == SCHEMA_VERSION
         cols = {
             r[1]
             for r in upgraded.ledger._conn.execute("PRAGMA table_info(tasks)")
@@ -1160,7 +1164,9 @@ async def test_history_wal_snapshot_board_excludes_settled_blocked(
         try:
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
-            body = (await client.get(f"/api/threads/{tk}/history")).json()
+            body = (
+                await client.get(f"/api/threads/{tk}/history?include_panels=1")
+            ).json()
             board_ids = {d["task_id"] for d in body["dispatch_tasks"]}
             assert board_ids == expected_open
             assert blocked_child.task_id not in board_ids

@@ -8,14 +8,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from nextloop import ModelProvider, SQLiteEventStore
+from nextloop import EventStore, ModelProvider
 
 from nika.config import NikaConfig
 from nika.core.attachments import AttachmentStore
 from nika.memory.wiki_registry import WikiRegistry
 from nika.models.models import RoutingModelProvider, configured_model_alias
 from nika.skills.trace_tools import purge_eligible_threads
-from nika.storage.db import NikaLedger
+from nika.storage.db import WAL_TRUNCATE_THRESHOLD_BYTES, NikaLedger
 
 from .dreaming import (
     DreamingEngine,
@@ -30,7 +30,7 @@ def _build_dreaming_engine(
     *,
     cfg: NikaConfig,
     ledger: NikaLedger,
-    store: SQLiteEventStore,
+    store: EventStore,
     memory_dir: Path | None,
     wiki_registry: WikiRegistry | None,
     main_routing: RoutingModelProvider | None,
@@ -85,7 +85,7 @@ class _ServeMaintenance:
         *,
         cfg: NikaConfig,
         ledger: NikaLedger,
-        store: SQLiteEventStore,
+        store: EventStore,
         attachments: AttachmentStore,
         dreaming: DreamingEngine | None,
         purge_threads: Callable[..., Awaitable[list[str]]] = (
@@ -124,6 +124,15 @@ class _ServeMaintenance:
                     retention_days=cfg.runtime.archive_purge_retention_days,
                 )
                 await self._ledger.cleanup_outbox_history()
+                await self._ledger.prune_output_events(
+                    retention_days=cfg.runtime.output_events_retention_days
+                )
+                await self._ledger.checkpoint_wal(mode="PASSIVE")
+                if (
+                    self._ledger.wal_size_bytes()
+                    > WAL_TRUNCATE_THRESHOLD_BYTES
+                ):
+                    await self._ledger.checkpoint_wal(mode="TRUNCATE")
                 self._last_housekeeping_at = current
             if self._dreaming is not None:
                 await self._poll_dreaming(current)

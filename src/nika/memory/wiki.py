@@ -30,7 +30,7 @@ from nextloop import (
     ToolSpec,
 )
 
-from nika.contracts import SpecialistId, TaskKind
+from nika.contracts import TaskKind
 from nika.core.doc_lint import format_doc_lint_notice, lint_document_markdown
 from nika.core.markdown_sections import h2_outline
 from nika.core.tool_actions import ActionSchema, ActionSpec
@@ -39,9 +39,10 @@ from nika.workspace.workspace import (
     HAS_NOFOLLOW_DIR_FD as _HAS_NOFOLLOW_DIR_FD,
 )
 from nika.workspace.workspace import (
+    ReadScope,
     _session_explicit_workspace,
     resolve_dir_nofollow,
-    resolve_read_path,
+    resolve_read_scope,
     resolve_write_path,
     walk_safe_files,
 )
@@ -169,7 +170,7 @@ def _search_repos(mount: WikiMount, repo_filter: str, query: str) -> Completed:
     terms = [t.lower() for t in query.split() if t]
     if not terms:
         return Completed("query must be non-empty", is_error=True)
-    repos = mount.repo_map()
+    repos = ReadScope(roots=(), wiki_repos=mount.repo_map()).wiki_repos
     if repo_filter == "all":
         selected = list(repos.items())
     elif repo_filter in repos:
@@ -353,14 +354,14 @@ def search_knowledge(
     *,
     query: str,
     repo_filter: str = "all",
-    scope: str = "wiki",
+    scope: str = "all",
     mode: str = "hybrid",
     regex: bool = False,
     ignore_case: bool = False,
     context: int = 2,
     limit: int = 0,
     offset: int = 0,
-    role: str = "main",
+    role: str = "anonymous",
     workspace: str = "",
 ) -> Completed:
     """Search authorized Wiki / Memory / Skill sources with literal + semantic."""
@@ -763,11 +764,9 @@ def _read_target_path(
     raw_path: str, repos: Mapping[str, Path], extra_roots: Sequence[Path]
 ) -> Path:
     """Resolve '<repo>:<rel>' or filesystem path against allowed read roots."""
-    if ":" in raw_path:
-        prefix, rel = raw_path.split(":", 1)
-        if prefix in repos:
-            return resolve_read_path(rel.lstrip("/"), (repos[prefix],))
-    return resolve_read_path(raw_path, (*repos.values(), *extra_roots))
+    scope = ReadScope(roots=tuple(extra_roots), wiki_repos=repos)
+    target, _ = scope.resolve(raw_path)
+    return target
 
 
 def _list_dir_direct(target: Path, *, root: Path | None = None) -> str | None:
@@ -841,8 +840,8 @@ _SEARCH_PARAM_PROPS: dict[str, Any] = {
     },
     "scope": {
         "type": "string",
-        "enum": ["wiki", "memory", "skill", "all"],
-        "description": "知识源范围：wiki(默认) / memory(当前角色可见记忆) / skill(当前角色可见技能) / all",
+        "enum": ["all", "wiki", "memory", "skill"],
+        "description": "知识源范围：all(默认，一次搜齐 Wiki/Memory/Skill) / wiki / memory / skill",
     },
     "mode": {
         "type": "string",
@@ -911,14 +910,14 @@ WIKI_ACTION_SCHEMA = ActionSchema(
 
 WIKI_TOOL_SPEC = ToolSpec(
     name="wiki",
-    description="检索或更新知识库：search 支持 Wiki/Memory/Skill 语义检索与精确行号",
+    description="跨知识库/记忆/技能混合检索（行号保底+语义）；查历史决策/偏好/流程优先用",
     parameters={
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
                 "enum": ["search", "upsert", "revert"],
-                "description": "search 检索，upsert 写入，revert 撤回",
+                "description": "search 跨源检索（查历史决策、用户偏好、项目事实或操作流程时优先用）；upsert/revert 写 Git Wiki",
             },
             **_SEARCH_PARAM_PROPS,
             "path": {"type": "string"},
@@ -974,15 +973,6 @@ def _optional_int(args: Mapping[str, Any], key: str) -> int | None:
     return int(val) if val is not None else None
 
 
-def _matching_read_root(target: Path, roots: Sequence[Path]) -> Path | None:
-    matches = [
-        resolved
-        for resolved in (r.expanduser().resolve() for r in roots)
-        if target == resolved or resolved in target.parents
-    ]
-    return max(matches, key=lambda r: len(r.parts)) if matches else None
-
-
 def _make_read_handler(
     runtime: NikaToolRuntime,
     *,
@@ -994,32 +984,19 @@ def _make_read_handler(
         args: Mapping[str, Any], ctx: ToolContext
     ) -> Completed:
         raw_path = str(args["path"])
-        ident = runtime.get_identity(ctx.session_id)
-        if ident is not None and ident.specialist == SpecialistId.TOP_TALENT:
-            if ":" in raw_path and not raw_path.startswith("/"):
-                return Completed(
-                    "top_talent read is limited to scratch directories",
-                    is_error=True,
-                )
-            target = resolve_read_path(raw_path, scratch_roots)
-            allowed_root = _matching_read_root(target, scratch_roots)
-        else:
-            mount = getattr(runtime, "workspace_mount", None)
-            ws_roots: Sequence[Path] = getattr(mount, "roots", ()) or tuple(
-                r for r in read_roots if r not in scratch_roots
-            )
-            ws = await _session_explicit_workspace(
-                runtime, ctx.session_id, ws_roots
-            )
-            extra = (ws, *read_roots) if ws is not None else read_roots
-            target = _read_target_path(raw_path, wiki_repos, extra)
-            prefix = raw_path.split(":", 1)[0] if ":" in raw_path else ""
-            candidates: Sequence[Path] = (
-                (wiki_repos[prefix],)
-                if prefix in wiki_repos
-                else (*wiki_repos.values(), *extra)
-            )
-            allowed_root = _matching_read_root(target, candidates)
+        mount = getattr(runtime, "workspace_mount", None)
+        scope = await resolve_read_scope(
+            runtime,
+            ctx.session_id,
+            mount=mount,
+            read_roots=read_roots,
+            scratch_roots=scratch_roots,
+            wiki_repos=wiki_repos,
+        )
+        try:
+            target, allowed_root = scope.resolve(raw_path)
+        except PermissionError as exc:
+            return Completed(str(exc), is_error=True)
         return Completed(
             format_read_slice(
                 target,
@@ -1061,17 +1038,27 @@ def _wiki_specs_for_repos(
         **top_props["repo"],
         "enum": ["all", *names],
     }
+    desc = WIKI_TOOL_SPEC.description
+    if not names:
+        desc = "跨 Memory/Skill 混合检索（行号保底+语义）；未挂载 Git Wiki 仅支持 search"
+        top_props["action"] = {**top_props["action"], "enum": ["search"]}
     spec = replace(
         WIKI_TOOL_SPEC,
+        description=desc,
         parameters={**WIKI_TOOL_SPEC.parameters, "properties": top_props},
     )
     actions: dict[str, ActionSpec] = {}
     for name, action in WIKI_ACTION_SCHEMA.actions.items():
         props = dict(action.properties)
-        if "repo" in props:
+        if not names and name != "search":
+            props.pop("repo", None)
+        elif "repo" in props:
             allowed = ["all", *names] if name == "search" else names
             props["repo"] = {**props["repo"], "enum": allowed}
-        actions[name] = replace(action, properties=props)
+        required = action.required
+        if not names and name != "search":
+            required = tuple(k for k in required if k != "repo")
+        actions[name] = replace(action, properties=props, required=required)
     return spec, replace(WIKI_ACTION_SCHEMA, actions=actions)
 
 
@@ -1097,24 +1084,25 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
     ) -> Completed:
         action = str(args["action"])
         repo_name = str(args.get("repo", "all"))
+        ident = runtime.get_identity(ctx.session_id)
         if action == "search":
-            ident = runtime.get_identity(ctx.session_id)
-            role = str(ident.specialist) if ident is not None else "main"
+            role = str(ident.specialist) if ident is not None else "anonymous"
             ws_mount = getattr(runtime, "workspace_mount", None)
             ws_roots: Sequence[Path] = getattr(ws_mount, "roots", ())
-            ws = (
-                await _session_explicit_workspace(
-                    runtime, ctx.session_id, ws_roots
-                )
-                if ws_roots
-                else None
-            )
+            ws = None
+            if ws_roots and ident is not None:
+                try:
+                    ws = await _session_explicit_workspace(
+                        runtime, ctx.session_id, ws_roots
+                    )
+                except RuntimeError:
+                    ws = None
             return await asyncio.to_thread(
                 search_knowledge,
                 mount,
                 query=str(args.get("query", "")),
                 repo_filter=repo_name,
-                scope=str(args.get("scope", "wiki")),
+                scope=str(args.get("scope", "all")),
                 mode=str(args.get("mode", "hybrid")),
                 regex=bool(args.get("regex", False)),
                 ignore_case=bool(args.get("ignore_case", False)),
@@ -1123,6 +1111,20 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
                 offset=int(args.get("offset", 0)),
                 role=role,
                 workspace=str(ws) if ws is not None else "",
+            )
+        if (
+            ident is None
+            or ident.kind == TaskKind.CONSULT
+            or str(ident.specialist) not in ("main", "doc_research")
+        ):
+            return Completed(
+                "Wiki 写入仅限已绑定的 main/doc_research 会话；请使用 action='search' 只读检索",
+                is_error=True,
+            )
+        if not repos:
+            return Completed(
+                "未挂载 Git Wiki：当前仅支持 action='search' 检索 Memory/Skill",
+                is_error=True,
             )
         if repo_name == "all":
             return Completed(
@@ -1135,9 +1137,6 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
                 f"Unknown Wiki repo '{repo_name}' (available: {known})",
                 is_error=True,
             )
-        ident = runtime.get_identity(ctx.session_id)
-        if ident is not None and ident.kind == TaskKind.CONSULT:
-            return Completed("Consult peer review is read-only", is_error=True)
 
         async def _write_and_record() -> str:
             receipt = await _run_wiki_write(
@@ -1150,6 +1149,8 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
             write_task = asyncio.create_task(_write_and_record())
             try:
                 receipt = await asyncio.shield(write_task)
+            except PermissionError as exc:
+                return Completed(str(exc), is_error=True)
             except asyncio.CancelledError:
                 with contextlib.suppress(Exception):
                     await write_task
@@ -1160,7 +1161,7 @@ def register_wiki_tool(runtime: NikaToolRuntime, mount: WikiMount) -> None:
         wiki_spec,
         _handle_wiki,
         refiner=_refine_wiki_spec,
-        roles=["main", "doc_research"],
+        roles=["main", "doc_research", "coder", "eval", "top_talent"],
         actions=wiki_actions,
     )
 

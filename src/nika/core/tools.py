@@ -48,7 +48,11 @@ from nika.tool_compact import (
     select_disclosure_strategy,
 )
 
-from .tool_actions import ActionSchema
+from .tool_actions import (
+    ActionSchema,
+    action_schema_issues,
+    build_oneof_parameters,
+)
 from .tool_disclosure import DisclosureToolRuntime
 from .write_journal import FileWriteJournal
 
@@ -195,7 +199,8 @@ class ScopedToolRuntime:
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
         """Validate calls against the scoped catalog and apply dynamic refiners."""
         validated, issues = validate_calls(calls, self._visible)
-        return self._parent.refine_calls(validated), issues
+        unified = self._parent.unify_action_issues(validated, issues)
+        return self._parent.refine_calls(validated), unified
 
     async def execute(
         self,
@@ -251,6 +256,7 @@ class NikaToolRuntime:
         self._registry = ToolRegistry()
         self._refiners: dict[str, SpecRefiner] = {}
         self._actions: dict[str, ActionSchema] = {}
+        self._spec_by_name: dict[str, ToolSpec] = {}
         self._sessions: dict[str, SessionIdentity] = {}
         self._wiki_receipts: dict[str, list[str]] = {}
         self._cloud_locked: set[str] = set()
@@ -334,8 +340,14 @@ class NikaToolRuntime:
         actions: ActionSchema | None = None,
     ) -> None:
         """Register a tool handler with optional refiner, roles, and actions."""
-        _check_tool_schema(spec.parameters)
-        self._registry.register(spec, handler)
+        registered = spec
+        if actions is not None and "oneOf" not in spec.parameters:
+            registered = replace(
+                spec, parameters=build_oneof_parameters(spec, actions)
+            )
+        _check_tool_schema(registered.parameters)
+        self._registry.register(registered, handler)
+        self._spec_by_name[registered.name] = registered
         if refiner is not None:
             self._refiners[spec.name] = refiner
         if actions is not None:
@@ -490,12 +502,65 @@ class NikaToolRuntime:
         """Return all registered ToolSpecs."""
         return self._registry.catalog()
 
+    def unify_action_issues(
+        self,
+        validated: Sequence[ValidatedCall],
+        issues: Sequence[ValidationIssue],
+    ) -> tuple[ValidationIssue, ...]:
+        """Replace raw schema issues for action tools with unified messages."""
+        messages: dict[str, tuple[str, list[str]]] = {}
+        for item in validated:
+            actions = self._actions.get(item.spec.name)
+            if actions is None:
+                continue
+            full = self._spec_by_name.get(item.spec.name, item.spec)
+            found = action_schema_issues(full, actions, item.arguments)
+            if found:
+                messages[item.call.call_id] = (item.call.name, found)
+        if not messages:
+            return tuple(issues)
+        out: list[ValidationIssue] = []
+        emitted: set[str] = set()
+        for issue in issues:
+            entry = messages.get(issue.call_id)
+            if entry is None:
+                out.append(issue)
+                continue
+            if issue.call_id in emitted:
+                continue
+            name, found = entry
+            out.extend(
+                ValidationIssue(issue.call_id, name, msg) for msg in found
+            )
+            emitted.add(issue.call_id)
+        for cid, (name, found) in messages.items():
+            if cid in emitted:
+                continue
+            out.extend(ValidationIssue(cid, name, msg) for msg in found)
+        return tuple(out)
+
     def validate(
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
         """Run JSON Schema validation via nextloop and apply dynamic refiners."""
         validated, issues = self._registry.validate(calls)
-        return self.refine_calls(validated), issues
+        unified = self.unify_action_issues(validated, issues)
+        return self.refine_calls(validated), unified
+
+    def action_guard_error(
+        self, call: ToolCall, arguments: Mapping[str, Any]
+    ) -> Completed | None:
+        """Fail closed on invalid action-tool arguments across all modes."""
+        actions = self._actions.get(call.name)
+        if actions is None:
+            return None
+        spec = self._spec_by_name.get(call.name)
+        if spec is None:
+            return None
+        found = action_schema_issues(spec, actions, arguments)
+        if not found:
+            return None
+        return Completed("; ".join(found), is_error=True)
 
     async def execute(
         self,
@@ -508,6 +573,9 @@ class NikaToolRuntime:
         cancel: asyncio.Event,
     ) -> ToolOutcome:
         """Execute a validated tool call; unhandled exceptions become error Completed."""
+        guard = self.action_guard_error(call, arguments)
+        if guard is not None:
+            return guard
         if not _PRE_TOOL_HOOK_ACTIVE.get():
             veto = await self.run_pre_tool_hook(call, arguments, session_id)
             if veto is not None:
@@ -944,6 +1012,18 @@ class OutermostToolRuntime:
             None,
         )
 
+    def _keep_in_plan_mode(
+        self, spec: ToolSpec, orchestration: frozenset[str]
+    ) -> bool:
+        if spec.effect == ToolEffect.READ_ONLY:
+            return True
+        if spec.name in orchestration:
+            return True
+        if spec.name == "bash":
+            return True
+        actions = self._parent.action_schemas()
+        return spec.name in actions and self._parent.has_refiner(spec.name)
+
     def _rebuild_routing(self) -> None:
         catalog: list[ToolSpec] = []
         specs: dict[str, ToolSpec] = {}
@@ -953,20 +1033,20 @@ class OutermostToolRuntime:
             self._parent.plan_taint_for_task
             and self._parent.plan_taint_for_task(self._identity.task_id)
         )
-        plan_orchestration = (
-            "submit_plan",
-            "report_task",
-            "consult_peer",
-            "dispatch_task",
-            "message_peer",
+        plan_orchestration = frozenset(
+            {
+                "submit_plan",
+                "report_task",
+                "consult_peer",
+                "dispatch_task",
+                "message_peer",
+            }
         )
         managed = () if plan_tainted else self._managed
         for runtime in (self._inner, *managed):
             for spec in runtime.catalog():
-                if (
-                    plan_tainted
-                    and spec.effect != ToolEffect.READ_ONLY
-                    and spec.name not in plan_orchestration
+                if plan_tainted and not self._keep_in_plan_mode(
+                    spec, plan_orchestration
                 ):
                     continue
                 if runtime is self._inner and spec.name == "read_tool_result":
@@ -993,7 +1073,8 @@ class OutermostToolRuntime:
         self, calls: Sequence[ToolCall]
     ) -> tuple[tuple[ValidatedCall, ...], tuple[ValidationIssue, ...]]:
         validated, issues = validate_calls(calls, self._specs)
-        return self._parent.refine_calls(validated), issues
+        unified = self._parent.unify_action_issues(validated, issues)
+        return self._parent.refine_calls(validated), unified
 
     async def execute(
         self,

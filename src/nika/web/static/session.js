@@ -1,3 +1,4 @@
+import { createTransportState, stepTransport } from './connection_state.js';
 import { HistoryCache, withEarlier } from './history_cache.js';
 import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
@@ -40,8 +41,20 @@ export class ThreadSession {
     this.connectTimer = null;
     this.retryFailures = 0;
     this.sseRetryFailures = 0;
+    this.transport = createTransportState();
     this._loadingCtx = null;
     this._ctx = null;
+  }
+
+  _stepTransport(ctx, event) {
+    // Transport FSM owns the connection phase/status text; the retry counters
+    // below stay authoritative for scheduling intents (history vs SSE).
+    const { state, effect } = stepTransport(this.transport, event);
+    this.transport = state;
+    if (effect.connState != null) {
+      ctx?.handlers.onConnState?.(effect.connState);
+    }
+    return effect;
   }
 
   _clearConnectTimer() {
@@ -88,6 +101,7 @@ export class ThreadSession {
       this.source = null;
       previous.close();
     }
+    this._stepTransport(null, { type: 'close' });
   }
 
   clearCache() {
@@ -102,6 +116,7 @@ export class ThreadSession {
     this.epoch = '';
     this.retryFailures = 0;
     this.sseRetryFailures = 0;
+    this._stepTransport(null, { type: 'open' });
     this.abortController = new AbortController();
     return this.generation;
   }
@@ -166,7 +181,7 @@ export class ThreadSession {
         void this.openHistory(ctx, true);
       } else if (!this.source) {
         this._endLoading(ctx);
-        ctx.handlers.onConnState('connecting…');
+        this._stepTransport(ctx, { type: 'retry_fire', hasSeq: true });
         this.connect(ctx);
       }
     }, delay);
@@ -188,23 +203,21 @@ export class ThreadSession {
     const exhaustedBounded = (
       retryingRevalidation && this.retryFailures > MAX_HISTORY_RETRIES
     );
+    // A live SSE stream is not a disconnect: pass hasSeq so the transport
+    // keeps phase=retry instead of reporting offline while chunks still flow.
+    this._stepTransport(ctx, {
+      type: 'history_error',
+      hasSeq: this.lastSeq > 0 || Boolean(this.source),
+    });
     if (exhaustedInitial || exhaustedBounded) {
       this._endLoading(ctx);
-      if (!this.source) {
-        ctx.handlers.onConnState('offline');
-      }
       if (this.retryFailures === MAX_HISTORY_RETRIES + 1) {
         ctx.handlers.onError(
           message + (exhaustedBounded ? '（等待自动恢复）' : '（将持续自动重连）'),
         );
       }
-    } else {
-      if (!this.source) {
-        ctx.handlers.onConnState('retry…');
-      }
-      if (!isRetry) {
-        ctx.handlers.onError(message);
-      }
+    } else if (!isRetry) {
+      ctx.handlers.onError(message);
     }
     if (exhaustedBounded) {
       return;
@@ -260,6 +273,7 @@ export class ThreadSession {
   applyCached(ctx, entry, requestBaseSeq = 0) {
     // A cache hit is not a network success: never clear retryFailures here, or
     // a retired-epoch cache entry would reset backoff on every revalidation.
+    this._stepTransport(ctx, { type: 'history_ok' });
     this.noteHistory(entry.data);
     ctx.handlers.onHistory(withEarlier(entry), { fromCache: true }, requestBaseSeq);
     if (!this.isCurrent(ctx)) {
@@ -380,7 +394,7 @@ export class ThreadSession {
       this.source = null;
       previous.close();
     }
-    ctx.handlers.onConnState?.('');
+    this._stepTransport(ctx, { type: 'missing' });
   }
 
   async openHistory(ctx, isRetry) {
@@ -411,7 +425,7 @@ export class ThreadSession {
           ) {
             // Budget exhausted while no SSE stream is open: surface offline;
             // the activity poll / SSE reconnect restarts revalidation.
-            ctx.handlers.onConnState?.('offline');
+            this._stepTransport(ctx, { type: 'history_error', hasSeq: false });
           }
         }
       }
@@ -432,9 +446,8 @@ export class ThreadSession {
       );
       return cacheBaseSeq;
     };
-    if (!this.source) {
-      ctx.handlers.onConnState('connecting…');
-    }
+    // Loading history is not a disconnect: no connState is emitted here, so a
+    // live session never degrades while a slow /history is in flight.
     const signal = this.abortController.signal;
     const mem = this.cache?.getMemory?.(ctx.threadKey) || null;
     if (mem) {
@@ -502,6 +515,7 @@ export class ThreadSession {
       if (!this.isCurrent(ctx)) {
         return;
       }
+      this._stepTransport(ctx, { type: 'history_ok' });
       this.cache?.put?.(ctx.threadKey, data, etag, byteHint);
       ctx.handlers.onThreadMeta?.(data);
       if (usedCache) {
@@ -633,7 +647,7 @@ export class ThreadSession {
       }
       source.close();
       this.source = null;
-      ctx.handlers.onConnState('retry…');
+      this._stepTransport(ctx, { type: 'sse_timeout' });
       this.scheduleReconnect(ctx);
     }, SSE_CONNECT_TIMEOUT_MS);
     this.connectTimer?.unref?.();
@@ -644,7 +658,7 @@ export class ThreadSession {
         if (this.reconnectTimer === null && !this._isHistoryStale(ctx)) {
           this.retryFailures = 0;
         }
-        ctx.handlers.onConnState('live');
+        this._stepTransport(ctx, { type: 'sse_open' });
       }
     };
     source.onmessage = (event) => {
@@ -665,7 +679,7 @@ export class ThreadSession {
       source.close();
       if (wasCurrent) {
         this.source = null;
-        ctx.handlers.onConnState('retry…');
+        this._stepTransport(ctx, { type: 'sse_error' });
       }
       if (!wasCurrent || !this.isCurrent(ctx)) {
         return;

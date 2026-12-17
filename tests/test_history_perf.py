@@ -127,9 +127,7 @@ async def test_history_compacts_losslessly_and_windows_recent_turns(
     ledger = NikaLedger(tmp_path / "hist_perf.db")
     bus = OutputEventBus(ledger)
     try:
-        raw_count = await _seed_busy_thread(
-            ledger, bus, turns=50, steps=60
-        )
+        raw_count = await _seed_busy_thread(ledger, bus, turns=50, steps=60)
         app = _make_app(ledger, bus)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -149,9 +147,7 @@ async def test_history_compacts_losslessly_and_windows_recent_turns(
                     "/api/threads/web:perf/history?turn_limit=0&compact=0"
                 )
             ).json()
-            win = (
-                await client.get("/api/threads/web:perf/history")
-            ).json()
+            win = (await client.get("/api/threads/web:perf/history")).json()
 
             assert win["total_turns"] == 50
             assert win["has_more_turns"] is True
@@ -316,7 +312,7 @@ async def test_session_ctl_recent_loads_only_requested_sessions(
         assert "web:r_24" in out.content
         assert counter["calls"] <= 5
     finally:
-        bundle.store.close()
+        await bundle.store.close()
         await bundle.ledger.close()
 
 
@@ -338,10 +334,18 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
             login = await client.post("/auth/login", json={"password": "pw"})
             client.cookies.set("nika_session", login.cookies["nika_session"])
             first = (await client.get("/api/threads/web:perf/history")).json()
-            hits_before = HISTORY_CACHE.hits
-            second = (await client.get("/api/threads/web:perf/history")).json()
+            await ledger.drain_projection_tasks()
+            orig_read = ledger._read_events_for_tasks_sync
+
+            def _no_raw(*a: Any, **k: Any) -> Any:
+                raise AssertionError("materialized terminal turns must not rescan raw events")
+
+            ledger._read_events_for_tasks_sync = _no_raw  # type: ignore[method-assign]
+            try:
+                second = (await client.get("/api/threads/web:perf/history")).json()
+            finally:
+                ledger._read_events_for_tasks_sync = orig_read  # type: ignore[method-assign]
             assert first["events"] == second["events"]
-            assert HISTORY_CACHE.hits > hits_before
 
             fresh = await ledger.accept_ingress(
                 IngressEnvelope(
@@ -366,8 +370,7 @@ async def test_terminal_task_compaction_cache_hits_and_invalidates_on_update(
             await ledger.set_task_status(tid, TaskStatus.DONE)
             third = (await client.get("/api/threads/web:perf/history")).json()
             assert any(
-                e["task_id"] == tid
-                and e["payload"].get("step") == 99
+                e["task_id"] == tid and e["payload"].get("step") == 99
                 for e in third["events"]
             )
     finally:

@@ -144,7 +144,7 @@ def _build_runtime(
         extension_engine=FilesystemExtensionEngine(extensions_dir),
         env=merged_env,
         callback_http=http_client,
-        lark_cli_available=False,
+        lark_cli_available=True,
         feishu_doc_transport=doc_store or InMemoryFeishuDocStore(),
     )
 
@@ -599,6 +599,21 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
                     runtime.register(
                         _probe_spec(f"extra_{i}"), _echo_handler, roles=["main"]
                     )
+            else:
+                # The full default main catalog grew past the 12KB auto
+                # threshold (read_tool_result + richer grep/bash schemas), so
+                # revoke auxiliary tools to keep a sub-threshold real catalog.
+                registered = {s.name for s in runtime.catalog()}
+                auxiliary = {
+                    "feishu_doc",
+                    "job_ctl",
+                    "shard_merge",
+                    "team_ctl",
+                    "tool_manage",
+                    "worktree_ctl",
+                }
+                for name in sorted(auxiliary & registered):
+                    runtime.revoke_role(name, "main")
             packs = load_specialist_packs(
                 REPO_ROOT / "specialists",
                 available_tools=[
@@ -639,8 +654,8 @@ async def test_scheduler_auto_mode_compact_on_small_and_pins_core_on_large(
     large_tools = {t["name"]: t for t in payloads["large"]}
     assert "method" in small_tools["pocket"]["properties"]
     assert "command" in small_tools["bash"]["properties"]
-    assert large_tools["pocket"]["properties"] == ["refer"]
-    assert large_tools["wiki"]["properties"] == ["refer"]
+    assert large_tools["pocket"]["properties"] == ["method", "params"]
+    assert large_tools["wiki"]["properties"] == ["action"]
     assert "command" in large_tools["bash"]["properties"]
     assert "path" in large_tools["read"]["properties"]
 
@@ -1780,7 +1795,8 @@ async def test_present_for_session_uses_registered_action_contracts() -> None:
         runtime.scope(ident, frozenset()), ident, "on"
     )
     outer = presented.catalog()[0]
-    assert list(outer.parameters["properties"]) == ["refer"]
+    assert list(outer.parameters["properties"]) == ["action"]
+    assert "oneOf" in outer.parameters
 
     _, issues = presented.validate(
         [
