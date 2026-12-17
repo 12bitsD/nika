@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from nika.contracts import (
     IngressEnvelope,
@@ -951,6 +952,44 @@ async def test_history_snapshot_consistent_under_concurrent_commit(
                 spied_tps.read_task_projection_sync = orig_read
         finally:
             await client.aclose()
+    finally:
+        await ledger.close()
+
+
+async def test_projection_materialization_reads_writer_conn_under_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The terminal-projection read must hold the ledger writer lock.
+
+    It reads through `_conn`, the same sqlite3 connection `_write_tx` drives
+    from another worker thread; two threads on one connection makes the
+    second `BEGIN IMMEDIATE` fail instantly with SQLITE_BUSY ("database is
+    locked") without ever consulting busy_timeout.
+    """
+    from nika.storage import turn_projection_store as tps
+
+    ledger = NikaLedger(tmp_path / "proj_lock.db")
+    seen: list[tuple[bool, bool]] = []
+
+    def _spy(conn: Any, pairs: Any) -> Any:
+        seen.append((ledger._lock.locked(), conn is ledger._conn))
+        return tps.compute_terminal_projections_sync(conn, pairs)
+
+    monkeypatch.setattr(
+        "nika.storage.db.compute_terminal_projections_sync", _spy
+    )
+    try:
+        tid = await _seed_ingress(ledger, "web:pl", "pl1", "first")
+        await ledger.mark_task_running(tid)
+        await ledger.settle_delivered(tid, "fm_pl", "done")
+        # One writer call on its own is enough: `_work` materializes the dirty
+        # terminal rows right after `fn()` returns, on this worker thread.
+        await ledger._run_write(
+            lambda conn: conn.execute("SELECT 1").fetchone()
+        )
+        assert seen, "projection materialization never ran"
+        assert all(locked for locked, _ in seen), seen
+        assert all(is_writer for _, is_writer in seen), seen
     finally:
         await ledger.close()
 

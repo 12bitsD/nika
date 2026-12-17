@@ -891,7 +891,7 @@ class NikaScheduler:
                 return Completed(
                     f"[queued task_id={child.task_id} | specialist={str(spec_id)} "
                     f"| queue_position={position}]\n"
-                    "进程正在关闭，任务保持排队，重启后自动恢复。"
+                    "进程正在关闭，任务保持排队；重启后由恢复逻辑按父任务状态接管。"
                 )
             self._runs.ensure_task(child)
             handed_to_runner = True
