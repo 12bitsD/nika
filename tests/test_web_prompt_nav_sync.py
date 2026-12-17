@@ -6230,14 +6230,14 @@ const w = makeWorld();
 await openClean(w);
 const feed = w.feed;
 const views = [...new Set(feed.turns.values())];
-const report = views.map((v) => ({
-  key: v.key,
-  dispatch: Boolean(v.dispatchCard),
-  missing: feed.hasMissingSnapshotPrompt({
-    task_id: v.key,
-    prompt: HIST.turns.find((t) => t.task_id === v.key)?.prompt || '',
-  }),
-}));
+const report = views.map((v) => {
+  const row = HIST.turns.find((t) => t.task_id === v.key) || {};
+  return {
+    key: v.key,
+    dispatch: Boolean(v.dispatchCard),
+    missing: feed.hasMissingSnapshotPrompt(row),
+  };
+});
 const pendingEvents = feed.snapshotEventsUnapplied([
   { seq: 900, thread_key: TK, task_id: 'task_disp_tt', kind: 'need_decision',
     payload: { approval_id: 'AP9', text: 'second?' } },
@@ -6249,3 +6249,41 @@ process.stdout.write(JSON.stringify({ report, pendingEvents }));
     assert dispatch, out
     assert all(r["missing"] is False for r in dispatch), out
     assert out["pendingEvents"] is True, out
+
+
+def test_folded_decision_prompt_hydrates_on_dispatch_card_view() -> None:
+    """R29-1: a remote decision sub-task is folded into its parent dispatch
+    TurnView (which carries a DispatchCard rendering the parent's goal). That
+    card must not count as "this turn's prompt is on screen": the child's own
+    `[Decision from ...]` line still has to hydrate, exactly once."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+await openClean(w);
+const parent = w.feed.turns.get('task_disp_tt');
+const hasCard = Boolean(parent.dispatchCard);
+w.feed.linkResumedTurn('DEC1', parent, 'top_talent', 'sess_tt_1');
+const child = {
+  task_id: 'DEC1', session_id: 'sess_tt_1', specialist: 'top_talent',
+  kind: 'ingress', status: 'running', prompt: '[Decision from web: approve]',
+  sender: 'user', sender_specialist: '', parent_task_id: 'task_disp_tt',
+  created_at: '2026-12-16T16:47:00Z', first_seq: 300, last_seq: 310,
+};
+const missing = w.feed.hasMissingSnapshotPrompt(child);
+const snap = {
+  latest_seq: 310, turns: [child], events: [], has_more_turns: false,
+};
+w.feed.reconcileHistory(snap, {});
+await settle();
+w.feed.reconcileHistory(snap, {});
+await settle();
+const decisionLines = parent.userInputs
+  .filter((i) => String(i.text || '').includes('[Decision from web: approve]'))
+  .length;
+process.stdout.write(JSON.stringify({ hasCard, missing, decisionLines }));
+"""
+    )
+    assert out["hasCard"] is True, out
+    assert out["missing"] is True, out
+    assert out["decisionLines"] == 1, out

@@ -1715,7 +1715,7 @@ export class FeedView {
               || this.hasLocalDecision(existing, turn.task_id)
               || staleRow;
             if (
-              !existing.dispatchCard
+              !this.promptOwnedByCard(existing, turn)
               && !this.hasRenderedTaskPrompt(existing, turn.task_id)
               && (!guarded || staleRow)
             ) {
@@ -2087,11 +2087,22 @@ export class FeedView {
     );
   }
 
+  promptOwnedByCard(view, turn) {
+    // A DispatchCard renders the goal of the task it was created for. A folded
+    // decision sub-task shares that TurnView but has its own prompt line, so a
+    // card on the view must not count as "this turn's prompt is on screen".
+    if (!view?.dispatchCard || !this.isStructuredDispatch(turn)) {
+      return false;
+    }
+    const cardTaskId = String(view.dispatchCard.state?.taskId || '');
+    return Boolean(cardTaskId) && cardTaskId === String(turn?.task_id || '');
+  }
+
   hasMissingSnapshotPrompt(turn) {
     // Same yardstick as prompt hydration: dispatch rows render their prompt on
-    // the DispatchCard and peer rows on `.peer-input-line`, so neither counts
-    // as a missing user input (otherwise a multi-agent thread would force a
-    // full backfill on every background refresh).
+    // their own DispatchCard and peer rows on `.peer-input-line`, so neither
+    // counts as a missing user input (otherwise a multi-agent thread would
+    // force a full backfill on every background refresh).
     const v = this.turns.get(turn?.task_id || '');
     if (!v) {
       return true;
@@ -2099,7 +2110,7 @@ export class FeedView {
     if (!turn.prompt || this.hasRenderedTaskPrompt(v, turn.task_id)) {
       return false;
     }
-    return !v.dispatchCard;
+    return !this.promptOwnedByCard(v, turn);
   }
 
   snapshotEventsUnapplied(events) {
@@ -2267,6 +2278,7 @@ export class FeedView {
           prior.finalized = false;
         }
         prior.promptRendered = false;
+        prior.promptTaskKeys?.clear?.();
         prior._provMemoKey = '';
         prior.setSourceMeta(turn);
         if (!prior.createdAt) {
@@ -3569,6 +3581,7 @@ export class FeedView {
     }
     this.approvalSeq += 1;
     view.promptRendered = false;
+    view.promptTaskKeys?.clear?.();
     view._provMemoKey = '';
     view.approval = {
       id,

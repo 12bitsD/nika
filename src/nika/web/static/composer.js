@@ -1098,11 +1098,15 @@ export class ComposerController {
       }
       this.renderAtts(threadKey);
       if (isCurrent()) {
+        // `steer` only steered something if a turn was actually running: a
+        // duplicate of an idle-thread send created a new turn instead.
+        const steered = mode === 'steer'
+          && Boolean(this.hooks.hasRunningTurn?.());
         this.hooks.onDuplicate?.({
           threadKey,
           text: label,
           taskId: data.task_id || '',
-          steered: mode === 'steer',
+          steered,
           queued: mode === 'queue',
         });
       }

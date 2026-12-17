@@ -135,6 +135,11 @@ export function createComposerHooks(app) {
     onSendStart: ({ clientRequestId }) => {
       app.feed?.noteLocalSend?.(clientRequestId);
     },
+    hasRunningTurn: () => {
+      const feed = app.feed;
+      if (!feed) return false;
+      return [...new Set(feed.turns.values())].some((v) => !v.terminal);
+    },
     onDuplicate: ({ text, steered = false, queued = false }) => {
       // The retried send already landed server-side (first attempt timed out);
       // surface it without rendering a second user line or a ghost turn.

@@ -129,6 +129,9 @@ export class TurnView {
     this.appliedDeltaSeqByStep = new Map();
     this.placed = false;
     this.promptRendered = false;
+    // Prompt lines are per source task: a folded decision child shares this
+    // view with its parent dispatch turn and still needs its own line.
+    this.promptTaskKeys = new Set();
     this.terminal = false;
     this.finalized = false;
     this.settledAt = '';
@@ -995,11 +998,20 @@ export class TurnView {
     return !matched;
   }
 
-  addPeerReceipt(prov, opts = {}) {
-    if (this.promptRendered) {
+  claimPromptSlot(taskId) {
+    const key = String(taskId || this.key || '');
+    if (this.promptTaskKeys.has(key)) {
       return false;
     }
+    this.promptTaskKeys.add(key);
     this.promptRendered = true;
+    return true;
+  }
+
+  addPeerReceipt(prov, opts = {}) {
+    if (!this.claimPromptSlot(opts.taskId)) {
+      return false;
+    }
     const card = this.doc.createElement('div');
     card.className = 'peer-receipt-card';
     card.dataset.status = prov.reportStatus || 'done';
@@ -1068,10 +1080,9 @@ export class TurnView {
   }
 
   addPeerLine(text, opts = {}) {
-    if (this.promptRendered) {
+    if (!this.claimPromptSlot(opts.taskId)) {
       return false;
     }
-    this.promptRendered = true;
     const el = this.doc.createElement('div');
     el.className = 'peer-input-line';
     el.dataset.sender = String(opts.source?.senderSpecialist || opts.source?.sender || 'main');
@@ -1098,10 +1109,9 @@ export class TurnView {
       isSteer = false, isEcho = false, skipBalance = false, origin = '',
     } = opts;
     if (!isSteer) {
-      if (this.promptRendered) {
+      if (!this.claimPromptSlot(opts.taskId)) {
         return false;
       }
-      this.promptRendered = true;
     } else if (!skipBalance && !this.claimSteerLine(text, isEcho)) {
       return false;
     }
