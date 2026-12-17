@@ -388,7 +388,7 @@ async def test_b5_stage2_purge_drops_concurrent_read_through_backfill(
     ledger = NikaLedger(tmp_path / "b5.db")
     bus = OutputEventBus(ledger)
     tk = "web:b5_purge"
-    secret = "PURGED_SECRET_PAYLOAD_9f3a"
+    marker = "PURGED_TEXT_MARKER_9f3a"
     c = await _client(ledger, bus)
     try:
         t = await _seed(ledger, tk, "purge me", 1, terminal=False)
@@ -399,8 +399,8 @@ async def test_b5_stage2_purge_drops_concurrent_read_through_backfill(
             session_id=t.session_id,
             specialist="main",
             items=[
-                ("text_delta", {"delta": secret}),
-                ("final", {"text": secret}),
+                ("text_delta", {"delta": marker}),
+                ("final", {"text": marker}),
             ],
         )
         await ledger.settle_delivered(t.task_id, "m_purge", "done")
@@ -415,7 +415,7 @@ async def test_b5_stage2_purge_drops_concurrent_read_through_backfill(
             lambda conn, _a: read_projected_window_sync(conn, tk, turn_limit=40).pending
         )
         assert pending, "expected a read-through projection to be pending"
-        assert any(secret in str(p.built.events) for p in pending)
+        assert any(marker in str(p.built.events) for p in pending)
 
         # Stage-2 purge runs BEFORE the async read-through write lands.
         await ledger.delete_thread_search_and_events(tk, [])
@@ -426,14 +426,69 @@ async def test_b5_stage2_purge_drops_concurrent_read_through_backfill(
             lambda: ledger._conn.execute(
                 "SELECT COUNT(*) FROM turn_projections WHERE thread_key = ? "
                 "AND (events_json LIKE ? OR turn_json LIKE ?)",
-                (tk, f"%{secret}%", f"%{secret}%"),
+                (tk, f"%{marker}%", f"%{marker}%"),
             ).fetchone()[0]
         )
         assert leaked == 0, "purged projection was resurrected by read-through backfill"
 
         r = await c.get(f"/api/threads/{tk}/history")
         assert r.status_code == 200
-        assert secret not in r.text
+        assert marker not in r.text
     finally:
         await c.aclose()
+        await ledger.close()
+
+
+async def test_fp3_thread_events_rejects_stale_thread_epoch(tmp_path: Path) -> None:
+    """Single-card SSE must reject a stale thread_epoch instead of silently missing new events."""
+    import json
+
+    from starlette.requests import Request
+    from starlette.routing import Route
+
+    auth = SingleUserAuth(password_hash=_HASH)
+    ledger = NikaLedger(tmp_path / "sse_ep.db")
+    bus = OutputEventBus(ledger)
+    tk = "web:sse_ep"
+    app = create_http_app(
+        HttpDaemonDeps(
+            feishu_adapter=FeishuAdapter(scheduler=object(), allowlist=frozenset()),  # type: ignore[arg-type]
+            event_bus=bus,
+            auth=auth,
+            ledger=ledger,
+        )
+    )
+    try:
+        await _seed(ledger, tk, "before clear", 1)
+        th = await ledger.get_thread(tk)
+        assert th is not None and th.epoch
+        old_epoch = th.epoch
+        await ledger.delete_thread_data(tk)
+        route = next(
+            r
+            for r in app.routes
+            if isinstance(r, Route)
+            and r.path.endswith("/events")
+            and "{thread_key" in r.path
+        )
+        assert isinstance(route, Route)
+        token = auth.login("127.0.0.1", "pw").token
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": f"/api/threads/{tk}/events",
+            "path_params": {"thread_key": tk},
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 80),
+            "scheme": "http",
+            "query_string": f"after_seq=500&thread_epoch={old_epoch}".encode(),
+            "headers": [(b"cookie", f"nika_session={token}".encode())],
+            "app": app,
+        }
+        resp = await route.endpoint(Request(scope))
+        assert resp.status_code == 409
+        body = json.loads(bytes(resp.body))
+        assert body["epoch_mismatch"] is True
+        assert body["thread_epoch"] != old_epoch
+    finally:
         await ledger.close()
