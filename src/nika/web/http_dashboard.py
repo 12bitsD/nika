@@ -1,10 +1,11 @@
-"""Read-only Studio Dashboard API: bounded/indexed aggregates + shared memory."""
+"""Studio Dashboard API: read-only aggregates, shared memory, budget edits."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -18,6 +19,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
+from nika.config import write_daily_warn_usd
+from nika.im.webhook_ingress import _parse_json_object, _read_bounded_body
 from nika.memory.memory_prefix import _resolve_contained_file
 from nika.proc import run_bounded_process
 from nika.redaction import _SECRET_PATTERNS as _SECRET_PATTERNS
@@ -27,7 +30,11 @@ from nika.storage.ledger_records import truncate_thread_title
 from nika.watch.watches import watch_wire_dict
 
 from .http_auth import _require_web_auth
-from .http_errors import CACHE_NO_CACHE
+from .http_errors import (
+    CACHE_NO_CACHE,
+    ERR_INVALID_JSON,
+    ERR_PAYLOAD_TOO_LARGE,
+)
 
 if TYPE_CHECKING:
     import sqlite3
@@ -809,9 +816,48 @@ def _redacted_title(raw: Any, *, limit: int = 80) -> str:
     )
 
 
-def _resolve_daily_warn_usd(deps: HttpDaemonDeps) -> float:
+def _live_model_router(deps: HttpDaemonDeps) -> Any | None:
+    """Resolve the live RoutingModelProvider (supports post-SIGHUP swaps)."""
     raw = deps.model_router
     router = raw() if callable(raw) else raw
+    if router is not None and hasattr(router, "describe_models"):
+        return router
+    sched_deps = getattr(deps.scheduler, "_deps", None)
+    fallback = getattr(sched_deps, "provider", None) if sched_deps else None
+    if fallback is not None and hasattr(fallback, "describe_models"):
+        return fallback
+    return None
+
+
+_BUDGET_JSON_MAX_BYTES = 4096
+_MAX_DAILY_WARN_USD = 100_000.0
+_BUDGET_ERROR = "daily_warn_usd must be a finite number in [0, 100000]"
+
+
+def _parse_daily_warn_usd(raw: Any) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(_BUDGET_ERROR)
+    value = float(raw)
+    if not math.isfinite(value) or value < 0.0 or value > _MAX_DAILY_WARN_USD:
+        raise ValueError(_BUDGET_ERROR)
+    return value
+
+
+def _budget_config_path(deps: HttpDaemonDeps) -> Path | None:
+    """Writable config.toml for the live daemon (never guessed from env)."""
+    router = _live_model_router(deps)
+    home = getattr(router, "home_dir", None) if router is not None else None
+    if home is None and deps.scheduler is not None:
+        sched_deps = getattr(deps.scheduler, "_deps", None)
+        cfg = getattr(sched_deps, "config", None)
+        home = getattr(getattr(cfg, "runtime", None), "home_dir", None)
+    if not isinstance(home, (str, Path)) or not str(home).strip():
+        return None
+    return Path(home).expanduser() / "config.toml"
+
+
+def _resolve_daily_warn_usd(deps: HttpDaemonDeps) -> float:
+    router = _live_model_router(deps)
     warn = getattr(router, "_daily_warn_usd", None)
     if warn is None and deps.scheduler is not None:
         sched_deps = getattr(deps.scheduler, "_deps", None)
@@ -1787,6 +1833,7 @@ class DashboardApi:
         fp = {
             "today": payload["today"],
             "exceeded": payload["budget"].get("exceeded"),
+            "warn_usd": payload["budget"].get("daily_warn_usd"),
             "nd": [
                 (x.get("task_id"), x.get("updated_at"))
                 for x in payload["action_queue"]["need_decision"]
@@ -2093,11 +2140,60 @@ class DashboardApi:
             headers={"Cache-Control": CACHE_NO_CACHE},
         )
 
+    async def put_budget(self, request: Request) -> Response:
+        """Update the shared daily budget alert line and persist it."""
+        denied = _require_web_auth(self._deps, request)
+        if denied is not None:
+            return denied
+        raw_body, within_limit = await _read_bounded_body(
+            request, _BUDGET_JSON_MAX_BYTES
+        )
+        if not within_limit:
+            return JSONResponse(
+                {"ok": False, "error": ERR_PAYLOAD_TOO_LARGE}, status_code=413
+            )
+        payload, ok = _parse_json_object(raw_body)
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "error": ERR_INVALID_JSON}, status_code=400
+            )
+        try:
+            value = _parse_daily_warn_usd(payload.get("daily_warn_usd"))
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": str(exc)}, status_code=400
+            )
+        router = _live_model_router(self._deps)
+        config_path = _budget_config_path(self._deps)
+        if router is None or config_path is None:
+            return JSONResponse(
+                {"ok": False, "error": "budget_config_unavailable"},
+                status_code=503,
+            )
+        try:
+            write_daily_warn_usd(config_path, value)
+        except OSError as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"budget_config_write_failed: {exc}"},
+                status_code=503,
+            )
+        except ValueError as exc:
+            return JSONResponse(
+                {"ok": False, "error": f"budget_config_invalid: {exc}"},
+                status_code=500,
+            )
+        router._daily_warn_usd = value
+        return JSONResponse(
+            {"ok": True, "daily_warn_usd": value},
+            headers={"Cache-Control": CACHE_NO_CACHE},
+        )
+
     def routes(self) -> list[Route]:
         return [
             Route("/api/dashboard", self.get_dashboard, methods=["GET"]),
             Route("/api/dashboard/memory", self.get_memory, methods=["GET"]),
             Route("/api/dashboard/summary", self.get_summary, methods=["GET"]),
+            Route("/api/dashboard/budget", self.put_budget, methods=["PUT"]),
             Route("/api/dashboard/usage", self.get_usage, methods=["GET"]),
             Route(
                 "/api/dashboard/usage/tasks",
