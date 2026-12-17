@@ -1597,6 +1597,8 @@ def test_summary_handle_seed_handles_markdown_headers_and_failed_keyword() -> No
 
 
 def test_summary_seed_keeps_partial_progress_open_and_empty_payload_falls_back() -> None:
+    from dataclasses import replace
+
     from nika.core.compaction_v2 import (
         extract_active_handles,
         extract_handles_from_messages,
@@ -1617,7 +1619,7 @@ def test_summary_seed_keeps_partial_progress_open_and_empty_payload_falls_back()
         "task_abcdef0123456789abcdef0123456789",
     }
 
-    # Empty open_handles (e.g. written by v1) must not suppress the summary fallback.
+    # Legacy summary without open_handles falls back to clause-level prose parsing.
     epoch = Event(
         session_id="s",
         seq=10,
@@ -1628,11 +1630,16 @@ def test_summary_seed_keeps_partial_progress_open_and_empty_payload_falls_back()
         event_id="e10",
         event_type=EventType.COMPACTION,
         surface_op=SurfaceOp.EPOCH,
-        payload={"summary": summary, "ledger": "- (none)", "open_handles": {"task_ids": [], "job_ids": []}},
+        payload={"summary": summary, "ledger": "- (none)"},
         occurred_at="2026-01-01T00:00:00Z",
         schema_version="2.0",
     )
     assert len(extract_active_handles([epoch]).task_ids) == 2
+    # Explicit v2 empty open_handles is authoritative (no open tasks).
+    v2_empty = replace(
+        epoch, payload={**epoch.payload, "open_handles": {"task_ids": [], "job_ids": []}}
+    )
+    assert extract_active_handles([v2_empty]).task_ids == ()
 
 
 
@@ -1777,3 +1784,40 @@ def test_job_logs_with_json_status_line_do_not_close_running_job() -> None:
         ),
     ]
     assert extract_handles_from_messages(msgs).job_ids == ("job_worker123",)
+
+
+
+def test_auto_marker_and_outer_receipt_prevent_child_and_closed_phantoms() -> None:
+    from nika.core.compaction_v2 import (
+        ActiveHandles,
+        encode_open_handles_marker,
+        extract_handles_from_messages,
+        normalize_compaction_output,
+    )
+
+    tid_child = "task_child999999999999999999999999"
+    tid_done = "task_done99999999999999999999999999"
+    # 1) Sync reply quoting a child's dispatch receipt must not leak into caller handles.
+    sync_reply = (
+        "[coder report: done]\n已派 eval：[queued task_id="
+        + tid_child
+        + " | specialist=eval | queue_position=1]\n"
+        "[execution_receipt: task_id=task_outer000000000000000000000000 | specialist=coder]"
+    )
+    assert extract_handles_from_messages(
+        [Message(role="tool", tool_call_id="x", name="message_peer", content=sync_reply)]
+    ).task_ids == ()
+
+    # 2) v2 auto-compaction embeds an exact marker; closed tasks in prose stay closed.
+    raw = (
+        "[Constraint ledger]\n- (none)\n\n[Task summary]\n"
+        f"3. 活跃外部句柄与待决事项：无。上一轮 coder ({tid_done}) 已回包。"
+    )
+    norm = normalize_compaction_output(raw, handles=ActiveHandles())
+    assert encode_open_handles_marker(ActiveHandles()) in norm
+    env = Message(role="user", content=norm)
+    assert extract_handles_from_messages([env]).task_ids == ()
+
+    # 3) Legacy prose fallback without marker: parentheses/comma closed mentions stay closed.
+    legacy_env = Message(role="user", content=raw)
+    assert tid_done not in extract_handles_from_messages([legacy_env]).task_ids

@@ -56,6 +56,44 @@ EMPTY_LEDGER_SENTINEL = "- (none)"
 AUTO_COMPACTION_TELEMETRY: deque[dict[str, Any]] = deque(maxlen=64)
 
 
+_OPEN_HANDLES_MARKER_RE = re.compile(
+    r"<!--\s*open_handles:\s*(\{[^\n]*\})\s*-->"
+)
+
+
+def encode_open_handles_marker(handles: ActiveHandles) -> str:
+    payload = {
+        "task_ids": list(handles.task_ids),
+        "job_ids": list(handles.job_ids),
+    }
+    return f"<!-- open_handles: {json.dumps(payload, ensure_ascii=False)} -->"
+
+
+def _decode_open_handles_marker(text: str) -> dict[str, list[str]] | None:
+    matches = list(_OPEN_HANDLES_MARKER_RE.finditer(text))
+    if not matches:
+        return None
+    try:
+        obj = json.loads(matches[-1].group(1))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    tids = [str(t) for t in obj.get("task_ids") or [] if isinstance(t, str)]
+    jids = [str(j) for j in obj.get("job_ids") or [] if isinstance(j, str)]
+    return {"task_ids": tids, "job_ids": jids}
+
+
+def lookup_auto_compaction_telemetry(
+    session_id: str, turn: int
+) -> dict[str, Any] | None:
+    """Return in-process v2 auto-compaction telemetry for `(session_id, turn)`."""
+    for item in reversed(AUTO_COMPACTION_TELEMETRY):
+        if item.get("session_id") == session_id and item.get("turn") == turn:
+            return dict(item)
+    return None
+
+
 def resolve_compaction_profile(raw: str | None = None) -> str:
     """Normalize `NIKA_COMPACTION_PROFILE` to `improved` (v1), `v2`, or `legacy`."""
     value = (
@@ -390,10 +428,22 @@ class _HandleScanner:
     ) -> None:
         name, args = self.call_names.get(call_id, (fallback_name, {}))
         if name == "message_peer":
-            for regex in _ASYNC_TASK_OPEN_RES:
-                for m in regex.finditer(text):
+            stripped = text.lstrip()
+            if stripped.startswith("[queued task_id="):
+                m = _ASYNC_TASK_OPEN_RES[0].search(stripped.splitlines()[0])
+                if m:
                     self.open_tasks[m.group(1)] = seq
-            self.scan_close_markers(text)
+            # Only the outer trailing execution_receipt belongs to THIS session;
+            # a sync reply body may quote child-session dispatch receipts.
+            last_receipt = text.rfind("[execution_receipt:")
+            if last_receipt >= 0:
+                tail = text[last_receipt:].splitlines()[0]
+                spec = str(args.get("specialist") or "").strip()
+                if not spec or f"specialist={spec}" in tail:
+                    m = _ASYNC_TASK_OPEN_RES[1].search(tail)
+                    if m:
+                        self.open_tasks[m.group(1)] = seq
+            self.scan_close_markers(text, machine_only=True)
 
         if name == "job_ctl":
             jid = str(args.get("job_id") or "").strip()
@@ -468,7 +518,8 @@ _HANDLE_CLOSED_WORD_RE = re.compile(
     re.I,
 )
 _HANDLE_OPEN_OVERRIDE_RE = re.compile(
-    r"等待回包|等回包|等待结果|等待验收|在途|运行中|评审中|未闭合|queued|running|waiting",
+    r"等待回包|等回包|等[^，。；;\n]{0,64}回包|待[^，。；;\n]{0,64}(?:回包|完成后|结束后)"
+    r"|等待结果|等待验收|在途|运行中|评审中|未闭合|queued|running|waiting",
     re.I,
 )
 _HANDLE_OPEN_LINE_RE = re.compile(
@@ -488,17 +539,16 @@ _FUTURE_COND_PREFIX_RE = re.compile(r"(?:^|[\s:：*\-，,])(?:待|等|如果|若
 
 def _handle_clause_is_open(clause: str, before_id: str, *, in_progress: bool) -> bool:
     has_open = bool(_HANDLE_OPEN_OVERRIDE_RE.search(clause))
-    has_close = bool(
-        _HANDLE_CLOSED_WORD_RE.search(clause)
-        or "已完成" in clause
-        or "已合并" in clause
-        or "已合入" in clause
-    )
+    has_terminal = bool(_HANDLE_CLOSED_WORD_RE.search(clause))
+    has_partial = "已完成" in clause or "已合并" in clause or "已合入" in clause
+    conditional = bool(_FUTURE_COND_PREFIX_RE.search(before_id))
     if in_progress:
-        return has_open and not has_close
-    if has_open:
-        return True
-    return not (has_close and not _FUTURE_COND_PREFIX_RE.search(before_id))
+        return has_open and not (has_terminal or has_partial)
+    if has_terminal and not conditional:
+        return False
+    # Without an explicit machine marker, only carry handles whose clause
+    # explicitly marks them as still open/waiting.
+    return has_open
 
 
 def _seed_handles_from_compaction(
@@ -508,11 +558,13 @@ def _seed_handles_from_compaction(
     summary = str(payload.get("summary") or "")
     scanner.scan_close_markers(summary, machine_only=True)
     raw = payload.get("open_handles")
+    if not isinstance(raw, Mapping):
+        raw = _decode_open_handles_marker(summary)
     seeded = False
     if isinstance(raw, Mapping):
         tids = raw.get("task_ids")
         jids = raw.get("job_ids")
-        if (isinstance(tids, list) and tids) or (isinstance(jids, list) and jids):
+        if isinstance(tids, list) or isinstance(jids, list):
             seeded = True
             for tid in tids if isinstance(tids, list) else ():
                 if isinstance(tid, str) and tid:
@@ -553,6 +605,20 @@ def _seed_handles_from_compaction(
                     summary[c_hi]
                 ):
                     c_hi += 1
+                # Include a role tag immediately following the ID, e.g. task_x（coder）：...
+                if c_hi < len(summary) and summary[c_hi] in "（(":
+                    close_ch = "）" if summary[c_hi] == "（" else ")"
+                    close_pos = summary.find(close_ch, c_hi + 1)
+                    if close_pos >= 0 and close_pos - c_hi <= 24:
+                        c_hi = close_pos + 1
+                        while c_hi < len(summary) and not _CLAUSE_BOUNDARY_RE.match(
+                            summary[c_hi]
+                        ):
+                            c_hi += 1
+                # Include an immediately following comma-clause that states wait status.
+                cont = re.match(r"^[，,]\s*(?:在途|等待|等回包)[^；;。\n]{0,32}", summary[c_hi:])
+                if cont:
+                    c_hi += cont.end()
                 clause = summary[c_lo:c_hi]
                 before_id = summary[c_lo : m.start()]
                 if _handle_clause_is_open(
@@ -904,7 +970,10 @@ def storage_ledger(ledger: str | None) -> str:
 
 
 def normalize_compaction_output(
-    raw_text: str, *, prior_ledger: str | None = None
+    raw_text: str,
+    *,
+    prior_ledger: str | None = None,
+    handles: ActiveHandles | None = None,
 ) -> str:
     """Render canonical two-section text compatible with nextloop's parser."""
     parsed = parse_compaction_output_v2(raw_text)
@@ -917,7 +986,10 @@ def normalize_compaction_output(
         numbered, _ = number_ledger(prior_ledger)
         raw_prior = (prior_ledger or "").strip()
         ledger_body = numbered or raw_prior or EMPTY_LEDGER_SENTINEL
-    return f"[Constraint ledger]\n{ledger_body}\n\n[Task summary]\n{parsed.summary}"
+    summary_body = _OPEN_HANDLES_MARKER_RE.sub("", parsed.summary).rstrip()
+    if handles is not None:
+        summary_body = f"{summary_body}\n\n{encode_open_handles_marker(handles)}"
+    return f"[Constraint ledger]\n{ledger_body}\n\n[Task summary]\n{summary_body}"
 
 
 def count_ledger_items(ledger: str) -> int:
@@ -1478,7 +1550,7 @@ class CompactionV2Provider(ModelProvider):
 
         if accepted:
             normalized = normalize_compaction_output(
-                response.content, prior_ledger=prior_ledger
+                response.content, prior_ledger=prior_ledger, handles=index.handles
             )
             return replace(response, content=normalized)
         # Reject half-written/truncated output: empty content makes
