@@ -563,6 +563,19 @@ def _seed_memory_git(mem: Path) -> None:
         subprocess.run(args, check=True)
 
 
+async def _reload_and_wait_app(cdp: Any) -> None:
+    # Page.reload returns before navigation commits; polling only #appView can hit
+    # the pre-reload document (where #appView is already visible) and drop clicks.
+    prev_origin = await cdp.eval("performance.timeOrigin")
+    await cdp.cmd("Page.reload")
+    await cdp.wait_for(
+        f"performance.timeOrigin !== {prev_origin!r}"
+        " && document.readyState === 'complete'"
+        " && !document.getElementById('appView').classList.contains('hidden')",
+        max_wait=15.0,
+    )
+
+
 @pytest.mark.skipif(
     chromium_bin() is None, reason="chromium missing"
 )
@@ -694,11 +707,7 @@ async def test_command_center_real_chromium_desktop_and_mobile(
                 "body: JSON.stringify({password: 'pw'})})"
                 ".then((r) => r.json())"
             )
-            await cdp.cmd("Page.reload")
-            await cdp.wait_for(
-                "!document.getElementById('appView')"
-                ".classList.contains('hidden')"
-            )
+            await _reload_and_wait_app(cdp)
             await cdp.eval("document.getElementById('dashboardBtn').click()")
             await cdp.wait_for(
                 "Boolean(document.querySelector("
@@ -798,21 +807,30 @@ async def test_command_center_real_chromium_desktop_and_mobile(
                         "mobile": True,
                     },
                 )
-                await cdp.eval("location.reload()")
-                await cdp.wait_for(
-                    "!document.getElementById('appView')"
-                    ".classList.contains('hidden')"
-                )
+                await _reload_and_wait_app(cdp)
                 await cdp.eval(
                     "document.getElementById('mobileNavBtn').click()"
                 )
                 await cdp.eval(
                     "document.getElementById('mOpenDashboard').click()"
                 )
-                await cdp.wait_for(
-                    "Boolean(document.querySelector("
-                    "'#mDashboardBody .dash-kpi-grid'))"
-                )
+                try:
+                    await cdp.wait_for(
+                        "Boolean(document.querySelector("
+                        "'#mDashboardBody .dash-kpi-grid'))",
+                        max_wait=15.0,
+                    )
+                except AssertionError as exc:
+                    diag = await cdp.eval(
+                        "({ page: document.getElementById('appView')"
+                        ".dataset.mobilePage, body: document.getElementById("
+                        "'mDashboardBody').innerHTML.slice(0, 200) })"
+                    )
+                    raise AssertionError(
+                        f"mobile dashboard missing at width={width}: {diag}; "
+                        f"exceptions={cdp.exceptions}; "
+                        f"console={cdp.console_errors}"
+                    ) from exc
                 mob = await cdp.eval(
                     "(() => {"
                     " const charts = document.querySelector("
