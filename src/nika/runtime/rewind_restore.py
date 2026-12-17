@@ -323,4 +323,8 @@ def restore_chat_snapshot(
         conn.execute(
             "DELETE FROM task_delete_log WHERE thread_key = ?", (thread_key,)
         )
+        conn.execute(
+            "DELETE FROM _projection_dirty_tasks WHERE thread_key = ?",
+            (thread_key,),
+        )
     return len(tasks)

@@ -357,7 +357,7 @@ async def test_active_turn_checkpoint_serves_unchanged_reads_incrementally(
         r1 = (await client.get(f"/api/threads/{tk}/history")).json()
         await ledger.drain_projection_tasks()
 
-        from nika.runtime import turn_projection as tp
+        from nika.storage import turn_projection as tp
 
         orig_read = tp.read_task_projection_sync
         calls = {"n": 0}

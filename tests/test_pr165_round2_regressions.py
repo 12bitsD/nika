@@ -315,3 +315,44 @@ async def test_r2_6_delete_thread_data_leaves_no_task_delete_tombstones(
         assert count == 0
     finally:
         await ledger.close()
+
+
+async def test_ci_trigger_sql_avoids_schema_qualified_names_and_materializes(
+    tmp_path: Path,
+) -> None:
+    """Older SQLite (Ubuntu CI Python 3.11) rejects `temp.` qualifiers in triggers."""
+    ledger = NikaLedger(tmp_path / "trg_portable.db")
+    tk = "web:trg_portable"
+    try:
+        rows = ledger._conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+            "UNION ALL "
+            "SELECT name, sql FROM sqlite_temp_master WHERE type = 'trigger'"
+        ).fetchall()
+        for name, sql in rows:
+            assert "temp." not in str(sql).lower(), (
+                f"trigger {name} uses schema-qualified name unsupported on older SQLite: {sql}"
+            )
+        t = await _seed(ledger, tk, "portable", 1, terminal=True)
+        await ledger.drain_projection_tasks()
+        proj = ledger._conn.execute(
+            "SELECT events_json FROM turn_projections WHERE task_id = ?",
+            (t.task_id,),
+        ).fetchone()
+        assert proj is not None and "body-portable" in str(proj["events_json"])
+        # Late tail frame on an already-terminal task re-marks it dirty.
+        await ledger.append_output_events_batch(
+            thread_key=tk,
+            task_id=t.task_id,
+            session_id=t.session_id,
+            specialist="main",
+            items=[("error", {"message": "late-tail-frame"})],
+        )
+        await ledger.drain_projection_tasks()
+        proj2 = ledger._conn.execute(
+            "SELECT events_json FROM turn_projections WHERE task_id = ?",
+            (t.task_id,),
+        ).fetchone()
+        assert proj2 is not None and "late-tail-frame" in str(proj2["events_json"])
+    finally:
+        await ledger.close()

@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from nika.contracts import TASK_TERMINAL_STATUSES, OutputEvent
-from nika.runtime.events import _event_wire_dict
-from nika.runtime.history_view import (
+from nika.core.event_wire import _event_wire_dict
+from nika.core.history_compaction import (
     compact_history_events,
     is_transient_replay_event,
 )
-from nika.runtime.turn_projection import (
+from nika.storage.turn_projection import (
     BuiltProjection,
     build_task_projection,
     read_task_projection_sync,
@@ -740,7 +740,7 @@ def backfill_thread_projections_sync(
     Returns ``(materialized, skipped)``. Intended to run in short batches so
     the writer lock is never held while reading raw events on a live DB.
     """
-    from nika.runtime.turn_projection import materialize_task_sync
+    from nika.storage.turn_projection import materialize_task_sync
 
     if _thread_purged_sync(conn, thread_key):
         return 0, 0

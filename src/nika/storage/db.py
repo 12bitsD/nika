@@ -407,6 +407,11 @@ CREATE INDEX IF NOT EXISTS tasks_thread_open_idx
     ON tasks(thread_key, created_at)
     WHERE status NOT IN ('done', 'failed', 'interrupted', 'blocked');
 
+CREATE TABLE IF NOT EXISTS _projection_dirty_tasks (
+    thread_key TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    PRIMARY KEY (thread_key, task_id)
+);
 CREATE TABLE IF NOT EXISTS turn_projections (
     thread_key      TEXT NOT NULL,
     turn_ordinal    INTEGER NOT NULL,
@@ -1039,35 +1044,41 @@ class NikaLedger:
         db_migrations.init_or_migrate(self._conn, SCHEMA_SQL, SCHEMA_VERSION)
 
     def _init_projection_tracking_locked(self) -> None:
-        """Track terminal task transitions in a connection-local TEMP table."""
+        """Track terminal task transitions via main-schema triggers.
+
+        Unqualified table names inside a trigger resolve to the triggered
+        table's schema (main), which works on every SQLite version; older
+        SQLite rejects `temp.` schema qualifiers inside trigger bodies.
+        Rows are harvested and cleared inside the same write transaction.
+        """
         self._conn.execute(
-            "CREATE TEMP TABLE IF NOT EXISTS _terminal_task_dirty ("
+            "CREATE TABLE IF NOT EXISTS _projection_dirty_tasks ("
             "thread_key TEXT NOT NULL, task_id TEXT NOT NULL, "
             "PRIMARY KEY (thread_key, task_id))"
         )
         self._conn.execute(
-            "CREATE TEMP TRIGGER IF NOT EXISTS _trg_terminal_task_dirty "
+            "CREATE TRIGGER IF NOT EXISTS _trg_terminal_task_dirty "
             "AFTER UPDATE OF status, summary, prompt, report_status ON tasks "
             "WHEN NEW.status IN ('done', 'failed', 'interrupted', 'blocked') "
             "BEGIN "
-            "INSERT OR IGNORE INTO temp._terminal_task_dirty(thread_key, task_id) "
+            "INSERT OR IGNORE INTO _projection_dirty_tasks(thread_key, task_id) "
             "VALUES (NEW.thread_key, NEW.task_id); END"
         )
         self._conn.execute(
-            "CREATE TEMP TRIGGER IF NOT EXISTS _trg_terminal_task_insert "
+            "CREATE TRIGGER IF NOT EXISTS _trg_terminal_task_insert "
             "AFTER INSERT ON tasks "
             "WHEN NEW.status IN ('done', 'failed', 'interrupted', 'blocked') "
             "BEGIN "
-            "INSERT OR IGNORE INTO temp._terminal_task_dirty(thread_key, task_id) "
+            "INSERT OR IGNORE INTO _projection_dirty_tasks(thread_key, task_id) "
             "VALUES (NEW.thread_key, NEW.task_id); END"
         )
 
     def _harvest_terminal_tasks_locked(self) -> None:
         rows = self._conn.execute(
-            "SELECT thread_key, task_id FROM temp._terminal_task_dirty"
+            "SELECT thread_key, task_id FROM _projection_dirty_tasks"
         ).fetchall()
         if rows:
-            self._conn.execute("DELETE FROM temp._terminal_task_dirty")
+            self._conn.execute("DELETE FROM _projection_dirty_tasks")
             self._dirty_terminal_tasks.update(
                 (str(r["thread_key"]), str(r["task_id"])) for r in rows
             )
@@ -1131,7 +1142,7 @@ class NikaLedger:
                 self._harvest_terminal_tasks_locked()
                 self._conn.execute("COMMIT")
             except BaseException:
-                self._conn.execute("DELETE FROM temp._terminal_task_dirty")
+                self._conn.execute("DELETE FROM _projection_dirty_tasks")
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
@@ -4256,7 +4267,7 @@ class NikaLedger:
                 )
             if task_id:
                 conn.execute(
-                    "INSERT OR IGNORE INTO temp._terminal_task_dirty(thread_key, task_id) "
+                    "INSERT OR IGNORE INTO _projection_dirty_tasks(thread_key, task_id) "
                     "SELECT ?, ? WHERE EXISTS (SELECT 1 FROM tasks "
                     "WHERE task_id = ? AND status IN "
                     "('done', 'failed', 'interrupted', 'blocked'))",
@@ -5106,6 +5117,7 @@ class NikaLedger:
 
         def _delete(conn: sqlite3.Connection) -> None:
             for table in (
+                "_projection_dirty_tasks",
                 "turn_projections",
                 "output_events",
                 "tasks",
