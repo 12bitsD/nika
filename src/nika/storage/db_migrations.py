@@ -805,6 +805,13 @@ def migrate_v22(conn: sqlite3.Connection) -> None:
         ")"
     )
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS _projection_dirty_tasks (\n"
+        "    thread_key TEXT NOT NULL,\n"
+        "    task_id TEXT NOT NULL,\n"
+        "    PRIMARY KEY (thread_key, task_id)\n"
+        ")"
+    )
+    conn.execute(
         "INSERT INTO thread_task_watermarks(thread_key, rev) "
         "SELECT thread_key, COUNT(*) FROM tasks GROUP BY thread_key "
         "ON CONFLICT(thread_key) DO UPDATE SET rev = MAX(rev, excluded.rev)"

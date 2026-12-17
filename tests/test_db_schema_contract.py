@@ -18,7 +18,7 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # v22 turn_projections, threads.epoch, tasks.rev, watermarks, and delete log).
 # Intentional schema changes must regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "47acc3d01a3978eec96315dbfde7e335e8ea8276ac28d90ec369a6f3d36bb679"
+    "bc4cd3ba26e0407eadb0ac317926bfb41212f21f0ad2cb3683db246556c47992"
 )
 
 

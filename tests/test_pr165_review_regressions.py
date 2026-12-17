@@ -15,9 +15,9 @@ from nika.contracts import IngressEnvelope, ReplyKind, ReplyTarget
 from nika.im.feishu import FeishuAdapter
 from nika.runtime.events import OutputEventBus
 from nika.runtime.rewind_restore import restore_chat_snapshot
-from nika.runtime.turn_projection import materialize_task_sync
 from nika.storage.db import NikaLedger
 from nika.storage.ledger_records import _row_to_task
+from nika.storage.turn_projection import materialize_task_sync
 from nika.storage.turn_projection_store import read_incremental_sync
 from nika.web.auth import SingleUserAuth
 from nika.web.http_app import HttpDaemonDeps, create_http_app

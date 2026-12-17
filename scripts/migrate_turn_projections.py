@@ -31,7 +31,6 @@ from typing import Any
 from nika.contracts import TASK_TERMINAL_STATUSES
 from nika.runtime.events import _event_wire_dict
 from nika.runtime.history_view import compact_history_events
-from nika.runtime.turn_projection import build_task_projection
 from nika.storage import db_migrations
 from nika.storage.db import SCHEMA_SQL
 from nika.storage.ledger_records import (
@@ -39,6 +38,7 @@ from nika.storage.ledger_records import (
     _row_to_output,
     _row_to_task,
 )
+from nika.storage.turn_projection import build_task_projection
 from nika.storage.turn_projection_store import (
     compute_terminal_projections_sync,
     persist_computed_projections_sync,
