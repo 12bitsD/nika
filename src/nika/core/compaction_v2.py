@@ -108,7 +108,14 @@ async def _filter_alive_handles(
     kept = tuple(t for t in index.handles.task_ids if t in alive)
     if kept == index.handles.task_ids:
         return index
-    return replace(index, handles=replace(index.handles, task_ids=kept))
+    # Re-render context_block alongside handles so the injected prompt never
+    # asks the model to list terminal task_ids that the gate no longer expects.
+    # Preserve numbered_prior_ledger/prior_entries verbatim (no re-numbering).
+    return _format_compaction_index(
+        replace(index.handles, task_ids=kept),
+        index.numbered_prior_ledger,
+        index.prior_entries,
+    )
 
 
 def encode_open_handles_marker(handles: ActiveHandles) -> str:
@@ -771,19 +778,12 @@ def extract_prior_ledger_from_messages(messages: Sequence[Message]) -> str:
     return ""
 
 
-def _render_compaction_index(
+def _format_compaction_index(
     handles: ActiveHandles,
-    prior_ledger: str | None,
-    *,
-    current_workdir: str | None = None,
+    numbered: str,
+    entries: tuple[LedgerEntry, ...],
 ) -> CompactionIndex:
-    numbered, entries = number_ledger(prior_ledger)
     workdirs = handles.workdirs
-    if current_workdir and current_workdir.strip():
-        cw = current_workdir.strip()
-        workdirs = (cw, *(d for d in workdirs if d != cw))
-        handles = replace(handles, workdirs=workdirs)
-
     lines: list[str] = [
         "",
         "---",
@@ -826,6 +826,20 @@ def _render_compaction_index(
         handles=handles,
         context_block="\n".join(lines),
     )
+
+
+def _render_compaction_index(
+    handles: ActiveHandles,
+    prior_ledger: str | None,
+    *,
+    current_workdir: str | None = None,
+) -> CompactionIndex:
+    numbered, entries = number_ledger(prior_ledger)
+    if current_workdir and current_workdir.strip():
+        cw = current_workdir.strip()
+        workdirs = (cw, *(d for d in handles.workdirs if d != cw))
+        handles = replace(handles, workdirs=workdirs)
+    return _format_compaction_index(handles, numbered, entries)
 
 
 def build_compaction_index(
@@ -1246,6 +1260,7 @@ async def run_compaction_v2(
                 current_workdir=current_workdir,
                 extra_instruction=gate.retry_hint,
                 max_tokens=COMPACTION_V2_RETRY_MAX_TOKENS,
+                precomputed_index=index,
             )
         with compaction_request_scope():
             result = await caller.call(
