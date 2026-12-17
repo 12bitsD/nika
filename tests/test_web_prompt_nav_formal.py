@@ -167,6 +167,7 @@ async function runVariant(label, staticDir) {
         );
       } else {
         events.unshift(
+          { seq: 503, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'text_delta', created_at: '2026-12-16T16:39:34Z', payload: { step: 1, delta: 'thinking' } },
           { seq: 505, thread_key: 'web:A', task_id: 'U', session_id: 'S_main', specialist: 'main', kind: 'step', created_at: '2026-12-16T16:39:35Z', payload: { step: 1, status: 'running' } },
           { seq: 534, thread_key: 'web:A', task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'need_decision', created_at: '2026-12-16T16:39:46Z', payload: { approval_id: 'AP2', text: 'continue?' } },
         );

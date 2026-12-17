@@ -2604,3 +2604,60 @@ process.stdout.write(JSON.stringify({
     assert out["active"] is False
     assert out["waiting"] is True
     assert out["approval"] == "ap_lag"
+
+
+def test_live_sse_delta_after_load_earlier_does_not_duplicate_rendered_text() -> None:
+    """loadEarlier paginates older turns (advancing view.lastSeq to 505) while
+    the live SSE stream is still at after_seq=45. When SSE then catches up and
+    delivers seq=503 (already rendered by loadEarlier), it must not duplicate."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST,
+  latest_seq: 45,
+  has_more_turns: true,
+  turns: [HIST.turns[1]],
+  events: [],
+});
+await p0;
+await settle();
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+const origApi = w.nav.deps.api;
+w.nav.deps.api = async (url, opts) => {
+  if (!String(url).includes('before_turn=')) return origApi(url, opts);
+  return {
+    ok: true,
+    json: async () => ({
+      ...HIST,
+      latest_seq: 45,
+      has_more_turns: false,
+      turns: [{ ...HIST.turns[0], status: 'running', last_seq: 505 }],
+      agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+      events: [
+        { seq: 503, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, delta: 'thinking' } },
+        { seq: 505, thread_key: TK, kind: 'step', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, status: 'running' } },
+      ],
+    }),
+  };
+};
+await w.nav.loadEarlier(HIST.turns[1].task_id);
+await settle();
+es.onmessage({
+  data: JSON.stringify({
+    seq: 503, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+    session_id: 'sess_main_1', specialist: 'main',
+    payload: { step: 1, delta: 'thinking' },
+  }),
+});
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  text: u.composeText(),
+  lastSeq: u.lastSeq,
+}));
+"""
+    )
+    assert out["text"] == "thinking"

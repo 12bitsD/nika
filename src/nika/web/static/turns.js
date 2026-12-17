@@ -2188,6 +2188,18 @@ export class FeedView {
       if (runEvent && threadStore.isStaleRunEvent(tk, ev)) {
         return;
       }
+      // Live SSE may lag behind loadEarlier pagination (which advances the
+      // view watermark without bumping session.lastSeq); never re-apply an
+      // event at or behind this view's already-rendered cursor.
+      const liveSeq = Number(ev.seq) || 0;
+      if (
+        liveSeq > 0
+        && existing
+        && liveSeq < (existing.lastSeq || 0)
+        && ev.kind !== 'task_started'
+      ) {
+        return;
+      }
       if (isResumePayload(ev.payload) && id) {
         const latch = threadStore.runLatch(tk, id);
         const seq = Number(ev.seq) || 0;
