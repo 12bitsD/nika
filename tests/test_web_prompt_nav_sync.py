@@ -3798,3 +3798,178 @@ process.stdout.write(JSON.stringify({
     )
     assert out["replaced"] is True
     assert out["lastSeq"] == 300
+
+
+def test_partial_overlap_does_not_swallow_repeated_step3_text() -> None:
+    """R9-1: step 1 'OK', step 2 'OK' -> _rawText 'OK\\n\\nOK'. Step 3 legitimately
+    outputs 'OK' (SSE frame seq=224, first_seq=222, delta='OK'); partial-overlap
+    dedup must not match against the whole-turn _rawText and swallow step 3."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 220,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 220 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 221, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 2, attempt: 1, delta: 'OK' },
+});
+w.feed.applyEvent({
+  seq: 224, thread_key: TK, kind: 'step', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 3, attempt: 1, status: 'running' },
+});
+const before = w.feed.turns.get('task_ingress_main').composeText();
+w.feed.applyEvent({
+  seq: 225, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 3, attempt: 1, delta: 'OK', first_seq: 221 },
+});
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({ before, text: u.composeText() }));
+"""
+    )
+    assert out["before"] == "OK"
+    # After step 2 + step 3 both rendering 'OK', both step texts must remain.
+    assert out["text"] == "OK\n\nOK"
+
+
+def test_sliding_window_pagination_pruned_as_ghost_regression() -> None:
+    """R9-2: T1..T65 thread; user paginated T1..T20 then tail slid to T26..T65.
+    Merged snapshot [T1..T20, T26..T65] must NOT prune already-loaded T21..T25."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const mk = (n) => ({
+  task_id: 'T' + n, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'p' + n, sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:' + String(Math.floor(n / 2)).padStart(2, '0') + ':' + (n % 2 ? '30' : '00') + 'Z',
+  updated_at: '2026-12-16T16:' + String(Math.floor(n / 2)).padStart(2, '0') + ':' + (n % 2 ? '30' : '00') + 'Z',
+  first_seq: n * 10, last_seq: n * 10 + 5,
+});
+const early = [];
+for (let n = 1; n <= 25; n++) early.push(mk(n));
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, latest_seq: 255, turns: early, has_more_turns: true, events: [] });
+await p0;
+await settle();
+// Simulate a merged withEarlier snapshot: earlier page [T1..T20] + fresh tail [T26..T65].
+const merged = [];
+for (let n = 1; n <= 20; n++) merged.push(mk(n));
+for (let n = 26; n <= 65; n++) merged.push(mk(n));
+const tailIds = [];
+for (let n = 26; n <= 65; n++) tailIds.push('T' + n);
+w.feed.applyHistory(merged, [], {
+  historicalOnly: true, backfillOpen: true, hasMoreTurns: true, latestSeq: 655,
+  tailTurnIds: tailIds,
+});
+process.stdout.write(JSON.stringify({
+  keptT21: w.feed.turns.has('T21'),
+  keptT25: w.feed.turns.has('T25'),
+  keptT65: w.feed.turns.has('T65'),
+}));
+"""
+    )
+    assert out["keptT21"] is True
+    assert out["keptT25"] is True
+    assert out["keptT65"] is True
+
+
+def test_folded_approval_epoch_restart_does_not_force_reset() -> None:
+    """R9-3: T1@20 + resumed child T2@45 share one folded view (lastSeq=45).
+    After an epoch restart (same SQLite, seq unchanged), per-turn rewind check
+    must compare max(last_seq) across all task_ids mapped to the view."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const t1 = {
+  task_id: 'T1', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: 'first', sender: 'user', sender_specialist: '',
+  created_at: '2026-12-16T16:00:00Z', first_seq: 15, last_seq: 20,
+};
+const t2 = {
+  task_id: 'T2', session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: 'done', prompt: '[Decision from web: approve]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'T1',
+  created_at: '2026-12-16T16:01:00Z', first_seq: 40, last_seq: 45,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({ ...HIST, epoch: 'E1', latest_seq: 45, turns: [t1, t2], events: [] });
+await p0;
+await settle();
+const view = w.feed.turns.get('T1');
+const folded = w.feed.turns.get('T2') === view;
+threadStore.adoptEpoch('E2');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 60, turns: [t1, t2], events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  folded,
+  sameView: w.feed.turns.get('T1') === view,
+  domReady: w.feed.domReady,
+}));
+"""
+    )
+    assert out["folded"] is True
+    assert out["sameView"] is True
+    assert out["domReady"] is True
+
+
+def test_compacted_multistep_block_preserves_first_seq_and_step_prefix() -> None:
+    """R9-4: backend compaction keeps first_seq for merged deltas; replay must
+    not strip a legitimate step-2 prefix 'OK' from a cross-step merged block."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, OutputEventKind, TaskStatus
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, tid, sid = "web:r9_fs", "t_r9_fs", "s_r9_fs"
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key=tk, task_id=tid, session_id=sid,
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    raw = [
+        _ev(10, "task_started", {"prompt": "q", "kind": "ingress", "status": "running"}),
+        _ev(11, "text_delta", {"step": 1, "attempt": 1, "delta": "First."}),
+        _ev(13, "text_delta", {"step": 2, "attempt": 1, "delta": "OK"}),
+        _ev(14, "text_delta", {"step": 2, "attempt": 1, "delta": "\n\nNext"}),
+    ]
+    task = SimpleNamespace(
+        task_id=tid, status=TaskStatus.INTERRUPTED, updated_at="2026-12-16T16:41:00Z"
+    )
+    HISTORY_CACHE.clear()
+    wire = merge_windowed_events([task], raw)
+    deltas = [e for e in wire if e["kind"] == "text_delta"]
+    assert deltas[0]["payload"].get("first_seq") == 11
+    assert deltas[1]["payload"].get("first_seq") == 13
+    out = _run_node(
+        _HARNESS
+        + f"""
+const w = makeWorld();
+w.feed.applyHistory([{{
+  task_id: {json.dumps(tid)}, session_id: {json.dumps(sid)}, specialist: 'main', kind: 'ingress',
+  status: 'interrupted', prompt: 'q', first_seq: 10, last_seq: 14,
+}}], {json.dumps(deltas)}, {{}});
+const v = w.feed.turns.get({json.dumps(tid)});
+process.stdout.write(JSON.stringify({{ text: v.composeText() }}));
+"""
+    )
+    assert out["text"] == "First.\n\nOK\n\nNext"

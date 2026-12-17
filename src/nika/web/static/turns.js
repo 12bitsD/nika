@@ -1281,11 +1281,19 @@ export class FeedView {
     }
   }
 
-  snapshotWindowStart(turns) {
-    // /history pins ancient active turns ahead of the contiguous tail window.
-    // Anchor the window on settled rows (or the last row when all are active)
-    // so older paginated turns between a pinned turn and the tail are kept.
-    const rows = turns || [];
+  snapshotWindowStart(turns, tailTurnIds = null) {
+    // /history pins ancient active turns ahead of the contiguous tail window,
+    // and withEarlier may prepend earlier paginated pages. Anchor the window
+    // on the fresh tail subset when known, using settled rows (or the last
+    // row when all are active) so older/tail-slid pages are never pruned.
+    let rows = turns || [];
+    if (tailTurnIds) {
+      const tailSet = tailTurnIds instanceof Set ? tailTurnIds : new Set(tailTurnIds);
+      const onlyTail = rows.filter((t) => t?.task_id && tailSet.has(t.task_id));
+      if (onlyTail.length) {
+        rows = onlyTail;
+      }
+    }
     const settled = rows.filter((t) => TERMINAL.has(t?.status) || t?.status === 'blocked');
     if (!settled.length && rows.length) {
       const last = [...rows].sort((a, b) => {
@@ -1437,7 +1445,7 @@ export class FeedView {
     // /history tails turns by created_at ASC: only turns inside that created_at
     // window and not newer than the snapshot cursor are covered by the snapshot.
     const { createdAt: snapCreated, firstSeq: snapFirst } =
-      this.snapshotWindowStart(turns);
+      this.snapshotWindowStart(turns, meta?.tailTurnIds || null);
     const keptViews = new Set();
     for (const [k, v] of this.turns) {
       if (snapIds.has(k)) {
@@ -2625,19 +2633,31 @@ export class FeedView {
           return;
         }
         if (firstSeq > 0 && firstSeq <= (existing.lastSeq || 0)) {
-          // Partially overlapping merged SSE frame (e.g. history applied up to
-          // seq 25 while SSE coalesced 16..26): keep only the unseen suffix
-          // after the longest suffix/prefix overlap with the rendered text.
-          const rendered = existing._rawText || prefix;
+          // Partially overlapping merged SSE frame: only compare against this
+          // (task, attempt, step) stream's rendered text (prefix) and this
+          // step's own segment. Never guess overlap from the whole-turn
+          // _rawText (repeated text across steps would be swallowed).
+          const stepNo = Number(ev.payload?.step) || 0;
+          const currentStepText =
+            stepNo > 0 && stepNo === existing._lastStep
+              ? (
+                (existing._rawText || '').includes('\n\n')
+                  ? existing._rawText.slice(existing._rawText.lastIndexOf('\n\n') + 2)
+                  : (existing._rawText || '')
+              )
+              : '';
+          const renderedCandidates = [prefix, currentStepText].filter(Boolean);
           let overlap = 0;
-          const maxK = Math.min(rendered.length, raw.length);
-          for (let k = maxK; k >= 1; k -= 1) {
-            if (rendered.endsWith(raw.slice(0, k))) {
-              overlap = k;
-              break;
+          for (const rendered of renderedCandidates) {
+            const maxK = Math.min(rendered.length, raw.length);
+            for (let k = maxK; k >= 1; k -= 1) {
+              if (rendered.endsWith(raw.slice(0, k))) {
+                overlap = Math.max(overlap, k);
+                break;
+              }
             }
           }
-          if (overlap === raw.length || overlap >= 4) {
+          if (overlap > 0 && (overlap === raw.length || overlap >= 4)) {
             const rest = raw.slice(overlap);
             existing.historyAppliedSeq = Math.max(histSeq, evSeq);
             if (!rest) {

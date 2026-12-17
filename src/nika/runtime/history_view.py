@@ -140,12 +140,11 @@ def _skip_replay_event(
 
 
 def _merged_task_deltas(
-    entries: list[tuple[OutputEvent, list[str]]],
+    first_ev: OutputEvent,
+    last_ev: OutputEvent,
+    chunks: list[str],
 ) -> OutputEvent:
-    first_ev = entries[0][0]
-    last_ev = entries[-1][0]
-    parts = ["".join(chunks) for _ev, chunks in entries]
-    body = "\n\n".join(p for p in parts if p)
+    body = "".join(chunks)
     attempt = int(last_ev.payload.get("attempt") or 0)
     payload: dict[str, Any] = {
         "step": int(last_ev.payload.get("step") or 0),
@@ -153,18 +152,20 @@ def _merged_task_deltas(
     }
     if attempt:
         payload["attempt"] = attempt
-    if first_ev.seq != last_ev.seq:
-        payload["first_seq"] = first_ev.seq
+    payload["first_seq"] = first_ev.seq
     return replace(last_ev, payload=payload)
 
 
 def _merged_deltas(
-    deltas: dict[tuple[str, int, int], tuple[OutputEvent, list[str]]],
+    deltas: dict[tuple[str, int, int], tuple[OutputEvent, OutputEvent, list[str]]],
 ) -> list[OutputEvent]:
     # Keep each (task, step, attempt) stream as its own event: model steps
     # restart attempt at 1, so grouping across steps by attempt would reorder
     # interleaved retries (step1/att1 + step2/att1 jumping ahead of step1/att2).
-    merged = [_merged_task_deltas([entry]) for entry in deltas.values()]
+    merged = [
+        _merged_task_deltas(first_ev, last_ev, chunks)
+        for first_ev, last_ev, chunks in deltas.values()
+    ]
     return [ev for ev in merged if ev.payload["delta"]]
 
 
@@ -218,9 +219,11 @@ class _EventCompactor:
             return
         attempt = int(ev.payload.get("attempt") or 0)
         step_key = (ev.task_id, snum, attempt)
-        _prev, chunks = self.deltas.get(step_key, (ev, []))
-        chunks.append(chunk)
-        self.deltas[step_key] = (ev, chunks)
+        prev = self.deltas.get(step_key)
+        if prev is None:
+            self.deltas[step_key] = (ev, ev, [chunk])
+        else:
+            self.deltas[step_key] = (prev[0], ev, [*prev[2], chunk])
 
     def add(self, ev: OutputEvent) -> None:
         if ev.kind == "step":

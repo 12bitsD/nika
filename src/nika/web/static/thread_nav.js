@@ -1328,11 +1328,24 @@ export class ThreadNavigator {
         // polluted by other threads' activity cursor or lead a lagging snapshot
         // during normal streaming): compare snapshot-to-snapshot cursors.
         const knownCursor = Math.max(prevSessionSeq, session.lastSeq);
-        const perTurnRegressed = epochSwitched && (data.turns || []).some((t) => {
+        // Compare each view's watermark against the max last_seq across ALL
+        // snapshot task_ids folded into it (T1@20 + resumed T2@45 share a view).
+        const maxSeqByView = new Map();
+        for (const t of data.turns || []) {
           const v = t?.task_id && feed?.turns?.get(t.task_id);
           const tSeq = Number(t?.last_seq) || 0;
-          return Boolean(v && tSeq > 0 && (Number(v.lastSeq) || 0) > tSeq);
-        });
+          if (!v || tSeq <= 0) continue;
+          maxSeqByView.set(v, Math.max(maxSeqByView.get(v) || 0, tSeq));
+        }
+        let perTurnRegressed = false;
+        if (epochSwitched) {
+          for (const [v, tSeq] of maxSeqByView) {
+            if ((Number(v.lastSeq) || 0) > tSeq) {
+              perTurnRegressed = true;
+              break;
+            }
+          }
+        }
         const rewound = !retired && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
           || (epochSwitched && latestSeq < knownCursor && maxTurnSeq < knownCursor)
@@ -1499,6 +1512,7 @@ export class ThreadNavigator {
             epoch: data.epoch || '',
             latestSeq,
             baseSeq,
+            tailTurnIds: data.tailTurnIds || null,
           });
           if (meta.fromCache && !wasDomReady) {
             feed.beginCacheCatchUp?.();
@@ -1521,6 +1535,7 @@ export class ThreadNavigator {
           epoch: data.epoch || '',
           latestSeq,
           baseSeq,
+          tailTurnIds: data.tailTurnIds || null,
         });
         if (meta.fromCache) {
           feed.beginCacheCatchUp?.();
