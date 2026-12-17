@@ -3207,3 +3207,239 @@ async def test_compacted_orphan_interrupted_body_is_strictly_idempotent(
         assert caplog.records == []
     finally:
         await store.close()
+
+
+# 14. Round-11 review: rejected-step surface rebuild resilience, duplicate-key
+# interrupted placeholders, anchored non-stealing, name-tolerant local fallback.
+async def test_rejected_step_surface_rebuild_keeps_global_op_pairing(
+    tmp_path: Path,
+) -> None:
+    reg = ToolProvenanceRegistry()
+    sid = "s_rej_rebuild"
+
+    class _PureSurfaceStore(EventStoreWrapper):
+        async def load_surface(self, session_id: str) -> Any:
+            evs = await super().load_surface(session_id)
+            return tuple(e for e in evs if e.surface_op != SurfaceOp.NONE)
+
+    raw = _PureSurfaceStore(SQLiteEventStore(str(tmp_path / "rej_rebuild.db")))
+    store = ProvenanceEventStore(raw, reg)
+    try:
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        reg.reset(sid)
+        t1 = [
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                1,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "call_id": "call_0",
+                                "name": "read",
+                                "arguments": "{}",
+                                "operation_id": "op_1",
+                            }
+                        ],
+                    },
+                },
+            ),
+            NewEvent(
+                EventType.TOOL_BATCH_REJECTED,
+                1,
+                2,
+                surface_op=SurfaceOp.NONE,
+                payload={"issues": [], "executed": False},
+            ),
+        ]
+        await store.append(sid, ep, sq + 1, t1)
+        # Surface-only rebuild must not clobber the richer live index.
+        await store.load_surface(sid)
+        idx = reg.get(sid)
+        assert idx is not None and idx._attempts == []
+        t2 = _seed_events([(2, [("call_0", "read", "op_2", None)])])
+        ep, sq, _ = await store.attach_writer(sid)
+        last_seq = (await store.load_recovery(sid))[-1].seq
+        await store.append(sid, ep, last_seq + 1, t2)
+        late = NewEvent(
+            EventType.TOOL_RESULT,
+            3,
+            2,
+            surface_op=SurfaceOp.APPEND,
+            payload={
+                "call_id": "call_0",
+                "operation_id": "op_2",
+                "origin_turn": 2,
+                "origin_step": 2,
+                "message": {
+                    "role": "tool",
+                    "content": "t2 real body",
+                    "name": "read",
+                    "tool_call_id": "call_0",
+                },
+                "outcome": {"kind": "completed", "content": "t2 real body"},
+            },
+        )
+        await store.append(sid, ep, last_seq + len(t2) + 1, [late])
+
+        async def _project_full() -> tuple[Message, ...]:
+            proj = ProjectionState(
+                session_id=sid,
+                config=LoopConfig(system_prompt="sys"),
+                tools=(),
+                turn=4,
+            )
+            proj.seed(
+                [
+                    e
+                    for e in await store.load_recovery(sid)
+                    if e.surface_op != SurfaceOp.NONE
+                    or e.event_type == EventType.TOOL_BATCH_REJECTED
+                ]
+            )
+            return proj.project(turn=4, step=1).request.messages
+
+        msgs = await _project_full()
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == 1
+        assert out[asst_pos[0] + 1].content == "t2 real body"
+
+        # Cold start with only the lossy surface snapshot: rejected step is in
+        # _attempts, but global op: pairing for T2 must still work.
+        reg.evict(sid)
+        await store.load_surface(sid)
+        cold_idx = reg.get(sid)
+        assert cold_idx is not None and len(cold_idx._attempts) == 2
+        cold_msgs = await _project_full()
+        resolved = cold_idx.resolve(cold_msgs)
+        assert resolved is not None
+        assert "op:op_2" in resolved.owners.values()
+        cold_out = pair_with_provenance(sid, cold_msgs, registry=reg)
+        _validate_all_protocols(cold_out)
+        cold_pos = [i for i, m in enumerate(cold_out) if m.tool_calls]
+        assert len(cold_pos) == 1
+        assert cold_out[cold_pos[0] + 1].content == "t2 real body"
+    finally:
+        await store.close()
+
+
+async def test_duplicate_op_empty_cid_interrupted_placeholder_idempotent(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_dup_op_empty"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "dup_op_empty.db")), reg
+    )
+    try:
+        evs = [
+            _assistant(("c1", "read", "op_1")),
+        ]
+        del evs
+        events = _seed_events(
+            [
+                (1, [("c1", "read", "op_1", "ok")]),
+                (2, [("", "read", "op_2", None)]),
+            ]
+        )
+        # Duplicate op_1 entry carrying INTERRUPTED_TOOL_RESULT with empty cid.
+        events.insert(
+            len(events) - 1,
+            NewEvent(
+                EventType.TOOL_RESULT,
+                2,
+                3,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "call_id": "",
+                    "operation_id": "op_1",
+                    "origin_turn": 1,
+                    "origin_step": 2,
+                    "message": {
+                        "role": "tool",
+                        "content": INTERRUPTED_TOOL_RESULT,
+                        "name": "read",
+                        "tool_call_id": "",
+                    },
+                    "outcome": {
+                        "kind": "skipped",
+                        "content": INTERRUPTED_TOOL_RESULT,
+                    },
+                },
+            ),
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, events)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        caplog.set_level(logging.WARNING)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        _validate_all_protocols(out)
+        caplog.clear()
+        out2 = pair_with_provenance(sid, out, registry=reg)
+        out3 = pair_with_provenance(sid, out2, registry=reg)
+        assert out2 is out
+        assert out3 is out
+        assert caplog.records == []
+        bodies = [m.content for m in out if m.role == "tool"]
+        assert bodies == ["ok", INTERRUPTED_TOOL_RESULT]
+    finally:
+        await store.close()
+
+
+async def test_anchored_placeholder_never_steals_later_same_text_entry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    reg = ToolProvenanceRegistry()
+    sid = "s_anchor_steal"
+    store = ProvenanceEventStore(
+        SQLiteEventStore(str(tmp_path / "anchor_steal.db")), reg
+    )
+    try:
+        evs = _seed_events(
+            [
+                (1, [("call_0", "read", "op_1", None)]),
+                (2, [("call_0", "read", "op_2", INTERRUPTED_TOOL_RESULT)]),
+            ]
+        )
+        ep, sq, _ = await store.attach_writer(sid, force=True)
+        await store.append(sid, ep, sq + 1, evs)
+        msgs = _project(sid, await store.load_surface(sid), turn=3)
+        caplog.set_level(logging.WARNING)
+        out = pair_with_provenance(sid, msgs, registry=reg)
+        caplog.clear()
+        out2 = pair_with_provenance(sid, out, registry=reg)
+        assert out2 is out
+        assert caplog.records == []
+    finally:
+        await store.close()
+
+
+def test_local_fallback_tolerates_tool_name_mismatch_on_unique_call_id() -> (
+    None
+):
+    reg = ToolProvenanceRegistry()
+    msgs = (
+        Message(role="user", content="q1"),
+        _assistant(("call_0", "read", "op_1")),
+        Message(role="user", content="q2"),
+        _assistant(("call_1", "read", "op_2")),
+        _tool("call_1", "read", "sync r2"),
+        _tool("call_0", "ReadFile", "late r1"),
+    )
+    out = pair_with_provenance("", msgs, registry=reg)
+    _validate_all_protocols(out)
+    asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+    assert out[asst_pos[0] + 1].content == "late r1"
+    assert out[asst_pos[1] + 1].content == "sync r2"
+    assert pair_with_provenance("", out, registry=reg) is out

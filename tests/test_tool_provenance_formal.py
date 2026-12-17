@@ -1291,7 +1291,7 @@ async def test_bootstrap_identical_few_shot_idempotency_differential(
     assert cases == 36
 
 
-_LOW_ENTROPY_BODIES = ("", "ok", "done", "{}")
+_LOW_ENTROPY_BODIES = ("", "ok", "done", "{}", INTERRUPTED_TOOL_RESULT)
 
 
 def _le_cid(turn: int, k: int, idx: int, cid_mode: str) -> str:
@@ -1455,6 +1455,7 @@ def _le_verify(
     boot_end = 1 + len(boot)
     for b_i in range(1, boot_end):
         assert out[b_i] is raw[b_i], f"{sid} bootstrap mutated"
+    raw_tool_ids = {id(m) for m in raw[boot_end:] if m.role == "tool"}
     in_real = sorted(
         (m.name or "", m.content or "")
         for m in raw[boot_end:]
@@ -1463,9 +1464,20 @@ def _le_verify(
     out_real = sorted(
         (m.name or "", m.content or "")
         for m in out[boot_end:]
-        if m.role == "tool" and m.content != INTERRUPTED_TOOL_RESULT
+        if m.role == "tool" and id(m) in raw_tool_ids
     )
     assert in_real == out_real, f"{sid} real results altered"
+    synthetic = sum(
+        1
+        for m in out[boot_end:]
+        if m.role == "tool" and id(m) not in raw_tool_ids
+    )
+    assert all(
+        m.content == INTERRUPTED_TOOL_RESULT
+        for m in out[boot_end:]
+        if m.role == "tool" and id(m) not in raw_tool_ids
+    ), f"{sid} unexpected rewritten tool message"
+    assert synthetic >= 0
     n_slots = sum(
         len(m.tool_calls) for m in out[boot_end:] if m.role == "assistant"
     )
@@ -1672,3 +1684,96 @@ async def test_post_epoch_orphan_placeholder_low_entropy_differential(
         assert out[asst_pos[0] + 1].content == want, sid
         reg.evict(sid)
     assert cases == 18
+
+
+def _rej_align_events(
+    op_mode: str, t2_fate: str, rej_turn: int
+) -> tuple[list[NewEvent], list[NewEvent]]:
+    full_evs: list[NewEvent] = []
+    late_evs: list[NewEvent] = []
+    for t in (1, 2, 3):
+        call = _le_call(t, 1, 0, op_mode, "reuse")
+        full_evs.append(_ab_user(t, f"q{t}"))
+        full_evs.append(
+            NewEvent(
+                EventType.ASSISTANT_MESSAGE,
+                t,
+                2,
+                surface_op=SurfaceOp.APPEND,
+                payload={
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [call],
+                    },
+                },
+            )
+        )
+        if t == rej_turn:
+            full_evs.append(
+                NewEvent(
+                    EventType.TOOL_BATCH_REJECTED,
+                    t,
+                    2,
+                    surface_op=SurfaceOp.NONE,
+                    payload={"issues": [], "executed": False},
+                )
+            )
+        elif t == 2 and t2_fate == "late":
+            late_evs.append(_le_result_event(4, t, call, "ok"))
+        elif not (t == 2 and t2_fate == "lost"):
+            body = "done" if t != 2 else "ok"
+            full_evs.append(_le_result_event(t, t, call, body))
+    return full_evs, late_evs
+
+
+async def test_rejected_steps_cold_surface_partial_alignment_differential(
+    tmp_path: Path,
+) -> None:
+    """Cold surface lacking TOOL_BATCH_REJECTED must still align healthy op:."""
+    del tmp_path
+    reg = ToolProvenanceRegistry(max_sessions=256)
+    mem = ProvenanceEventStore(InMemoryEventStore(), reg)
+    combos = itertools.product(
+        ("with_op", "no_op"),
+        ("no_boot", "boot"),
+        ("sync", "late", "lost"),
+        (0, 1, 2),
+    )
+    cases = 0
+    for op_mode, boot_mode, t2_fate, rej_turn in combos:
+        cases += 1
+        sid = f"s_rej_align_{cases}"
+        full_evs, late_evs = _rej_align_events(op_mode, t2_fate, rej_turn)
+        ep, sq, _ = await mem.attach_writer(sid, force=True)
+        await mem.append(sid, ep, sq + 1, full_evs)
+        committed = await mem.load_recovery(sid)
+        surface_only = [e for e in committed if e.surface_op != SurfaceOp.NONE]
+        reg.reset(sid).feed(surface_only)
+        if late_evs:
+            await mem.append(sid, ep, committed[-1].seq + 1, late_evs)
+        boot = _le_boot(boot_mode)
+        proj = ProjectionState(
+            session_id=sid,
+            config=LoopConfig(system_prompt="sys", bootstrap_messages=boot),
+            tools=(),
+            turn=5,
+        )
+        proj.seed(await mem.load_recovery(sid))
+        raw = proj.project(turn=5, step=1).request.messages
+        out = pair_with_provenance(sid, raw, registry=reg)
+        _validate_all_protocols(out)
+        expected_blocks = 3 - int(rej_turn > 0) + len(boot) // 2
+        asst_pos = [i for i, m in enumerate(out) if m.tool_calls]
+        assert len(asst_pos) == expected_blocks, sid
+        if op_mode == "with_op" and rej_turn != 2:
+            t2_pos = next(
+                i
+                for i, m in enumerate(out)
+                if any(c.operation_id == "op_2_1_0" for c in m.tool_calls)
+            )
+            want = "ok" if t2_fate != "lost" else INTERRUPTED_TOOL_RESULT
+            assert out[t2_pos + 1].content == want, sid
+        reg.evict(sid)
+    assert cases == 36

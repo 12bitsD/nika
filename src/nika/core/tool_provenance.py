@@ -103,9 +103,27 @@ def _clean_cid(value: str | None) -> str:
     return cid if cid.strip() else ""
 
 
+_SYNTH_COORD_CID_RE = re.compile(r"^call_\d+_\d+$")
+
+
+def _cid_matches_entry(cid: str, p: _ResultEntry) -> bool:
+    if p.call_id:
+        return cid == p.call_id
+    # Legacy empty call_id: on later passes F* may have synthesized a
+    # deterministic placeholder ID for this entry's own slot; do not absorb
+    # unrelated non-empty call_ids from other blocks.
+    if not cid:
+        return True
+    if p.owner_key.startswith("op:"):
+        return cid == f"call_{p.owner_key[3:]}"
+    return _SYNTH_COORD_CID_RE.match(cid) is not None
+
+
 def _matches_event(m: Message, p: _ResultEntry) -> bool:
-    cid = _clean_cid(m.tool_call_id)
-    if (cid and p.call_id and cid != p.call_id) or (m.name or None) != p.name:
+    if (
+        not _cid_matches_entry(_clean_cid(m.tool_call_id), p)
+        or (m.name or None) != p.name
+    ):
         return False
     content = m.content or ""
     return _same_fingerprint(content, p) or (
@@ -129,6 +147,13 @@ def _epoch_cut(e: Event) -> int:
 class _Resolution(NamedTuple):
     owners: dict[int, str]
     prefix_end: int  # first message index after bootstrap few-shot blocks
+
+
+class _Alignment(NamedTuple):
+    prefix: int
+    prefix_end: int
+    # attempt.seq -> assistant block ordinal in messages; None when 1:1.
+    ord_override: dict[int, int] | None = None
 
 
 class _SessionToolIndex:
@@ -344,14 +369,37 @@ class _SessionToolIndex:
             end += 1
         return end
 
-    def _prefix_bounds(
-        self, messages: Sequence[Message]
-    ) -> tuple[int, int] | None:
-        """Return (bootstrap_asst_count, first_event_idx), or None if sliced.
+    def _align_partial(
+        self, messages: Sequence[Message], blocks: list[int]
+    ) -> _Alignment:
+        """Align indexed attempts to projected blocks when counts differ.
 
-        Returns None when messages no longer mirror the indexed surface, so
-        callers fall back to local pairing instead of misbinding coord: keys.
+        A cold surface snapshot may lack non-surface TOOL_BATCH_REJECTED
+        events whose tool_calls ProjectionState stripped. Align right-to-left
+        (leaving any bootstrap prefix unmatched on the left) so healthy op:
+        blocks keep exact provenance instead of disabling the whole index.
         """
+        ord_map: dict[int, int] = {}
+        b = len(blocks) - 1
+        for step in reversed(self._attempts):
+            probe = b
+            while probe >= 0 and not self._attempt_matches(
+                messages[blocks[probe]].tool_calls, step
+            ):
+                probe -= 1
+            if probe < 0:
+                continue
+            ord_map[step.seq] = probe
+            b = probe - 1
+        prefix = min(ord_map.values()) if ord_map else len(blocks)
+        prefix_end = (
+            self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
+            if prefix
+            else 0
+        )
+        return _Alignment(prefix, prefix_end, ord_map)
+
+    def _align(self, messages: Sequence[Message]) -> _Alignment:
         attempts = self._attempts
         blocks = [
             i
@@ -359,44 +407,44 @@ class _SessionToolIndex:
             if m.role == _ROLE_ASSISTANT and m.tool_calls
         ]
         if not attempts:
-            # No event-side assistant tool_calls in the current epoch: every
-            # assistant block belongs to the non-event (bootstrap) prefix.
             end = (
                 self._skip_few_shot_tools(messages, blocks[-1] + 1)
                 if blocks
                 else 0
             )
-            return (len(blocks), end)
-        prefix = len(blocks) - len(attempts)
-        if prefix < 0:
-            return None
-        prefix_end = (
-            self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
-            if prefix
-            else 0
-        )
-        if all(
+            return _Alignment(len(blocks), end)
+        prefix = max(0, len(blocks) - len(attempts))
+        if len(blocks) >= len(attempts) and all(
             self._attempt_matches(messages[i].tool_calls, step)
             for i, step in zip(blocks[prefix:], attempts, strict=True)
         ):
-            return (prefix, prefix_end)
-        return None
+            prefix_end = (
+                self._skip_few_shot_tools(messages, blocks[prefix - 1] + 1)
+                if prefix
+                else 0
+            )
+            return _Alignment(prefix, prefix_end)
+        return self._align_partial(messages, blocks)
 
-    def _resolve_key(self, p: _ResultEntry, prefix: int) -> str:
+    def _resolve_key(self, p: _ResultEntry, align: _Alignment) -> str:
         if p.owner_key:
             return p.owner_key
         turn, step, k = p.origin
         if turn < 0:
             return ""
-        ord_n = self._ord_by_seq.get(p.owner_seq)
+        if align.ord_override is not None:
+            ord_n = align.ord_override.get(p.owner_seq)
+        else:
+            inner = self._ord_by_seq.get(p.owner_seq)
+            ord_n = align.prefix + inner if inner is not None else None
         if ord_n is not None and k >= 0:
-            return f"coord:{prefix + ord_n}:{k}"
+            return f"coord:{ord_n}:{k}"
         return f"raw:{turn}:{step}:{k}"
 
-    def _owner_positions(self, prefix: int) -> dict[str, int]:
+    def _owner_positions(self, align: _Alignment) -> dict[str, int]:
         positions: dict[str, int] = {}
         for r, entry in enumerate(self.results):
-            key = self._resolve_key(entry, prefix)
+            key = self._resolve_key(entry, align)
             if key:
                 positions.setdefault(key, r)
         return positions
@@ -405,58 +453,55 @@ class _SessionToolIndex:
         self,
         m: Message,
         adj_keys: tuple[str, ...],
-        prefix: int,
+        align: _Alignment,
         consumed: list[bool],
         j: int,
         owner_pos: dict[str, int],
     ) -> int:
         entries = self.results
         seq_hit = j < len(entries) and _matches_event(m, entries[j])
-        if seq_hit and (
-            not adj_keys or self._resolve_key(entries[j], prefix) in adj_keys
-        ):
+        if not adj_keys:
+            return j if seq_hit else -1
+        if seq_hit and self._resolve_key(entries[j], align) in adj_keys:
             return j
-        # Adjacent anchors claim their exact owner entry even when identical
-        # low-entropy outputs were committed out of ownership order; this keeps
-        # f(f(M)) strictly identical instead of swapping equal strings.
+        # Adjacent anchors claim only their own block's entry; never steal a
+        # later block's identical output when this block has no entry.
         for key in adj_keys:
             r = owner_pos.get(key, -1)
             if r >= 0 and not consumed[r] and _matches_event(m, entries[r]):
                 return r
-        return j if seq_hit else -1
+        return -1
 
-    def _resolve_bounds(
+    def _resolve_alignment(
         self, messages: Sequence[Message]
-    ) -> tuple[int, int] | None:
-        bounds = self._prefix_bounds(messages)
-        if bounds is None:
-            return None
-        _, prefix_end = bounds
+    ) -> _Alignment | None:
+        align = self._align(messages)
         if not self.results and any(
-            m.role == _ROLE_TOOL for m in messages[prefix_end:]
+            m.role == _ROLE_TOOL for m in messages[align.prefix_end :]
         ):
             return None
-        return bounds
+        return align
 
     def resolve(self, messages: Sequence[Message]) -> _Resolution | None:
         """Align tool messages to entries in event commit order."""
         entries = self.results
-        bounds = self._resolve_bounds(messages)
-        if bounds is None:
+        align = self._resolve_alignment(messages)
+        if align is None:
             return None
-        prefix, prefix_end = bounds
         owners: dict[int, str] = {}
         j = 0
-        for i in range(prefix_end, len(messages)):
+        for i in range(align.prefix_end, len(messages)):
             m = messages[i]
             if (
                 m.role == _ROLE_TOOL
                 and j < len(entries)
                 and _matches_event(m, entries[j])
             ):
-                owners[i] = self._resolve_key(entries[j], prefix)
+                owners[i] = self._resolve_key(entries[j], align)
                 j += 1
-        return _Resolution(owners, prefix_end) if j == len(entries) else None
+        return (
+            _Resolution(owners, align.prefix_end) if j == len(entries) else None
+        )
 
     @staticmethod
     def _block_keys(m: Message, asst_ord: int) -> tuple[str, ...]:
@@ -476,17 +521,16 @@ class _SessionToolIndex:
         outputs committed out of order are not re-swapped on every request.
         """
         entries = self.results
-        bounds = self._resolve_bounds(messages)
-        if bounds is None:
+        align = self._resolve_alignment(messages)
+        if align is None:
             return None
-        prefix, prefix_end = bounds
         owners: dict[int, str] = {}
         consumed = [False] * len(entries)
-        owner_pos = self._owner_positions(prefix)
-        asst_ord = prefix
+        owner_pos = self._owner_positions(align)
+        asst_ord = align.prefix
         adj_keys: tuple[str, ...] = ()
         j = 0
-        for i in range(prefix_end, len(messages)):
+        for i in range(align.prefix_end, len(messages)):
             m = messages[i]
             if m.role == _ROLE_ASSISTANT and m.tool_calls:
                 adj_keys = self._block_keys(m, asst_ord)
@@ -497,11 +541,11 @@ class _SessionToolIndex:
                 continue
             while j < len(entries) and consumed[j]:
                 j += 1
-            r = self._claim_entry(m, adj_keys, prefix, consumed, j, owner_pos)
+            r = self._claim_entry(m, adj_keys, align, consumed, j, owner_pos)
             if r >= 0:
                 consumed[r] = True
-                owners[i] = self._resolve_key(entries[r], prefix)
-        return _Resolution(owners, prefix_end) if all(consumed) else None
+                owners[i] = self._resolve_key(entries[r], align)
+        return _Resolution(owners, align.prefix_end) if all(consumed) else None
 
 
 @dataclass(slots=True)
@@ -564,6 +608,26 @@ class ToolProvenanceRegistry:
             if not guards:
                 del self._loads[session_id]
 
+    def _reuse_live_index(
+        self,
+        session_id: str,
+        existing: _SessionToolIndex,
+        guard: _LoadGuard,
+        gen: int,
+        high_water: int | None,
+    ) -> None:
+        # Keep the live index (which also saw non-surface rejections that a
+        # surface snapshot may omit) and apply only newer commits.
+        delta = [e for e in guard.pending if e.seq > existing.last_seq]
+        if delta:
+            existing.feed(delta)
+        self._by_session.move_to_end(session_id)
+        if high_water is not None:
+            self._seeded[session_id] = (
+                gen,
+                max(high_water, existing.last_seq),
+            )
+
     def apply_load(
         self,
         session_id: str,
@@ -581,6 +645,14 @@ class ToolProvenanceRegistry:
         stale = guard.generation != gen
         if stale and epoch_ev is None:
             return  # evicted/deleted during the read with no EPOCH to replay
+        existing = self._by_session.get(session_id)
+        if (
+            not stale
+            and existing is not None
+            and existing.last_seq >= snapshot_seq
+        ):
+            self._reuse_live_index(session_id, existing, guard, gen, high_water)
+            return
         cut = _epoch_cut(epoch_ev) if epoch_ev is not None else 0
         base = _merge_inflight(events, guard.pending, cut)
         idx = self.reset(session_id)
@@ -880,20 +952,27 @@ class _Pairing:
             return key if slot.msg_idx < before_idx else None
         return None
 
+    def _unique_cid(self, cid: str) -> bool:
+        return bool(cid) and len(self.fifo_any.get(cid, ())) == 1
+
     def _match_adjacent(self, m: Message, keys: list[str]) -> _Slot | None:
         cid = _clean_cid(m.tool_call_id)
-        fallback: _Slot | None = None
-        for key in keys:
-            cand = self.slots[key]
-            if cand.result_idx is not None:
-                continue
-            if cid != cand.call_id and cid != cand.raw_call_id:
-                continue
-            if not m.name or cand.name == m.name:
-                return cand
-            if fallback is None:
-                fallback = cand
-        return fallback if not cid else None
+        matches = [
+            self.slots[key]
+            for key in keys
+            if self.slots[key].result_idx is None
+            and cid in (self.slots[key].call_id, self.slots[key].raw_call_id)
+        ]
+        exact = next(
+            (c for c in matches if not m.name or c.name == m.name), None
+        )
+        if exact is not None:
+            return exact
+        # Name disambiguates reused call_ids; tolerate a provider name mismatch
+        # only when cid is empty or globally unique in the transcript.
+        if matches and (not cid or self._unique_cid(cid)):
+            return matches[0]
+        return None
 
     def _bind_adjacent(self, m: Message, j: int, keys: list[str]) -> bool:
         slot = self._match_adjacent(m, keys)
@@ -903,13 +982,20 @@ class _Pairing:
         self.bound.add(j)
         return True
 
+    def _late_queue(self, cid: str, name: str | None) -> deque[str]:
+        empty: deque[str] = deque()
+        if not name:
+            return self.fifo_any.get(cid, empty)
+        named = self.fifo_named.get((cid, name), empty)
+        if named:
+            return named
+        if self._unique_cid(cid):
+            return self.fifo_any.get(cid, empty)
+        return empty
+
     def _bind_late(self, m: Message, j: int) -> None:
         cid = _clean_cid(m.tool_call_id)
-        queue = (
-            self.fifo_named.get((cid, m.name), deque())
-            if m.name
-            else self.fifo_any.get(cid, deque())
-        )
+        queue = self._late_queue(cid, m.name)
         key = self._pop_unfilled(queue, j)
         if key is not None:
             self.slots[key].result_idx = j
@@ -927,10 +1013,8 @@ class _Pairing:
         unslotted: set[int] = set()
         for j, key in provenance.items():
             slot = self.slots.get(key)
-            if slot is None:
+            if slot is None or slot.result_idx is not None:
                 unslotted.add(j)
-                continue
-            if slot.result_idx is not None:
                 continue
             if key.startswith("coord:") and not self._coord_compatible(
                 self.messages[j], slot
