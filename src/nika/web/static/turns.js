@@ -1568,6 +1568,9 @@ export class FeedView {
         }
         if (view) {
           this.placeTurn(view, ev.seq);
+          if (seq > 0) {
+            view.historyAppliedSeq = Math.max(view.historyAppliedSeq || 0, seq);
+          }
         }
       }
       for (const turn of turns) {
@@ -1809,7 +1812,8 @@ export class FeedView {
       return true;
     }
     const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];
-    return peerLines.some(
+    // Real browsers return a NodeList (no .some method).
+    return Array.from(peerLines).some(
       (el) => el.dataset?.taskId === key || (!el.dataset?.taskId && key === view.key),
     );
   }
@@ -2334,6 +2338,7 @@ export class FeedView {
         && ev.kind !== 'task_started'
         && (
           liveSeq < (existing.lastSeq || 0)
+          || liveSeq <= (existing.historyAppliedSeq || 0)
           || (
             ev.kind === 'text_delta'
             && !ev.payload?.first_seq
@@ -2467,6 +2472,10 @@ export class FeedView {
             : `${ev.task_id}:${Number(ev.payload?.attempt) || existing.steps?.attemptByStep?.get(step) || 1}:${step}`;
         const prefix = existing.appliedDeltaByStep?.get(dKey) || '';
         const raw = String(ev.payload?.delta || '');
+        if (prefix && raw && prefix.endsWith(raw) && evSeq <= (existing.lastSeq || 0)) {
+          // Merged SSE frame whose text is already the tail of what is rendered.
+          return;
+        }
         if (prefix && raw.startsWith(prefix)) {
           const rest = raw.slice(prefix.length);
           existing.historyAppliedSeq = Math.max(histSeq, evSeq);
@@ -2998,6 +3007,7 @@ export class FeedView {
         step,
         ev.payload?.attempt,
         ev.task_id,
+        ev.payload?.first_seq,
       );
       if (!delta) {
         return;
@@ -3061,6 +3071,14 @@ export class FeedView {
 
   onFinal(ev) {
     const view = this.ensureEventTurn(ev);
+    if (
+      !this.replaying
+      && view.finalized
+      && view._finalText
+      && view._finalText === String(ev.payload?.text || '')
+    ) {
+      return;
+    }
     this.consumeTaskResumeActivity(ev.task_id);
     if (Number.isFinite(ev.payload?.ttft_ms)) {
       view.recordTurnTtft(ev.payload.ttft_ms);
@@ -3201,6 +3219,9 @@ export class FeedView {
   onError(ev) {
     const p = ev.payload || {};
     const view = this.ensureEventTurn(ev);
+    if (!this.replaying && view.terminal && view.root.querySelector?.('.err-box')) {
+      return;
+    }
     this.consumeTaskResumeActivity(ev.task_id);
     view.dispatchCard?.update({ status: 'failed', updatedAt: ev.created_at });
     if (view.dispatchCard) this.board?.upsertFromCard(view.dispatchCard);

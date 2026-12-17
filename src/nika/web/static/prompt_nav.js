@@ -266,6 +266,32 @@ export class PromptNavigator {
           flashEl: card.root,
           role: 'peer',
         });
+      } else {
+        // consult_peer / agent-originated prompts render as .peer-input-line
+        // (neither userInputs nor a DispatchCard); index them for navigation.
+        const peerLines = view.root.querySelectorAll?.('.peer-input-line') || [];
+        for (const el of Array.from(peerLines)) {
+          const text = String(
+            el.querySelector?.('.peer-input-line-text')?.textContent
+            || el.textContent
+            || view.promptText
+            || '',
+          );
+          peer.push({
+            view,
+            input: {
+              el,
+              text,
+              isSteer: false,
+              source: {
+                role: 'peer',
+                senderSpecialist: el.dataset?.sender || '分身',
+              },
+            },
+            flashEl: el,
+            role: 'peer',
+          });
+        }
       }
     }
     return { user, peer };

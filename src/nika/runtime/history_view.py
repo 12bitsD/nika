@@ -142,23 +142,30 @@ def _skip_replay_event(
 def _merged_task_deltas(
     entries: list[tuple[OutputEvent, list[str]]],
 ) -> OutputEvent:
+    first_ev = entries[0][0]
     last_ev = entries[-1][0]
     parts = ["".join(chunks).rstrip("\n") for _ev, chunks in entries]
     body = "\n\n".join(p for p in parts if p)
-    return replace(
-        last_ev,
-        payload={"step": int(last_ev.payload.get("step") or 0), "delta": body},
-    )
+    attempt = int(last_ev.payload.get("attempt") or 0)
+    payload: dict[str, Any] = {
+        "step": int(last_ev.payload.get("step") or 0),
+        "delta": body,
+    }
+    if attempt:
+        payload["attempt"] = attempt
+    if first_ev.seq != last_ev.seq:
+        payload["first_seq"] = first_ev.seq
+    return replace(last_ev, payload=payload)
 
 
 def _merged_deltas(
-    deltas: dict[tuple[str, int], tuple[OutputEvent, list[str]]],
+    deltas: dict[tuple[str, int, int], tuple[OutputEvent, list[str]]],
 ) -> list[OutputEvent]:
-    by_task: dict[str, list[tuple[OutputEvent, list[str]]]] = {}
-    for (tid, _step), entry in deltas.items():
-        by_task.setdefault(tid, []).append(entry)
+    by_attempt: dict[tuple[str, int], list[tuple[OutputEvent, list[str]]]] = {}
+    for (tid, _step, attempt), entry in deltas.items():
+        by_attempt.setdefault((tid, attempt), []).append(entry)
     merged = [
-        _merged_task_deltas(entries) for entries in by_task.values()
+        _merged_task_deltas(entries) for entries in by_attempt.values()
     ]
     return [ev for ev in merged if ev.payload["delta"]]
 
@@ -170,7 +177,7 @@ class _EventCompactor:
         self.kept: list[OutputEvent] = []
         self.tool_steps: dict[tuple[str, int, int], OutputEvent] = {}
         self.state_steps: dict[tuple[str, int], OutputEvent] = {}
-        self.deltas: dict[tuple[str, int], tuple[OutputEvent, list[str]]] = {}
+        self.deltas: dict[tuple[str, int, int], tuple[OutputEvent, list[str]]] = {}
         self.live_task_ids = live_task_ids
         self.live_deltas: dict[
             tuple[str, int, int], tuple[OutputEvent, OutputEvent, list[str]]
@@ -211,7 +218,8 @@ class _EventCompactor:
             chunks.append(chunk)
             self.live_deltas[live_key] = (first, ev, chunks)
             return
-        step_key = (ev.task_id, snum)
+        attempt = int(ev.payload.get("attempt") or 0)
+        step_key = (ev.task_id, snum, attempt)
         _prev, chunks = self.deltas.get(step_key, (ev, []))
         chunks.append(chunk)
         self.deltas[step_key] = (ev, chunks)

@@ -526,17 +526,15 @@ export class TurnView {
     return 'stream';
   }
 
-  alignReplayDelta(delta, step = 0, attempt = 0, taskId = this.key) {
+  alignReplayDelta(delta, step = 0, attempt = 0, taskId = this.key, firstSeq = 0) {
     const chunk = String(delta || '');
     if (!chunk) return chunk;
-    // Align compacted /history deltas against what is already on screen:
-    // 1) this (task, attempt, step)'s recorded live stream prefix;
-    // 2) the current step's suffix of _rawText (backend compacts per step);
-    // 3) the active segment _rawText (backend may compact across steps);
-    // 4) full composed text including approval-sealed segments.
-    // Only the unseen suffix is ingested. _lastStep advances only when a
-    // prefix matched, so unrelated next-step deltas still get their '\n\n'
-    // boundary inserted by ingestDelta.
+    // Align compacted /history deltas against what is already on screen.
+    // Per-(task, step, attempt) compactions (carrying first_seq) only ever
+    // contain one step's text, so a new step that happens to start with the
+    // previous step's text ("OK" -> "OK, next") must never be prefix-stripped.
+    // Whole-task multi-step compactions (no first_seq, containing '\n\n') may
+    // span steps or approval-sealed segments.
     const raw = this._rawText || '';
     const full = this.composeText();
     const tid = String(taskId || this.key);
@@ -558,18 +556,35 @@ export class TurnView {
       // holds the previous attempt's text and must not swallow the new attempt.
       return chunk;
     }
+    const sameStep = !step || step === this._lastStep;
     const currentStepText =
-      step > 0 && step === this._lastStep && raw.includes('\n\n')
+      sameStep && raw.includes('\n\n')
         ? raw.slice(raw.lastIndexOf('\n\n') + 2)
         : '';
-    const candidates = [stepPrefix, currentStepText, raw, full];
+    let candidates;
+    let crossStepWholeTurn = false;
+    if (Number(firstSeq) > 0) {
+      candidates = sameStep ? [stepPrefix, currentStepText] : [stepPrefix];
+    } else if (sameStep) {
+      const singleStepRaw = raw.includes('\n\n') ? '' : raw;
+      const sealedFull = this._segments.length ? full : '';
+      candidates = [stepPrefix, currentStepText, singleStepRaw, sealedFull];
+    } else if (chunk.includes('\n\n')) {
+      candidates = [raw, full];
+      crossStepWholeTurn = true;
+    } else {
+      candidates = [stepPrefix];
+    }
     for (const rendered of candidates) {
       if (!rendered) continue;
-      if (rendered === chunk || rendered.startsWith(chunk)) {
+      if (!crossStepWholeTurn && (rendered === chunk || rendered.startsWith(chunk))) {
         if (step > 0) this._lastStep = step;
         return '';
       }
-      if (chunk.startsWith(rendered)) {
+      if (
+        chunk.startsWith(rendered)
+        && (!crossStepWholeTurn || chunk.length > rendered.length)
+      ) {
         if (step > 0) this._lastStep = step;
         return chunk.slice(rendered.length);
       }

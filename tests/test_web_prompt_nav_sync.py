@@ -3097,3 +3097,261 @@ process.stdout.write(JSON.stringify({
     )
     assert out["folded"] is True
     assert out["approvalId"] == "AP_NEW"
+
+
+def test_has_rendered_task_prompt_handles_real_nodelist_without_some() -> None:
+    """R6-1: real DOM querySelectorAll returns a NodeList (no .some method).
+    Cold open + revalidate hydrating a consult peer line must not throw."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const origQsa = w.feed.feedEl.ownerDocument.createElement('div').querySelectorAll;
+const asNodeList = (root) => {
+  const orig = root.querySelectorAll.bind(root);
+  root.querySelectorAll = (sel) => {
+    const arr = orig(sel);
+    const nl = { length: arr.length, item: (i) => arr[i] || null, [Symbol.iterator]: () => arr[Symbol.iterator]() };
+    arr.forEach((el, i) => { nl[i] = el; });
+    return nl;
+  };
+};
+const consultTurn = {
+  task_id: 'C1', session_id: 'S_coder', specialist: 'coder', kind: 'consult',
+  status: 'done', prompt: 'Review this diff', sender: 'consult', sender_specialist: 'coder',
+  created_at: '2026-12-16T16:41:00Z', first_seq: 201, last_seq: 202,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 202,
+  turns: [consultTurn],
+  agents: [{ ...HIST.agents[0], session_id: 'S_coder', task_id: 'C1', status: 'done', specialist: 'coder' }],
+  events: [
+    { seq: 201, thread_key: TK, kind: 'task_started', task_id: 'C1', session_id: 'S_coder', specialist: 'coder', payload: { kind: 'consult', prompt: 'Review this diff', sender: 'consult', sender_specialist: 'coder' } },
+  ],
+});
+await p0;
+await settle();
+for (const v of new Set(w.feed.turns.values())) asNodeList(v.root);
+const view = w.feed.turns.get('C1');
+let threw = '';
+let matched = false;
+try {
+  matched = w.feed.hasRenderedTaskPrompt(view, 'C1');
+} catch (err) {
+  threw = String(err);
+}
+process.stdout.write(JSON.stringify({ threw, matched }));
+"""
+    )
+    assert out["threw"] == ""
+    assert out["matched"] is True
+
+
+def test_cross_step_repeated_prefix_is_not_stripped() -> None:
+    """R6-2a: step 1 output 'OK'; step 2 legitimately starts with 'OK' ('OK, next').
+    A per-step compacted snapshot delta for step 2 must NOT strip step 1's 'OK'."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 212, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, delta: 'OK' },
+});
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 220,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 214 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 214, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 2, delta: 'OK, next', first_seq: 213 } },
+  ],
+});
+await p1;
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({ text: u.composeText() }));
+"""
+    )
+    assert out["text"] == "OK\n\nOK, next"
+
+
+def test_interrupted_multi_attempt_deltas_preserve_attempt_boundary() -> None:
+    """R6-2b: attempt 1 outputs 'Let me check', retry attempt 2 outputs '42', turn
+    ends interrupted (no final.text). Compacted history must keep per-attempt
+    deltas (with attempt metadata) so replay never duplicates attempt 1."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, TaskStatus
+    from nika.runtime.events import _event_wire_dict
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, tid, sid = "web:r6_retry", "t_r6_retry", "s_r6_retry"
+
+    def _ev(seq: int, kind: str, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key=tk, task_id=tid, session_id=sid,
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    raw = [
+        _ev(10, "task_started", {"prompt": "q", "kind": "ingress", "status": "running"}),
+        _ev(11, "text_delta", {"step": 1, "attempt": 1, "delta": "Let me check"}),
+        _ev(12, "step", {"step": 1, "status": "retry", "attempt": 2}),
+        _ev(13, "text_delta", {"step": 1, "attempt": 2, "delta": "42"}),
+    ]
+    task = SimpleNamespace(
+        task_id=tid, status=TaskStatus.INTERRUPTED, updated_at="2026-12-16T16:41:00Z"
+    )
+    HISTORY_CACHE.clear()
+    wire = merge_windowed_events([task], raw)
+    deltas = [e for e in wire if e["kind"] == "text_delta"]
+    out = _run_node(
+        _HARNESS
+        + f"""
+const w = makeWorld();
+const live = {json.dumps([_event_wire_dict(e) for e in raw])};
+for (const ev of live) w.feed.applyEvent(ev);
+w.feed.applyHistory([{{
+  task_id: {json.dumps(tid)}, session_id: {json.dumps(sid)}, specialist: 'main', kind: 'ingress',
+  status: 'interrupted', prompt: 'q', first_seq: 10, last_seq: 13,
+}}], {json.dumps(deltas)}, {{ historicalOnly: true, backfillOpen: true }});
+const v = w.feed.turns.get({json.dumps(tid)});
+process.stdout.write(JSON.stringify({{ text: v.composeText() }}));
+"""
+    )
+    assert len(deltas) == 2
+    assert [d["payload"].get("attempt") for d in deltas] == [1, 2]
+    assert out["text"].count("Let me check") == 1
+    assert "42" in out["text"]
+
+
+def test_sse_replay_of_snapshot_settled_error_is_idempotent() -> None:
+    """R6-3a: snapshot replays error@215 and settles the view (lastSeq=215);
+    a subsequent live SSE replay of error@215 must not append a second err-box."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+const es = w.sseSources.filter((s) => !s.closed).at(-1);
+const snap = {
+  ...HIST, latest_seq: 215,
+  turns: [{ ...HIST.turns[0], status: 'failed', last_seq: 215 }],
+  agents: [{ ...HIST.agents[0], status: 'failed' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 215, thread_key: TK, kind: 'error', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { error: 'boom', retryable: true } },
+  ],
+};
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve(snap);
+await p1;
+await settle();
+const es2 = w.sseSources.filter((s) => !s.closed).at(-1);
+es2.onmessage({
+  data: JSON.stringify({
+    seq: 215, thread_key: TK, kind: 'error', task_id: 'task_ingress_main',
+    session_id: 'sess_main_1', specialist: 'main',
+    payload: { error: 'boom', retryable: true },
+  }),
+});
+await settle();
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  errBoxes: u.root.querySelectorAll('.err-box').length,
+}));
+"""
+    )
+    assert out["errBoxes"] == 1
+
+
+def test_reconcile_history_updates_delta_watermark_against_merged_sse_suffix() -> None:
+    """R6-3b: reconcileHistory applies compacted delta seq=230 'Hello world!';
+    a straddling merged SSE frame (seq=230, first_seq=211, delta=' world!')
+    must be deduped via historyAppliedSeq / rendered suffix, not appended."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const u = w.feed.ensureTurn('T_R6', 'main', 'sess_main_1');
+u.ingestDelta('Hello', 1);
+w.feed.reconcileHistory({
+  latest_seq: 230,
+  turns: [{ task_id: 'T_R6', session_id: 'sess_main_1', specialist: 'main', kind: 'ingress', status: 'running', prompt: 'q', first_seq: 210, last_seq: 230 }],
+  events: [
+    { seq: 230, thread_key: TK, kind: 'text_delta', task_id: 'T_R6', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, delta: 'Hello world!' } },
+  ],
+  has_more_turns: false,
+}, {});
+const histSeq = u.historyAppliedSeq;
+w.feed.applyEvent({
+  seq: 230, thread_key: TK, kind: 'text_delta', task_id: 'T_R6',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, delta: ' world!', first_seq: 211 },
+});
+process.stdout.write(JSON.stringify({ histSeq, text: u.composeText() }));
+"""
+    )
+    assert out["histSeq"] == 230
+    assert out["text"] == "Hello world!"
+
+
+def test_consult_peer_input_line_appears_in_prompt_navigator_peer_list() -> None:
+    """R6-4: consult_peer renders .peer-input-line (not userInputs / dispatchCard).
+    PromptNavigator must index it under the peer section and jump/highlight it."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const consultTurn = {
+  task_id: 'C1', session_id: 'S_coder', specialist: 'coder', kind: 'consult',
+  status: 'done', prompt: 'Review this diff carefully', sender: 'consult', sender_specialist: 'coder',
+  created_at: '2026-12-16T16:41:00Z', first_seq: 201, last_seq: 202,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 202,
+  turns: [consultTurn],
+  agents: [{ ...HIST.agents[0], session_id: 'S_coder', task_id: 'C1', status: 'done', specialist: 'coder' }],
+  events: [
+    { seq: 201, thread_key: TK, kind: 'task_started', task_id: 'C1', session_id: 'S_coder', specialist: 'coder', payload: { kind: 'consult', prompt: 'Review this diff carefully', sender: 'consult', sender_specialist: 'coder' } },
+  ],
+});
+await p0;
+await settle();
+w.agentBar.focus = 'coder';
+w.feed.applyFilter();
+w.promptNav.sync(w.feed);
+w.promptNav.togglePeer();
+const peerTexts = w.promptNav.peerItems.map((it) => it.input.text);
+const peerHidden = w.promptNav.peerSection.classList.contains('hidden');
+const listBtns = w.promptNav.peerList.children.length;
+if (listBtns > 0) w.promptNav.peerList.children[0].onclick();
+const flashedCls = w.promptNav.flashedEl?.className || '';
+process.stdout.write(JSON.stringify({ peerTexts, peerHidden, listBtns, flashedCls }));
+"""
+    )
+    assert out["peerHidden"] is False
+    assert out["peerTexts"] == ["Review this diff carefully"]
+    assert out["listBtns"] == 1
+    assert "is-prompt-anchor-target" in out["flashedCls"]
