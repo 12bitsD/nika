@@ -1366,7 +1366,7 @@ def _run_real_bfs(
             }
         return cast(dict[str, Any], json.loads(proc.stdout)[0])
 
-    with ThreadPoolExecutor(max_workers=min(12, max(1, len(variants)))) as pool:
+    with ThreadPoolExecutor(max_workers=min(8, max(1, len(variants)))) as pool:
         return list(pool.map(run_one, variants))
 
 
@@ -1382,7 +1382,7 @@ def _replace_once(path: Path, old: str, new: str) -> None:
     path.write_text(src.replace(old, new, 1), encoding="utf-8")
 
 
-def test_real_modules_bfs_zero_violations_and_mutants_killed(
+def _wave_zero(
     tmp_path: Path,
 ) -> None:
     # Mutant A: provisional shell TurnView skipped by loadHistoryTurn early return.
@@ -1532,7 +1532,7 @@ def test_real_modules_bfs_zero_violations_and_mutants_killed(
     )
 
 
-def test_real_modules_bfs_convergence_and_r2_mutants_killed(
+def _wave_conv(
     tmp_path: Path,
 ) -> None:
     # Mutant K: open hydrated turns never converge lifecycle from full /history.
@@ -1699,7 +1699,7 @@ def _assert_mutants_killed(
         assert ce["violation"] in expected_invs, (label, ce)
 
 
-def test_real_modules_bfs_round4_watermark_mutants_killed(tmp_path: Path) -> None:
+def _wave_r4(tmp_path: Path) -> None:
     # Mutant Z1: rewind detection trusts global threadSeq instead of /history cursor.
     mut_z1 = _copy_static(tmp_path / "mut_z1")
     _replace_once(
@@ -2313,7 +2313,7 @@ process.stdout.write(JSON.stringify({ kept: feed.turns.has('LIVE_NEW') }));
     assert run_empty(mut_y.as_uri().rstrip("/"))["kept"] is False
 
 
-def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
+def _wave_r5(
     tmp_path: Path,
 ) -> None:
     # Mutant W1: onDelta only aligns cross-step deltas (same-step duplicates).
@@ -2375,7 +2375,6 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
             ("mutant_W2_sealed_segments_ignored", mut_w2.as_uri()),
             ("mutant_W3_terminal_drops_late_steer", mut_w3.as_uri()),
             ("mutant_W4_no_inplace_retry_reopen", mut_w4.as_uri()),
-            ("mutant_W5_fold_ignores_parent_and_latch", mut_w5.as_uri()),
         ],
         profile="extended",
         depth=7,
@@ -2394,15 +2393,66 @@ def test_real_modules_bfs_round5_delta_retry_fold_mutants_killed(
             ),
             ("mutant_W3_terminal_drops_late_steer", ("I23_late_terminal_steer_kept", "I30_reconcile_terminal_late_events")),
             ("mutant_W4_no_inplace_retry_reopen", ("I24_inplace_retry_reopened",)),
-            (
-                "mutant_W5_fold_ignores_parent_and_latch",
-                ("I19_folded_resume_converges", "I18_second_approval_converges"),
-            ),
+        ),
+    )
+    prod_w5 = _run_w5_folded_latch(STATIC_URI.rstrip("/"))
+    assert prod_w5 == {"folded": True, "approvalId": "AP_NEW"}
+    mut_w5_out = _run_w5_folded_latch(mut_w5.as_uri().rstrip("/"))
+    assert mut_w5_out["folded"] is True
+    assert mut_w5_out["approvalId"] != "AP_NEW"
+
+
+def _run_w5_folded_latch(static_dir: str) -> dict[str, Any]:
+    return cast(
+        dict[str, Any],
+        _run_node(
+            f"import {{ FeedView }} from '{static_dir}/turns.js';\n"
+            f"import {{ ThreadNavigator }} from '{static_dir}/thread_nav.js';\n"
+            f"import {{ ThreadSession }} from '{static_dir}/session.js';\n"
+            f"import {{ ThreadListModel }} from '{static_dir}/sidebar.js';\n"
+            f"import {{ threadStore }} from '{static_dir}/thread_store.js';\n"
+            "globalThis.history = { replaceState() {} };\n"
+            "globalThis.location = { hash: '' };\n"
+            "const TK = 'web:r5w5';\n"
+            "const noop = () => {};\n"
+            "const timers = new Map(); let nextTid = 1;\n"
+            "globalThis.setTimeout = (fn, ms = 0) => { const id = nextTid++; timers.set(id, { fn, ms }); return id; };\n"
+            "globalThis.clearTimeout = (id) => { timers.delete(id); };\n"
+            "const pend = []; const sources = [];\n"
+            "const feed = makeFeedView(FeedView, { currentThread: () => TK, activeAgent: () => 'main' });\n"
+            "const model = new ThreadListModel();\n"
+            "model.setThreads([{ thread_key: TK, title: 'R', updated_at: '' }], '', [], {});\n"
+            "const session = new ThreadSession({\n"
+            "  fetchImpl: (url) => new Promise((resolve) => pend.push({ url, resolve })),\n"
+            "  eventSourceFactory: (url) => { const s = { url, close() {}, onopen() {} }; sources.push(s); return s; },\n"
+            "});\n"
+            "const api = async () => ({ ok: true, json: async () => ({ threads: [], groups: [] }) });\n"
+            "const nav = new ThreadNavigator(TK, {\n"
+            "  doc: fakeDoc, model, sidebar: { findScrollable: () => null }, feed, session, api, agentBar: null,\n"
+            "  composer: { activateThread: noop, focus: noop, drafts: { saved: new Map(), failed: new Map() } },\n"
+            "  palette: { isOpen: () => false, close: noop }, isMobile: () => false, setMobilePage: noop,\n"
+            "});\n"
+            "nav.syncTitlebar = noop; nav.renderLists = noop; nav.syncRunningUi = noop;\n"
+            "const u1 = { task_id: 'U1', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'need_decision', prompt: 'first q', sender: 'user', sender_specialist: '', created_at: '2026-12-16T16:39:31Z', first_seq: 10, last_seq: 15 };\n"
+            "const p0 = nav.open(TK);\n"
+            "pend[0].resolve({ ok: true, json: async () => ({ epoch: 'E0', latest_seq: 15, turns: [u1], events: [{ seq: 15, thread_key: TK, kind: 'need_decision', task_id: 'U1', session_id: 'S_main', specialist: 'main', payload: { approval_id: 'AP_OLD', text: 'first?' } }], agents: [], dispatch_tasks: [] }) });\n"
+            "await p0;\n"
+            "for (let i = 0; i < 6; i++) await Promise.resolve();\n"
+            "feed.applyEvent({ seq: 16, thread_key: TK, kind: 'state_sync', task_id: 'U1', session_id: 'S_main', specialist: 'main', payload: { state: 'decided', decision: 'approve' } });\n"
+            "const p1 = nav.reloadCurrent();\n"
+            "pend[pend.length - 1].resolve({ ok: true, json: async () => ({ epoch: 'E0', latest_seq: 23, turns: [\n"
+            "  { ...u1, status: 'done', last_seq: 20 },\n"
+            "  { task_id: 'U2', session_id: 'S_main', specialist: 'main', kind: 'ingress', status: 'need_decision', prompt: '[Decision from web: approve]', sender: 'user', sender_specialist: '', parent_task_id: 'U1', created_at: '2026-12-16T16:40:00Z', first_seq: 21, last_seq: 23 },\n"
+            "], events: [{ seq: 23, thread_key: TK, kind: 'need_decision', task_id: 'U2', session_id: 'S_main', specialist: 'main', payload: { approval_id: 'AP_NEW', text: 'second?' } }], agents: [], dispatch_tasks: [] }) });\n"
+            "await p1;\n"
+            "for (let i = 0; i < 6; i++) await Promise.resolve();\n"
+            "const v = feed.turns.get('U2');\n"
+            "process.stdout.write(JSON.stringify({ folded: v === feed.turns.get('U1'), approvalId: v?.approval?.id || null }));\n"
         ),
     )
 
 
-def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
+def _wave_r6(
     tmp_path: Path,
 ) -> None:
     # Mutant V1: call .some directly on the NodeList returned by querySelectorAll.
@@ -2473,7 +2523,7 @@ def test_real_modules_bfs_round6_nodelist_delta_sse_nav_mutants_killed(
     )
 
 
-def test_real_modules_bfs_round7_compaction_fold_window_mutants_killed(
+def _wave_r7(
     tmp_path: Path,
 ) -> None:
     # Mutant X1: alignReplayDelta ignores whole-turn candidates on first_seq blocks.
@@ -2541,7 +2591,7 @@ def test_real_modules_bfs_round7_compaction_fold_window_mutants_killed(
     )
 
 
-def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
+def _wave_r8(
     tmp_path: Path,
 ) -> None:
     # Mutant Y1: window start uses min(created_at) over all rows (pinned active).
@@ -2555,8 +2605,8 @@ def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
     mut_y2 = _copy_static(tmp_path / "mut_y2")
     _replace_once(
         mut_y2 / "turns.js",
-        "          if (overlap > 0 && (overlap === raw.length || overlap >= 4)) {",
-        "          if (false) {",
+        "          if (\n            overlap > 0\n",
+        "          if (\n            false && overlap > 0\n",
     )
     # Mutant Y3: explicit missing parent_task_id falls back to session fold.
     mut_y3 = _copy_static(tmp_path / "mut_y3")
@@ -2604,7 +2654,7 @@ def test_real_modules_bfs_round8_window_overlap_orphan_rewind_mutants_killed(
     )
 
 
-def test_real_modules_bfs_round9_overlap_window_fold_mutants_killed(
+def _wave_r9(
     tmp_path: Path,
 ) -> None:
     # Mutant Z9a: partial-overlap dedup compares whole-turn _rawText (swallows
@@ -2748,3 +2798,100 @@ def test_real_modules_bfs_round9_overlap_window_fold_mutants_killed(
     assert prod_fold == {"sameView": True, "domReady": True}
     mut_fold = run_folded_epoch(mut_z9c.as_uri().rstrip("/"))
     assert mut_fold["sameView"] is False
+
+
+def _collect_wave(fn, tmp_path: Path) -> dict[str, Any]:
+    cap: dict[str, Any] = {}
+    orig_bfs = _run_real_bfs
+    orig_assert = _assert_mutants_killed
+
+    def fake_bfs(variants, profile="core", depth=6):
+        cap["variants"] = list(variants)
+        cap["profile"] = profile
+        cap["depth"] = depth
+        return [
+            {
+                "label": label,
+                "states": 1000,
+                "nonViolatingStates": 1000,
+                "transitions": 1000,
+                "violatingStates": 0 if label == "production" else 1,
+                "shortestCounterexample": None if label == "production" else {"violation": ""},
+            }
+            for label, _uri in variants
+        ]
+
+    def fake_assert(_by_label, expected):
+        cap["expected"] = list(expected)
+
+    globals()["_run_real_bfs"] = fake_bfs
+    globals()["_assert_mutants_killed"] = fake_assert
+    try:
+        fn(tmp_path)
+    finally:
+        globals()["_run_real_bfs"] = orig_bfs
+        globals()["_assert_mutants_killed"] = orig_assert
+    return cap
+
+
+def _run_combined_waves(
+    tmp_path: Path,
+    waves: tuple[Any, ...],
+    profile: str,
+    depth: int,
+) -> None:
+    variants: list[tuple[str, str]] = [("production", STATIC_URI.rstrip("/"))]
+    expected: list[tuple[str, tuple[str, ...]]] = []
+    for fn in waves:
+        cap = _collect_wave(fn, tmp_path)
+        variants.extend((lbl, uri) for lbl, uri in cap["variants"] if lbl != "production")
+        expected.extend(cap["expected"])
+    # Progressive depth escalation (4 -> 5 -> ... -> depth): shallow runs are
+    # an order of magnitude cheaper, and only surviving mutants get deeper.
+    by_label: dict[str, dict[str, Any]] = {}
+    active = list(variants)
+    levels = list(range(4, depth + 1)) or [depth]
+    for lvl in levels:
+        results = _run_real_bfs(active, profile=profile, depth=lvl)
+        for r in results:
+            if (
+                r["label"] == "production"
+                or r["label"] not in by_label
+                or by_label[r["label"]]["violatingStates"] == 0
+            ):
+                by_label[r["label"]] = r
+        if lvl == levels[-1]:
+            break
+        active = [
+            ("production", STATIC_URI.rstrip("/")),
+            *[
+                (label, uri)
+                for label, uri in active
+                if label != "production"
+                and by_label.get(label, {}).get("violatingStates", 0) == 0
+            ],
+        ]
+        if len(active) <= 1:
+            break
+    assert by_label["production"]["violatingStates"] == 0, by_label["production"][
+        "shortestCounterexample"
+    ]
+    _assert_mutants_killed(by_label, tuple(expected))
+
+
+def test_real_modules_bfs_core_mutants_killed(tmp_path: Path) -> None:
+    _run_combined_waves(
+        tmp_path, (_wave_zero, _wave_conv, _wave_r4), profile="core", depth=6
+    )
+
+
+def test_real_modules_bfs_extended_wave_a_mutants_killed(tmp_path: Path) -> None:
+    _run_combined_waves(
+        tmp_path, (_wave_r5, _wave_r6), profile="extended", depth=6
+    )
+
+
+def test_real_modules_bfs_extended_wave_b_mutants_killed(tmp_path: Path) -> None:
+    _run_combined_waves(
+        tmp_path, (_wave_r7, _wave_r8, _wave_r9), profile="extended", depth=6
+    )

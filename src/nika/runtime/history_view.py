@@ -177,7 +177,10 @@ class _EventCompactor:
         self.kept: list[OutputEvent] = []
         self.tool_steps: dict[tuple[str, int, int], OutputEvent] = {}
         self.state_steps: dict[tuple[str, int], OutputEvent] = {}
-        self.deltas: dict[tuple[str, int, int], tuple[OutputEvent, list[str]]] = {}
+        self.deltas: dict[
+            tuple[str, int, int],
+            tuple[OutputEvent, OutputEvent, list[str]],
+        ] = {}
         self.live_task_ids = live_task_ids
         self.live_deltas: dict[
             tuple[str, int, int], tuple[OutputEvent, OutputEvent, list[str]]
