@@ -7,16 +7,27 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
-from dataclasses import dataclass
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
 _OUTPUT_READ_CHUNK_BYTES = 8192
 _POST_KILL_WAIT_SECONDS = 2.0
+_TREE_TRACK_WARMUP_SECONDS = (0.05, 0.15, 0.35, 0.75)
+_TREE_TRACK_POLL_SECONDS = 2.0
+_PS_ENV = {"LC_ALL": "C", "LANG": "C", "PATH": os.defpath}
 _WaitStatus = Literal["done", "timeout", "cancelled"]
 
 logger = logging.getLogger(__name__)
@@ -181,104 +192,254 @@ async def _collect_process_output(
     return out_cap, err_cap, await proc.wait()
 
 
-def _posix_ps_table() -> str:
+@dataclass(frozen=True)
+class ProcessTreeSnapshot:
+    """POSIX snapshot of a process group/session and all PPID descendants."""
+
+    pids: tuple[int, ...] = ()
+    pgid_tokens: Mapping[int, str] = field(default_factory=dict)
+    rss_mb: float = 0.0
+
+
+_EMPTY_TREE = ProcessTreeSnapshot()
+
+
+def _run_ps(args: Sequence[str]) -> list[str]:
     if os.name == "nt":
-        return ""
+        return []
     try:
-        return subprocess.run(
-            ["ps", "-axo", "pid=,ppid=,pgid=,rss="],
+        proc = subprocess.run(
+            ["ps", *args],
             capture_output=True,
             text=True,
+            env=_PS_ENV,
             timeout=3,
             check=False,
-        ).stdout
+        )
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return []
+    return proc.stdout.splitlines()
 
 
-def _seed_posix_tree(
-    table: str, root_pid: int
-) -> tuple[dict[int, list[tuple[int, int, int]]], list[tuple[int, int, int]]]:
-    children: dict[int, list[tuple[int, int, int]]] = {}
-    seeds: list[tuple[int, int, int]] = []
-    for line in table.splitlines():
-        try:
-            pid_s, ppid_s, pgid_s, rss_s = line.split()[:4]
-            pid, ppid, pgid, rss_kib = (
-                int(pid_s),
-                int(ppid_s),
-                int(pgid_s),
-                int(rss_s),
-            )
-        except ValueError:
+def posix_group_start_tokens(pgid: int) -> set[str]:
+    """Return LC_ALL=C lstart tokens for non-zombie processes in pgid."""
+    if os.name == "nt" or pgid <= 1:
+        return set()
+
+    def _tokens(lines: Sequence[str]) -> set[str]:
+        out: set[str] = set()
+        for ln in lines:
+            stat, _, lstart = ln.strip().partition(" ")
+            if lstart.strip() and not stat.startswith("Z"):
+                out.add(lstart.strip())
+        return out
+
+    leader = _tokens(_run_ps(["-o", "stat=,lstart=", "-p", str(pgid)]))
+    if leader:
+        return leader
+    flag = "-g" if sys.platform == "darwin" else "--pgid"
+    return _tokens(_run_ps([flag, str(pgid), "-o", "stat=,lstart="]))
+
+
+def _posix_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def posix_group_alive(pgid: int, started_token: str) -> bool:
+    """True iff pgid exists and a non-empty started_token matches its lstart."""
+    if os.name == "nt" or pgid <= 1 or not started_token:
+        return False
+    if not _posix_group_exists(pgid):
+        return False
+    return started_token in posix_group_start_tokens(pgid)
+
+
+def _parse_ps_row(line: str) -> tuple[int, int, int, int, int, str] | None:
+    parts = line.split(None, 5)
+    if len(parts) < 5:
+        return None
+    try:
+        pid, ppid, pgid, sess, rss_kib = (int(p) for p in parts[:5])
+    except ValueError:
+        return None
+    lstart = parts[5].strip() if len(parts) > 5 else ""
+    return pid, ppid, pgid, sess, rss_kib, lstart
+
+
+_PsEntry = tuple[int, int, int, str]
+
+
+def _seed_ps_tree(
+    lines: Sequence[str], seeds: set[int]
+) -> tuple[dict[int, list[_PsEntry]], list[_PsEntry]]:
+    children: dict[int, list[_PsEntry]] = {}
+    queue: list[_PsEntry] = []
+    for line in lines:
+        row = _parse_ps_row(line)
+        if row is None:
             continue
-        children.setdefault(ppid, []).append((pid, pgid, rss_kib))
-        if pid == root_pid or (root_pid > 1 and pgid == root_pid):
-            seeds.append((pid, pgid, rss_kib))
-    return children, seeds
+        pid, ppid, pgid, sess, rss_kib, lstart = row
+        entry = (pid, pgid, rss_kib, lstart)
+        children.setdefault(ppid, []).append(entry)
+        if pid in seeds or pgid in seeds or sess in seeds:
+            queue.append(entry)
+    return children, queue
 
 
-def _posix_tree(root_pid: int) -> tuple[list[tuple[int, int]], float]:
-    """Return ((pid, pgid), rss_mb) for root_pid, its group, and descendants.
-
-    Walking PPID links catches children that escaped into new sessions/pgroups;
-    seeding with surviving members of root_pid's process group also covers
-    orphaned groups whose original leader already exited.
-    """
-    children, queue = _seed_posix_tree(_posix_ps_table(), root_pid)
+def _collect_ps_tree(
+    children: dict[int, list[_PsEntry]], queue: list[_PsEntry]
+) -> ProcessTreeSnapshot:
+    own_pgid = os.getpgrp()
     seen: set[int] = set()
-    found: list[tuple[int, int]] = []
+    pids: list[int] = []
+    pgid_tokens: dict[int, str] = {}
     total_rss_kib = 0
     while queue:
-        pid, pgid, rss_kib = queue.pop()
+        pid, pgid, rss_kib, lstart = queue.pop()
         if pid <= 1 or pid in seen:
             continue
         seen.add(pid)
-        found.append((pid, pgid))
+        pids.append(pid)
         total_rss_kib += rss_kib
+        if pgid > 1 and pgid != own_pgid and lstart and pgid not in pgid_tokens:
+            pgid_tokens[pgid] = lstart
         queue.extend(children.get(pid, ()))
-    return found, total_rss_kib / 1024.0
+    return ProcessTreeSnapshot(
+        pids=tuple(pids),
+        pgid_tokens=pgid_tokens,
+        rss_mb=total_rss_kib / 1024.0,
+    )
+
+
+def _posix_tree(
+    root_pid: int, extra_seeds: Iterable[int] = ()
+) -> ProcessTreeSnapshot:
+    """Snapshot root_pid's group, session, and all PPID descendant trees."""
+    seeds = {s for s in (root_pid, *extra_seeds) if s > 1}
+    if os.name == "nt" or not seeds:
+        return _EMPTY_TREE
+    lines = _run_ps(["-axo", "pid=,ppid=,pgid=,sess=,rss=,lstart="])
+    children, queue = _seed_ps_tree(lines, seeds)
+    return _collect_ps_tree(children, queue)
+
+
+def process_tree_snapshot(
+    root_pid: int, *, extra_seeds: Iterable[int] = ()
+) -> ProcessTreeSnapshot:
+    """Public read-only snapshot of root_pid's process tree and PGID tokens."""
+    return _posix_tree(root_pid, extra_seeds)
 
 
 def process_tree_rss_mb(root_pid: int) -> float:
     """Sum RSS (MiB) of root_pid's process group and all descendant trees."""
-    if os.name == "nt" or root_pid <= 1:
-        return 0.0
-    _, rss_mb = _posix_tree(root_pid)
-    return rss_mb
+    return _posix_tree(root_pid).rss_mb
 
 
-def _descendant_pgids(
-    found: list[tuple[int, int]], root_pid: int, own_pgid: int
-) -> set[int]:
-    return {
-        pgid
-        for pid, pgid in found
-        if pid != root_pid and pgid > 1 and pgid not in (root_pid, own_pgid)
-    }
-
-
-def kill_process_tree(root_pid: int) -> None:
-    """SIGKILL descendants (even setsid escapees), then root_pid's group."""
-    own_pid = os.getpid()
-    own_pgid = os.getpgrp() if os.name != "nt" else -1
-    if os.name == "nt" or root_pid <= 1 or root_pid in (own_pid, own_pgid):
-        return
-    found, _ = _posix_tree(root_pid)
-    for pgid in _descendant_pgids(found, root_pid, own_pgid):
+def _sigkill_root(root_pid: int) -> None:
+    if root_pid > 1 and root_pid not in (os.getpid(), os.getpgrp()):
         with suppress(OSError):
-            os.killpg(pgid, signal.SIGKILL)
-    for pid, _ in reversed(found):
-        if pid > 1 and pid not in (root_pid, own_pid):
+            os.killpg(root_pid, signal.SIGKILL)
+        with suppress(OSError):
+            os.kill(root_pid, signal.SIGKILL)
+
+
+def _sigkill_descendants(snap: ProcessTreeSnapshot, root_pid: int) -> None:
+    own_pid = os.getpid()
+    for pgid in snap.pgid_tokens:
+        if pgid != root_pid:
+            with suppress(OSError):
+                os.killpg(pgid, signal.SIGKILL)
+    for pid in reversed(snap.pids):
+        if pid not in (root_pid, own_pid):
             with suppress(OSError):
                 os.kill(pid, signal.SIGKILL)
-    with suppress(OSError):
-        os.killpg(root_pid, signal.SIGKILL)
-    with suppress(OSError):
-        os.kill(root_pid, signal.SIGKILL)
 
 
-async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
+def _kill_tracked_pgids(
+    tracked_pgids: Mapping[int, str],
+    already_killed: Mapping[int, str],
+    root_pid: int,
+) -> None:
+    own_pgid = os.getpgrp()
+    for pgid, token in tracked_pgids.items():
+        if pgid <= 1 or pgid in (root_pid, own_pgid) or pgid in already_killed:
+            continue
+        if posix_group_alive(pgid, token):
+            sub = _posix_tree(pgid)
+            _sigkill_root(pgid)
+            _sigkill_descendants(sub, pgid)
+
+
+def kill_process_tree(
+    root_pid: int, *, tracked_pgids: Mapping[int, str] | None = None
+) -> None:
+    """Snapshot PPID links, SIGKILL root group first, then descendants/tracked."""
+    if os.name == "nt":
+        return
+    killed: Mapping[int, str] = {}
+    if root_pid > 1 and root_pid not in (os.getpid(), os.getpgrp()):
+        snap = _posix_tree(root_pid)
+        _sigkill_root(root_pid)
+        _sigkill_descendants(snap, root_pid)
+        killed = snap.pgid_tokens
+    if tracked_pgids:
+        _kill_tracked_pgids(tracked_pgids, killed, root_pid)
+
+
+@asynccontextmanager
+async def track_descendant_pgids(
+    proc: asyncio.subprocess.Process,
+    on_pgids: Callable[[Mapping[int, str]], Awaitable[None]] | None = None,
+) -> AsyncIterator[dict[int, str]]:
+    """Record descendant PGIDs (incl. setsid escapees) while proc runs >50ms."""
+    tracked: dict[int, str] = {}
+    if os.name == "nt":
+        yield tracked
+        return
+
+    async def _scan() -> None:
+        snap = await asyncio.to_thread(_posix_tree, proc.pid)
+        new = {
+            pgid: tok
+            for pgid, tok in snap.pgid_tokens.items()
+            if tok and pgid != proc.pid and pgid not in tracked
+        }
+        if new:
+            tracked.update(new)
+            if on_pgids is not None:
+                await on_pgids(new)
+
+    async def _poll() -> None:
+        for delay in _TREE_TRACK_WARMUP_SECONDS:
+            await asyncio.sleep(delay)
+            if proc.returncode is not None:
+                return
+            await _scan()
+        while proc.returncode is None:
+            await asyncio.sleep(_TREE_TRACK_POLL_SECONDS)
+            if proc.returncode is not None:
+                return
+            await _scan()
+
+    task = asyncio.create_task(_poll())
+    try:
+        yield tracked
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def kill_and_reap_group(
+    proc: asyncio.subprocess.Process,
+    *,
+    tracked_pgids: Mapping[int, str] | None = None,
+) -> None:
     """SIGKILL the child process tree (or taskkill tree) and reap the child."""
     if os.name == "nt":
         completed: subprocess.CompletedProcess[bytes] | None = None
@@ -302,7 +463,9 @@ async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
             with suppress(OSError):
                 proc.kill()
     else:
-        await asyncio.to_thread(kill_process_tree, proc.pid)
+        await asyncio.to_thread(
+            kill_process_tree, proc.pid, tracked_pgids=tracked_pgids
+        )
     with suppress(TimeoutError):
         await asyncio.wait_for(proc.wait(), timeout=_POST_KILL_WAIT_SECONDS)
 
@@ -310,8 +473,9 @@ async def kill_and_reap_group(proc: asyncio.subprocess.Process) -> None:
 async def _kill_and_reap(
     proc: asyncio.subprocess.Process,
     comm: asyncio.Task[tuple[_CapturedPipe, _CapturedPipe, int]],
+    tracked_pgids: Mapping[int, str] | None = None,
 ) -> None:
-    await kill_and_reap_group(proc)
+    await kill_and_reap_group(proc, tracked_pgids=tracked_pgids)
     with suppress(TimeoutError):
         await asyncio.wait_for(
             asyncio.shield(comm), timeout=_POST_KILL_WAIT_SECONDS
@@ -348,6 +512,57 @@ async def _wait_for_completion(
     return "done" if comm in done else "timeout"
 
 
+async def _drive_process(
+    proc: asyncio.subprocess.Process,
+    comm: asyncio.Task[tuple[_CapturedPipe, _CapturedPipe, int]],
+    *,
+    max_seconds: float,
+    cancel: asyncio.Event | None,
+    on_start: Callable[[asyncio.subprocess.Process], Awaitable[None]] | None,
+    tracked_pgids: dict[int, str],
+) -> BoundedProcessResult:
+    cancel_task = (
+        asyncio.create_task(cancel.wait()) if cancel is not None else None
+    )
+    try:
+        if on_start is not None:
+            await on_start(proc)
+        status = await _wait_for_completion(
+            comm, cancel, cancel_task, max_seconds
+        )
+        if status != "done":
+            await _kill_and_reap(proc, comm, tracked_pgids)
+            return BoundedProcessResult(
+                returncode=None,
+                stdout="",
+                stderr="",
+                timed_out=status == "timeout",
+                cancelled=status == "cancelled",
+            )
+        out_cap, err_cap, returncode = await comm
+        return BoundedProcessResult(
+            returncode=returncode,
+            stdout=out_cap.data.decode("utf-8", errors="replace"),
+            stderr=err_cap.data.decode("utf-8", errors="replace"),
+            stdout_truncated_bytes=max(
+                0, out_cap.total_bytes - len(out_cap.data)
+            ),
+            stderr_truncated_bytes=max(
+                0, err_cap.total_bytes - len(err_cap.data)
+            ),
+            stdout_spill_path=out_cap.spill_path,
+            stderr_spill_path=err_cap.spill_path,
+        )
+    except BaseException:
+        await _kill_and_reap(proc, comm, tracked_pgids)
+        raise
+    finally:
+        if cancel_task is not None:
+            cancel_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await cancel_task
+
+
 async def run_bounded_process(
     argv: Sequence[str],
     *,
@@ -362,6 +577,7 @@ async def run_bounded_process(
     | None = None,
     on_finish: Callable[[BoundedProcessResult | None], Awaitable[None]]
     | None = None,
+    on_pgids: Callable[[Mapping[int, str]], Awaitable[None]] | None = None,
 ) -> BoundedProcessResult:
     """Run a process with capped pipes and kill its process tree on early exit."""
     proc = await asyncio.create_subprocess_exec(
@@ -378,48 +594,18 @@ async def run_bounded_process(
             proc, stdin_bytes, max_output_bytes, spill_output=spill_output
         )
     )
-    cancel_task = (
-        asyncio.create_task(cancel.wait()) if cancel is not None else None
-    )
     result: BoundedProcessResult | None = None
     try:
-        if on_start is not None:
-            await on_start(proc)
-        status = await _wait_for_completion(
-            comm, cancel, cancel_task, max_seconds
-        )
-        if status != "done":
-            await _kill_and_reap(proc, comm)
-            result = BoundedProcessResult(
-                returncode=None,
-                stdout="",
-                stderr="",
-                timed_out=status == "timeout",
-                cancelled=status == "cancelled",
+        async with track_descendant_pgids(proc, on_pgids) as tracked:
+            result = await _drive_process(
+                proc,
+                comm,
+                max_seconds=max_seconds,
+                cancel=cancel,
+                on_start=on_start,
+                tracked_pgids=tracked,
             )
-            return result
-        out_cap, err_cap, returncode = await comm
-        result = BoundedProcessResult(
-            returncode=returncode,
-            stdout=out_cap.data.decode("utf-8", errors="replace"),
-            stderr=err_cap.data.decode("utf-8", errors="replace"),
-            stdout_truncated_bytes=max(
-                0, out_cap.total_bytes - len(out_cap.data)
-            ),
-            stderr_truncated_bytes=max(
-                0, err_cap.total_bytes - len(err_cap.data)
-            ),
-            stdout_spill_path=out_cap.spill_path,
-            stderr_spill_path=err_cap.spill_path,
-        )
         return result
-    except BaseException:
-        await _kill_and_reap(proc, comm)
-        raise
     finally:
-        if cancel_task is not None:
-            cancel_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await cancel_task
         if on_finish is not None:
             await on_finish(result)

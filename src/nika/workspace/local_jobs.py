@@ -1,18 +1,17 @@
-"""Local detached bash jobs: process-group supervision and lifecycle."""
+"""Local detached and foreground jobs: process-tree supervision and lifecycle."""
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import os
-import signal
-import subprocess
-import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +20,9 @@ from nextloop import utc_now
 from nika.proc import (
     kill_and_reap_group,
     kill_process_tree,
-    process_tree_rss_mb,
+    posix_group_alive,
+    posix_group_start_tokens,
+    process_tree_snapshot,
 )
 from nika.storage.db import NikaLedger
 
@@ -45,7 +46,10 @@ from .workspace import _sanitize_env
 DEFAULT_LOCAL_JOB_TIMEOUT = 3600
 MAX_LOCAL_JOB_TIMEOUT = 86400
 DEFAULT_JOB_RSS_LIMIT_MB = 8192.0
+_FOREGROUND_RETENTION_HOURS = 24
 _ADOPTED_POLL_SECONDS = 2.0
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,7 @@ class LocalJobRecord:
     timeout_seconds: float | None = None
     thread_key: str = ""
     kind: str = "detached"
+    tracked_pgids: tuple[tuple[int, str], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -81,7 +86,39 @@ class LocalJobRecord:
             "timeout_seconds": self.timeout_seconds,
             "thread_key": self.thread_key,
             "kind": self.kind,
+            "tracked_pgids": json.dumps(
+                [
+                    {"pgid": pgid, "started_token": token}
+                    for pgid, token in self.tracked_pgids
+                ]
+            ),
         }
+
+    def pgid_token_map(self) -> dict[int, str]:
+        return dict(self.tracked_pgids)
+
+
+def _parse_tracked_pgids(raw: Any) -> tuple[tuple[int, str], ...]:
+    if not raw:
+        return ()
+    try:
+        data = json.loads(str(raw))
+    except ValueError:
+        return ()
+    if not isinstance(data, list):
+        return ()
+    out: list[tuple[int, str]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        try:
+            pgid = int(item.get("pgid", 0))
+        except (TypeError, ValueError):
+            continue
+        token = str(item.get("started_token") or "")
+        if pgid > 1 and token:
+            out.append((pgid, token))
+    return tuple(out)
 
 
 def _row_to_job(row: Mapping[str, Any]) -> LocalJobRecord:
@@ -107,6 +144,7 @@ def _row_to_job(row: Mapping[str, Any]) -> LocalJobRecord:
         ),
         thread_key=str(row.get("thread_key") or ""),
         kind=str(row.get("kind") or "detached"),
+        tracked_pgids=_parse_tracked_pgids(row.get("tracked_pgids")),
     )
 
 
@@ -118,47 +156,46 @@ def _clamp_timeout(value: float | None) -> float | None:
     return max(0.1, min(float(value), float(MAX_LOCAL_JOB_TIMEOUT)))
 
 
-def _ps_lines(args: list[str]) -> list[str]:
-    if os.name == "nt":
-        return []
-    try:
-        proc = subprocess.run(
-            ["ps", *args],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return proc.stdout.splitlines()
-
-
 def _group_start_tokens(pgid: int) -> set[str]:
-    """Return ps lstart tokens for processes in pgid (scoped, never ps -ax)."""
-    pid = str(pgid)
-    raw = _ps_lines(["-o", "lstart=", "-p", pid])
-    leader = {ln.strip() for ln in raw if ln.strip()}
-    if leader:
-        return leader
-    flag = "-g" if sys.platform == "darwin" else "--pgid"
-    group = _ps_lines([flag, pid, "-o", "lstart="])
-    return {ln.strip() for ln in group if ln.strip()}
+    """Return LC_ALL=C ps lstart tokens for processes in pgid."""
+    return posix_group_start_tokens(pgid)
 
 
 def _group_alive(pgid: int, started_token: str) -> bool:
-    """True if the process group still exists and matches its start token."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+    """True iff pgid exists and a non-empty started_token matches lstart."""
+    return posix_group_alive(pgid, started_token)
+
+
+async def _leader_token(pid: int) -> str:
+    tokens = await asyncio.to_thread(posix_group_start_tokens, pid)
+    if not tokens and os.name != "nt":
+        await asyncio.sleep(0.02)
+        tokens = await asyncio.to_thread(posix_group_start_tokens, pid)
+    if not tokens:
+        logger.warning(
+            "No lstart token captured for pgid %s; PGID kills will be refused",
+            pid,
+        )
+        return ""
+    return sorted(tokens)[0]
+
+
+def _job_tree_alive(
+    rec: LocalJobRecord, known_pgids: Mapping[int, str]
+) -> bool:
+    if posix_group_alive(rec.pgid, rec.started_token):
         return True
-    if started_token:
-        tokens = _group_start_tokens(pgid)
-        if tokens:
-            return started_token in tokens
-    return True
+    return any(
+        posix_group_alive(pgid, token)
+        for pgid, token in (*rec.tracked_pgids, *known_pgids.items())
+    )
+
+
+def _kill_adopted_tree(rec: LocalJobRecord) -> None:
+    if os.name == "nt":
+        return
+    root = rec.pgid if posix_group_alive(rec.pgid, rec.started_token) else 0
+    kill_process_tree(root, tracked_pgids=rec.pgid_token_map())
 
 
 def _job_deadline(rec: LocalJobRecord) -> float | None:
@@ -180,14 +217,6 @@ def _rss_limit_mb() -> float | None:
     return value if value > 0 else None
 
 
-def _kill_tree_and_group(pgid: int) -> None:
-    if os.name == "nt":
-        return
-    kill_process_tree(pgid)
-    with suppress(OSError):
-        os.killpg(pgid, signal.SIGKILL)
-
-
 def _append_log_note(path: Path, note: str) -> None:
     if not str(path):
         return
@@ -199,14 +228,6 @@ def _next_poll(deadline: float | None) -> float:
     if deadline is None:
         return _ADOPTED_POLL_SECONDS
     return min(_ADOPTED_POLL_SECONDS, max(0.0, deadline - time.time()))
-
-
-async def _rss_breach_mb(pgid: int) -> float | None:
-    limit_mb = _rss_limit_mb()
-    if limit_mb is None or os.name == "nt":
-        return None
-    rss_mb = await asyncio.to_thread(process_tree_rss_mb, pgid)
-    return rss_mb if rss_mb > limit_mb else None
 
 
 async def _wait_tick(
@@ -234,6 +255,7 @@ class LocalJobManager:
         self._env = _sanitize_env(base_env)
         self._procs: dict[str, asyncio.subprocess.Process] = {}
         self._waiters: dict[str, asyncio.Task[None]] = {}
+        self._pgids: dict[str, dict[int, str]] = {}
         self._killed: set[str] = set()
         self._closed = False
 
@@ -268,7 +290,6 @@ class LocalJobManager:
                 start_new_session=True,
             )
         max_seconds = _clamp_timeout(timeout_seconds)
-        tokens = await asyncio.to_thread(_group_start_tokens, proc.pid)
         record = LocalJobRecord(
             job_id=job_id,
             pgid=proc.pid,
@@ -279,7 +300,7 @@ class LocalJobManager:
             exited_at=None,
             exit_code=None,
             log_path=str(log_path),
-            started_token=sorted(tokens)[0] if tokens else "",
+            started_token=await _leader_token(proc.pid),
             timeout_seconds=max_seconds,
             thread_key=thread_key,
         )
@@ -290,6 +311,41 @@ class LocalJobManager:
         waiter.add_done_callback(self._on_waiter_done(job_id))
         return record
 
+    def _known_pgids(self, rec: LocalJobRecord) -> dict[int, str]:
+        return self._pgids.setdefault(rec.job_id, rec.pgid_token_map())
+
+    async def _persist_new_pgids(
+        self, rec: LocalJobRecord, tokens: Mapping[int, str]
+    ) -> None:
+        known = self._known_pgids(rec)
+        new = {
+            pgid: tok
+            for pgid, tok in tokens.items()
+            if tok and pgid != rec.pgid and pgid not in known
+        }
+        if not new:
+            return
+        known.update(new)
+        await self._ledger.append_local_job_pgids(
+            rec.job_id,
+            [{"pgid": pgid, "started_token": tok} for pgid, tok in new.items()],
+        )
+
+    async def _poll_tree_rss(self, rec: LocalJobRecord) -> float | None:
+        if os.name == "nt":
+            return None
+        known = self._known_pgids(rec)
+        snap = await asyncio.to_thread(
+            process_tree_snapshot,
+            rec.pgid,
+            extra_seeds=tuple(known) + tuple(p for p, _ in rec.tracked_pgids),
+        )
+        await self._persist_new_pgids(rec, snap.pgid_tokens)
+        limit_mb = _rss_limit_mb()
+        if limit_mb is not None and snap.rss_mb > limit_mb:
+            return snap.rss_mb
+        return None
+
     async def _poll_once(
         self,
         rec: LocalJobRecord,
@@ -297,12 +353,12 @@ class LocalJobManager:
         wait_task: asyncio.Task[int] | None,
     ) -> tuple[str, float] | None:
         if wait_task is None and not await asyncio.to_thread(
-            _group_alive, rec.pgid, rec.started_token
+            _job_tree_alive, rec, self._known_pgids(rec)
         ):
             return "exited", 0.0
         if deadline is not None and time.time() >= deadline:
             return "timeout", 0.0
-        rss_mb = await _rss_breach_mb(rec.pgid)
+        rss_mb = await self._poll_tree_rss(rec)
         if rss_mb is not None:
             return "memory_exceeded", rss_mb
         if wait_task is None and rec.log_path:
@@ -340,43 +396,68 @@ class LocalJobManager:
             f"(observed {rss_mb:.1f} MB)\n",
         )
 
+    async def _stop_owned_proc(
+        self, proc: asyncio.subprocess.Process, rec: LocalJobRecord
+    ) -> None:
+        if os.name == "nt":
+            await kill_and_reap_group(proc)
+            return
+        await asyncio.to_thread(
+            kill_process_tree,
+            proc.pid,
+            tracked_pgids=self._known_pgids(rec),
+        )
+        with suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+    async def _finish_watch(
+        self,
+        proc: asyncio.subprocess.Process,
+        rec: LocalJobRecord,
+        status: str,
+        rss_mb: float,
+    ) -> None:
+        job_id = rec.job_id
+        final_status = status
+        if job_id in self._killed:
+            self._killed.discard(job_id)
+            final_status = "killed"
+        if self._closed:
+            return
+        if final_status == "memory_exceeded":
+            self._record_rss_kill(rec, rss_mb)
+        if (
+            final_status == "exited"
+            and os.name != "nt"
+            and await asyncio.to_thread(
+                _job_tree_alive, rec, self._known_pgids(rec)
+            )
+        ):
+            await self._watch_adopted(rec, leader_exit_code=proc.returncode)
+            return
+        trim_log(Path(rec.log_path))
+        self._pgids.pop(job_id, None)
+        await self._ledger.finish_local_job(
+            job_id,
+            status=final_status,
+            exited_at=utc_now(),
+            exit_code=proc.returncode,
+        )
+
     async def _watch(
         self,
         proc: asyncio.subprocess.Process,
         rec: LocalJobRecord,
     ) -> None:
-        job_id = rec.job_id
         status = "exited"
         rss_mb = 0.0
         try:
             status, rss_mb = await self._supervise(rec, proc=proc)
             if status in ("timeout", "memory_exceeded"):
-                await asyncio.to_thread(_kill_tree_and_group, proc.pid)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                await self._stop_owned_proc(proc, rec)
         finally:
-            self._procs.pop(job_id, None)
-        if job_id in self._killed:
-            self._killed.discard(job_id)
-            status = "killed"
-        if self._closed:
-            return
-        if status == "memory_exceeded":
-            self._record_rss_kill(rec, rss_mb)
-        if status == "exited":
-            alive = await asyncio.to_thread(
-                _group_alive, proc.pid, rec.started_token
-            )
-            if alive:
-                await self._watch_adopted(rec, leader_exit_code=proc.returncode)
-                return
-        trim_log(Path(rec.log_path))
-        await self._ledger.finish_local_job(
-            job_id,
-            status=status,
-            exited_at=utc_now(),
-            exit_code=proc.returncode,
-        )
+            self._procs.pop(rec.job_id, None)
+        await self._finish_watch(proc, rec, status, rss_mb)
 
     async def get(self, job_id: str) -> LocalJobRecord | None:
         row = await self._ledger.get_local_job(job_id)
@@ -390,6 +471,18 @@ class LocalJobManager:
         await asyncio.to_thread(cap_running_log, path)
         return await asyncio.to_thread(read_log_tail, path, tail_lines)
 
+    async def _kill_adopted(self, rec: LocalJobRecord) -> None:
+        await asyncio.to_thread(_kill_adopted_tree, rec)
+        trim_log(Path(rec.log_path))
+        self._pgids.pop(rec.job_id, None)
+        await self._ledger.finish_local_job(
+            rec.job_id, status="killed", exited_at=utc_now(), exit_code=-9
+        )
+        adopted = self._waiters.pop(rec.job_id, None)
+        if adopted is not None:
+            adopted.cancel()
+            await asyncio.gather(adopted, return_exceptions=True)
+
     async def kill(self, job_id: str) -> LocalJobRecord | None:
         rec = await self.get(job_id)
         if rec is None or rec.status != "running":
@@ -397,29 +490,12 @@ class LocalJobManager:
         proc = self._procs.get(job_id)
         if proc is not None:
             self._killed.add(job_id)
-            if os.name == "nt":
-                await kill_and_reap_group(proc)
-            else:
-                await asyncio.to_thread(_kill_tree_and_group, proc.pid)
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+            await self._stop_owned_proc(proc, rec)
             waiter = self._waiters.get(job_id)
             if waiter is not None:
                 await asyncio.shield(waiter)
         else:
-            alive = await asyncio.to_thread(
-                _group_alive, rec.pgid, rec.started_token
-            )
-            if alive:
-                await asyncio.to_thread(_kill_tree_and_group, rec.pgid)
-            trim_log(Path(rec.log_path))
-            await self._ledger.finish_local_job(
-                job_id, status="killed", exited_at=utc_now(), exit_code=-9
-            )
-            adopted = self._waiters.pop(job_id, None)
-            if adopted is not None:
-                adopted.cancel()
-                await asyncio.gather(adopted, return_exceptions=True)
+            await self._kill_adopted(rec)
         return await self.get(job_id)
 
     async def register_foreground(
@@ -432,7 +508,6 @@ class LocalJobManager:
         thread_key: str = "",
     ) -> None:
         """Record a sync bash process so a restarted daemon can reap orphans."""
-        tokens = await asyncio.to_thread(_group_start_tokens, proc.pid)
         await self._ledger.insert_local_job(
             {
                 "job_id": job_id,
@@ -444,11 +519,24 @@ class LocalJobManager:
                 "exited_at": None,
                 "exit_code": None,
                 "log_path": "",
-                "started_token": sorted(tokens)[0] if tokens else "",
+                "started_token": await _leader_token(proc.pid),
                 "timeout_seconds": None,
                 "thread_key": thread_key,
                 "kind": "foreground",
             }
+        )
+
+    async def record_foreground_pgids(
+        self, job_id: str, pgids: Mapping[int, str]
+    ) -> None:
+        """Persist newly discovered descendant PGIDs of a foreground command."""
+        await self._ledger.append_local_job_pgids(
+            job_id,
+            [
+                {"pgid": pgid, "started_token": token}
+                for pgid, token in pgids.items()
+                if token
+            ],
         )
 
     async def finish_foreground(
@@ -458,32 +546,40 @@ class LocalJobManager:
             job_id, status=status, exited_at=utc_now(), exit_code=exit_code
         )
 
+    async def _mark_lost(self, rec: LocalJobRecord) -> None:
+        if not rec.started_token:
+            logger.warning(
+                "Local job %s marked lost: empty started_token for pgid %s "
+                "(refusing unverified kill)",
+                rec.job_id,
+                rec.pgid,
+            )
+        self._pgids.pop(rec.job_id, None)
+        await self._ledger.finish_local_job(
+            rec.job_id, status="lost", exited_at=utc_now(), exit_code=None
+        )
+
     async def _reap_foreground(self, rec: LocalJobRecord) -> None:
         if os.name == "nt":
-            await self._ledger.finish_local_job(
-                rec.job_id,
-                status="exited",
-                exited_at=utc_now(),
-                exit_code=None,
+            await self.finish_foreground(
+                rec.job_id, status="exited", exit_code=None
             )
             return
-        alive = await asyncio.to_thread(
-            _group_alive, rec.pgid, rec.started_token
-        )
-        if alive:
-            await asyncio.to_thread(_kill_tree_and_group, rec.pgid)
-            status = "reaped"
-        else:
-            status = "lost"
+        alive = await asyncio.to_thread(_job_tree_alive, rec, {})
+        if not alive:
+            await self._mark_lost(rec)
+            return
+        await asyncio.to_thread(_kill_adopted_tree, rec)
         await self._ledger.finish_local_job(
-            rec.job_id,
-            status=status,
-            exited_at=utc_now(),
-            exit_code=-9 if status == "reaped" else None,
+            rec.job_id, status="reaped", exited_at=utc_now(), exit_code=-9
         )
 
     async def reconcile(self) -> None:
-        """Reap orphaned foreground bash trees; re-attach surviving detached jobs."""
+        """Reap orphaned foreground trees; re-attach surviving detached jobs."""
+        cutoff = (
+            datetime.now(UTC) - timedelta(hours=_FOREGROUND_RETENTION_HOURS)
+        ).isoformat()
+        await self._ledger.prune_finished_foreground_jobs(cutoff)
         for row in await self._ledger.list_running_local_jobs():
             rec = _row_to_job(row)
             if rec.job_id in self._procs or rec.job_id in self._waiters:
@@ -491,17 +587,11 @@ class LocalJobManager:
             if rec.kind == "foreground":
                 await self._reap_foreground(rec)
                 continue
-            alive = await asyncio.to_thread(
-                _group_alive, rec.pgid, rec.started_token
-            )
+            alive = await asyncio.to_thread(_job_tree_alive, rec, {})
             if not alive:
-                await self._ledger.finish_local_job(
-                    rec.job_id,
-                    status="lost",
-                    exited_at=utc_now(),
-                    exit_code=None,
-                )
+                await self._mark_lost(rec)
                 continue
+            self._known_pgids(rec)
             waiter = asyncio.create_task(self._watch_adopted(rec))
             self._waiters[rec.job_id] = waiter
             waiter.add_done_callback(self._on_waiter_done(rec.job_id))
@@ -511,13 +601,14 @@ class LocalJobManager:
     ) -> None:
         status, rss_mb = await self._supervise(rec)
         if status in ("timeout", "memory_exceeded"):
-            await asyncio.to_thread(_kill_tree_and_group, rec.pgid)
+            latest = await self.get(rec.job_id) or rec
+            await asyncio.to_thread(_kill_adopted_tree, latest)
         if status == "memory_exceeded":
             self._record_rss_kill(rec, rss_mb)
         trim_log(Path(rec.log_path))
-        killed = rec.job_id in self._killed
-        self._killed.discard(rec.job_id)
-        if killed:
+        self._pgids.pop(rec.job_id, None)
+        if rec.job_id in self._killed:
+            self._killed.discard(rec.job_id)
             status = "killed"
         await self._ledger.finish_local_job(
             rec.job_id,
@@ -535,3 +626,4 @@ class LocalJobManager:
             waiter.cancel()
         await asyncio.gather(*waiters, return_exceptions=True)
         self._procs.clear()
+        self._pgids.clear()

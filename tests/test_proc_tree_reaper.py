@@ -475,9 +475,7 @@ async def test_legacy_local_jobs_table_migrates_kind_column(
         await ledger.close()
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
 @pytest.mark.parametrize("limit", ["0", "-10"])
-@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
 def test_rss_limit_zero_or_negative_disables_watchdog(
     monkeypatch: pytest.MonkeyPatch, limit: str
 ) -> None:
@@ -485,3 +483,292 @@ def test_rss_limit_zero_or_negative_disables_watchdog(
 
     monkeypatch.setenv("NIKA_JOB_RSS_LIMIT_MB", limit)
     assert _rss_limit_mb() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
+async def test_timeout_kills_setsid_grandchild_after_middle_parent_exits(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "orphan_gc.pid"
+    middle = (
+        "import pathlib, subprocess, sys, time\n"
+        "gc = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    start_new_session=True,\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid))\n"
+        "time.sleep(0.4)\n"
+    )
+    gc_pid: int | None = None
+    try:
+        task = asyncio.create_task(
+            run_bounded_process(
+                [
+                    "/bin/bash",
+                    "-c",
+                    f'{sys.executable} -c "{middle}"\nexec sleep 60',
+                ],
+                max_seconds=1.5,
+            )
+        )
+        gc_pid = await _read_pid_file(pid_file)
+        assert gc_pid is not None
+        assert await _poll_until(lambda: _ps_field(gc_pid, "ppid") == "1"), (
+            "middle parent must exit before timeout so grandchild reparents to 1"
+        )
+        assert _pid_running(gc_pid)
+        result = await task
+        assert result.timed_out
+        assert await _wait_dead(gc_pid), (
+            f"reparented setsid grandchild {gc_pid} survived timeout"
+        )
+    finally:
+        if gc_pid is not None:
+            _cleanup_pids([gc_pid])
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
+async def test_reconcile_reaps_foreground_orphan_after_root_group_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = NikaLedger(tmp_path / "nika.db")
+    runtime, manager = _job_runtime(tmp_path, ledger)
+    pid_file = tmp_path / "fg_orphan_gc.pid"
+    gc_pid: int | None = None
+
+    async def _crash_before_finish(
+        job_id: str, *, status: str, exit_code: int | None
+    ) -> None:
+        del job_id, status, exit_code
+        raise RuntimeError("simulated daemon crash before terminal write")
+
+    monkeypatch.setattr(manager, "finish_foreground", _crash_before_finish)
+    try:
+        middle = (
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "gc = subprocess.Popen(\n"
+            "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "    start_new_session=True,\n"
+            "    stdout=subprocess.DEVNULL,\n"
+            "    stderr=subprocess.DEVNULL,\n"
+            ")\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(gc.pid))\n"
+            "time.sleep(0.5)\n"
+            "ppid = os.getppid()\n"
+            "if ppid > 1 and os.getpgid(ppid) == ppid != os.getpgrp():\n"
+            "    os.kill(ppid, signal.SIGKILL)\n"
+        )
+        res = await runtime.invoke_direct(
+            "bash",
+            {
+                "command": f'{sys.executable} -c "{middle}"\nwait',
+                "cwd": str(tmp_path),
+            },
+        )
+        assert res.is_error and "simulated daemon crash" in res.content
+        gc_pid = await _read_pid_file(pid_file)
+        assert gc_pid is not None
+        assert _ps_field(gc_pid, "ppid") == "1"
+        assert _pid_running(gc_pid)
+        rows = await ledger.list_running_local_jobs()
+        assert len(rows) == 1 and rows[0]["kind"] == "foreground"
+
+        restarted = LocalJobManager(
+            tmp_path / "home", ledger, base_env=_job_env()
+        )
+        try:
+            await restarted.reconcile()
+            assert await _wait_dead(gc_pid), (
+                f"orphan grandchild {gc_pid} survived foreground reconcile"
+            )
+            after = await restarted.get(str(rows[0]["job_id"]))
+            assert after is not None and after.status == "reaped"
+        finally:
+            await restarted.close()
+    finally:
+        if gc_pid is not None:
+            _cleanup_pids([gc_pid])
+        await manager.close()
+        await ledger.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
+async def test_empty_started_token_does_not_kill_recycled_pgid(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "nika.db")
+    home = tmp_path / "home"
+    home.mkdir()
+    manager = LocalJobManager(home, ledger, base_env=_job_env())
+    bystander = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        for jid, kind in (
+            ("job_fg_empty", "foreground"),
+            ("job_det_empty", "detached"),
+        ):
+            await ledger.insert_local_job(
+                {
+                    "job_id": jid,
+                    "pgid": bystander.pid,
+                    "status": "running",
+                    "command": "sleep 60",
+                    "cwd": str(tmp_path),
+                    "created_at": "2026-01-01T00:00:00+00:00",
+                    "exited_at": None,
+                    "exit_code": None,
+                    "log_path": str(home / f"{jid}.log"),
+                    "started_token": "",
+                    "timeout_seconds": None,
+                    "thread_key": "",
+                    "kind": kind,
+                }
+            )
+        await manager.reconcile()
+        await manager.kill("job_fg_empty")
+        await manager.kill("job_det_empty")
+        assert _pid_running(bystander.pid), (
+            "empty started_token must never authorize killing a PGID"
+        )
+        for jid in ("job_fg_empty", "job_det_empty"):
+            rec = await manager.get(jid)
+            assert rec is not None and rec.status == "lost"
+    finally:
+        _cleanup_pids([bystander.pid])
+        await bystander.wait()
+        await manager.close()
+        await ledger.close()
+
+
+@pytest.mark.parametrize("mode", ["kill", "timeout"])
+async def test_windows_detached_kill_uses_taskkill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from nika.workspace import local_jobs as lj_mod
+    from nika.workspace.local_jobs import LocalJobRecord
+
+    home = tmp_path / "home"
+    home.mkdir()
+    ledger = NikaLedger(tmp_path / "nika.db")
+    manager = LocalJobManager(home, ledger, base_env=_job_env())
+    rec = LocalJobRecord(
+        job_id="job_win",
+        pgid=4321,
+        status="running",
+        command="sleep 60",
+        cwd=str(tmp_path),
+        created_at="2026-01-01T00:00:00+00:00",
+        exited_at=None,
+        exit_code=None,
+        log_path=str(home / "job_win.log"),
+        timeout_seconds=0.1 if mode == "timeout" else None,
+    )
+    await ledger.insert_local_job(rec.to_dict())
+    taskkill_calls: list[int] = []
+    exited = asyncio.Event()
+
+    class _FakeProc:
+        pid = 4321
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            await exited.wait()
+            self.returncode = -1
+            return -1
+
+    async def _fake_taskkill(proc: object) -> None:
+        taskkill_calls.append(int(proc.pid))  # type: ignore[attr-defined]
+        exited.set()
+
+    import pathlib
+    import types
+
+    monkeypatch.setattr(lj_mod, "kill_and_reap_group", _fake_taskkill)
+    monkeypatch.setattr(lj_mod, "Path", pathlib.PosixPath)
+    proc = _FakeProc()
+    manager._procs["job_win"] = proc  # type: ignore[assignment]
+    try:
+        monkeypatch.setattr(lj_mod, "os", types.SimpleNamespace(name="nt"))
+        fake_proc: asyncio.subprocess.Process = proc  # type: ignore[assignment]
+        waiter = asyncio.create_task(manager._watch(fake_proc, rec))
+        manager._waiters["job_win"] = waiter
+        if mode == "kill":
+            await asyncio.sleep(0.05)
+            killed = await manager.kill("job_win")
+            assert killed is not None and killed.status == "killed"
+        else:
+            await asyncio.wait_for(waiter, timeout=2.0)
+            after = await manager.get("job_win")
+            assert after is not None and after.status == "timeout"
+        assert taskkill_calls == [4321]
+    finally:
+        exited.set()
+        await manager.close()
+        await ledger.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process tree")
+async def test_foreground_history_scrubs_command_and_prunes_old_rows(
+    tmp_path: Path,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    ledger = NikaLedger(tmp_path / "nika.db")
+    runtime, manager = _job_runtime(tmp_path, ledger)
+    try:
+        res = await runtime.invoke_direct(
+            "bash",
+            {
+                "command": "echo SECRET_ARG_SHOULD_NOT_PERSIST",
+                "cwd": str(tmp_path),
+            },
+        )
+        assert not res.is_error
+        old_ts = (datetime.now(UTC) - timedelta(hours=48)).isoformat()
+        for jid, exited in (
+            ("fg_old", old_ts),
+            ("fg_recent", datetime.now(UTC).isoformat()),
+        ):
+            await ledger.insert_local_job(
+                {
+                    "job_id": jid,
+                    "pgid": 999999,
+                    "status": "running",
+                    "command": "secret",
+                    "cwd": "",
+                    "created_at": old_ts,
+                    "exited_at": None,
+                    "exit_code": None,
+                    "log_path": "",
+                    "started_token": "",
+                    "timeout_seconds": None,
+                    "thread_key": "",
+                    "kind": "foreground",
+                }
+            )
+            await ledger.finish_local_job(
+                jid, status="exited", exited_at=exited, exit_code=0
+            )
+
+        await manager.reconcile()
+        assert await manager.get("fg_old") is None
+        recent = await manager.get("fg_recent")
+        assert recent is not None
+        rows = await ledger._read_fast(
+            lambda conn: conn.execute(
+                "SELECT command FROM local_jobs WHERE job_id LIKE 'fg-%'"
+            ).fetchall()
+        )
+        assert rows and all("SECRET_ARG" not in str(r[0]) for r in rows)
+    finally:
+        await manager.close()
+        await ledger.close()
+

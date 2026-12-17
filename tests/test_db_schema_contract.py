@@ -16,10 +16,11 @@ from nika.storage.ledger_records import SCHEMA_VERSION
 # init_or_migrate, keeping user_version=18); refreshed for user_version=21
 # (v19 observability, v20 wake_retries + outbox failed, v21 tasks.workspace
 # and tasks.device route snapshots); refreshed for additive local_jobs.kind
-# (foreground orphan reaping vs detached adoption). Intentional schema changes
-# must regenerate this digest deliberately.
+# (foreground orphan reaping vs detached adoption) and local_jobs.tracked_pgids
+# (persisting escaped descendant PGIDs). Intentional schema changes must
+# regenerate this digest deliberately.
 _FRESH_SCHEMA_SHA256 = (
-    "648bc397fd4e06c07a538a5542901ca4c09e739e92ab0b7b7e3d84f8677aff67"
+    "15cfa462d03042f5b3cf926a67d8538dabc71ecc2e7926c178e816066f0c605a"
 )
 
 

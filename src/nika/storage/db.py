@@ -263,7 +263,8 @@ _LOCAL_JOBS_TABLE_BODY = (
     "created_at TEXT NOT NULL, exited_at TEXT, exit_code INTEGER, "
     "log_path TEXT NOT NULL, started_token TEXT NOT NULL DEFAULT '', "
     "timeout_seconds REAL, thread_key TEXT NOT NULL DEFAULT '', "
-    "kind TEXT NOT NULL DEFAULT 'detached')"
+    "kind TEXT NOT NULL DEFAULT 'detached', "
+    "tracked_pgids TEXT NOT NULL DEFAULT '[]')"
 )
 
 SCHEMA_SQL = f"""
@@ -1388,7 +1389,8 @@ class NikaLedger:
             lambda conn: conn.execute(
                 "INSERT INTO local_jobs (job_id, pgid, status, command, cwd, "
                 "created_at, log_path, started_token, timeout_seconds, "
-                "thread_key, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "thread_key, kind, tracked_pgids) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record["job_id"],
                     record["pgid"],
@@ -1401,6 +1403,7 @@ class NikaLedger:
                     record.get("timeout_seconds"),
                     record.get("thread_key", ""),
                     record.get("kind", "detached"),
+                    record.get("tracked_pgids", "[]"),
                 ),
             )
         )
@@ -1408,12 +1411,67 @@ class NikaLedger:
     async def finish_local_job(
         self, job_id: str, *, status: str, exited_at: str, exit_code: int | None
     ) -> None:
-        """Record terminal state for a local background job."""
+        """Record terminal state for a local job; scrub foreground commands."""
         await self._run_write(
             lambda conn: conn.execute(
                 "UPDATE local_jobs SET status = ?, exited_at = ?, "
-                "exit_code = ? WHERE job_id = ?",
+                "exit_code = ?, "
+                "command = CASE WHEN kind = 'foreground' THEN '' "
+                "ELSE command END WHERE job_id = ?",
                 (status, exited_at, exit_code, job_id),
+            )
+        )
+
+    async def append_local_job_pgids(
+        self, job_id: str, entries: Sequence[Mapping[str, Any]]
+    ) -> None:
+        """Merge newly discovered descendant PGIDs into tracked_pgids."""
+        if not entries:
+            return
+
+        def _write(conn: sqlite3.Connection) -> None:
+            row = conn.execute(
+                "SELECT tracked_pgids FROM local_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            try:
+                current = json.loads(str(row["tracked_pgids"] or "[]"))
+            except ValueError:
+                current = []
+            items = current if isinstance(current, list) else []
+            known = {
+                int(item["pgid"])
+                for item in items
+                if isinstance(item, dict) and "pgid" in item
+            }
+            changed = False
+            for entry in entries:
+                pgid = int(entry["pgid"])
+                token = str(entry.get("started_token") or "")
+                if pgid > 1 and token and pgid not in known:
+                    known.add(pgid)
+                    items.append({"pgid": pgid, "started_token": token})
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE local_jobs SET tracked_pgids = ? WHERE job_id = ?",
+                    (json.dumps(items), job_id),
+                )
+
+        await self._run_write(_write)
+
+    async def prune_finished_foreground_jobs(self, cutoff_iso: str) -> int:
+        """Delete settled foreground job rows older than cutoff_iso."""
+        return await self._run_write(
+            lambda conn: (
+                conn.execute(
+                    "DELETE FROM local_jobs WHERE kind = 'foreground' "
+                    "AND status != 'running' AND exited_at IS NOT NULL "
+                    "AND exited_at < ?",
+                    (cutoff_iso,),
+                ).rowcount
             )
         )
 
@@ -1424,7 +1482,7 @@ class NikaLedger:
             row = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds, thread_key, kind "
+                "timeout_seconds, thread_key, kind, tracked_pgids "
                 "FROM local_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
@@ -1439,7 +1497,8 @@ class NikaLedger:
             rows = conn.execute(
                 "SELECT job_id, pgid, status, command, cwd, created_at, "
                 "exited_at, exit_code, log_path, started_token, "
-                "timeout_seconds, thread_key, kind FROM local_jobs "
+                "timeout_seconds, thread_key, kind, tracked_pgids "
+                "FROM local_jobs "
                 "WHERE status = 'running' ORDER BY created_at ASC"
             ).fetchall()
             return tuple(dict(row) for row in rows)

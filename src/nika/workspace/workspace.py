@@ -1395,6 +1395,10 @@ async def _run_bash_command(
             exit_code=result.returncode if result is not None else None,
         )
 
+    async def _on_pgids(pgids: Mapping[int, str]) -> None:
+        if local_jobs is not None:
+            await local_jobs.record_foreground_pgids(job_id, pgids)
+
     result = await run_bounded_process(
         [_bash_executable(), "-c", command],
         cwd=cwd,
@@ -1405,6 +1409,7 @@ async def _run_bash_command(
         spill_output=True,
         on_start=_on_start if local_jobs is not None else None,
         on_finish=_on_finish if local_jobs is not None else None,
+        on_pgids=_on_pgids if local_jobs is not None else None,
     )
     if result.cancelled:
         return Cancelled(
