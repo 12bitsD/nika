@@ -1328,10 +1328,16 @@ export class ThreadNavigator {
         // polluted by other threads' activity cursor or lead a lagging snapshot
         // during normal streaming): compare snapshot-to-snapshot cursors.
         const knownCursor = Math.max(prevSessionSeq, session.lastSeq);
+        const perTurnRegressed = epochSwitched && (data.turns || []).some((t) => {
+          const v = t?.task_id && feed?.turns?.get(t.task_id);
+          const tSeq = Number(t?.last_seq) || 0;
+          return Boolean(v && tSeq > 0 && (Number(v.lastSeq) || 0) > tSeq);
+        });
         const rewound = !retired && (
           (sameEpoch && latestSeq > 0 && prevHistSeq > latestSeq)
           || (epochSwitched && latestSeq < knownCursor && maxTurnSeq < knownCursor)
           || (epochSwitched && prevHistSeq > 0 && latestSeq === 0 && maxTurnSeq === 0)
+          || perTurnRegressed
         );
         if (rewound) {
           session.lastSeq = latestSeq;

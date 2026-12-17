@@ -3577,3 +3577,224 @@ process.stdout.write(JSON.stringify({
     )
     assert out["keptU1"] is True
     assert "first same-second" in out["navTexts"]
+
+
+def test_pinned_ancient_active_turn_does_not_prune_paginated_older_turns() -> None:
+    """R8-1: backend pins an ancient active turn T1 at the head of the tail
+    window [T1, T6, T7]; paginated T2/T3 (between T1 and T6) must not be pruned."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const mk = (id, fs, ls, ca, st) => ({
+  task_id: id, session_id: 'S_main', specialist: 'main', kind: 'ingress',
+  status: st, prompt: 'prompt ' + id, sender: 'user', sender_specialist: '',
+  created_at: ca, updated_at: ca, first_seq: fs, last_seq: ls,
+});
+const t1 = mk('T1', 10, 15, '2026-12-16T10:00:00Z', 'need_decision');
+const t2 = mk('T2', 20, 25, '2026-12-16T10:05:00Z', 'done');
+const t3 = mk('T3', 30, 35, '2026-12-16T10:06:00Z', 'done');
+const t6 = mk('T6', 60, 65, '2026-12-16T10:30:00Z', 'done');
+const t7 = mk('T7', 70, 75, '2026-12-16T10:31:00Z', 'running');
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 35, turns: [t1, t2, t3], has_more_turns: true, events: [],
+});
+await p0;
+await settle();
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, latest_seq: 75, turns: [t1, t6, t7], has_more_turns: true, events: [],
+});
+await p1;
+await settle();
+process.stdout.write(JSON.stringify({
+  keptT2: w.feed.turns.has('T2'),
+  keptT3: w.feed.turns.has('T3'),
+}));
+"""
+    )
+    assert out["keptT2"] is True
+    assert out["keptT3"] is True
+
+
+def test_partially_overlapping_merged_sse_delta_appends_only_unseen_suffix() -> None:
+    """R8-2: snapshot applied delta seq=25 'Hello world'; SSE merged frame
+    (seq=26, first_seq=16, delta=' world!') overlaps mid-string and must only
+    append the unseen tail '!'."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 225,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 225 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [
+    { seq: 225, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { step: 1, delta: 'Hello world', first_seq: 210 } },
+  ],
+});
+await p0;
+await settle();
+w.feed.applyEvent({
+  seq: 226, thread_key: TK, kind: 'text_delta', task_id: 'task_ingress_main',
+  session_id: 'sess_main_1', specialist: 'main',
+  payload: { step: 1, delta: ' world!', first_seq: 216 },
+});
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({ text: u.composeText() }));
+"""
+    )
+    assert out["text"] == "Hello world!"
+
+
+def test_same_step_retry_attempts_keep_trailing_newline_on_compaction() -> None:
+    """R8-3: attempt 1 'Checking...\\n' then retry attempt 2 'Retrying...\\n' in
+    the same step; compaction + replay must not glue them without the newline."""
+    from types import SimpleNamespace
+
+    from nika.contracts import OutputEvent, OutputEventKind, TaskStatus
+    from nika.runtime.history_view import HISTORY_CACHE, merge_windowed_events
+
+    tk, tid, sid = "web:r8_nl", "t_r8_nl", "s_r8_nl"
+
+    def _ev(seq: int, kind: OutputEventKind, payload: dict) -> OutputEvent:
+        return OutputEvent(
+            seq=seq, thread_key=tk, task_id=tid, session_id=sid,
+            specialist="main", kind=kind, payload=payload,
+            created_at="2026-12-16T16:40:00Z",
+        )
+
+    raw = [
+        _ev(10, "task_started", {"prompt": "q", "kind": "ingress", "status": "running"}),
+        _ev(11, "text_delta", {"step": 1, "attempt": 1, "delta": "Checking...\n"}),
+        _ev(12, "step", {"step": 1, "status": "retry", "attempt": 2}),
+        _ev(13, "text_delta", {"step": 1, "attempt": 2, "delta": "Retrying...\n"}),
+    ]
+    task = SimpleNamespace(
+        task_id=tid, status=TaskStatus.INTERRUPTED, updated_at="2026-12-16T16:41:00Z"
+    )
+    HISTORY_CACHE.clear()
+    wire = merge_windowed_events([task], raw)
+    deltas = [e for e in wire if e["kind"] == "text_delta"]
+    out = _run_node(
+        _HARNESS
+        + f"""
+const w = makeWorld();
+w.feed.applyHistory([{{
+  task_id: {json.dumps(tid)}, session_id: {json.dumps(sid)}, specialist: 'main', kind: 'ingress',
+  status: 'interrupted', prompt: 'q', first_seq: 10, last_seq: 13,
+}}], {json.dumps(deltas)}, {{}});
+const v = w.feed.turns.get({json.dumps(tid)});
+process.stdout.write(JSON.stringify({{ text: v.composeText() }}));
+"""
+    )
+    assert out["text"] == "Checking...\nRetrying...\n"
+
+
+def test_reconcile_history_claims_optimistic_steer_without_duplicate() -> None:
+    """R8-4: an unclaimed optimistic steer line must be claimed by steered echo
+    during reconcileHistory just as in applyHistory."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 210,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 205 }],
+  agents: [{ ...HIST.agents[0], status: 'running' }, ...HIST.agents.slice(1)],
+  events: [],
+});
+await p0;
+await settle();
+w.feed.appendUserMessage('add tests', 'task_ingress_main', { isSteer: true, specialist: 'main' });
+w.feed.reconcileHistory({
+  latest_seq: 230,
+  turns: [{ ...HIST.turns[0], status: 'running', last_seq: 230 }],
+  events: [
+    { seq: 230, thread_key: TK, kind: 'state_sync', task_id: 'task_ingress_main', session_id: 'sess_main_1', specialist: 'main', payload: { state: 'steered', text: 'add tests' } },
+  ],
+  has_more_turns: false,
+}, {});
+const u = w.feed.turns.get('task_ingress_main');
+process.stdout.write(JSON.stringify({
+  steers: u.userInputs.filter((i) => i.isSteer && i.text === 'add tests').length,
+}));
+"""
+    )
+    assert out["steers"] == 1
+
+
+def test_decision_child_with_missing_parent_id_does_not_fold_into_unrelated_turn() -> None:
+    """R8-5: D2 has an explicit parent_task_id that is outside the current
+    window; it must render standalone rather than folding into concurrent D0."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+const d0 = {
+  task_id: 'D0', session_id: 'S_coder', specialist: 'coder', kind: 'dispatch',
+  status: 'done', prompt: 'task zero', sender: 'agent', sender_specialist: 'main',
+  created_at: '2026-12-16T16:39:40Z', first_seq: 70, last_seq: 80,
+};
+const d2 = {
+  task_id: 'D2', session_id: 'S_coder', specialist: 'coder', kind: 'ingress',
+  status: 'running', prompt: '[Decision from web: approve]', sender: 'user',
+  sender_specialist: '', parent_task_id: 'D1_OUTSIDE_WINDOW',
+  created_at: '2026-12-16T16:41:00Z', first_seq: 85, last_seq: 86,
+};
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, latest_seq: 86, turns: [d0, d2], events: [],
+});
+await p0;
+await settle();
+const v0 = w.feed.turns.get('D0');
+const v2 = w.feed.turns.get('D2');
+process.stdout.write(JSON.stringify({
+  separate: v2 !== v0,
+  d0Prompt: v0.promptText,
+}));
+"""
+    )
+    assert out["separate"] is True
+    assert out["d0Prompt"] == "task zero"
+
+
+def test_epoch_switch_with_per_turn_seq_regression_triggers_full_reload() -> None:
+    """R8-6: server switched to a new DB epoch (E2) whose head cursor (601) is
+    higher than E1's 500, but an existing view's turn regressed 490 -> 300."""
+    out = _run_node(
+        _HARNESS
+        + """
+const w = makeWorld();
+threadStore.adoptEpoch('E1');
+const p0 = w.nav.open(TK);
+w.pendingHist[0].resolve({
+  ...HIST, epoch: 'E1', latest_seq: 500,
+  turns: [{ ...HIST.turns[0], task_id: 'U_OLD_DB', prompt: 'old db prompt', first_seq: 480, last_seq: 490 }],
+  events: [],
+});
+await p0;
+await settle();
+w.session.noteSeq(500);
+const oldView = w.feed.turns.get('U_OLD_DB');
+const p1 = w.nav.reloadCurrent();
+w.pendingHist[w.pendingHist.length - 1].resolve({
+  ...HIST, epoch: 'E2', latest_seq: 601,
+  turns: [{ ...HIST.turns[0], task_id: 'U_OLD_DB', prompt: 'new db prompt', first_seq: 290, last_seq: 300 }],
+  events: [],
+});
+await p1;
+await settle();
+const newView = w.feed.turns.get('U_OLD_DB');
+process.stdout.write(JSON.stringify({
+  replaced: newView !== oldView,
+  lastSeq: newView?.lastSeq || 0,
+}));
+"""
+    )
+    assert out["replaced"] is True
+    assert out["lastSeq"] == 300

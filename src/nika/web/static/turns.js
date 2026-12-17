@@ -1033,6 +1033,10 @@ export class FeedView {
         oldView.appliedDeltaSeq = Math.max(
           oldView.appliedDeltaSeq || 0, existingNew.appliedDeltaSeq || 0,
         );
+        oldView.lastSeq = Math.max(oldView.lastSeq || 0, existingNew.lastSeq || 0);
+        oldView.historyAppliedSeq = Math.max(
+          oldView.historyAppliedSeq || 0, existingNew.historyAppliedSeq || 0,
+        );
         existingNew.dispose();
         existingNew.root.remove();
         this.turns.set(newTaskId, oldView);
@@ -1278,9 +1282,26 @@ export class FeedView {
   }
 
   snapshotWindowStart(turns) {
+    // /history pins ancient active turns ahead of the contiguous tail window.
+    // Anchor the window on settled rows (or the last row when all are active)
+    // so older paginated turns between a pinned turn and the tail are kept.
+    const rows = turns || [];
+    const settled = rows.filter((t) => TERMINAL.has(t?.status) || t?.status === 'blocked');
+    if (!settled.length && rows.length) {
+      const last = [...rows].sort((a, b) => {
+        const ca = String(a?.created_at || '');
+        const cb = String(b?.created_at || '');
+        return ca !== cb ? (ca < cb ? -1 : 1) : (Number(a?.first_seq) || 0) - (Number(b?.first_seq) || 0);
+      }).at(-1);
+      const fs = Number(last?.first_seq);
+      return {
+        createdAt: String(last?.created_at || ''),
+        firstSeq: Number.isFinite(fs) && fs > 0 ? fs : Number.POSITIVE_INFINITY,
+      };
+    }
     let createdAt = '';
     let firstSeq = Number.POSITIVE_INFINITY;
-    for (const turn of turns || []) {
+    for (const turn of settled) {
       const ca = String(turn?.created_at || '');
       if (ca && (!createdAt || ca < createdAt)) {
         createdAt = ca;
@@ -2035,10 +2056,12 @@ export class FeedView {
     if (DECISION_PROMPT_RE.test(prompt)) {
       const parentId = String(turn.parent_task_id || turn.origin_task_id || '');
       const parentView = parentId ? this.turns.get(parentId) : null;
-      const prior =
-        parentView && parentView.key !== turn.task_id
-          ? parentView
-          : this.findPriorSessionTurn(turn.session_id, turn.task_id);
+      // Explicit parent_task_id outside the loaded window means the approval
+      // parent is simply not rendered here; never fold into an unrelated
+      // concurrent turn from the same session.
+      const prior = parentId
+        ? (parentView && parentView.key !== turn.task_id ? parentView : null)
+        : this.findPriorSessionTurn(turn.session_id, turn.task_id);
       if (prior) {
         // Consume resume/decide latches and map active/waiting keys just like
         // linkResumedTurn, so the folded child's new approval is not swallowed
@@ -2600,6 +2623,28 @@ export class FeedView {
         if (prefix && raw && prefix.endsWith(raw) && evSeq <= (existing.lastSeq || 0)) {
           // Merged SSE frame whose text is already the tail of what is rendered.
           return;
+        }
+        if (firstSeq > 0 && firstSeq <= (existing.lastSeq || 0)) {
+          // Partially overlapping merged SSE frame (e.g. history applied up to
+          // seq 25 while SSE coalesced 16..26): keep only the unseen suffix
+          // after the longest suffix/prefix overlap with the rendered text.
+          const rendered = existing._rawText || prefix;
+          let overlap = 0;
+          const maxK = Math.min(rendered.length, raw.length);
+          for (let k = maxK; k >= 1; k -= 1) {
+            if (rendered.endsWith(raw.slice(0, k))) {
+              overlap = k;
+              break;
+            }
+          }
+          if (overlap === raw.length || overlap >= 4) {
+            const rest = raw.slice(overlap);
+            existing.historyAppliedSeq = Math.max(histSeq, evSeq);
+            if (!rest) {
+              return;
+            }
+            ev = { ...ev, payload: { ...ev.payload, delta: rest } };
+          }
         }
         if (prefix && raw.startsWith(prefix)) {
           const rest = raw.slice(prefix.length);

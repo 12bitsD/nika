@@ -144,7 +144,7 @@ def _merged_task_deltas(
 ) -> OutputEvent:
     first_ev = entries[0][0]
     last_ev = entries[-1][0]
-    parts = ["".join(chunks).rstrip("\n") for _ev, chunks in entries]
+    parts = ["".join(chunks) for _ev, chunks in entries]
     body = "\n\n".join(p for p in parts if p)
     attempt = int(last_ev.payload.get("attempt") or 0)
     payload: dict[str, Any] = {
