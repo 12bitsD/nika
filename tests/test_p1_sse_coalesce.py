@@ -29,9 +29,7 @@ def _decode_frames(chunks: list[bytes]) -> list[tuple[int, dict[str, Any]]]:
         if not block.strip() or block.lstrip().startswith(":"):
             continue
         lines = block.splitlines()
-        id_line = next(
-            (line for line in lines if line.startswith("id: ")), ""
-        )
+        id_line = next((line for line in lines if line.startswith("id: ")), "")
         data_line = next(
             (line for line in lines if line.startswith("data: ")), ""
         )
@@ -97,9 +95,7 @@ async def test_replay_coalesces_across_pages_and_preserves_first_ttft(
         )
         seqs = [f[0] for f in frames]
         assert seqs == [64, 128, 192, 256, last_seq]
-        assert all(
-            f[0] == f[1]["seq"] and f[1]["created_at"] for f in frames
-        )
+        assert all(f[0] == f[1]["seq"] and f[1]["created_at"] for f in frames)
     finally:
         await ledger.close()
 
@@ -113,9 +109,7 @@ async def test_replay_hard_barriers_keep_order_and_isolate_streams(
         s1 = await _emit(bus, payload={"step": 1, "delta": "A1"})
         s2 = await _emit(bus, payload={"step": 1, "delta": "A2"})
         # Different task_id -> hard barrier.
-        s3 = await _emit(
-            bus, task_id="d2", payload={"step": 1, "delta": "B1"}
-        )
+        s3 = await _emit(bus, task_id="d2", payload={"step": 1, "delta": "B1"})
         # Different specialist -> hard barrier.
         s4 = await _emit(
             bus, specialist="coder", payload={"step": 1, "delta": "C1"}
@@ -139,12 +133,8 @@ async def test_replay_hard_barriers_keep_order_and_isolate_streams(
             payload={"step": 3, "state": "running", "tool": "bash"},
         )
         s10 = await _emit(bus, payload={"step": 3, "delta": "G1"})
-        s11 = await _emit(
-            bus, kind="final", payload={"text": "A1A2F1F2G1"}
-        )
-        s12 = await _emit(
-            bus, kind="state_sync", payload={"state": "settled"}
-        )
+        s11 = await _emit(bus, kind="final", payload={"text": "A1A2F1F2G1"})
+        s12 = await _emit(bus, kind="state_sync", payload={"state": "settled"})
 
         chunks, cursor, scanned = await _replay_since(
             bus, "web:coal", after_seq=0, remaining=0
@@ -290,9 +280,7 @@ async def test_overflow_replay_coalesces_burst_and_preserves_live_tail(
                 for f in frames
                 if f[1]["kind"] == "text_delta" and f[1]["task_id"] == "t1"
             ]
-            assert "".join(t1_deltas) == "".join(
-                f"seg{i}|" for i in range(400)
-            )
+            assert "".join(t1_deltas) == "".join(f"seg{i}|" for i in range(400))
             assert t1_deltas[0].startswith("seg0|")
             first_t1 = next(
                 f[1]
@@ -340,7 +328,11 @@ async def test_live_micro_batch_coalesces_queued_deltas_without_loss(
 
             chunks: list[bytes] = []
             async for chunk in _live_sse_event_stream(
-                bus, "web:coal", _fake_request(), queue, last_seq=0,
+                bus,
+                "web:coal",
+                _fake_request(),
+                queue,
+                last_seq=0,
                 max_events=42,
             ):
                 chunks.append(chunk)
@@ -415,9 +407,7 @@ async def test_http_events_limit_and_last_event_id_roundtrip(
         await _emit(bus, payload={"step": 1, "delta": "h"})
         await _emit(bus, payload={"step": 1, "delta": "i"})
         s3 = await _emit(bus, kind="final", payload={"text": "hi"})
-        await _emit(
-            bus, kind="state_sync", payload={"state": "settled"}
-        )
+        await _emit(bus, kind="state_sync", payload={"state": "settled"})
         await _emit(bus, task_id="t2", payload={"step": 1, "delta": "next"})
 
         app = create_http_app(
@@ -521,7 +511,14 @@ async def test_bfs_stream_permutations_preserve_exact_wire_order(
                                 wire["specialist"],
                                 wire["session_id"],
                                 wire["kind"],
-                                {**p, "delta": ch},
+                                {
+                                    **{
+                                        k: v
+                                        for k, v in p.items()
+                                        if k != "first_seq"
+                                    },
+                                    "delta": ch,
+                                },
                             )
                         )
                 else:
@@ -536,5 +533,32 @@ async def test_bfs_stream_permutations_preserve_exact_wire_order(
                     )
             want = [row[1:] for row in expected]
             assert flat == want  # type: ignore[comparison-overlap]
+    finally:
+        await ledger.close()
+
+
+async def test_replay_does_not_coalesce_deltas_across_retry_attempts(
+    tmp_path: Path,
+) -> None:
+    ledger = NikaLedger(tmp_path / "attempts.db")
+    bus = OutputEventBus(ledger)
+    try:
+        for seq_delta in (("Hello", 1), ("Hello", 2), (" world!", 2)):
+            text, att = seq_delta
+            await bus.emit(
+                thread_key="web:att",
+                task_id="t1",
+                session_id="s1",
+                specialist="main",
+                kind="text_delta",
+                payload={"step": 1, "attempt": att, "delta": text},
+            )
+        chunks, _, _ = await _replay_since(
+            bus, "web:att", after_seq=0, remaining=0
+        )
+        frames = _decode_frames(chunks)
+        deltas = [w["payload"] for _s, w in frames if w["kind"] == "text_delta"]
+        assert [d["delta"] for d in deltas] == ["Hello", "Hello world!"], deltas
+        assert deltas[1]["first_seq"] == 2
     finally:
         await ledger.close()

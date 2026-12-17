@@ -33,6 +33,7 @@ export const IDS = {
 export const STORAGE_KEYS = {
   theme: 'nika-theme',
   workspace: 'nika-ws',
+  device: 'nika-device',
   titles: 'nika-titles',
   sidebar: 'nika-sidebar-collapsed',
   lastThread: 'nika-last-thread',
@@ -131,11 +132,23 @@ export function threadStatusDot(row) {
   return '○ ';
 }
 
-export function threadActivityLabel(row) {
+export function threadActivityLabel(
+  row,
+  { fullSpecs = false } = {},
+) {
   const act = threadActivity(row);
   const parts = [];
   if (act.running > 0) {
-    parts.push(act.specs.length ? act.specs.join(',') + ' 运行中' : '运行中');
+    const specs = act.specs;
+    let running = '运行中';
+    if (specs.length) {
+      const names =
+        fullSpecs || specs.length <= 2
+          ? specs.join(',')
+          : specs[0] + ' +' + (specs.length - 1);
+      running = names + ' 运行中';
+    }
+    parts.push(running);
   } else if (act.queued > 0) {
     parts.push('排队 ' + act.queued);
   }

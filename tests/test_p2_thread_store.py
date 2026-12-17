@@ -574,7 +574,6 @@ async def test_backend_wal_snapshot_pins_watermark_before_business_reads(
             def _spy_open(conn: sqlite3.Connection) -> Any:
                 if not wrote["done"]:
                     wrote["done"] = True
-                    asyncio.get_running_loop()
                     # Run raw writer synchronously on a separate connection;
                     # WAL allows one writer alongside an open read snapshot.
                     _concurrent_write()
@@ -606,7 +605,7 @@ async def test_backend_memory_and_in_transaction_snapshot_no_nested_begin(
     ledger = NikaLedger(":memory:")
     bus = OutputEventBus(ledger)
     try:
-        assert ledger._read_conn is None
+        assert ledger._read_conns == []
         tid = await _seed_ingress(ledger, "web:m", "m1", "memory run")
         await ledger.mark_task_running(tid)
         await bus.emit(
