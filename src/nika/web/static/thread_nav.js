@@ -1063,6 +1063,9 @@ export class ThreadNavigator {
       return;
     }
     const data = await r.json();
+    if (tk !== this.curThread) {
+      return;
+    }
     const feedEl = byId(this.deps.doc, 'feed');
     const scroller = feed.scroller;
     const snap = scroller?.captureAnchor?.();
@@ -1078,6 +1081,17 @@ export class ThreadNavigator {
     });
     if (Number.isFinite(Number(data.oldest_ordinal))) {
       feed.historyMeta = { ...(feed.historyMeta || {}), oldest_ordinal: Number(data.oldest_ordinal) };
+    }
+    const cached = this.deps.session?.cache?.getMemory?.(tk);
+    if (cached) {
+      this.deps.session.cache.putMemory(tk, {
+        ...cached,
+        oldestOrdinal: Number.isFinite(Number(data.oldest_ordinal))
+          ? Number(data.oldest_ordinal)
+          : cached.oldestOrdinal,
+        nextBeforeOrdinal: data.next_before_ordinal ?? cached.nextBeforeOrdinal ?? null,
+        hasMoreTurns: Boolean(data.has_more_turns),
+      });
     }
     if (snap) {
       scroller.restoreAnchor(snap);
@@ -1199,12 +1213,21 @@ export class ThreadNavigator {
             agentBar.load({ ...data, agents: [] }, tk);
           }
         }
+        const anchorRestore = Boolean(
+          fromSnapshot && data.scrollAnchor?.mode === 'READING' && data.scrollAnchor?.taskId,
+        );
         feed.applyHistory(data.turns || [], data.events || [], {
           hasMoreTurns: Boolean(data.has_more_turns ?? data.hasMoreTurns),
           lastReadSeq: lastRead,
           oldest_ordinal: oldestOrd,
+          preserveScroll: anchorRestore,
+          heightByTaskId: data.heightByTaskId || {},
           onLoadEarlier: (tid) => this.loadEarlier(tid),
         });
+        if (anchorRestore) {
+          feed.domReady = true;
+          feed.restoreSnapshotScroll?.(data, Number(data.scrollTop) || 0);
+        }
     };
     return {
       onHistory: (data) => applyFull(data),
@@ -1224,6 +1247,15 @@ export class ThreadNavigator {
       onCacheSave: (snap) => {
         if (tk === this.curThread && feed.domReady && feed.feedEl) {
           snap.scrollTop = feed.feedEl.scrollTop || 0;
+          const meta = feed.captureSnapshotMeta?.();
+          if (meta) {
+            if (meta.heightByTaskId && Object.keys(meta.heightByTaskId).length) {
+              snap.heightByTaskId = { ...(snap.heightByTaskId || {}), ...meta.heightByTaskId };
+            }
+            if (meta.scrollAnchor) {
+              snap.scrollAnchor = meta.scrollAnchor;
+            }
+          }
         }
       },
       onEvent: (ev) => {
@@ -1353,12 +1385,15 @@ export class ThreadNavigator {
     this.deps.onThreadWillOpen?.(tk);
     const prevSnap = prevTk ? session?.cache?.getMemory(prevTk) : null;
     if (prevSnap && feed.domReady) {
+      const meta = feed.captureSnapshotMeta?.() || {};
       session.cache.putMemory(prevTk, {
         ...prevSnap,
         scrollTop: feed.feedEl?.scrollTop || 0,
+        heightByTaskId: { ...(prevSnap.heightByTaskId || {}), ...(meta.heightByTaskId || {}) },
+        scrollAnchor: meta.scrollAnchor || prevSnap.scrollAnchor,
       });
     }
-    const hasSnapshot = Boolean(session?.cache?.getMemory(tk)?.epoch);
+    const hasSnapshot = Boolean(session?.cache?.getMemory(tk)?.threadEpoch);
     if (!hasSnapshot) {
       feed.reset();
     }

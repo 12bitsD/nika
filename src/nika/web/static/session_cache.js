@@ -1,30 +1,64 @@
 // Bounded per-thread snapshot cache (memory LRU + IndexedDB persistence).
 // Snapshots are pure derived data: the server remains the source of truth and
-// every cached open is revalidated via /history/sync?epoch=...&since_seq=....
+// every cached open is revalidated via /history/sync?thread_epoch=...&since_seq=....
 
 const DB_NAME = 'nika-session-cache-v1';
 const STORE_NAME = 'snapshots';
 const DEFAULT_MAX_ENTRIES = 8;
 const MAX_CACHED_EVENTS = 4000;
+const MAX_CACHED_TURNS = 40;
+
+function boundWindow(snap) {
+  const allTurns = Array.isArray(snap.turns) ? snap.turns : [];
+  const dropped = Math.max(0, allTurns.length - MAX_CACHED_TURNS);
+  const turns = dropped > 0 ? allTurns.slice(dropped) : allTurns.slice();
+  const keepIds = new Set(turns.map((t) => String(t?.task_id || '')).filter(Boolean));
+  const minSeq = turns.length ? Number(turns[0]?.first_seq) || 0 : Number.POSITIVE_INFINITY;
+  const events = (Array.isArray(snap.events) ? snap.events : []).filter((ev) => {
+    if (!ev) return false;
+    const tid = String(ev.task_id || '');
+    if (tid) return keepIds.has(tid);
+    return (Number(ev.seq) || 0) >= minSeq;
+  }).slice(-MAX_CACHED_EVENTS);
+  const oldestOrdinal = dropped > 0
+    ? (Number(snap.oldestOrdinal) || 0) + dropped
+    : Number(snap.oldestOrdinal) || 0;
+  const heightByTaskId = {};
+  if (snap.heightByTaskId && typeof snap.heightByTaskId === 'object') {
+    for (const [tid, h] of Object.entries(snap.heightByTaskId)) {
+      if (keepIds.has(tid) && Number(h) > 0) heightByTaskId[tid] = Number(h);
+    }
+  }
+  return {
+    ...snap,
+    turns,
+    events,
+    oldestOrdinal,
+    heightByTaskId,
+    hasMoreTurns: dropped > 0 || Boolean(snap.hasMoreTurns),
+  };
+}
 
 export function snapshotFromHistory(threadKey, data, scrollTop = 0) {
   const events = Array.isArray(data?.events) ? data.events.slice(-MAX_CACHED_EVENTS) : [];
-  return {
+  return boundWindow({
     threadKey,
-    threadEpoch: String(data?.thread_epoch || ''),
-    taskRev: Number(data?.task_rev) || 0,
-    latestSeq: Number(data?.latest_seq) || 0,
-    lastReadSeq: Number(data?.last_read_seq) || 0,
+    threadEpoch: String(data?.thread_epoch || data?.threadEpoch || ''),
+    taskRev: Number(data?.task_rev ?? data?.taskRev) || 0,
+    latestSeq: Number(data?.latest_seq ?? data?.latestSeq) || 0,
+    lastReadSeq: Number(data?.last_read_seq ?? data?.lastReadSeq) || 0,
     turns: Array.isArray(data?.turns) ? data.turns : [],
     events,
-    oldestOrdinal: Number(data?.oldest_ordinal ?? data?.window_start_ordinal) || 0,
-    nextBeforeOrdinal: data?.next_before_ordinal ?? null,
-    totalTurns: Number(data?.total_turns) || 0,
-    hasMoreTurns: Boolean(data?.has_more_turns),
+    oldestOrdinal: Number(data?.oldest_ordinal ?? data?.oldestOrdinal ?? data?.window_start_ordinal) || 0,
+    nextBeforeOrdinal: data?.next_before_ordinal ?? data?.nextBeforeOrdinal ?? null,
+    totalTurns: Number(data?.total_turns ?? data?.totalTurns) || 0,
+    hasMoreTurns: Boolean(data?.has_more_turns ?? data?.hasMoreTurns),
     thread: data?.thread || null,
     scrollTop: Number(scrollTop) || 0,
+    scrollAnchor: data?.scrollAnchor || { taskId: '', offsetWithinTurn: 0, mode: 'PINNED' },
+    heightByTaskId: data?.heightByTaskId || {},
     savedAt: Date.now(),
-  };
+  });
 }
 
 export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop || 0) {
@@ -34,6 +68,9 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
   if (data?.unchanged) {
     return {
       ...prev,
+      threadEpoch: String(data?.thread_epoch || prev.threadEpoch || ''),
+      taskRev: Math.max(prev.taskRev || 0, Number(data?.task_rev) || 0),
+      latestSeq: Math.max(prev.latestSeq || 0, Number(data?.latest_seq) || 0),
       lastReadSeq: Math.max(prev.lastReadSeq || 0, Number(data?.last_read_seq) || 0),
       scrollTop: Number(scrollTop) || 0,
       savedAt: Date.now(),
@@ -87,18 +124,71 @@ export function mergeSyncIntoSnapshot(prev, data, scrollTop = prev?.scrollTop ||
   nextTurns.sort((a, b) => (Number(a.first_seq) || 0) - (Number(b.first_seq) || 0));
   const nextSeq = Math.max(prev.latestSeq || 0, Number(data?.latest_seq) || 0);
   const addedTurns = Math.max(0, nextTurns.length - (prev.turns || []).length);
-  return {
+  return boundWindow({
     ...prev,
     threadEpoch: String(data?.thread_epoch || prev.threadEpoch || ''),
     taskRev: Math.max(prev.taskRev || 0, Number(data?.task_rev) || 0),
     latestSeq: nextSeq,
     lastReadSeq: Math.max(prev.lastReadSeq || 0, Number(data?.last_read_seq) || 0),
     turns: nextTurns,
-    events: nextEvents.slice(-MAX_CACHED_EVENTS),
+    events: nextEvents,
     totalTurns: Math.max(prev.totalTurns || 0, nextTurns.length, (prev.totalTurns || 0) + addedTurns),
     scrollTop: Number(scrollTop) || 0,
     savedAt: Date.now(),
-  };
+  });
+}
+
+export function appendLiveEventToSnapshot(prev, ev) {
+  if (!prev || !ev || !(Number(ev.seq) > 0)) return prev;
+  const seq = Number(ev.seq);
+  if (prev.latestSeq >= seq && (prev.events || []).some((e) => Number(e?.seq) === seq)) {
+    return prev;
+  }
+  const nextEvents = [...(prev.events || []), ev]
+    .sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+  const nextTurns = (prev.turns || []).slice();
+  const tid = String(ev.task_id || '');
+  if (tid) {
+    const idx = nextTurns.findIndex((t) => String(t?.task_id || '') === tid);
+    const p = ev.payload || {};
+    const patch = {
+      last_seq: Math.max(Number(idx >= 0 ? nextTurns[idx]?.last_seq : 0) || 0, seq),
+    };
+    if (ev.kind === 'task_started') {
+      patch.first_seq = Math.min(Number(idx >= 0 ? nextTurns[idx]?.first_seq : seq) || seq, seq);
+      if (p.prompt) patch.prompt = String(p.prompt);
+      if (p.kind) patch.kind = p.kind;
+      if (p.status) patch.status = p.status;
+    }
+    if (ev.kind === 'final') patch.status = 'done';
+    else if (ev.kind === 'error') patch.status = 'failed';
+    else if (ev.kind === 'task_started' || ev.kind === 'step' || ev.kind === 'text_delta') {
+      if (!patch.status && idx >= 0 && nextTurns[idx]?.status === 'done') patch.status = 'running';
+    }
+    if (idx >= 0) {
+      nextTurns[idx] = { ...nextTurns[idx], ...patch };
+    } else {
+      nextTurns.push({
+        task_id: tid,
+        session_id: ev.session_id || '',
+        specialist: ev.specialist || 'main',
+        kind: p.kind || 'ingress',
+        status: patch.status || 'running',
+        prompt: p.prompt || '',
+        first_seq: patch.first_seq || seq,
+        last_seq: seq,
+        created_at: ev.created_at || '',
+      });
+      nextTurns.sort((a, b) => (Number(a.first_seq) || 0) - (Number(b.first_seq) || 0));
+    }
+  }
+  return boundWindow({
+    ...prev,
+    latestSeq: Math.max(prev.latestSeq || 0, seq),
+    turns: nextTurns,
+    events: nextEvents,
+    totalTurns: Math.max(prev.totalTurns || 0, nextTurns.length),
+  });
 }
 
 export class SessionSnapshotCache {
@@ -197,6 +287,7 @@ export class SessionSnapshotCache {
         tx.objectStore(STORE_NAME).delete(tk);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
       } catch {
         resolve();
       }

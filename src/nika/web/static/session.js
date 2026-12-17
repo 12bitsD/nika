@@ -1,4 +1,9 @@
-import { mergeSyncIntoSnapshot, sessionCache, snapshotFromHistory } from './session_cache.js';
+import {
+  appendLiveEventToSnapshot,
+  mergeSyncIntoSnapshot,
+  sessionCache,
+  snapshotFromHistory,
+} from './session_cache.js';
 import { shouldAcceptSseSeq } from './session_state.js';
 import { threadApiUrl } from './store.js';
 
@@ -24,6 +29,7 @@ export class ThreadSession {
     this.threadEpoch = '';
     this.taskRev = 0;
     this.lastSeq = 0;
+    this.sseSeq = 0;
     this.abortController = null;
     this.source = null;
     this.reconnectTimer = null;
@@ -78,6 +84,7 @@ export class ThreadSession {
     this.close({ keepLoading: threadKey === this.threadKey });
     this.threadKey = threadKey;
     this.lastSeq = 0;
+    this.sseSeq = 0;
     this.retryFailures = 0;
     this.sseFailures = 0;
     this.abortController = new AbortController();
@@ -175,6 +182,7 @@ export class ThreadSession {
     ctx.handlers.onConnState('connecting…');
     const signal = this.abortController.signal;
     const baseSeq = Number(prevSnap.latestSeq) || 0;
+    const sseFloorAtStart = this.sseSeq;
     const query = '/history/sync?thread_epoch=' + encodeURIComponent(prevSnap.threadEpoch || '')
       + '&since_seq=' + String(baseSeq)
       + '&since_task_rev=' + String(Number(prevSnap.taskRev) || 0);
@@ -212,14 +220,17 @@ export class ThreadSession {
       }
       this.noteSeq(data?.latest_seq || baseSeq);
       this.taskRev = Math.max(this.taskRev, Number(data?.task_rev) || 0);
-      const appliedFloor = this.lastSeq;
       const snap = mergeSyncIntoSnapshot(prevSnap, data, prevSnap.scrollTop);
       snap.threadKey = ctx.threadKey;
       this._syncSnapshot = snap;
       if (data?.unchanged) {
         ctx.handlers.onSyncUnchanged?.(data);
       } else {
-        ctx.handlers.onSyncDelta?.(data, { baseSeq, appliedFloor });
+        ctx.handlers.onSyncDelta?.(data, {
+          baseSeq,
+          appliedFloor: this.sseSeq,
+          sseFloorAtStart,
+        });
       }
       this._saveSnapshot(ctx.threadKey, snap);
       ctx.handlers.onCacheSave?.(snap);
@@ -285,7 +296,8 @@ export class ThreadSession {
     }
     let path = '/events?after_seq=' + this.lastSeq;
     if (this.threadEpoch) {
-      path += '&epoch=' + encodeURIComponent(this.threadEpoch);
+      const ep = encodeURIComponent(this.threadEpoch);
+      path += '&epoch=' + ep + '&thread_epoch=' + ep;
     }
     const source = this.eventSourceFactory(threadApiUrl(ctx.threadKey, path));
     this.source = source;
@@ -305,7 +317,17 @@ export class ThreadSession {
       if (!shouldAcceptSseSeq(this.lastSeq, ev.seq)) {
         return;
       }
-      this.lastSeq = Number(ev.seq);
+      const seq = Number(ev.seq);
+      this.lastSeq = seq;
+      this.sseSeq = Math.max(this.sseSeq, seq);
+      if (this._syncSnapshot) {
+        const next = appendLiveEventToSnapshot(this._syncSnapshot, ev);
+        if (next !== this._syncSnapshot) {
+          next.threadKey = ctx.threadKey;
+          this._syncSnapshot = next;
+          this.cache?.putMemory(ctx.threadKey, next);
+        }
+      }
       ctx.handlers.onEvent(ev);
     };
     source.onerror = () => {
@@ -318,6 +340,12 @@ export class ThreadSession {
       }
       if (!wasCurrent || !this.isCurrent(ctx)) {
         return;
+      }
+      // Revalidate the per-thread cursor before replaying SSE: if the card was
+      // purged/rewound while disconnected, /history/sync resets the snapshot and
+      // reconnects at the new watermark instead of silently missing new events.
+      if (this._syncSnapshot?.threadEpoch) {
+        void this.syncHistory(ctx, this._syncSnapshot, true);
       }
       this.scheduleReconnect(ctx);
     };

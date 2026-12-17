@@ -497,6 +497,10 @@ export class PromptNavigator {
   }
 
   scrollToEntry(entry, kind, index, onPlaced = null) {
+    if (entry?.view?.deferRender) {
+      entry.view.flushDeferredBody?.();
+      if (entry.view.root?.style) entry.view.root.style.containIntrinsicSize = '';
+    }
     const el = entry.flashEl;
     const scroller = this.feed?.scroller;
     const block = entry.input.isDispatch ? 'center' : 'start';

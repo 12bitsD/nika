@@ -635,6 +635,10 @@ export class SmartScrollController {
   }
 
   preserveAnchor(fn) {
+    if (this._preservingAnchor) {
+      fn();
+      return;
+    }
     if (this.pinned) {
       fn();
       if (!this._inFrame) {
@@ -650,9 +654,11 @@ export class SmartScrollController {
       return;
     }
     const snap = this.captureAnchor();
+    this._preservingAnchor = true;
     try {
       fn();
     } finally {
+      this._preservingAnchor = false;
       this.restoreAnchor(snap, { settle: false });
     }
   }

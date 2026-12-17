@@ -413,6 +413,7 @@ export class FeedView {
     this.awaitingResume.clear();
     this.pendingResumeIds.clear();
     this.retiredQueueTasks.clear();
+    this._liveTail = [];
     this.filterDirty = false;
     this.activeSig = '';
     this.activeSpec = '';
@@ -765,6 +766,7 @@ export class FeedView {
     if (!this.replaying) {
       if (!this._finishingHistory) {
         this.hooks.onPromptIndex?.();
+        this._setupDeferredHydration();
       }
       this.hooks.onFilterChanged?.();
     }
@@ -947,13 +949,17 @@ export class FeedView {
       : null;
     try {
       this.loadTurns(turns);
+      const heightByTaskId = meta?.heightByTaskId || {};
       if (deferIds) {
         for (const id of deferIds) {
           const view = this.turns.get(id);
           if (view && !view.terminal) {
             view.deferRender = true;
+            const knownH = Number(heightByTaskId[id] || this._heightCache?.get(id) || 0);
+            const estH = knownH > 40 ? Math.round(knownH) : DEFERRED_TURN_HEIGHT_PX;
+            view._estimatedHeight = estH;
             if (view.root?.style) {
-              view.root.style.containIntrinsicSize = 'auto ' + String(DEFERRED_TURN_HEIGHT_PX) + 'px';
+              view.root.style.containIntrinsicSize = 'auto ' + String(estH) + 'px';
             }
           }
         }
@@ -1093,27 +1099,16 @@ export class FeedView {
     if (!view || !view.deferRender) {
       return;
     }
-    let feedRect = null;
-    let beforeRect = null;
-    if (
-      this.domReady &&
-      !this.scroller?.pinned &&
-      typeof view.root?.getBoundingClientRect === 'function' &&
-      typeof this.feedEl?.getBoundingClientRect === 'function'
-    ) {
-      feedRect = this.feedEl.getBoundingClientRect();
-      beforeRect = view.root.getBoundingClientRect();
-    }
-    view.flushDeferredBody();
-    if (view.root?.style) {
-      view.root.style.containIntrinsicSize = '';
-    }
-    if (beforeRect && feedRect && beforeRect.bottom < feedRect.top) {
-      const afterRect = view.root.getBoundingClientRect();
-      const dh = (afterRect.height || 0) - (beforeRect.height || 0);
-      if (dh) {
-        this.scroller?.compensateDelta?.(dh);
+    const run = () => {
+      view.flushDeferredBody();
+      if (view.root?.style) {
+        view.root.style.containIntrinsicSize = '';
       }
+    };
+    if (this.domReady && this.scroller?.preserveAnchor) {
+      this.scroller.preserveAnchor(run);
+    } else {
+      run();
     }
   }
 
@@ -1123,50 +1118,112 @@ export class FeedView {
       return;
     }
     this._teardownHydration();
-    this._hydrateQueue = pending.slice().reverse();
     this._turnObserver = new globalThis.IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
+          // While pinned to the live bottom, never hydrate turns above the
+          // viewport behind the user's back (avoids Long Tasks on old turns).
+          const rect = entry.boundingClientRect;
+          if (
+            this.scroller?.pinned &&
+            rect &&
+            Number.isFinite(rect.bottom) &&
+            rect.bottom < 0
+          ) {
+            continue;
+          }
           const el = entry.target;
           this._turnObserver?.unobserve(el);
-          const view = [...new Set(this.turns.values())].find((v) => v.root === el);
+          const view = this.turns.get(el?.dataset?.taskId || '');
           if (view) this._hydrateTurn(view);
         }
       },
-      { root: this.feedEl, rootMargin: '900px 0px 900px 0px' },
+      { root: this.feedEl, rootMargin: '600px 0px 600px 0px' },
     );
     for (const view of pending) {
       if (view.root) this._turnObserver.observe(view.root);
     }
-    const win = this.doc?.defaultView || globalThis;
-    const schedule = win.requestIdleCallback
-      ? (fn) => win.requestIdleCallback(fn, { timeout: 400 })
-      : (fn) => (win.setTimeout || globalThis.setTimeout)(fn, 80);
-    const pump = () => {
-      this._hydrateIdleId = null;
-      const batch = (this._hydrateQueue || []).splice(0, 4);
-      for (const view of batch) {
-        if (!view.deferRender) continue;
-        this._turnObserver?.unobserve(view.root);
-        this._hydrateTurn(view);
-      }
-      if (this._hydrateQueue?.length) {
-        this._hydrateIdleId = schedule(pump);
-    this._hydrateIdleId?.unref?.();
-      } else if (this._turnObserver) {
-        this._turnObserver.disconnect();
-        this._turnObserver = null;
-      }
-    };
-    this._hydrateIdleId = schedule(pump);
   }
 
-  applySyncDelta(data, { baseSeq = 0, appliedFloor = 0 } = {}) {
+  captureSnapshotMeta() {
+    const heightByTaskId = {};
+    for (const view of new Set(this.turns.values())) {
+      if (!view?.placed || view.deferRender) continue;
+      const h = Number(view.root?.offsetHeight)
+        || (typeof view.root?.getBoundingClientRect === 'function'
+          ? Number(view.root.getBoundingClientRect()?.height) || 0
+          : 0);
+      if (h > 40) heightByTaskId[view.key] = Math.round(h);
+    }
+    const mode = this.scroller?.pinned ? 'PINNED' : 'READING';
+    let taskId = '';
+    let offsetWithinTurn = 0;
+    if (mode === 'READING' && typeof this.feedEl?.getBoundingClientRect === 'function') {
+      const feedTop = this.feedEl.getBoundingClientRect().top;
+      for (const view of new Set(this.turns.values())) {
+        if (!view?.placed || view.root?.classList?.contains('hidden')) continue;
+        if (typeof view.root?.getBoundingClientRect !== 'function') continue;
+        const r = view.root.getBoundingClientRect();
+        if (r.bottom > feedTop + 8) {
+          taskId = view.key;
+          offsetWithinTurn = Math.max(0, feedTop - r.top);
+          break;
+        }
+      }
+    }
+    return {
+      heightByTaskId,
+      scrollAnchor: { taskId, offsetWithinTurn, mode },
+    };
+  }
+
+  restoreSnapshotScroll(data, savedTop = 0) {
+    const anchor = data?.scrollAnchor;
+    if (anchor?.mode === 'READING' && anchor.taskId) {
+      const view = this.turns.get(anchor.taskId);
+      if (view?.placed) {
+        if (view.deferRender) {
+          view.flushDeferredBody();
+          if (view.root?.style) view.root.style.containIntrinsicSize = '';
+        }
+        const rootTop = typeof view.root?.getBoundingClientRect === 'function'
+          && typeof this.feedEl?.getBoundingClientRect === 'function'
+          ? view.root.getBoundingClientRect().top - this.feedEl.getBoundingClientRect().top + this.feedEl.scrollTop
+          : Number(view.root?.offsetTop) || 0;
+        this.scroller?.restore?.(Math.max(0, rootTop + (Number(anchor.offsetWithinTurn) || 0)));
+        return;
+      }
+    }
+    this.restoreViewScroll();
+  }
+
+  _appliedDeltaPrefix(tid, baseSeq, uptoSeq, step) {
+    let out = '';
+    for (const ev of this._liveTail || []) {
+      if (
+        ev.task_id === tid &&
+        ev.kind === 'text_delta' &&
+        Number(ev.seq) > baseSeq &&
+        Number(ev.seq) <= uptoSeq &&
+        (!step || !Number(ev.payload?.step) || Number(ev.payload.step) === step)
+      ) {
+        out += String(ev.payload?.delta || '');
+      }
+    }
+    return out;
+  }
+
+  applySyncDelta(data, { baseSeq = 0, appliedFloor = 0, sseFloorAtStart = 0 } = {}) {
     const replace = data?.replace_events && typeof data.replace_events === 'object'
       ? data.replace_events
       : {};
     const replacedIds = new Set(Object.keys(replace));
+    const latestSeq = Number(data?.latest_seq) || 0;
+    const liveSeq = new Map();
+    for (const [tid, v] of this.turns) {
+      liveSeq.set(tid, Number(v?.lastSeq) || 0);
+    }
     for (const tid of data?.deleted_task_ids || []) {
       const view = this.turns.get(String(tid));
       if (view) {
@@ -1181,25 +1238,118 @@ export class FeedView {
     }
     for (const turn of data?.turns || []) {
       if (!turn?.task_id) continue;
-      this.loadHistoryTurn(turn);
-    }
-    for (const tid of replacedIds) {
-      const view = this.turns.get(tid);
-      if (!view) continue;
-      view._rawText = '';
-      view._finalText = '';
-      view._segments = [];
-      view._pendingBodyRender = null;
-      view.deferRender = false;
-      for (const ev of replace[tid] || []) {
-        this.applyEvent(ev);
+      const view = this.loadHistoryTurn(turn);
+      if (!view) {
+        const stale = this.turns.get(turn.task_id);
+        if (stale) {
+          this.turns.delete(turn.task_id);
+          stale.root?.remove?.();
+          stale.dispose?.();
+        }
+        this.retiredQueueTasks.add(turn.task_id);
+        continue;
+      }
+      if (!view.placed) {
+        this.placeTurn(view, Number.POSITIVE_INFINITY);
+      }
+      const tid = turn.task_id;
+      if (ACTIVE_STATUSES.has(turn.status) && (liveSeq.get(tid) || 0) <= latestSeq) {
+        this.activeTasks.add(tid);
+        const curPhase = this.taskProgress.get(tid)?.phase;
+        if (!WAITING_PHASES.has(curPhase) && curPhase !== 'streaming') {
+          this.advancePhase(tid, turn.status === 'queued' ? 'queued' : 'running', {
+            specialist: turn.specialist,
+            queuePosition: Number(turn.queue_position) || 0,
+          });
+        }
       }
     }
+
+    const liveHooks = this.hooks;
+    const nil = () => {};
+    const prevReplaying = this.replaying;
+    const prevSilentSync = this._silentSyncReplay;
+    this.replaying = true;
+    this._silentSyncReplay = true;
+    this.hooks = {
+      ...liveHooks,
+      onSettled: nil,
+      onTurnSettled: nil,
+      onUserPrompt: nil,
+      onRunning: nil,
+    };
+    try {
+      for (const tid of replacedIds) {
+        const view = this.turns.get(tid);
+        if (!view) continue;
+        const vLive = liveSeq.get(tid) || 0;
+        const hasNewerLive = vLive > latestSeq;
+        let tail = [];
+        let savedProg = null;
+        let savedActive = false;
+        if (hasNewerLive) {
+          tail = (this._liveTail || []).filter(
+            (ev) => ev.task_id === tid && Number(ev.seq) > latestSeq,
+          );
+          if (!tail.length) {
+            // Never discard live DOM we cannot replay; snapshot prefix still updates.
+            continue;
+          }
+          savedProg = this.taskProgress.get(tid) ? { ...this.taskProgress.get(tid) } : null;
+          savedActive = this.activeTasks.has(tid);
+        }
+        view.resetForReplay?.();
+        for (const ev of replace[tid] || []) {
+          this.applyEvent(ev);
+        }
+        view.lastSeq = Math.max(Number(view.lastSeq) || 0, latestSeq);
+        if (hasNewerLive) {
+          const tailContinuesRun = tail.some(
+            (ev) =>
+              ev.kind === 'text_delta' ||
+              ev.kind === 'step' ||
+              (ev.kind === 'state_sync' && (ev.payload?.state === 'running' || ev.payload?.state === 'queued')),
+          );
+          if (tailContinuesRun) {
+            view.reopenForRun?.();
+            this.reopenTurnForRun(tid);
+          }
+          for (const ev of tail) {
+            this.applyEvent(ev);
+          }
+          if (!view.terminal) {
+            if (savedActive) this.activeTasks.add(tid);
+            if (savedProg && (savedProg.phase === 'streaming' || WAITING_PHASES.has(savedProg.phase))) {
+              this.taskProgress.set(tid, savedProg);
+            }
+          }
+        }
+      }
+    } finally {
+      this.replaying = prevReplaying;
+      this._silentSyncReplay = prevSilentSync;
+      this.hooks = liveHooks;
+    }
+
+    const floor = Math.max(Number(appliedFloor) || 0, Number(sseFloorAtStart) || 0);
     for (const ev of data?.events || []) {
-      if (replacedIds.has(ev.task_id)) continue;
-      if ((Number(ev.seq) || 0) <= baseSeq) continue;
-      if (appliedFloor > (Number(data?.latest_seq) || 0) && (Number(ev.seq) || 0) <= appliedFloor) {
-        continue;
+      if (!ev || replacedIds.has(ev.task_id)) continue;
+      const seq = Number(ev.seq) || 0;
+      if (seq <= baseSeq) continue;
+      if (seq <= floor) continue;
+      const vLive = liveSeq.get(ev.task_id) || 0;
+      if (vLive >= seq && vLive > 0) continue;
+      if (ev.kind === 'text_delta' && vLive > baseSeq && vLive < seq) {
+        const step = Number(ev.payload?.step) || 0;
+        const prefix = this._appliedDeltaPrefix(ev.task_id, baseSeq, vLive, step);
+        const chunk = String(ev.payload?.delta || '');
+        if (prefix && chunk.startsWith(prefix)) {
+          const rest = chunk.slice(prefix.length);
+          if (!rest) continue;
+          this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
+          continue;
+        }
+        if (prefix) continue;
       }
       this.applyEvent(ev);
     }
@@ -1531,8 +1681,12 @@ export class FeedView {
   }
 
   appendSystem(text, sessionId, specialist = '', seq = 0) {
+    const nseq = Number(seq) || 0;
+    if (nseq > 0 && this.sysLines.some((el) => el._seq === nseq)) {
+      return;
+    }
     const el = this.doc.createElement('div');
-    el._seq = Number(seq) || 0;
+    el._seq = nseq;
     el.className = 'sys-line';
     el.dataset.sessionId = sessionId || '';
     el.dataset.specialist =
@@ -1586,6 +1740,13 @@ export class FeedView {
   }
 
   applyEvent(ev) {
+    if (!this.replaying && Number(ev?.seq) > 0) {
+      if (!this._liveTail) this._liveTail = [];
+      this._liveTail.push(ev);
+      if (this._liveTail.length > 800) {
+        this._liveTail.splice(0, this._liveTail.length - 800);
+      }
+    }
     const ctx = ev.payload?.context;
     if (ctx && !this.replaying && this.hooks.onContext) {
       const isSync = ev.kind === 'state_sync';
@@ -2635,7 +2796,10 @@ export class FeedView {
     if (this.handleSteerSync(ev, p, id, sessionId)) {
       return;
     }
-    if (p.state !== 'switched' && !(this.replaying && p.transient)) {
+    const skipBanner =
+      (this.replaying && p.transient) ||
+      (this._silentSyncReplay && (p.state === 'queued' || p.state === 'running'));
+    if (p.state !== 'switched' && !skipBanner) {
       this.appendSystem(
         syncNoteText(p), sessionId, this.syncOwnerFor(ev, p), ev.seq,
       );

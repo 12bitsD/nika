@@ -860,6 +860,49 @@ export class TurnView {
     this.renderBody(opts);
   }
 
+  resetForReplay() {
+    this.stopWaiting();
+    this._rawText = '';
+    this._finalText = '';
+    this._segments = [];
+    this._lastStep = 0;
+    this._pendingBodyRender = null;
+    this.deferRender = false;
+    this.terminal = false;
+    this.finalized = false;
+    this.streaming = false;
+    this.isBlocked = false;
+    this._longCollapsed = null;
+    if (this.body) {
+      this.body.remove();
+      this.body = null;
+    }
+    if (this.longToggle) {
+      this.longToggle.remove();
+      this.longToggle = null;
+    }
+    this.md = null;
+    this.head = null;
+    if (this.slot?.querySelectorAll) {
+      for (const el of [...this.slot.querySelectorAll('.err-box, .agent-body, .long-reply-toggle')]) {
+        el.remove();
+      }
+    }
+    if (this.steps) {
+      const prevSteps = this.steps;
+      const anchorHook = prevSteps.onPreserveAnchor;
+      prevSteps.box?.remove();
+      this.steps = new TurnSteps(this.doc);
+      this.steps.onPreserveAnchor = anchorHook;
+      if (this.slot) {
+        const first = this.slot.firstChild;
+        if (first) this.slot.insertBefore(this.steps.box, first);
+        else this.slot.appendChild(this.steps.box);
+      }
+    }
+    this.syncLiveFlag();
+  }
+
   finalizeStreaming() {
     if (!this.composeText() && !this.body) {
       return;
