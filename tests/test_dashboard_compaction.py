@@ -1406,4 +1406,41 @@ def test_compaction_stale_preresponse_does_not_revert_archived_state() -> None:
         "process.stdout.write(JSON.stringify({ before, after: dash.compactions.recent[0].archived, applied: dash.compactionsAppliedSeq }));",
     ]
     out = _run_node("\n".join(js_lines) + "\n")
-    assert out == {"before": True, "after": True, "applied": 5}
+    assert out == {"before": True, "after": True, "applied": 6}
+
+
+def test_compaction_archive_invalidates_last_inflight_request_seq() -> None:
+    js_lines = [
+        f"import {{ DashboardController }} from '{_STATIC}dashboard.js';",
+        "const rec = { session_id: 'sess_a', seq: 7, occurred_at: '2026-01-01T00:00:00Z', specialist: 'coder', trigger: 'auto', pre_tokens: 1000, post_tokens: 100, compression_ratio: 0.9, duration_ms: 100, ledger_item_count: 1, summary_preview: 'x', archived: false };",
+        "let slowResolve = null;",
+        "let slowStarted = false;",
+        "const dash = new DashboardController(fakeDoc, {",
+        "  isMobile: () => false,",
+        "  api: (url) => {",
+        "    if (url.includes('/archive')) return Promise.resolve({ ok: true, status: 200, json: async () => ({ ok: true }) });",
+        "    if (!slowStarted) {",
+        "      slowStarted = true;",
+        "      return new Promise((resolve) => { slowResolve = resolve; });",
+        "    }",
+        "    return Promise.resolve({ ok: true, status: 200, json: async () => ({ kpi: { archived_cases: 1 }, recent: [{ ...rec, archived: true }] }) });",
+        "  },",
+        "});",
+        "dash.data = { overview: {} };",
+        "dash.opened = true;",
+        "dash.tab = 'compactions';",
+        "// Pre-archive request (reqSeq=1) is in flight.",
+        "const slowP = dash.ensureCompactionsLoaded({ force: true });",
+        "// Archive POST happens while reqSeq=1 is still pending.",
+        "const form = dash.el('div', 'dash-comp-archive-form');",
+        "const input = dash.el('input', 'input dash-comp-note-input');",
+        "form.appendChild(input);",
+        "await dash.submitCompactionArchive(rec, input, { textContent: '' }, () => {});",
+        "// Pending reload queued by the slow request fires; resolve the stale reqSeq=1 response now.",
+        "slowResolve({ ok: true, status: 200, json: async () => ({ kpi: { archived_cases: 0 }, recent: [{ ...rec, archived: false }] }) });",
+        "await slowP;",
+        "await new Promise((r) => setTimeout(r, 30));",
+        "process.stdout.write(JSON.stringify({ archived: dash.compactions.recent[0].archived, applied: dash.compactionsAppliedSeq }));",
+    ]
+    out = _run_node("\n".join(js_lines) + "\n")
+    assert out["archived"] is True

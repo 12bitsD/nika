@@ -3244,7 +3244,7 @@ export class DashboardController {
       if (!data || !data.ok) {
         throw new Error('archive failed');
       }
-      this.compactionsAppliedSeq = this.compactionsReqSeq || 0;
+      this.compactionsAppliedSeq = (this.compactionsReqSeq || 0) + 1;
       const requestedDays = this.days;
       const [compRes, casesRes] = await Promise.all([
         this.hooks.api(`/api/dashboard/compactions?days=${requestedDays}`).catch(() => null),
