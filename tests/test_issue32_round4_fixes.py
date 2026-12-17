@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -76,7 +77,7 @@ def _reopen_stack(db_path: Path, tmp_path: Path, provider: Any):
     runtime.worktree_manager = wt_manager
     runtime.device_link = runner
     deps = make_scheduler_deps(
-        type("S", (), {"ledger": ledger, "store": store})(),  # type: ignore[arg-type]
+        type("S", (), {"ledger": ledger, "store": store})(),
         provider,
         runtime,
         packs=_packs(("probe_env",)),
@@ -85,7 +86,7 @@ def _reopen_stack(db_path: Path, tmp_path: Path, provider: Any):
     deps.memory_dir = tmp_path / "memory"
     sched = NikaScheduler(deps)
 
-    async def _probe_env(args: dict[str, Any], ctx: ToolContext) -> Any:
+    async def _probe_env(args: Mapping[str, Any], ctx: ToolContext) -> Any:
         del args
         await runtime.execute(
             ToolCall("inner_pwd", "bash", json.dumps({"command": "pwd"})),
@@ -201,7 +202,7 @@ async def test_r4_waiting_approval_route_survives_full_restart(
             probed.set()
         return await orig_exec(call, arguments, **kw)
 
-    sched2._deps.runtime.execute = _spy_exec  # type: ignore[method-assign]
+    sched2._deps.runtime.execute = _spy_exec
     try:
         await sched2.recover()
         decided = await sched2.apply_control(
@@ -432,14 +433,14 @@ async def test_r4_superseded_decision_and_archive_clear_runtime_routes(
             await asyncio.sleep(0.005)
         assert r1.task_id in rt1._task_routes
 
-        sched1._deps.provider = _HoldP()  # type: ignore[attr-defined]
+        sched1._deps.provider = _HoldP()
         r2 = await sched1._ingest(
             _env("e2", tk, "replace approval", workspace="alpha", device="node1"),
             grant_scope=None,
         )
         assert r1.task_id not in rt1._task_routes
         for _ in range(200):
-            if sched1._deps.provider.calls > 0:  # type: ignore[attr-defined]
+            if sched1._deps.provider.calls > 0:
                 break
             await asyncio.sleep(0.005)
         assert r2.task_id in rt1._task_routes

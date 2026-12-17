@@ -609,7 +609,8 @@ async def test_t4b_flush_cancel_drainer_zero_unfinished_and_no_deadlock(
             ) -> bool:
                 if batch:
                     parked.set()
-                return await real_collect(batch, last_delta_at)
+                result: bool = await real_collect(batch, last_delta_at)
+                return result
 
             def _spy_signal_close() -> None:
                 close_started.set()
