@@ -335,12 +335,71 @@ function mathInlineTokenizer(src, tokens) {
 
 function renderMathPlaceholder(token) {
   const mode = token.display ? 'block' : 'inline';
-  return '<span data-md-math="' + mode + '">' + escapeHtml(token.raw) + '</span>';
+  // Marked's space tokenizer appends the newline that separated a block token
+  // from the following text onto the previous token's raw (`$$...$$\n`), so
+  // trim before emitting: the placeholder text must end on the closer.
+  const raw = String(token.raw ?? '').trim();
+  return '<span data-md-math="' + mode + '">' + escapeHtml(raw) + '</span>';
+}
+
+// Full-width/CJK punctuation counts as CommonMark punctuation, so a bold run
+// preceded by `）` and followed by `的` (e.g. `**最多走 k 条边（k 跳）**的最短代价`)
+// is not right-flanking and stays literal. The emStrongMask copy only drives
+// delimiter-run flanking — offsets stay 1:1 and token text is read from the
+// original source — so punctuation touching a `*` or `~~` run is swapped for a
+// neutral letter there. `_` keeps CommonMark's intraword rule, a lone `~` is
+// not a strikethrough delimiter, and ASCII punctuation is left untouched.
+const CJK_PUNCT = '（）【】〔〕「」『』《》〈〉，。、；：！？…—～·“”‘’＂＇｜／＼＿＆＃＠％＋－＝＜＞＊＾｀｛｝';
+const CJK_PUNCT_SET = new Set(CJK_PUNCT);
+const CJK_PUNCT_NEAR_DELIM_RE = new RegExp(
+  '(?:\\*|~~)[' + CJK_PUNCT + ']|[' + CJK_PUNCT + '](?:\\*|~~)',
+);
+
+// `*` and `~~` runs are the only delimiters whose neighbours get neutralised;
+// `step` walks away from the punctuation to collect the touching run.
+function hasCjkMaskableRun(text, from, step) {
+  let ch = '';
+  let count = 0;
+  for (let i = from; i >= 0 && i < text.length; i += step) {
+    const c = text[i];
+    if (c !== '*' && c !== '~') {
+      break;
+    }
+    if (ch && ch !== c) {
+      break;
+    }
+    ch = c;
+    count += 1;
+  }
+  return ch === '*' ? count > 0 : ch === '~' && count >= 2;
+}
+
+function maskCjkPunctNearDelims(text) {
+  if (!CJK_PUNCT_NEAR_DELIM_RE.test(text)) {
+    return text;
+  }
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (
+      CJK_PUNCT_SET.has(ch) &&
+      (hasCjkMaskableRun(text, i - 1, -1) || hasCjkMaskableRun(text, i + 1, 1))
+    ) {
+      out += 'a';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 // Mask math spans (preserving offsets and newlines) so GFM emphasis/strike
 // delimiters like '*' or '_' inside $a*b$ never pair with prose outside math.
 function maskMathForEmphasis(text) {
+  return maskCjkPunctNearDelims(maskMathSpans(text));
+}
+
+function maskMathSpans(text) {
   if (!text.includes('$') && !text.includes('\\')) {
     return text;
   }
@@ -423,7 +482,9 @@ class MathLexer extends Lexer {
     const needsMask = Boolean(
       mask &&
       (src.includes('*') || src.includes('_') || src.includes('~')) &&
-      (lastDollar !== -1 || src.includes('\\')),
+      (lastDollar !== -1 ||
+        src.includes('\\') ||
+        CJK_PUNCT_NEAR_DELIM_RE.test(src)),
     );
     if (hooks && mask && !needsMask) {
       hooks.emStrongMask = undefined;
@@ -719,7 +780,7 @@ export function hydrateMathElements(root, { doc, katex } = {}) {
   ensureKatexCss(d);
   for (const el of nodes) {
     const display = el.getAttribute('data-md-math') === 'block';
-    const raw = String(el.textContent ?? '');
+    const raw = String(el.textContent ?? '').trim();
     const tex = unwrapMathRaw(raw, display);
     if (tex === null) {
       el.removeAttribute?.('data-md-math');
