@@ -705,3 +705,56 @@ def test_fp4_sync_delta_keeps_persisted_etag_for_warm_reload() -> None:
     assert out["rowEtag"] == "etag-9", out
     assert out["memEtag"] == "etag-9", out
     assert out["hint"] == "etag-9", out
+
+
+def test_fp5_snapshot_scroll_anchor_round_trips_signed_offset() -> None:
+    """CI regression (issue31 CDP P21): the snapshot anchor clamped its offset
+    to >= 0, so a reader sitting slightly above a turn came back snapped to the
+    viewport top. captureSnapshotMeta must keep the signed offset and
+    restoreSnapshotScroll must reproduce the exact scrollTop."""
+    out = _run_node(
+        f"import {{ FeedView }} from '{_STATIC}turns.js';\n"
+        "const feed = makeFeedView(FeedView);\n"
+        "const turns = [];\n"
+        "const events = [];\n"
+        "for (let i = 0; i < 4; i += 1) {\n"
+        "  turns.push({ task_id: 't' + i, kind: 'ingress', specialist: 'main', status: 'done', prompt: 'q' + i, first_seq: i * 10 + 1, last_seq: i * 10 + 9 });\n"
+        "  events.push({ seq: i * 10 + 9, task_id: 't' + i, kind: 'final', payload: { text: 'body-' + i } });\n"
+        "}\n"
+        "feed.applyHistory(turns, events, { oldest_ordinal: 0 });\n"
+        "const FEED_TOP = 100;\n"
+        "// Content offsets of the turns inside the scroll area.\n"
+        "const CONTENT = [0, 300, 610, 910];\n"
+        "let scrollTop = 600;\n"
+        "feed.feedEl.getBoundingClientRect = () => ({ top: FEED_TOP, bottom: FEED_TOP + 600 });\n"
+        "Object.defineProperty(feed.feedEl, 'scrollTop', {\n"
+        "  get: () => scrollTop,\n"
+        "  set: (v) => { scrollTop = Number(v) || 0; },\n"
+        "});\n"
+        "turns.forEach((turn, idx) => {\n"
+        "  const view = feed.turns.get(turn.task_id);\n"
+        "  view.root.getBoundingClientRect = () => ({\n"
+        "    top: FEED_TOP + CONTENT[idx] - scrollTop,\n"
+        "    bottom: FEED_TOP + CONTENT[idx] + 300 - scrollTop,\n"
+        "    height: 300,\n"
+        "  });\n"
+        "});\n"
+        "// Reader scrolled 10px above t2: its top sits 10px below the viewport top.\n"
+        "const before = scrollTop;\n"
+        "feed.scroller = { pinned: false, restore() {} };\n"
+        "const meta = feed.captureSnapshotMeta();\n"
+        "// Fresh render of the saved snapshot: scroll resets to the top first.\n"
+        "scrollTop = 0;\n"
+        "let restored = -1;\n"
+        "feed.scroller = { pinned: false, restore(top) { restored = top; } };\n"
+        "feed.restoreSnapshotScroll({ scrollAnchor: meta.scrollAnchor }, before);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  before,\n"
+        "  anchor: meta.scrollAnchor,\n"
+        "  restored,\n"
+        "}));"
+    )
+    assert out["before"] == 600, out
+    assert out["anchor"]["taskId"] == "t2", out
+    assert out["anchor"]["offsetWithinTurn"] == -10, out
+    assert out["restored"] == 600, out

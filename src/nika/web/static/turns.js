@@ -1820,7 +1820,11 @@ export class FeedView {
         const r = view.root.getBoundingClientRect();
         if (r.bottom > feedTop + 8) {
           taskId = view.key;
-          offsetWithinTurn = Math.max(0, feedTop - r.top);
+          // Signed on purpose: when the reader sits slightly above the turn
+          // (r.top > feedTop) the negative offset carries the scrollTop so
+          // restoreSnapshotScroll reproduces it exactly instead of snapping
+          // the turn to the viewport top.
+          offsetWithinTurn = feedTop - r.top;
           break;
         }
       }
