@@ -551,6 +551,54 @@ def test_chat_math_renders_boss_sentence_and_all_four_delimiters() -> None:
     assert all(m["cls"] == "md-math md-math-display" for m in block_modes)
 
 
+def test_chat_math_block_adjacent_to_text_without_blank_line_hydrates() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        f"import {{ hydrateMathElements }} from '{_STATIC}math_render.js';\n"
+        f"import katex from '{_STATIC}vendor/katex.mjs';\n"
+        "const md = [\n"
+        "  '### 标题',\n"
+        "  '$$D_x(y) = f(x, y)$$',\n"
+        "  '读法：紧接正文，中间没有空行。',\n"
+        "  '',\n"
+        "  '$$\\na = 1\\nb = 2\\n$$',\n"
+        "  '多行公式后面也紧跟正文。',\n"
+        "].join('\\n');\n"
+        "const html = renderMarkdown(md);\n"
+        "const host = fakeDoc.createElement('div');\n"
+        "const spanMatches = [...html.matchAll(/<span data-md-math=\"(inline|block)\">([\\s\\S]*?)<\\/span>/g)];\n"
+        "for (const m of spanMatches) {\n"
+        "  const el = fakeDoc.createElement('span');\n"
+        "  el.setAttribute('data-md-math', m[1]);\n"
+        "  el.textContent = m[2].replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>');\n"
+        "  host.appendChild(el);\n"
+        "}\n"
+        "const hydrated = hydrateMathElements(host, { katex, doc: fakeDoc });\n"
+        "const modes = [];\n"
+        "const walk = (e) => {\n"
+        "  if (String(e.className || '').includes('md-math')) {\n"
+        "    modes.push({ cls: e.className, display: (e.innerHTML || '').includes('katex-display') });\n"
+        "  }\n"
+        "  (e.children || []).forEach(walk);\n"
+        "};\n"
+        "walk(host);\n"
+        "process.stdout.write(JSON.stringify({\n"
+        "  html,\n"
+        "  hydrated,\n"
+        "  texts: spanMatches.map((m) => m[2]),\n"
+        "  modes,\n"
+        "  leftover: host.textContent,\n"
+        "}));"
+    )
+    assert len(out["texts"]) == 2, out["html"]
+    assert out["texts"] == ["$$D_x(y) = f(x, y)$$", "$$\na = 1\nb = 2\n$$"], out["texts"]
+    assert out["hydrated"] is True
+    assert len(out["modes"]) == 2, out["modes"]
+    assert all(m["cls"] == "md-math md-math-display" for m in out["modes"])
+    assert all(m["display"] is True for m in out["modes"])
+    assert "$$" not in out["leftover"]
+
+
 def test_chat_math_ignores_currency_code_and_escaped_dollars() -> None:
     out = _run_node(
         f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
@@ -577,6 +625,44 @@ def test_chat_math_ignores_currency_code_and_escaped_dollars() -> None:
     assert "<code>$x$</code>" in out["html"]
     assert "<code>`$$y$$`</code>" in out["html"]
     assert "indented $code$ block" in out["html"]
+
+
+def test_markdown_cjk_punctuation_does_not_block_emphasis_pairing() -> None:
+    out = _run_node(
+        f"import {{ renderMarkdown }} from '{_STATIC}markdown.js';\n"
+        "const samples = {\n"
+        "  boss: '设 `D^(k)(u, y)` = 从节点 u 到 y、**最多走 k 条边（k 跳）**的最短代价。',\n"
+        "  wrap: '中文**粗体（x）**中文',\n"
+        "  tail: 'a、**bold（x）**b',\n"
+        "  strike: '中文~~删除（x）~~中文',\n"
+        "  math: '公式 $a*b*c$ 与**加粗（x）**并存',\n"
+        "  ascii: 'a**bold(x)**b',\n"
+        "  emTail: '_注意（重要）_。',\n"
+        "  emComma: '中文、_斜体_，后文',\n"
+        "  emParen: '（_斜体_）',\n"
+        "  tildeRange: '3~5（约）~10',\n"
+        "};\n"
+        "const html = {};\n"
+        "for (const [k, v] of Object.entries(samples)) html[k] = renderMarkdown(v);\n"
+        "process.stdout.write(JSON.stringify(html));"
+    )
+    assert "<strong>最多走 k 条边（k 跳）</strong>" in out["boss"], out["boss"]
+    assert "**" not in out["boss"], out["boss"]
+    assert "从节点 u 到 y、" in out["boss"], out["boss"]
+    assert out["wrap"].strip() == "<p>中文<strong>粗体（x）</strong>中文</p>"
+    assert out["tail"].strip() == "<p>a、<strong>bold（x）</strong>b</p>"
+    assert "<del>删除（x）</del>" in out["strike"], out["strike"]
+    assert '<span data-md-math="inline">$a*b*c$</span>' in out["math"], out["math"]
+    assert "<strong>加粗（x）</strong>" in out["math"], out["math"]
+    # ASCII punctuation keeps plain CommonMark flanking: `)` before `**` still blocks.
+    assert out["ascii"].strip() == "<p>a**bold(x)**b</p>"
+    # `_` keeps its intraword rule and a lone `~` is not a strikethrough delimiter,
+    # so CJK punctuation next to them must not be masked.
+    assert out["emTail"].strip() == "<p><em>注意（重要）</em>。</p>"
+    assert out["emComma"].strip() == "<p>中文、<em>斜体</em>，后文</p>"
+    assert out["emParen"].strip() == "<p>（<em>斜体</em>）</p>"
+    assert "<del>" not in out["tildeRange"], out["tildeRange"]
+    assert "3~5（约）~10" in out["tildeRange"], out["tildeRange"]
 
 
 def test_chat_math_blocks_xss_and_degrades_syntax_errors() -> None:
