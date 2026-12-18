@@ -35,6 +35,7 @@ import {
   buildSlashDefinitions,
 } from './palette_items.js';
 import { ThreadSession } from './session.js';
+import { SessionSnapshotCache } from './session_cache.js';
 import {
   SidebarView,
   ThreadListModel,
@@ -94,6 +95,10 @@ class NikaApp {
     this.session = new ThreadSession({
       fetchImpl: this.api,
       eventSourceFactory: (url) => new EventSource(url),
+      // Flat per-thread snapshots (memory LRU + IndexedDB) are what make the
+      // first-frame render + /history/sync delta path reachable in production;
+      // HistoryCache keeps its etag/earlier-page role for the unit paths.
+      cache: new SessionSnapshotCache(),
     });
     this.feed = new FeedView(doc, byId(doc, 'feed'), {
       onUserPrompt: (text) => {

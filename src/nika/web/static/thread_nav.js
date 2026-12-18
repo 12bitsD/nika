@@ -24,6 +24,7 @@ export class ThreadNavigator {
     this.curThread = initialThread;
     this.deps = deps;
     this.refreshSeq = 0;
+    this.reqGen = 0;
     this.paletteSeq = 0;
     this.paletteRows = [];
     this.paletteQuery = '';
@@ -358,7 +359,7 @@ export class ThreadNavigator {
     this.scheduleActivityRefreshSoon();
   }
 
-  async refreshAgents(tk, baseLifecycleSeq) {
+  async refreshAgents(tk, baseLifecycleSeq, reqGen = this.reqGen) {
     const { api, agentBar } = this.deps;
     if (!tk || !agentBar || typeof api !== 'function') {
       return;
@@ -367,7 +368,7 @@ export class ThreadNavigator {
     const reqSeq = (agentBar.agentsReqSeq = (agentBar.agentsReqSeq || 0) + 1);
     try {
       const r = await api(
-        threadApiUrl(tk, '/history?agents_only=1'),
+        threadApiUrl(tk, '/panels'),
         { headers: { 'Cache-Control': 'no-cache' } },
       );
       if (!r.ok || tk !== this.curThread) {
@@ -376,11 +377,22 @@ export class ThreadNavigator {
       const d = await r.json();
       if (
         tk === this.curThread &&
+        reqGen === this.reqGen &&
         (agentBar.agentsReqSeq || 0) === reqSeq &&
-        (agentBar.lifecycleSeq || 0) === stamp &&
-        Array.isArray(d?.agents)
+        (agentBar.lifecycleSeq || 0) === stamp
       ) {
-        agentBar.refreshAgents(d.agents, Number(d?.activity_seq) || 0);
+        if (Array.isArray(d?.agents)) {
+          agentBar.refreshAgents(d.agents, Number(d?.activity_seq) || 0);
+        }
+        if (Array.isArray(d?.dispatch_tasks)) {
+          this.deps.feed?.applyDispatchBoardTasks?.(d.dispatch_tasks);
+        }
+        if (d?.thread_activity) {
+          this.applySseActivity(tk, d.thread_activity, Number(d?.latest_seq) || 0);
+        }
+        if (d?.execution_mode) {
+          this.deps.onExecutionMode?.(d.execution_mode);
+        }
       }
     } catch {
       // Keep last known agent presence on transient errors.
@@ -1193,17 +1205,19 @@ export class ThreadNavigator {
   async loadEarlier(beforeTurn) {
     const { api, feed } = this.deps;
     const tk = this.curThread;
-    if (!tk || !beforeTurn) {
+    const oldestOrd = Number(feed?.historyMeta?.oldest_ordinal);
+    const hasOrdinal = Number.isFinite(oldestOrd) && oldestOrd > 0;
+    if (!tk || (!beforeTurn && !hasOrdinal)) {
       return;
     }
     // feed.inner is replaced on feed.reset() (thread switch / cold reload), but
     // kept across in-place background refresh (reloadCurrent / revalidation).
     const feedInner = feed.inner;
-    const url =
-      threadApiUrl(tk, '/history?turn_limit=0&before_turn=') +
-      encodeURIComponent(beforeTurn);
+    const query = hasOrdinal
+      ? '/history?turn_limit=40&before_ordinal=' + String(oldestOrd)
+      : '/history?turn_limit=40&before_turn=' + encodeURIComponent(beforeTurn || '');
     const stale = () => tk !== this.curThread || feed.inner !== feedInner;
-    const r = await api(url);
+    const r = await api(threadApiUrl(tk, query));
     if (!r.ok || stale()) {
       return;
     }
@@ -1212,11 +1226,25 @@ export class ThreadNavigator {
       this.renderedEpoch || feed.historyMeta?.epoch || this.deps.session?.epoch || '',
     );
     const respEpoch = String(data?.epoch || '');
+    const activeThreadEpoch = String(
+      this.renderedThreadEpoch
+      || feed.historyMeta?.threadEpoch
+      || this.deps.session?.threadEpoch
+      || '',
+    );
+    const respThreadEpoch = String(data?.thread_epoch || '');
     // Same-thread reloadCurrent() bumps session.generation but keeps feed.inner:
-    // only a thread switch / feed reset (or epoch flip) invalidates this page.
+    // only a thread switch / feed reset, or an epoch flip (DB epoch for the
+    // global store, thread_epoch for /rewind + snapshot SWR), invalidates this
+    // page.
     if (
       stale()
       || (activeEpoch && respEpoch && respEpoch !== activeEpoch)
+      || (
+        activeThreadEpoch
+        && respThreadEpoch
+        && respThreadEpoch !== activeThreadEpoch
+      )
     ) {
       return;
     }
@@ -1233,17 +1261,22 @@ export class ThreadNavigator {
     const snap = scroller?.captureAnchor?.();
     const prevHeight = feedEl ? feedEl.scrollHeight : 0;
     const prevTop = feedEl ? feedEl.scrollTop : 0;
+    const resolvedOldest = Number(data.oldest_ordinal ?? data.window_start_ordinal ?? oldestOrd) || 0;
     feed.applyHistory(data.turns || [], data.events || [], {
       hasMoreTurns: Boolean(data.has_more_turns),
       lastReadSeq: Number(data.last_read_seq) || 0,
       onLoadEarlier: (tid) => this.loadEarlier(tid),
       preserveScroll: true,
       historicalOnly: true,
+      oldest_ordinal: resolvedOldest,
       prepend: true,
       epoch: data.epoch || feed.historyMeta?.epoch || '',
       latestSeq:
         Number(data.latest_seq) || Number(feed.historyMeta?.latestSeq) || 0,
     });
+    if (Number.isFinite(Number(data.oldest_ordinal))) {
+      feed.historyMeta = { ...(feed.historyMeta || {}), oldest_ordinal: Number(data.oldest_ordinal) };
+    }
     if (snap) {
       scroller.restoreAnchor(snap);
     } else if (feedEl) {
@@ -1282,17 +1315,10 @@ export class ThreadNavigator {
       Number(feed?.historyMeta?.latestSeq) || 0,
       sameThreadPrevSeq,
     );
-    return {
-      requestBaseSeq,
-      onThreadMeta: (data) => {
-        this.deps.composer?.syncThreadMeta?.(this.curThread, data);
-      },
-      isHistoryStale: () => Boolean(
-        feed.historyMeta?.epoch
-        && threadStore.epoch
-        && feed.historyMeta.epoch !== threadStore.epoch
-      ),
-      onHistory: (data, meta = {}, baseSeqArg = null) => {
+    const applyFull = (
+      data,
+      { fromSnapshot = false, meta = {}, baseSeqArg = null } = {},
+    ) => {
         if (meta.missing) {
           this.renderedEpoch = '';
           session.close();
@@ -1318,21 +1344,27 @@ export class ThreadNavigator {
             this.syncTitlebar();
           }
         }
+        // threadStore.epoch is the global DB identity (from /api/threads);
+        // /history also carries a per-thread epoch for snapshot SWR. Never feed
+        // the per-thread UUID into the global store or it wipes sidebar state.
         const retired = Boolean(
           data?.epoch && threadStore.retiredEpochs.has(data.epoch),
         );
         const ep = String(data?.epoch || '');
+        const threadEpoch = String(data?.thread_epoch || data?.threadEpoch || '');
         const viewEpochChanged = Boolean(
           ep && this.renderedEpoch && ep !== this.renderedEpoch,
         );
         const sessionEpochChanged = Boolean(
           ep && session?.epoch && ep !== session.epoch,
         );
+        const threadEpochChanged = Boolean(
+          threadEpoch
+          && this.renderedThreadEpoch
+          && threadEpoch !== this.renderedThreadEpoch,
+        );
         const epChanged = Boolean(
-          data?.epoch
-          && threadStore.epoch
-          && data.epoch !== threadStore.epoch
-          && !retired
+          ep && threadStore.epoch && ep !== threadStore.epoch && !retired
         );
         const latestSeq = Number(data.latest_seq) || 0;
         const prevMeta = feed?.historyMeta || {};
@@ -1347,7 +1379,6 @@ export class ThreadNavigator {
         // `/rewind` from another tab / IM rotates the thread epoch while the
         // DB epoch stays put; once new events push the head past the previous
         // cursor the seq comparison cannot see it, so track it here.
-        const threadEpoch = String(data?.thread_epoch || '');
         const prevThreadEpoch = String(prevMeta.threadEpoch || '');
         const threadEpochSwitched = Boolean(
           threadEpoch && prevThreadEpoch && threadEpoch !== prevThreadEpoch,
@@ -1434,12 +1465,16 @@ export class ThreadNavigator {
         const snapshotWindowMeta = {
           tailTurnIds: data.tailTurnIds || data.tail_turn_ids || null,
         };
+        const coldStartEmpty = !feed.domReady && !(feed.turns?.size > 0);
+        const optimisticSend = threadStore.localGen(tk) !== baseGen;
+        const liveChatSeqAdvanced = threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq);
+        const sidebarStampMoved = threadStore.threadStamp(tk) > baseStamp;
         const hasNewerLive = !rewound && !epChanged && !viewEpochChanged && (
-          threadStore.localGen(tk) !== baseGen
-          || threadStore.threadStamp(tk) > baseStamp
-          || threadStore.threadSeq(tk) > Math.max(baseSeq, histSeq)
+          optimisticSend
+          || liveChatSeqAdvanced
+          || (!coldStartEmpty && sidebarStampMoved)
         );
-        const merged = threadStore.mergeHistoryActivity(tk, data, {
+        const merged = threadStore.mergeHistoryActivity?.(tk, data, {
           row: this.deps.model.byKey?.get?.(tk),
           startStamp: hasNewerLive ? -1 : startStamp,
         });
@@ -1466,9 +1501,9 @@ export class ThreadNavigator {
             session.revalidateHistory?.();
           }
         }
-        if (data?.thread_activity && merged.applied) {
+        if (data?.thread_activity && merged?.applied) {
           if (tk === this.curThread) {
-            this.syncRunningUi(this.deps.feed.activeTasks.size > 0, '');
+            this.syncRunningUi?.(this.deps.feed.activeTasks?.size > 0, '');
           }
           if (!this.deps.sidebar?.dragTk) {
             this.renderLists();
@@ -1483,14 +1518,13 @@ export class ThreadNavigator {
           && !viewEpochChanged
           && !epChanged
           && !sessionEpochChanged
+          && !threadEpochChanged
         ) {
           const liveSeq = Number(session?.lastSeq) || 0;
           const sameAgentThread = (
             !agentBar?.threadKey || agentBar.threadKey === tk
           );
           if (agentBar && sameAgentThread && histSeq > liveSeq) {
-            // Only a strictly newer snapshot may overwrite live SSE presence;
-            // histSeq <= liveSeq is already covered by SSE events.
             if (
               Array.isArray(data.agents)
               && typeof agentBar.applyAgentsSnapshot === 'function'
@@ -1538,12 +1572,8 @@ export class ThreadNavigator {
             return;
           }
           if (feed?.domReady && liveSeq < serverLatest) {
-            // Network snapshot is ahead of SSE: place new turn shells in place
-            // without resetting the feed or losing scroll / expanded pages.
-            // Do NOT advance session.lastSeq here: existing running turns skip
-            // historical replay, so the connected SSE must still replay the
-            // (liveSeq, serverLatest] gap (final / need_decision / deltas).
             this.renderedEpoch = ep || this.renderedEpoch;
+            this.renderedThreadEpoch = threadEpoch || this.renderedThreadEpoch;
             feed.applyHistory(data.turns || [], data.events || [], {
               hasMoreTurns: Boolean(meta.hasMoreTurns ?? data.has_more_turns),
               lastReadSeq: Number(data.last_read_seq) || 0,
@@ -1575,8 +1605,14 @@ export class ThreadNavigator {
         for (const ev of data.events || []) {
           session.noteSeq(ev.seq);
         }
+        const oldestOrd = Number(
+          data.oldest_ordinal ?? data.oldestOrdinal ?? data.window_start_ordinal,
+        ) || 0;
+        const lastRead = Number(data.last_read_seq ?? data.lastReadSeq) || 0;
         const wasDomReady = Boolean(feed.domReady);
-        if (!rewound && (hasNewerLive || wasDomReady)) {
+        // A cached snapshot render always takes the full-render path below so
+        // its saved scroll/anchor restoration still runs.
+        if (!rewound && !fromSnapshot && (hasNewerLive || wasDomReady)) {
           this.renderedEpoch = ep || this.renderedEpoch;
           // Background refresh/revalidation (domReady=true) or live SSE arrived
           // while /history was in flight: backfill in place without resetting
@@ -1587,19 +1623,15 @@ export class ThreadNavigator {
                 agentBar.reset(tk);
               }
               agentBar.load(data, tk);
-            } else if (Array.isArray(data.agents)) {
+            } else if (Array.isArray(data.agents) && data.agents.length) {
               agentBar.refreshAgents(data.agents, histSeq);
             }
-            void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
           }
           feed.applyHistory(data.turns || [], data.events || [], {
             hasMoreTurns: Boolean(meta.hasMoreTurns ?? data.has_more_turns),
-            lastReadSeq: Number(data.last_read_seq) || 0,
+            lastReadSeq: lastRead,
+            oldest_ordinal: oldestOrd,
             onLoadEarlier: (tid) => this.loadEarlier(tid),
-            // Only preserve scroll on an already-rendered view; a fresh open
-            // (domReady=false) must still run restoreViewScroll/domReady so
-            // unread-divider anchoring is not skipped when global SSE bumped
-            // this thread's stamp while /history was in flight.
             preserveScroll: Boolean(feed.domReady),
             historicalOnly: true,
             backfillOpen: true,
@@ -1615,17 +1647,37 @@ export class ThreadNavigator {
           return;
         }
         this.renderedEpoch = ep;
-        feed.reset();
+        this.renderedThreadEpoch = threadEpoch;
+        // Single reset per open: skip if open() already cleared an empty feed.
+        if (feed.domReady || feed.turns?.size > 0) {
+          feed.reset();
+        }
+        if (fromSnapshot && Number(data.scrollTop) > 0) {
+          const savedScroll = { top: Number(data.scrollTop), mode: 'READING' };
+          feed.scrollCache?.set?.(viewScrollKey(tk, DEFAULT_FOCUS), savedScroll);
+          if (agentBar?.focus && agentBar.focus !== DEFAULT_FOCUS) {
+            feed.scrollCache?.set?.(viewScrollKey(tk, agentBar.focus), savedScroll);
+          }
+        }
         if (agentBar) {
           if (agentBar.threadKey && agentBar.threadKey !== tk) {
             agentBar.reset(tk);
           }
-          agentBar.load(data, tk);
-          void this.refreshAgents(tk, agentBar.lifecycleSeq || 0);
+          if (Array.isArray(data.agents) && data.agents.length) {
+            agentBar.load(data, tk);
+          } else if (agentBar.threadKey !== tk) {
+            agentBar.load({ ...data, agents: [] }, tk);
+          }
         }
-        feed.applyHistory(data.turns, data.events, {
+        const anchorRestore = Boolean(
+          fromSnapshot && data.scrollAnchor?.mode === 'READING' && data.scrollAnchor?.taskId,
+        );
+        feed.applyHistory(data.turns || [], data.events || [], {
           hasMoreTurns: Boolean(meta.hasMoreTurns ?? data.has_more_turns),
-          lastReadSeq: Number(data.last_read_seq) || 0,
+          lastReadSeq: lastRead,
+          oldest_ordinal: oldestOrd,
+          preserveScroll: anchorRestore,
+          heightByTaskId: data.heightByTaskId || {},
           onLoadEarlier: (tid) => this.loadEarlier(tid),
           epoch: data.epoch || '',
           threadEpoch,
@@ -1633,8 +1685,51 @@ export class ThreadNavigator {
           baseSeq,
           ...snapshotWindowMeta,
         });
-        if (meta.fromCache) {
+        if (anchorRestore) {
+          feed.domReady = true;
+          feed.restoreSnapshotScroll?.(data, Number(data.scrollTop) || 0);
+        }
+        if (meta.fromCache || fromSnapshot) {
           feed.beginCacheCatchUp?.();
+        }
+    };
+    return {
+      requestBaseSeq,
+      isHistoryStale: () => Boolean(
+        feed.historyMeta?.epoch
+        && threadStore.epoch
+        && feed.historyMeta.epoch !== threadStore.epoch
+      ),
+      onThreadMeta: (data) => {
+        this.deps.composer?.syncThreadMeta?.(this.curThread, data);
+      },
+      onHistory: (data, meta = {}, baseSeqArg = null) => applyFull(data, { meta, baseSeqArg }),
+      onSnapshot: (snap) => applyFull(snap, { fromSnapshot: true, meta: { fromCache: true } }),
+      onSyncReset: (data) => applyFull(data, { meta: { revalidate: true } }),
+      onSyncDelta: (data, deltaMeta) => {
+        if (tk !== this.curThread) return;
+        session.noteSeq(data.latest_seq || 0);
+        feed.applySyncDelta?.(data, deltaMeta);
+      },
+      onSyncUnchanged: (data) => {
+        if (tk !== this.curThread) return;
+        session.noteSeq(data.latest_seq || 0);
+        if (data.last_read_seq && feed.historyMeta) {
+          feed.historyMeta.lastReadSeq = Number(data.last_read_seq) || 0;
+        }
+      },
+      onCacheSave: (snap) => {
+        if (tk === this.curThread && feed.domReady && feed.feedEl) {
+          snap.scrollTop = feed.feedEl.scrollTop || 0;
+          const meta = feed.captureSnapshotMeta?.();
+          if (meta) {
+            if (meta.heightByTaskId && Object.keys(meta.heightByTaskId).length) {
+              snap.heightByTaskId = { ...(snap.heightByTaskId || {}), ...meta.heightByTaskId };
+            }
+            if (meta.scrollAnchor) {
+              snap.scrollAnchor = meta.scrollAnchor;
+            }
+          }
         }
       },
       onRevalidateSettled: () => {
@@ -1770,6 +1865,7 @@ export class ThreadNavigator {
     }
     feed.setViewKey?.(viewScrollKey(tk, DEFAULT_FOCUS));
     this._openedTk = tk;
+    this.reqGen += 1;
     this.curThread = tk;
     this.deps.onThreadChanged?.(tk);
     writeText(STORAGE_KEYS.lastThread, tk);
@@ -1779,13 +1875,48 @@ export class ThreadNavigator {
       history.replaceState(null, '', targetHash);
     }
     this.deps.onThreadWillOpen?.(tk);
+    const prevSnap = prevTk ? session?.cache?.getMemory(prevTk) : null;
+    if (prevSnap && feed.domReady) {
+      const meta = feed.captureSnapshotMeta?.() || {};
+      if (prevSnap.data) {
+        session.cache.put?.(prevTk, {
+          ...prevSnap.data,
+          scrollTop: feed.feedEl?.scrollTop || 0,
+          heightByTaskId: { ...(prevSnap.data.heightByTaskId || {}), ...(meta.heightByTaskId || {}) },
+          scrollAnchor: meta.scrollAnchor || prevSnap.data.scrollAnchor,
+        }, prevSnap.etag || '');
+      } else if (session.cache.putMemory) {
+        session.cache.putMemory(prevTk, {
+          ...prevSnap,
+          scrollTop: feed.feedEl?.scrollTop || 0,
+          heightByTaskId: { ...(prevSnap.heightByTaskId || {}), ...(meta.heightByTaskId || {}) },
+          scrollAnchor: meta.scrollAnchor || prevSnap.scrollAnchor,
+        });
+      }
+    }
     this.renderedEpoch = '';
+    this.renderedThreadEpoch = '';
     this.reconcileSeq += 1;
     if (this.reconcileTimer !== null) {
       clearTimeout(this.reconcileTimer);
       this.reconcileTimer = null;
     }
-    feed.reset();
+    const memEntry = session?.cache?.getMemory(tk);
+    const hasSnapshot = Boolean(
+      memEntry?.threadEpoch
+      || memEntry?.thread_epoch
+      || memEntry?.data?.thread_epoch,
+    );
+    // A cached open renders its snapshot straight into the feed instead of
+    // paying an extra reset, but another card's DOM must never survive into
+    // this one: applyFull can early-return (retired-epoch snapshot) without
+    // rendering anything, and a later /history/sync delta would then be
+    // appended next to the previous card's turns.
+    const staleFeed = Boolean(prevTk) && prevTk !== tk
+      && (feed.domReady || Boolean(feed.turns?.size));
+    if (!hasSnapshot || staleFeed) {
+      feed.reset();
+    }
     if (agentBar) {
       agentBar.reset(tk);
     }
@@ -1793,6 +1924,9 @@ export class ThreadNavigator {
     this.syncTitlebar();
     composer.activateThread(tk);
     this.pruneAbandonedGroupThread(prevTk, tk);
+    if (agentBar && tk) {
+      void this.refreshAgents(tk, agentBar.lifecycleSeq || 0, this.reqGen);
+    }
     return session.open(tk, this.sessionHandlers());
   }
 
@@ -1801,7 +1935,9 @@ export class ThreadNavigator {
     if (!tk || !this.deps.session) {
       return Promise.resolve();
     }
+    this.reqGen += 1;
     this.renderedEpoch = '';
+    this.renderedThreadEpoch = '';
     return this.deps.session.open(tk, this.sessionHandlers());
   }
 

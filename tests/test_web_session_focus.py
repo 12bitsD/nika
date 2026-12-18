@@ -57,7 +57,7 @@ function makeWorld({{ persistedFocus = 'coder', initialThread = 'web:a' }} = {{}
         resolve({{ ok: true, json: async () => ({{ ok: true }}) }}),
       ));
     }}
-    if (u.searchParams.get('agents_only') === '1') {{
+    if (u.pathname.endsWith('/panels') || u.searchParams.get('agents_only') === '1') {{
       return new Promise((resolve) => pendingAgents.push({{
         tk,
         resolve: (spec, extra = {{}}) => resolve({{
@@ -169,6 +169,7 @@ function makeWorld({{ persistedFocus = 'coder', initialThread = 'web:a' }} = {{}
   }};
   const openAndSettle = async (tk, spec) => {{
     const p = nav.open(tk);
+    await Promise.resolve();
     const h = pendingHistory.get(tk)?.shift();
     h?.resolve(spec);
     await p;
@@ -467,7 +468,7 @@ const p = app.openGlobalSearchHit(hit, 'q');
 await Promise.resolve();
 w.pendingHistory.get('web:b').shift().resolve('coder');
 await p;
-// The agents_only=1 refresh kicked off by onHistory resolves AFTER switchTo('eval').
+// The /panels refresh kicked off by open() resolves AFTER switchTo('eval').
 await w.flushAgents();
 process.stdout.write(JSON.stringify({ snap: w.snap(), reveals }));
 """

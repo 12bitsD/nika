@@ -532,6 +532,10 @@ export class PromptNavigator {
   }
 
   scrollToEntry(entry, kind, index, onPlaced = null) {
+    if (entry?.view?.deferRender) {
+      entry.view.flushDeferredBody?.();
+      if (entry.view.root?.style) entry.view.root.style.containIntrinsicSize = '';
+    }
     const el = entry.flashEl;
     const scroller = this.feed?.scroller;
     const block = entry.input.isDispatch ? 'center' : 'start';
@@ -687,11 +691,23 @@ export class PromptNavigator {
     }
     const feedRect = this.feedEl.getBoundingClientRect();
     const line = feedRect.top + 96;
+    // Read phase: memoize all entry rects up front so active-class writes
+    // below never interleave with layout reads.
+    const rectCache = new Map();
+    const cachedRectTop = (entry) => {
+      if (!rectCache.has(entry)) {
+        rectCache.set(entry, entryRectTop(entry));
+      }
+      return rectCache.get(entry);
+    };
+    for (const entry of [...this.items, ...this.peerItems]) {
+      cachedRectTop(entry);
+    }
     const scan = (list) => {
       let idx = -1;
       let top = Number.NEGATIVE_INFINITY;
       for (let i = 0; i < list.length; i++) {
-        const rectTop = entryRectTop(list[i]);
+        const rectTop = cachedRectTop(list[i]);
         if (rectTop === null) {
           return { idx: -1, top };
         }
@@ -717,7 +733,7 @@ export class PromptNavigator {
       const usePeer =
         lastPeer &&
         (!lastUser ||
-          (entryRectTop(lastPeer) ?? 0) >= (entryRectTop(lastUser) ?? 0));
+          (cachedRectTop(lastPeer) ?? 0) >= (cachedRectTop(lastUser) ?? 0));
       if (usePeer) {
         this.setActivePeer(this.peerItems.length - 1, {
           scrollList: this.peerExpanded,

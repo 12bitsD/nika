@@ -1399,8 +1399,9 @@ def _wave_zero(
     mut_b = _copy_static(tmp_path / "mut_b")
     _replace_once(
         mut_b / "turns.js",
-        "    } finally {\n      this.hooks.onPromptIndex?.();\n    }\n  }",
-        "    } finally {\n    }\n  }",
+        "    } finally {\n      this.hooks.onPromptIndex?.();\n    }\n"
+        "    this._setupDeferredHydration();\n  }",
+        "    } finally {\n    }\n    this._setupDeferredHydration();\n  }",
     )
     # Mutant C: retired-epoch /history snapshot is swallowed without rendering.
     mut_c = _copy_static(tmp_path / "mut_c")
@@ -1440,7 +1441,7 @@ def _wave_zero(
     mut_g = _copy_static(tmp_path / "mut_g")
     _replace_once(
         mut_g / "thread_nav.js",
-        "        if (!rewound && (hasNewerLive || wasDomReady)) {",
+        "        if (!rewound && !fromSnapshot && (hasNewerLive || wasDomReady)) {",
         "        if (!rewound && !hasNewerLive && wasDomReady) {\n"
         "          feed.reset();\n"
         "          feed.applyHistory(data.turns || [], data.events || [], { preserveScroll: true });\n"
@@ -2121,7 +2122,7 @@ def test_round3_rewind_poll_and_empty_snapshot_mutants_killed(
     )
     _replace_once(
         mut_w / "thread_nav.js",
-        "        if (!rewound && (hasNewerLive || wasDomReady)) {",
+        "        if (!rewound && !fromSnapshot && (hasNewerLive || wasDomReady)) {",
         "        if (hasNewerLive || wasDomReady) {",
     )
     mut_x = _copy_static(tmp_path / "mut_x")

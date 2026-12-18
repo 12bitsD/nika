@@ -136,6 +136,8 @@ export class TurnView {
     this.finalized = false;
     this.settledAt = '';
     this.streaming = false;
+    this.deferRender = false;
+    this._pendingBodyRender = null;
     this.longMeasured = false;
     this._frameIntersecting = null;
     this.onFork = null;
@@ -431,6 +433,7 @@ export class TurnView {
     if (
       !manual &&
       !measured &&
+      !this._skipSyncMeasure &&
       isLong &&
       this.root?.isConnected &&
       !this.root.classList.contains('hidden') &&
@@ -499,7 +502,13 @@ export class TurnView {
     return this._rawText ? `${prior}\n\n---\n\n${this._rawText}` : prior;
   }
 
-  renderBody({ streaming = false, selection = null, measured = false } = {}) {
+  renderBody(opts = {}) {
+    if (this.deferRender) {
+      this._pendingBodyRender = opts;
+      return;
+    }
+    this._pendingBodyRender = null;
+    const { streaming = false, selection = null, measured = false } = opts;
     this.ensureBody();
     if (this.streaming !== streaming) {
       this.streaming = streaming;
@@ -972,6 +981,68 @@ export class TurnView {
     } finally {
       this._frameIntersecting = null;
     }
+  }
+
+  flushDeferredBody() {
+    if (!this.deferRender && !this._pendingBodyRender) {
+      return;
+    }
+    const opts = this._pendingBodyRender || {};
+    this.deferRender = false;
+    this._pendingBodyRender = null;
+    this.renderBody(opts);
+  }
+
+  resetForReplay() {
+    this.stopWaiting();
+    this._rawText = '';
+    this._finalText = '';
+    this._segments = [];
+    this._lastStep = 0;
+    // The body is rebuilt from scratch: keeping the applied-delta map would
+    // make alignReplayDelta() treat the replayed text as already rendered and
+    // return '' for it, leaving the replayed body empty.
+    this.appliedDeltaByStep?.clear();
+    this.appliedDeltaSeqByStep?.clear();
+    this.appliedDeltaSeq = 0;
+    this._pendingBodyRender = null;
+    this.deferRender = false;
+    this.terminal = false;
+    this.finalized = false;
+    this.streaming = false;
+    this.isBlocked = false;
+    this._longCollapsed = null;
+    if (this.body) {
+      this.body.remove();
+      this.body = null;
+    }
+    if (this.longToggle) {
+      this.longToggle.remove();
+      this.longToggle = null;
+    }
+    // Release the stream view before dropping the reference: a replayed turn
+    // otherwise leaks one subscribed markdown view per reset.
+    this.md?.dispose?.();
+    this.md = null;
+    this.head = null;
+    if (this.slot?.querySelectorAll) {
+      for (const el of [...this.slot.querySelectorAll('.err-box, .agent-body, .long-reply-toggle')]) {
+        el.remove();
+      }
+    }
+    if (this.steps) {
+      const prevSteps = this.steps;
+      const anchorHook = prevSteps.onPreserveAnchor;
+      prevSteps.box?.remove();
+      this.steps = new TurnSteps(this.doc);
+      this.steps.onPreserveAnchor = anchorHook;
+      if (this.slot) {
+        const first = this.slot.firstChild;
+        if (first) this.slot.insertBefore(this.steps.box, first);
+        else this.slot.appendChild(this.steps.box);
+      }
+    }
+    this.syncLiveFlag();
   }
 
   finalizeStreaming() {

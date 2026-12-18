@@ -5152,6 +5152,9 @@ const t2 = {
   status: 'running', prompt: '回退后的新问题', sender: 'user', sender_specialist: '',
   created_at: '2026-12-16T16:50:00Z', first_seq: 151, last_seq: 400,
 };
+// Drop the snapshot memory entry so the revalidation takes the full /history
+// route (the SWR /history/sync shortcut is covered by the fastpath suite).
+w.session.cache.clear();
 const p1 = w.session.revalidate(
   w.session._ctx, new AbortController().signal, '', 601,
 );

@@ -38,7 +38,6 @@ export class SmartScrollController {
     this._touchX = null;
     this._touchStartX = null;
     this._settle = { active: false };
-    this._settleRaf = 0;
     this._observedChildren = new Set();
     this.pill = doc.createElement('button');
     this.pill.type = 'button';
@@ -302,54 +301,74 @@ export class SmartScrollController {
     this._settle = { active: false };
     this._programmatic = false;
     this._progQueue.length = 0;
-    if (this._settleRaf) {
-      const win = this.doc.defaultView || globalThis;
-      (win.cancelAnimationFrame || globalThis.cancelAnimationFrame)?.(
-        this._settleRaf,
-      );
-      this._settleRaf = 0;
+    const win = this.doc.defaultView || globalThis;
+    if (this._settleTimer) {
+      (win.clearTimeout || globalThis.clearTimeout)?.(this._settleTimer);
+      this._settleTimer = 0;
     }
+  }
+
+  _settleNow() {
+    const win = this.doc.defaultView || globalThis;
+    return typeof win.performance?.now === 'function'
+      ? win.performance.now()
+      : Date.now();
+  }
+
+  _stepBottomSettle() {
+    if (!this._settle?.active) {
+      return;
+    }
+    const el = this.feedEl;
+    const next = stepBottomSettle(this._settle, {
+      now: this._settleNow(),
+      height: el.scrollHeight,
+      distance: this.distanceFromBottom(),
+      following: shouldFollow(this.state),
+    });
+    this._settle = next || { active: false };
+    if (next?.follow) {
+      this.runProgrammatic(() => {
+        el.scrollTop = el.scrollHeight;
+      });
+    }
+    if (!next?.active) {
+      this._programmatic = false;
+      return;
+    }
+    // Programmatic guard stays active across async layout shifts (fonts,
+    // highlight, content-visibility) until the ResizeObserver quiet timer ends.
+    this._programmatic = true;
+  }
+
+  _armSettleQuietTimer(ms) {
+    const win = this.doc.defaultView || globalThis;
+    const setT = win.setTimeout || globalThis.setTimeout;
+    if (typeof setT !== 'function') {
+      return;
+    }
+    if (this._settleTimer) {
+      (win.clearTimeout || globalThis.clearTimeout)?.(this._settleTimer);
+    }
+    this._settleTimer = setT(() => {
+      this._settleTimer = 0;
+      this._stepBottomSettle();
+    }, ms);
+    this._settleTimer?.unref?.();
   }
 
   startBottomSettle() {
     this.cancelBottomSettle();
-    const win = this.doc.defaultView || globalThis;
-    const raf = win?.requestAnimationFrame || globalThis.requestAnimationFrame;
-    if (typeof raf !== 'function' || !this.feedEl.isConnected) {
+    if (!this.feedEl.isConnected) {
       return;
     }
-    const now = () =>
-      typeof win.performance?.now === 'function'
-        ? win.performance.now()
-        : Date.now();
-    this._settle = initialBottomSettle(now());
+    this._settle = initialBottomSettle(this._settleNow());
     this._programmatic = true;
-    const tick = () => {
-      this._settleRaf = 0;
-      const el = this.feedEl;
-      const next = stepBottomSettle(this._settle, {
-        now: now(),
-        height: el.scrollHeight,
-        distance: this.distanceFromBottom(),
-        following: shouldFollow(this.state),
-      });
-      this._settle = next || { active: false };
-      if (next?.follow) {
-        this.runProgrammatic(() => {
-          el.scrollTop = el.scrollHeight;
-        });
-      }
-      if (!next?.active) {
-        this._programmatic = false;
-        return;
-      }
-      // Keep programmatic protection for the whole settle window so layout
-      // shifts (content-visibility, long-reply collapse, scroll anchoring)
-      // cannot masquerade as user upward scrolls; only real gestures cancel.
-      this._programmatic = true;
-      this._settleRaf = raf(tick);
-    };
-    this._settleRaf = raf(tick);
+    // Content growth (images, highlight, content-visibility, hydrated turns)
+    // arrives via ResizeObserver -> onViewportResize -> _stepBottomSettle;
+    // the quiet timer retires programmatic protection once layout settles.
+    this._stepBottomSettle();
+    this._armSettleQuietTimer(1500);
   }
 
   applyAction(action) {
@@ -382,8 +401,12 @@ export class SmartScrollController {
       ch !== this._lastClientHeight || sh !== this._lastScrollHeight;
     this._lastClientHeight = ch;
     this._lastScrollHeight = sh;
-    // Observed .feed-inner fires here when async highlight, images, fonts,
-    // or batched turns change height (the board popover lives outside #feed).
+    if (changed && this._settle?.active) {
+      this._stepBottomSettle();
+      this._armSettleQuietTimer(150);
+    }
+    // Observed children (.feed-inner, .dispatch-board) fire here when async
+    // highlight, images, fonts, batched turns, or board rows change height.
     if (
       (changed || this.distanceFromBottom() > 2) &&
       shouldFollow(this.state)
@@ -620,6 +643,10 @@ export class SmartScrollController {
   }
 
   preserveAnchor(fn) {
+    if (this._preservingAnchor) {
+      fn();
+      return;
+    }
     if (this.pinned) {
       fn();
       if (!this._inFrame) {
@@ -635,9 +662,11 @@ export class SmartScrollController {
       return;
     }
     const snap = this.captureAnchor();
+    this._preservingAnchor = true;
     try {
       fn();
     } finally {
+      this._preservingAnchor = false;
       this.restoreAnchor(snap, { settle: false });
     }
   }

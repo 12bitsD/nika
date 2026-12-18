@@ -423,6 +423,7 @@ export class FindBar {
     }
     let target = this.findDomAnchor(hit);
     if (!target && view) {
+      view.flushDeferredBody?.();
       view.ensureBody?.();
       target =
         hit.kind === 'user'
@@ -536,6 +537,7 @@ export class FindBar {
         break;
       }
       this.renderStatus('正在加载历史轮次…');
+      const prevOrdinal = Number(feed.historyMeta?.oldest_ordinal);
       let failed = false;
       try {
         await nav.loadEarlier(oldest);
@@ -551,7 +553,12 @@ export class FindBar {
         return feed.turns.get(hit.task_id);
       }
       const nextOldest = feed.oldestTurnId?.();
-      if (failed || (nextOldest === oldest && feed.loadMoreBtn)) {
+      const nextOrdinal = Number(feed.historyMeta?.oldest_ordinal);
+      const progressedByOrdinal =
+        Number.isFinite(prevOrdinal) &&
+        Number.isFinite(nextOrdinal) &&
+        nextOrdinal < prevOrdinal;
+      if (failed || (!progressedByOrdinal && nextOldest === oldest && feed.loadMoreBtn)) {
         this.loadFailed = true;
         break;
       }
@@ -636,6 +643,7 @@ export class FindBar {
       target = marks[0] || view.userInputs?.[0]?.el || view.root;
       this.flash(view.userInputs?.[0]?.el || view.root);
     } else if (hit.kind === 'assistant' || hit.kind === 'final') {
+      view.flushDeferredBody?.();
       view.ensureBody?.();
       if (view.body?.classList.contains('is-collapsed')) {
         view.longExpanded = true;

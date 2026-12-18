@@ -126,6 +126,9 @@ function progIsNotTerminal(prog) {
   return prog?.phase !== 'terminal' && prog?.phase !== 'approval';
 }
 
+const EAGER_HISTORY_TURNS = 6;
+const DEFERRED_TURN_HEIGHT_PX = 180;
+
 export class FeedView {
   constructor(doc, feedEl, hooks) {
     this.doc = doc;
@@ -540,6 +543,7 @@ export class FeedView {
     this.domReady = false;
     this.setHistoryLoading(false);
     this.historyMeta = {};
+    this._teardownHydration();
     const disposed = new Set(this.turns.values());
     for (const view of disposed) {
       view.dispose();
@@ -564,6 +568,8 @@ export class FeedView {
     this.awaitingResume.clear();
     this.pendingResumeIds.clear();
     this.retiredQueueTasks.clear();
+    this._liveTail = [];
+    this._liveTailFloor = 0;
     this.filterDirty = false;
     this.activeSig = '';
     this.activeSpec = '';
@@ -1000,6 +1006,7 @@ export class FeedView {
     if (!this.replaying) {
       if (!this._finishingHistory) {
         this.hooks.onPromptIndex?.();
+        this._setupDeferredHydration();
       }
       this.hooks.onFilterChanged?.();
     }
@@ -1096,6 +1103,18 @@ export class FeedView {
     }
     if (view.placed && !shouldRepositionTurn(prevSeq, view.firstSeq)) {
       return;
+    }
+    if (this.replaying && !view.placed && this.inner) {
+      const kids = this.inner.children;
+      const last = kids && kids.length ? kids[kids.length - 1] : null;
+      const lastView = last && last !== this.loadMoreBtn ? this.turns.get(last.dataset?.taskId || '') : null;
+      if (!last || last === this.loadMoreBtn || !lastView || !lastView.placed || lastView.firstSeq <= view.firstSeq) {
+        if (view.root.parentNode !== this.inner || last !== view.root) {
+          this.inner.appendChild(view.root);
+        }
+        view.placed = true;
+        return;
+      }
     }
     const comesAfter = (other) =>
       other !== view && other.placed && other.firstSeq > view.firstSeq;
@@ -1208,8 +1227,31 @@ export class FeedView {
           onFilterChanged: nil,
         }
       : { ...live, onSettled: nil, onUserPrompt: nil, onRunning: nil };
+    const canDefer =
+      (!historicalOnly || Boolean(meta.preserveScroll)) &&
+      Array.isArray(turns) &&
+      turns.length > EAGER_HISTORY_TURNS &&
+      typeof globalThis.IntersectionObserver === 'function';
+    const deferIds = canDefer
+      ? new Set(turns.slice(0, turns.length - EAGER_HISTORY_TURNS).map((t) => t?.task_id).filter(Boolean))
+      : null;
     try {
       this.loadTurns(turns);
+      const heightByTaskId = meta?.heightByTaskId || {};
+      if (deferIds) {
+        for (const id of deferIds) {
+          const view = this.turns.get(id);
+          if (view && !view.terminal) {
+            view.deferRender = true;
+            const knownH = Number(heightByTaskId[id] || this._heightCache?.get(id) || 0);
+            const estH = knownH > 40 ? Math.round(knownH) : DEFERRED_TURN_HEIGHT_PX;
+            view._estimatedHeight = estH;
+            if (view.root?.style) {
+              view.root.style.containIntrinsicSize = 'auto ' + String(estH) + 'px';
+            }
+          }
+        }
+      }
       // Replay snapshot events strictly in seq order so monotonic watermarks
       // advance through intermediate transitions (e.g. decided -> need_decision).
       const sortedEvents = [...(events || [])].sort(
@@ -1600,15 +1642,20 @@ export class FeedView {
   ) {
     const placed = new Set(this.turns.values());
     const cards = [];
+    const eagerViews = [];
     for (const view of placed) {
       view.steps.flush();
       if (!view.placed) {
         this.placeTurn(view, Number.POSITIVE_INFINITY);
       }
+      if (!view.deferRender) {
+        eagerViews.push(view);
+      }
       if (view.dispatchCard && !historicalOnly) {
         cards.push(view.dispatchCard);
       }
     }
+    this._batchMeasureLongReplies(eagerViews);
     if (!historicalOnly) {
       this.board?.seedFromCards(cards);
       if (Array.isArray(dispatchTasks)) {
@@ -1643,6 +1690,412 @@ export class FeedView {
     } finally {
       this.hooks.onPromptIndex?.();
     }
+    this._setupDeferredHydration();
+  }
+
+  _batchMeasureLongReplies(views) {
+    if (!views.length || typeof this.feedEl?.getBoundingClientRect !== 'function') {
+      return;
+    }
+    const feedRect = this.feedEl.getBoundingClientRect();
+    if (!feedRect) {
+      return;
+    }
+    // Single feed rect read, then all turn rect reads, then all class writes.
+    const candidates = [];
+    for (const view of views) {
+      if (view.needsLongLayout?.() && view.root?.isConnected && typeof view.root.getBoundingClientRect === 'function') {
+        candidates.push(view);
+      }
+    }
+    for (const view of candidates) {
+      const r = view.root.getBoundingClientRect();
+      view._frameIntersecting = !view.root.classList.contains('hidden')
+        && r.bottom > feedRect.top && r.top < feedRect.bottom;
+      view._skipSyncMeasure = true;
+    }
+    try {
+      for (const view of candidates) {
+        view.syncLongReply(view.composeText(), false, { measured: true });
+      }
+    } finally {
+      for (const view of candidates) {
+        view._skipSyncMeasure = false;
+        view._frameIntersecting = null;
+      }
+    }
+  }
+
+  _teardownHydration() {
+    if (this._turnObserver) {
+      this._turnObserver.disconnect();
+      this._turnObserver = null;
+    }
+    const win = this.doc?.defaultView || globalThis;
+    if (this._hydrateIdleId != null) {
+      (win.cancelIdleCallback || win.clearTimeout)?.(this._hydrateIdleId);
+      this._hydrateIdleId = null;
+    }
+    this._hydrateQueue = [];
+  }
+
+  flushDeferredRenders() {
+    this._teardownHydration();
+    for (const view of new Set(this.turns.values())) {
+      if (view.deferRender) {
+        view.flushDeferredBody();
+      }
+    }
+  }
+
+  _hydrateTurn(view) {
+    if (!view || !view.deferRender) {
+      return;
+    }
+    const run = () => {
+      view.flushDeferredBody();
+      if (view.root?.style) {
+        view.root.style.containIntrinsicSize = '';
+      }
+    };
+    if (this.domReady && this.scroller?.preserveAnchor) {
+      this.scroller.preserveAnchor(run);
+    } else {
+      run();
+    }
+  }
+
+  _setupDeferredHydration() {
+    const pending = [...new Set(this.turns.values())].filter((v) => v.deferRender);
+    if (!pending.length || typeof globalThis.IntersectionObserver !== 'function') {
+      return;
+    }
+    this._teardownHydration();
+    this._turnObserver = new globalThis.IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          // While pinned to the live bottom, never hydrate turns above the
+          // viewport behind the user's back (avoids Long Tasks on old turns).
+          const rect = entry.boundingClientRect;
+          if (
+            this.scroller?.pinned &&
+            rect &&
+            Number.isFinite(rect.bottom) &&
+            rect.bottom < 0
+          ) {
+            continue;
+          }
+          const el = entry.target;
+          this._turnObserver?.unobserve(el);
+          const view = this.turns.get(el?.dataset?.taskId || '');
+          if (view) this._hydrateTurn(view);
+        }
+      },
+      { root: this.feedEl, rootMargin: '600px 0px 600px 0px' },
+    );
+    for (const view of pending) {
+      if (view.root) this._turnObserver.observe(view.root);
+    }
+  }
+
+  captureSnapshotMeta() {
+    const heightByTaskId = {};
+    for (const view of new Set(this.turns.values())) {
+      if (!view?.placed || view.deferRender) continue;
+      const h = Number(view.root?.offsetHeight)
+        || (typeof view.root?.getBoundingClientRect === 'function'
+          ? Number(view.root.getBoundingClientRect()?.height) || 0
+          : 0);
+      if (h > 40) heightByTaskId[view.key] = Math.round(h);
+    }
+    const mode = this.scroller?.pinned ? 'PINNED' : 'READING';
+    let taskId = '';
+    let offsetWithinTurn = 0;
+    if (mode === 'READING' && typeof this.feedEl?.getBoundingClientRect === 'function') {
+      const feedTop = this.feedEl.getBoundingClientRect().top;
+      for (const view of new Set(this.turns.values())) {
+        if (!view?.placed || view.root?.classList?.contains('hidden')) continue;
+        if (typeof view.root?.getBoundingClientRect !== 'function') continue;
+        const r = view.root.getBoundingClientRect();
+        if (r.bottom > feedTop + 8) {
+          taskId = view.key;
+          // Signed on purpose: when the reader sits slightly above the turn
+          // (r.top > feedTop) the negative offset carries the scrollTop so
+          // restoreSnapshotScroll reproduces it exactly instead of snapping
+          // the turn to the viewport top.
+          offsetWithinTurn = feedTop - r.top;
+          break;
+        }
+      }
+    }
+    return {
+      heightByTaskId,
+      scrollAnchor: { taskId, offsetWithinTurn, mode },
+    };
+  }
+
+  restoreSnapshotScroll(data, savedTop = 0) {
+    const anchor = data?.scrollAnchor;
+    if (anchor?.mode === 'READING' && anchor.taskId) {
+      const view = this.turns.get(anchor.taskId);
+      if (view?.placed) {
+        if (view.deferRender) {
+          view.flushDeferredBody();
+          if (view.root?.style) view.root.style.containIntrinsicSize = '';
+        }
+        const rootTop = typeof view.root?.getBoundingClientRect === 'function'
+          && typeof this.feedEl?.getBoundingClientRect === 'function'
+          ? view.root.getBoundingClientRect().top - this.feedEl.getBoundingClientRect().top + this.feedEl.scrollTop
+          : Number(view.root?.offsetTop) || 0;
+        this.scroller?.restore?.(Math.max(0, rootTop + (Number(anchor.offsetWithinTurn) || 0)));
+        return;
+      }
+    }
+    this.restoreViewScroll();
+  }
+
+  _appliedDeltaPrefix(tid, baseSeq, uptoSeq, step, attempt = 0) {
+    // The live tail is bounded: once events at or below baseSeq were dropped
+    // the applied prefix is unknown (null) instead of a truncated suffix —
+    // callers must not silently drop the merged frame in that case.
+    if (baseSeq > 0 && baseSeq < (this._liveTailFloor || 0)) {
+      return null;
+    }
+    // A retry restarts the step at attempt+1: mixing attempts into one prefix
+    // makes it unmatchable against the new attempt's merged frame. Only
+    // explicit attempt labels are compared (legacy frames carry none).
+    const frameAttempt = Number(attempt) || 0;
+    let out = '';
+    for (const ev of this._liveTail || []) {
+      if (ev.task_id !== tid || ev.kind !== 'text_delta') continue;
+      const seq = Number(ev.seq);
+      if (seq <= baseSeq || seq > uptoSeq) continue;
+      if (step && Number(ev.payload?.step) && Number(ev.payload.step) !== step) {
+        continue;
+      }
+      const evAttempt = Number(ev.payload?.attempt) || 0;
+      if (frameAttempt && evAttempt && evAttempt !== frameAttempt) continue;
+      out += String(ev.payload?.delta || '');
+    }
+    return out;
+  }
+
+  _appliedStepText(tid, step, attempt) {
+    const view = this.turns.get(tid);
+    if (!view) return '';
+    const dKey = typeof view.deltaAttemptKey === 'function'
+      ? view.deltaAttemptKey(step, attempt, tid)
+      : `${tid}:${Number(attempt) || 1}:${step}`;
+    return String(view.appliedDeltaByStep?.get(dKey) || '');
+  }
+
+  applySyncDelta(data, { baseSeq = 0, appliedFloor = 0, sseFloorAtStart = 0, snapshotEvents = null } = {}) {
+    const replace = data?.replace_events && typeof data.replace_events === 'object'
+      ? data.replace_events
+      : {};
+    const replacedIds = new Set(Object.keys(replace));
+    const latestSeq = Number(data?.latest_seq) || 0;
+    const liveSeq = new Map();
+    for (const [tid, v] of this.turns) {
+      liveSeq.set(tid, Number(v?.lastSeq) || 0);
+    }
+    for (const tid of data?.deleted_task_ids || []) {
+      const view = this.turns.get(String(tid));
+      if (view) {
+        this.turns.delete(String(tid));
+        view.root?.remove?.();
+        view.dispose?.();
+      }
+      this.taskProgress.delete(String(tid));
+      this.activeTasks.delete(String(tid));
+      this.waitingTasks.delete(String(tid));
+      this.retiredQueueTasks.add(String(tid));
+    }
+    for (const turn of data?.turns || []) {
+      if (!turn?.task_id) continue;
+      const view = this.loadHistoryTurn(turn);
+      if (!view) {
+        const stale = this.turns.get(turn.task_id);
+        if (stale) {
+          this.turns.delete(turn.task_id);
+          stale.root?.remove?.();
+          stale.dispose?.();
+        }
+        this.retiredQueueTasks.add(turn.task_id);
+        continue;
+      }
+      if (!view.placed) {
+        this.placeTurn(view, Number.POSITIVE_INFINITY);
+      }
+      const tid = turn.task_id;
+      if (ACTIVE_STATUSES.has(turn.status) && (liveSeq.get(tid) || 0) <= latestSeq) {
+        this.activeTasks.add(tid);
+        const curPhase = this.taskProgress.get(tid)?.phase;
+        if (!WAITING_PHASES.has(curPhase) && curPhase !== 'streaming') {
+          this.advancePhase(tid, turn.status === 'queued' ? 'queued' : 'running', {
+            specialist: turn.specialist,
+            queuePosition: Number(turn.queue_position) || 0,
+          });
+        }
+      }
+    }
+
+    const liveHooks = this.hooks;
+    const nil = () => {};
+    const prevReplaying = this.replaying;
+    const prevSilentSync = this._silentSyncReplay;
+    this.replaying = true;
+    this._silentSyncReplay = true;
+    this.hooks = {
+      ...liveHooks,
+      onSettled: nil,
+      onTurnSettled: nil,
+      onUserPrompt: nil,
+      onRunning: nil,
+    };
+    try {
+      // Group replaced task_ids by their resolved TurnView. Decision-resume
+      // chains ([Decision from ...]) alias T1 and T2 to one shared TurnView;
+      // resetting per task_id would wipe the prior turn's body and steps.
+      const viewGroups = new Map();
+      for (const tid of replacedIds) {
+        const view = this.turns.get(tid);
+        if (!view) continue;
+        let group = viewGroups.get(view);
+        if (!group) {
+          group = new Set();
+          viewGroups.set(view, group);
+        }
+        group.add(tid);
+      }
+      for (const [view, groupTids] of viewGroups) {
+        const aliasSet = new Set(groupTids);
+        let primaryTid = [...groupTids][0];
+        let vLive = liveSeq.get(primaryTid) || 0;
+        for (const [tid, v] of this.turns) {
+          if (v === view) {
+            aliasSet.add(tid);
+            if ((liveSeq.get(tid) || 0) > vLive) {
+              vLive = liveSeq.get(tid) || 0;
+              primaryTid = tid;
+            }
+          }
+        }
+        const hasNewerLive = vLive > latestSeq;
+        let tail = [];
+        let savedProg = null;
+        let savedActive = false;
+        if (hasNewerLive) {
+          tail = (this._liveTail || []).filter(
+            (ev) => aliasSet.has(ev.task_id) && Number(ev.seq) > latestSeq,
+          );
+          if (!tail.length) {
+            // Never discard live DOM we cannot replay; snapshot prefix still updates.
+            continue;
+          }
+          savedProg = this.taskProgress.get(primaryTid)
+            ? { ...this.taskProgress.get(primaryTid) }
+            : null;
+          savedActive = [...aliasSet].some((tid) => this.activeTasks.has(tid));
+        }
+        let replayList;
+        if (aliasSet.size === 1) {
+          replayList = replace[primaryTid] || replace[[...groupTids][0]] || [];
+        } else {
+          const bySeq = new Map();
+          if (Array.isArray(snapshotEvents)) {
+            for (const ev of snapshotEvents) {
+              if (!ev || !aliasSet.has(String(ev.task_id || ''))) continue;
+              const s = Number(ev.seq) || 0;
+              if (s > 0 && s <= latestSeq) bySeq.set(s, ev);
+            }
+          }
+          for (const tid of aliasSet) {
+            for (const ev of replace[tid] || []) {
+              const s = Number(ev?.seq) || 0;
+              if (s > 0 && s <= latestSeq) bySeq.set(s, ev);
+            }
+          }
+          replayList = [...bySeq.values()].sort((a, b) => Number(a.seq) - Number(b.seq));
+        }
+        // replace_events listing a task with no events means "nothing to
+        // re-render": resetting here would wipe the body the user is reading
+        // and replay nothing back into it.
+        if (!replayList.length) continue;
+        view.resetForReplay?.();
+        for (const ev of replayList) {
+          this.applyEvent(ev);
+        }
+        view.lastSeq = Math.max(Number(view.lastSeq) || 0, latestSeq);
+        if (hasNewerLive) {
+          const tailContinuesRun = tail.some(
+            (ev) =>
+              ev.kind === 'text_delta' ||
+              ev.kind === 'step' ||
+              (ev.kind === 'state_sync' && (ev.payload?.state === 'running' || ev.payload?.state === 'queued')),
+          );
+          if (tailContinuesRun) {
+            view.reopenForRun?.();
+            this.reopenTurnForRun(primaryTid);
+          }
+          for (const ev of tail) {
+            this.applyEvent(ev);
+          }
+          if (!view.terminal) {
+            if (savedActive) this.activeTasks.add(primaryTid);
+            if (savedProg && (savedProg.phase === 'streaming' || WAITING_PHASES.has(savedProg.phase))) {
+              this.taskProgress.set(primaryTid, savedProg);
+            }
+          }
+        }
+      }
+    } finally {
+      this.replaying = prevReplaying;
+      this._silentSyncReplay = prevSilentSync;
+      this.hooks = liveHooks;
+    }
+
+    const floor = Math.max(Number(appliedFloor) || 0, Number(sseFloorAtStart) || 0);
+    for (const ev of data?.events || []) {
+      if (!ev || replacedIds.has(ev.task_id)) continue;
+      const seq = Number(ev.seq) || 0;
+      if (seq <= baseSeq) continue;
+      if (seq <= floor) continue;
+      const vLive = liveSeq.get(ev.task_id) || 0;
+      if (vLive >= seq && vLive > 0) continue;
+      if (ev.kind === 'text_delta' && vLive > baseSeq && vLive < seq) {
+        const step = Number(ev.payload?.step) || 0;
+        const attempt = ev.payload?.attempt;
+        const chunk = String(ev.payload?.delta || '');
+        const prefix = this._appliedDeltaPrefix(
+          ev.task_id, baseSeq, vLive, step, attempt,
+        );
+        if (prefix && chunk.startsWith(prefix)) {
+          const rest = chunk.slice(prefix.length);
+          if (!rest) continue;
+          this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
+          continue;
+        }
+        // Unknown (trimmed tail) or mismatched reconstruction — e.g. the live
+        // tail spans a retry attempt. Align the frame against this view's own
+        // per-(task, attempt, step) applied text instead of dropping it, so
+        // no delta character is ever lost.
+        const applied = this._appliedStepText(ev.task_id, step, attempt);
+        let k = Math.min(applied.length, chunk.length);
+        for (; k >= 1; k -= 1) {
+          if (applied.endsWith(chunk.slice(0, k))) break;
+        }
+        const rest = chunk.slice(k);
+        if (!rest) continue;
+        this.applyEvent({ ...ev, payload: { ...ev.payload, delta: rest } });
+        continue;
+      }
+      this.applyEvent(ev);
+    }
+    this.applyFilter();
+    this.syncRunning();
+    this.hooks.onPromptIndex?.();
   }
 
   reconcileHistory(data, meta = {}) {
@@ -2668,6 +3121,17 @@ export class FeedView {
   }
 
   applyEvent(ev, preSeqs = null, preHistorical = null) {
+    if (!this.replaying && Number(ev?.seq) > 0) {
+      if (!this._liveTail) this._liveTail = [];
+      this._liveTail.push(ev);
+      if (this._liveTail.length > 800) {
+        const dropped = this._liveTail.splice(0, this._liveTail.length - 800);
+        // Anything at or below the last dropped seq can no longer be
+        // reconstructed from the bounded tail window.
+        const droppedSeq = Number(dropped[dropped.length - 1]?.seq) || 0;
+        this._liveTailFloor = Math.max(this._liveTailFloor || 0, droppedSeq);
+      }
+    }
     const ctx = ev.payload?.context;
     if (ctx && !this.replaying && this.hooks.onContext) {
       const isSync = ev.kind === 'state_sync';
@@ -4010,6 +4474,9 @@ export class FeedView {
 
   onStateSync(ev) {
     const p = ev.payload || {};
+    if (this.replaying && p.state === 'queue_updated') {
+      return;
+    }
     if (p.state === 'queue_updated' && p.op === 'dispatch_board') {
       if (this.historicalOnly) {
         return;
@@ -4086,7 +4553,10 @@ export class FeedView {
     if (this.handleSteerSync(ev, p, id, sessionId)) {
       return;
     }
-    if (p.state !== 'switched' && !(this.replaying && p.transient)) {
+    const skipBanner =
+      (this.replaying && p.transient) ||
+      (this._silentSyncReplay && (p.state === 'queued' || p.state === 'running'));
+    if (p.state !== 'switched' && !skipBanner) {
       this.appendSystem(
         syncNoteText(p), sessionId, this.syncOwnerFor(ev, p), ev.seq,
       );
